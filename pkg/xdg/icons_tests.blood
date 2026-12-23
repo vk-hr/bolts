@@ -1,0 +1,166 @@
+namespace xdg.icons_tests
+
+priv const DATA: str = "pkg/xdg/testdata"
+
+/// Tests run from the workspace root. `testdata/` has the themes Blue and Base, which inherit from each
+/// other, and hicolor without an `index.theme`.
+priv fn find(search: xdg.Search) -> str needs { std.sys.Fs } {
+    let icons = xdg.Icons.new(["$DATA/user/icons", "$DATA/system/icons", "$DATA/pixmaps"])
+    let .Some(path) = icons.find(search) else { return "none" }
+    let .Some(at) = std.text.find_sub_in(path, 0, path.len(), "testdata/") else { return path.clone() }
+    path[at + 9..].clone()
+}
+
+priv fn blue(name: str, size: u32) -> xdg.Search { xdg.Search { name: name.clone(), size, theme: "Blue" } }
+
+test "the folder made for the size wins, then the closest" {
+    provide { std.sys.Host } {
+        assert find(blue("mail", 16)) == "system/icons/Blue/16x16/apps/mail.png"
+        // No folder is for 20. 16 is 4 away, and 32 may be off by 2, so 10 away.
+        assert find(blue("mail", 20)) == "system/icons/Blue/16x16/apps/mail.png"
+        assert find(blue("mail", 30)) == "system/icons/Blue/32x32/apps/mail.png"
+        assert find(blue("mail", 300)) == "system/icons/Blue/scalable/apps/mail.svg"
+        assert find(xdg.Search { scale: 2, ..blue("mail", 32) }) == "system/icons/Blue/32x32@2/apps/mail.png"
+    }
+}
+
+test "png for an exact size, svg for a range, and only png when asked" {
+    provide { std.sys.Host } {
+        assert find(blue("mail", 32)) == "system/icons/Blue/32x32/apps/mail.png"
+        assert find(blue("mail", 64)) == "system/icons/Blue/scalable/apps/mail.svg"
+        assert find(xdg.Search { svg: false, ..blue("mail", 64) }) == "system/icons/Blue/scalable/apps/mail.png"
+    }
+}
+
+test "a theme spread over two folders, its parents, hicolor and loose files" {
+    provide { std.sys.Host } {
+        assert find(blue("mine", 32)) == "user/icons/Blue/32x32/apps/mine.png"
+        assert find(blue("clock", 32)) == "system/icons/Base/32x32/apps/clock.png"
+        assert find(blue("editor", 48)) == "system/icons/hicolor/48x48/apps/editor.png"
+        assert find(blue("editor", 24)) == "system/icons/hicolor/scalable/apps/editor.svg"
+        assert find(blue("loose", 32)) == "system/icons/loose.png"
+        assert find(blue("old", 32)) == "pixmaps/old.png"
+        assert find(blue("nothing", 32)) == "none"
+        assert find(xdg.Search { name: "editor", size: 48, theme: "Not installed" }) == "system/icons/hicolor/48x48/apps/editor.png"
+        assert find(xdg.Search { name: "mail", size: 32 }) == "none"
+    }
+}
+
+test "a less specific icon of the theme comes before the parent's, unless turned off" {
+    provide { std.sys.Host } {
+        assert find(blue("input-mouse-usb", 32)) == "system/icons/Blue/16x16/apps/input-mouse.png"
+        assert find(xdg.Search { shorten: false, ..blue("input-mouse-usb", 32) }) == "system/icons/Base/32x32/apps/input-mouse-usb.png"
+        assert find(blue("net-wired-off-symbolic", 16)) == "system/icons/Blue/16x16/apps/net-symbolic.svg"
+        assert find(blue("-", 16)) == "none"
+    }
+}
+
+test "a tray item's folder comes first, with loose files or a theme" {
+    provide { std.sys.Host } {
+        let tray = std.sys.Fs.resolve("pkg/xdg/testdata/tray")?
+        assert find(xdg.Search { first: [tray.clone()], ..blue("mail", 16) }) == "tray/mail.png"
+        assert find(xdg.Search { first: [tray.clone()], ..blue("level", 22) }) == "tray/hicolor/22x22/status/level.png"
+        assert find(xdg.Search { first: [tray.clone()], ..blue("level", 64) }) == "tray/hicolor/48x48/status/level.png"
+        assert find(xdg.Search { first: ["", "tray", "/nowhere", "/\0"], ..blue("mail", 16) }) == "system/icons/Blue/16x16/apps/mail.png"
+    }
+}
+
+test "a path, and names that aren't quite names" {
+    provide { std.sys.Host } {
+        let path = std.sys.Fs.resolve("pkg/xdg/testdata/pixmaps/old.png")?
+        assert find(blue(path, 16)) == "pixmaps/old.png"
+        assert find(blue("$path.gone", 16)) == "none"
+        assert find(blue("/", 16)) == "none"
+        assert find(blue("mail.png", 16)) == "system/icons/Blue/16x16/apps/mail.png"
+        let long = "x"
+        for _ in 0..12 { long = "$long-$long" }
+        for name in ["", ".", "..", "../icons/loose", "apps/mail", "mail\0", ".png", long] { assert find(blue(name, 16)) == "none" }
+        for theme in ["", "..", "../icons/Blue", "\0"] {
+            assert find(xdg.Search { name: "mail", size: 16, theme: theme.clone() }) == "none"
+        }
+        assert find(blue("mail", 0)) == "system/icons/Blue/16x16/apps/mail.png"
+        assert find(xdg.Search { scale: 4_000_000_000, ..blue("mail", 4_000_000_000) }) == "system/icons/Blue/scalable/apps/mail.svg"
+    }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(path.rsplit_once("/")?.before)?
+    let bytes: [u8] = text
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+test "a broken index leaves the rest working" {
+    provide { std.sys.MemFs() } {
+        write("/i/hicolor/48x48/apps/a.png", "")?
+        write("/i/secret.png", "")?
+        let huge = "x"
+        for _ in 0..21 { huge = "$huge$huge" }
+        for index in [
+            "", "[", "[]", "=", "[Icon Theme]", "\0", "[Icon Theme]\nDirectories=s", "[Icon Theme]\nDirectories=s\n[s]\nSize=x"
+            "[Icon Theme]\nDirectories=s\n[s]\nSize=99999999999999999999999", "[Icon Theme]\nInherits=T,T,../T,/,,hicolor\n", huge
+            "[Icon Theme]\nDirectories=..,../../i,/i,s/../..\n[..]\nSize=48\n[../../i]\nSize=48\n[/i]\nSize=48\n[s/../..]\nSize=48"
+        ] {
+            write("/i/T/index.theme", index)?
+            write("/i/T/s/a.png", "")?
+            let icons = xdg.Icons.new(["/i"])
+            assert icons.find(xdg.Search { name: "a", size: 48, theme: "T" }) == .Some("/i/hicolor/48x48/apps/a.png")
+            assert icons.find(xdg.Search { name: "secret", size: 48, theme: "T" }) == .Some("/i/secret.png")
+        }
+    }
+}
+
+test "a link that leads nowhere is no icon" {
+    provide { std.sys.MemFs() } {
+        write("/i/hicolor/48x48/apps/b.png", "")?
+        std.sys.Fs.symlink("/gone", "/i/hicolor/48x48/apps/a.png")?
+        std.sys.Fs.symlink("b.png", "/i/hicolor/48x48/apps/c.png")?
+        let icons = xdg.Icons.new(["/i"])
+        assert icons.find(xdg.Search { name: "a", size: 48 }) is .None
+        assert icons.find(xdg.Search { name: "c", size: 48 }) == .Some("/i/hicolor/48x48/apps/c.png")
+    }
+}
+
+test "refresh notices new files, a new folder and a link that moved" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let t = temp.path().clone()
+        write("$t/one/hicolor/48x48/apps/a.png", "")?
+        write("$t/two/hicolor/48x48/apps/b.png", "")?
+        std.sys.Fs.symlink("$t/one", "$t/now")?
+        let icons = xdg.Icons.new(["$t/user", "$t/now"])
+        let a = xdg.Search { name: "a", size: 48 }
+        let b = xdg.Search { name: "b", size: 48 }
+        assert icons.find(a) is .Some(_)
+        assert icons.find(b) is .None
+        assert !icons.refresh()
+
+        // How NixOS switches: the files are old, and only the link is new.
+        std.sys.Fs.remove("$t/now")?
+        std.sys.Fs.symlink("$t/two", "$t/now")?
+        assert icons.refresh()
+        assert icons.find(b) is .Some(_)
+        assert icons.find(a) is .None
+
+        write("$t/user/hicolor/48x48/apps/a.png", "")?
+        assert icons.refresh()
+        assert icons.find(a) == .Some("$t/user/hicolor/48x48/apps/a.png")
+        write("$t/user/hicolor/48x48/apps/c.png", "")?
+        assert icons.refresh()
+        assert !icons.refresh()
+    }
+}
+
+priv fn folders(vars: [(str, str)]) -> Vec<str> fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(vars)?) } { xdg.icon_folders() }
+}
+
+test "the usual folders" {
+    assert folders([("HOME", "/h"), ("XDG_DATA_DIRS", "/a:relative::/b")])? == [
+        "/h/.icons", "/h/.local/share/icons", "/a/icons", "/b/icons"
+        "/h/.local/share/pixmaps", "/a/pixmaps", "/b/pixmaps", "/usr/share/pixmaps"
+    ]
+    assert folders([("XDG_DATA_HOME", "/d")])? == [
+        "/d/icons", "/usr/local/share/icons", "/usr/share/icons", "/d/pixmaps", "/usr/local/share/pixmaps", "/usr/share/pixmaps"
+    ]
+}

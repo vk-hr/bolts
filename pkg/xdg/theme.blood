@@ -1,0 +1,148 @@
+/// Reads the `index.theme` file of an icon theme.
+namespace xdg
+
+/// The largest `index.theme` that is read. The largest in hicolor, Papirus, Breeze and Adwaita has
+/// 56 KB.
+priv const MAX_INDEX: u64 = 1_048_576
+priv const MAX_DIRS: u64 = 4096
+priv const MAX_PARENTS: u64 = 32
+priv const MAX_NUMBER: u64 = 65_536
+
+@derive(Copy, Eq, Show)
+enum Kind { Fixed, Scalable, Threshold }
+
+/// One folder of a theme, such as `48x48/apps`, and the sizes its icons are for.
+@derive(Eq, Show)
+struct Dir { path: str, kind: Kind = .Threshold, scale: i64 = 1, min: i64 = 0, max: i64 = 0 }
+
+/// What an `index.theme` says.
+@derive(Eq, Show)
+struct Index { dirs: Vec<Dir> = [], parents: Vec<str> = [] }
+
+/// Reads the bytes of an `index.theme`. Whatever makes no sense in it is left out.
+fn Index.parse(bytes: [u8]) -> Index {
+    let index = Index {}
+    let wanted: Vec<str> = []
+    let sections: Vec<Section> = []
+    let in_theme = false
+    for raw in std.text.from_utf8_lossy(bytes).lines() {
+        let line = raw.trim()
+        if line.starts_with("[") && line.ends_with("]") {
+            let name = line[1..line.len() - 1].clone()
+            in_theme = name == "Icon Theme"
+            sections.push(Section { name })
+        } else {
+            let pair = line.split_once("=") catch { NotFound { .. } => continue }
+            let key = pair.before.trim()
+            let value = pair.after.trim()
+            if in_theme {
+                match key {
+                    "Inherits" => index.parents = names(value, MAX_PARENTS)
+                    "Directories" | "ScaledDirectories" => wanted.append_move(names(value, MAX_DIRS))
+                    _ => ()
+                }
+            } else if sections.len() > 0 {
+                sections[sections.len() - 1].set(key, value)
+            }
+        }
+    }
+    sections.sort_by(|a, b| a.name.cmp(b.name))
+    for path in wanted {
+        if index.dirs.len() == MAX_DIRS { break }
+        let i = sections.view_of().partition_point(|s| s.name < path)
+        if i == sections.len() || sections[i].name != path { continue }
+        // Each is used once, so a list that repeats itself stays short.
+        if sections[i].used || !is_inside(path) { continue }
+        sections[i].used = true
+        if sections[i].dir(path) is .Some(d) { index.dirs.push(d.clone()) }
+    }
+    index
+}
+
+priv struct Section {
+    name: str
+    used: bool = false
+    kind: Kind = .Threshold
+    size: Option<i64> = .None
+    scale: Option<i64> = .None
+    min: Option<i64> = .None
+    max: Option<i64> = .None
+    threshold: Option<i64> = .None
+}
+
+priv fn Section.set(mut s: Section, key: str, value: str) {
+    match key {
+        "Type" => s.kind = match value { "Fixed" => .Fixed, "Scalable" => .Scalable, _ => .Threshold }
+        "Size" => s.size = number(value)
+        "Scale" => s.scale = number(value)
+        "MinSize" => s.min = number(value)
+        "MaxSize" => s.max = number(value)
+        "Threshold" => s.threshold = number(value)
+        _ => ()
+    }
+}
+
+/// The sizes of a folder as one range. `None` without `Size`, which is required.
+priv fn Section.dir(s: Section, path: str) -> Option<Dir> {
+    let .Some(size) = s.size else { return .None }
+    let around = s.threshold ?? 2
+    let (min, max) = match s.kind {
+        .Fixed => (size, size)
+        .Scalable => (s.min ?? size, s.max ?? size)
+        .Threshold => (size - around, size + around)
+    }
+    .Some(Dir { path: path.clone(), kind: s.kind, scale: std.num.max(s.scale ?? 1, 1), min, max })
+}
+
+priv fn number(text: str) -> Option<i64> {
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n <= MAX_NUMBER { .Some(n.to_i64()) } else { .None }
+}
+
+/// The parts of a list. Some themes put a comma at its end, or spaces between.
+priv fn names(list: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in list.split(",") {
+        let name = part.trim()
+        if name.len() > 0 && out.len() < most { out.push(name) }
+    }
+    out
+}
+
+/// Whether a path from an index stays inside its theme.
+priv fn is_inside(path: str) -> bool {
+    if path.starts_with("/") || path.contains("\0") { return false }
+    for part in path.split("/") {
+        if part == ".." { return false }
+    }
+    true
+}
+
+/// Whether icons here are meant for this size.
+fn Dir.matches(d: Dir, size: i64, scale: i64) -> bool { d.scale == scale && size >= d.min && size <= d.max }
+
+/// How many pixels the icons here are from a size.
+fn Dir.distance(d: Dir, size: i64, scale: i64) -> i64 {
+    let pixels = size * scale
+    if pixels < d.min * d.scale { d.min * d.scale - pixels }
+    else if pixels > d.max * d.scale { pixels - d.max * d.scale }
+    else { 0 }
+}
+
+/// What to look through in hicolor if its `index.theme` isn't installed. Apps bring icons for it but
+/// not the file, which has a package of its own.
+fn Index.hicolor() -> Index {
+    let index = Index {}
+    for context in ["apps", "status", "devices", "actions", "categories", "mimetypes", "places", "panel"] {
+        for size in [16i64, 20, 22, 24, 32, 36, 40, 48, 64, 72, 96, 128, 192, 256, 512, 1024] {
+            for scale in [1i64, 2] {
+                let folder = if scale == 1 { "${size}x$size" } else { "${size}x$size@$scale" }
+                index.dirs.push(Dir { path: "$folder/$context", scale, min: size - 2, max: size + 2 })
+            }
+        }
+        for folder in ["scalable", "symbolic"] {
+            index.dirs.push(Dir { path: "$folder/$context", kind: .Scalable, min: 1, max: 1024 })
+        }
+    }
+    index
+}
