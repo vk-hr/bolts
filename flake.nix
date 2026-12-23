@@ -1,5 +1,5 @@
 {
-  description = "screws development environment";
+  description = "bolts development environment";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
