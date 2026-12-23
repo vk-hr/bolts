@@ -85,20 +85,34 @@ pub fn Bar.column<Msg>(mut b: Bar<Msg>, body: |mut Panel<Msg>| -> ()) {
     b.sheet.join(key, .Column, .None, move p.sheet)
 }
 
+/// Buttons of the tray in a bar. More would push everything else out of it.
+priv const MAX_TRAY: u64 = 8
+
 /// The tray: a button for each item. A left click does what the program wants, and a right click
 /// opens its menu. It is a [[Bar.menu]] with [[Panel.entries]] for each of [[State.tray]], which you
-/// can write yourself to change it.
+/// can write yourself to change it. If there are more than 8, the last ones are in a popup.
 pub fn Bar.tray<Msg>(mut b: Bar<Msg>) {
-    for t in b.sheet.known.tray.clone() {
+    let all = b.sheet.known.tray.clone()
+    let here = if all.len() > MAX_TRAY { MAX_TRAY - 1 } else { all.len() }
+    for t in all[..here] {
         let label = if t.icon.id != 0 { Label { picture: t.icon, size: 20 } }
             else { Label { text: if t.title == "" { "•" } else { short(t.title, 12) }, tone: if t.urgent { .Urgent } else { .Normal } } }
-        let click: Option<Action> = if t.only_menu { .None } else { .Some(.ActivateTray { item: t.id.clone() }) }
-        let opened = Action.OpenMenu { item: t.id.clone() }
-        let key = b.sheet.named_key(menu_key(opened))
-        let inside = b.sheet.popup_part(key)
-        inside.entries(t.id, t.menu)
-        b.sheet.join_popup(key, label, move click, .Some(move opened), move inside)
+        b.sheet.tray_item(t, label)
     }
+    if here == all.len() { return }
+    let key = b.sheet.named_key("more of the tray")
+    let rest = b.sheet.popup_part(key)
+    for t in all[here..] { rest.tray_item(t, Label { text: short(t.title, 40), picture: t.icon, size: 20, tone: if t.urgent { .Urgent } else { .Normal } }) }
+    b.sheet.join_popup(key, Label { text: "…" }, .None, .None, move rest)
+}
+
+priv fn Sheet.tray_item<Msg>(mut s: Sheet<Msg>, t: TrayItem, label: Label) {
+    let click: Option<Action> = if t.only_menu { .None } else { .Some(.ActivateTray { item: t.id.clone() }) }
+    let opened = Action.OpenMenu { item: t.id.clone() }
+    let key = s.named_key(menu_key(opened))
+    let inside = s.popup_part(key)
+    inside.entries(t.id, t.menu)
+    s.join_popup(key, label, move click, .Some(move opened), move inside)
 }
 
 /// Empty room that pushes what is around it apart. Several share the room.

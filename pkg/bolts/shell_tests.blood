@@ -36,6 +36,20 @@ test "text from other programs stays on one line and is not endless" {
     assert bars[0].items[1].label.text.len() == 1024
 }
 
+test "a tray with many items keeps the bar usable" {
+    for (count, buttons) in [(8u32, 8u64), (9, 8), (64, 8)] {
+        let s = State { tray: [TrayItem { id: "$i", title: "App $i", has_menu: true } for i in 0..count], ..state("eDP-1") }
+        let v = Shell.new<()>(s, [])
+        v.bar(s.primary(), .Top, 32) { mut b => b.tray() }
+        let all = v.into_surfaces()
+        assert all[0].items.len() == buttons
+        let rest = all.find_index({ d => d.id.ends_with("=more of the tray") })
+        if count == 8 { assert rest is .None } else {
+            assert rest is .Some(i) && all[i].items.len().to_u32() == count - 7 && all[i].items[0].label.text == "App 7"
+        }
+    }
+}
+
 test "popups come after what they belong to, and panels only with something in them" {
     let s = state("eDP-1")
     let picture = Picture { id: 3 }

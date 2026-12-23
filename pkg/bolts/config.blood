@@ -73,7 +73,10 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
         }
         for click in clicks {
             match c.drawn[i].targets[click.target.to_u64()] {
-                .Popup { click: .Some(action), .. } if !click.right => cmds.run(action.clone())
+                .Popup { click: .Some(action), .. } if !click.right => {
+                    if c.drawn[i].shape is .Popup { .. } && action.closes_popup() { c.open.clear() }
+                    cmds.run(action.clone())
+                }
                 .Popup { id, opened, .. } => {
                     let shown = c.drawn.any { d => d.id == id }
                     if toggle(mut c.open, e.surface, id, shown) && opened is .Some(action) { cmds.run(action.clone()) }
