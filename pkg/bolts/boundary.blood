@@ -3,7 +3,7 @@
 namespace bolts.boundary
 
 /// Goes up when the functions below change in a way that [[abi]] can't see.
-priv const VERSION: u64 = 2
+priv const VERSION: u64 = 3
 
 /// The face number that `State.theme.font` is registered under, with the renderer and for
 /// measuring. Without a font in the theme, text uses face 0.
@@ -57,6 +57,8 @@ pub struct Reply {
     /// All of them. Close those that aren't here.
     pub surfaces: Vec<Surface>
     pub actions: Vec<bolts.Action> = []
+    /// The tray items whose menus are open, also while there is nothing in them yet.
+    pub menus: Vec<str> = []
     /// After `open`: the fields of the user's `State` that didn't fit and got their defaults.
     pub reset: Vec<str> = []
 }
@@ -109,7 +111,7 @@ pub fn abi() -> u64 {
         actions: [
             .FocusWorkspace { id: 0 }, .Spawn { command: [] }, .PlayPause { player: "" }, .NextTrack { player: "" }, .PreviousTrack { player: "" }
             .CloseNotification { id: 0 }, .OpenNotification { id: 0 }, .ChooseNotification { id: 0, key: "" }
-            .ActivateTray { item: "" }, .OpenMenu { item: "" }, .ChooseMenu { item: "", id: 0 }
+            .ActivateTray { item: "" }, .OpenMenu { item: "" }, .CloseMenu { item: "" }, .ChooseMenu { item: "", id: 0 }
         ]
     }
     let input = SurfaceInput { surface: "", input: .Enter { x: 0.0, y: 0.0 } }
@@ -158,12 +160,13 @@ pub enum Target<Msg> {
 
 @derive(Eq, Show, Copy)
 pub enum Kind {
-    Text, Title, Spacer, Separator, Picture, Row, Button
+    Text, Title, Spacer, Separator, Picture, Row, Column, Button
+    Card { tone: bolts.Tone }
     Popup { open: bool }
     Workspace { active: bool, focused: bool, urgent: bool }
 }
 
-/// One widget. `target` is its place in [[Drawn]]'s targets. Only a row has `items`.
+/// One widget. `target` is its place in [[Drawn]]'s targets. Rows, columns and cards have `items`.
 @derive(Eq, Show)
 pub struct Item { pub key: str, pub label: bolts.Label, pub kind: Kind, pub target: Option<u32>, pub items: Vec<Item> = [] }
 
@@ -172,7 +175,8 @@ pub struct Item { pub key: str, pub label: bolts.Label, pub kind: Kind, pub targ
 pub enum Shape {
     Bar { edge: bolts.Edge, size: u32, length: u32 }
     Panel { corner: bolts.Corner, width: u32 }
-    Popup { parent: str, side: bolts.Edge }
+    /// Without a `width` it is as wide as what is in it.
+    Popup { parent: str, side: bolts.Edge, width: Option<u32> }
 }
 
 /// A surface as the config described it. Popups are here even when they are closed.

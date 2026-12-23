@@ -1,4 +1,4 @@
-/// A bar on every monitor. Click the clock to see the date.
+/// A bar on every monitor, and what programs want to tell you. Click the clock to see the date.
 namespace shell
 
 /// Describes the desktop. It runs again whenever something changes.
@@ -8,11 +8,40 @@ pub fn shell(s: bolts.State, mut v: bolts.Shell) {
             b.workspaces(out)
             b.title()
             b.spacer()
+            if !s.players.is_empty() { track(s.players[0], mut b) }
+            b.tray()
+            if s.battery is .Some(power) { b.text("${power.percent}%") }
+            if !s.notifications.is_empty() {
+                b.popup("news", "✉ ${s.notifications.len()}") { mut p =>
+                    p.width(360)
+                    for n in s.notifications { p.notification(n) }
+                }
+            }
             b.button("Terminal", .Spawn { command: ["foot"] })
-            b.popup(s.clock.format("%H:%M")) { mut p =>
+            b.popup("clock", s.clock.format("%H:%M")) { mut p =>
                 p.text(s.clock.format("%A, %d %B %Y"))
                 p.separator()
                 p.button("Calendar", .Spawn { command: ["foot", "--hold", "cal", "--year"] })
+            }
+        }
+    }
+    v.toasts(s.primary(), .TopRight)
+}
+
+/// The music: a button to pause it, and its title, which opens more about it.
+fn track(p: bolts.Player, mut b: bolts.Bar) {
+    b.button(if p.playback == .Playing { "❚❚" } else { "▶" }, .PlayPause { player: p.id.clone() })
+    b.popup("track", bolts.short(p.title, 40)) { mut q =>
+        q.width(360)
+        q.row { mut r =>
+            r.picture(p.cover, 96)
+            r.column { mut c =>
+                c.text(p.title)
+                c.text(bolts.Label { text: p.artist.clone(), tone: .Muted })
+                c.row { mut buttons =>
+                    buttons.button("◀◀", .PreviousTrack { player: p.id.clone() })
+                    buttons.button("▶▶", .NextTrack { player: p.id.clone() })
+                }
             }
         }
     }

@@ -181,7 +181,7 @@ priv fn Config.settle<My, Msg>(mut c: Config<My, Msg>, host: u64) needs { ui.Win
                 let most = largest(output, 0)
                 c.canvases[i].fit(host, .Some(std.num.max(std.num.min(width, most.width), 1)), most)
             }
-            .Popup { parent, .. } => {
+            .Popup { parent, width, .. } => {
                 let bar: u32 = 0
                 if c.place(parent) is .Some(p) {
                     if c.drawn[p].shape is .Bar { edge: .Top | .Bottom, size, .. } { bar = size }
@@ -189,7 +189,7 @@ priv fn Config.settle<My, Msg>(mut c: Config<My, Msg>, host: u64) needs { ui.Win
                     c.canvases[i].use_fonts(fonts)
                 }
                 let most = largest(output, bar)
-                c.canvases[i].fit(host, .None, most)
+                c.canvases[i].fit(host, if width is .Some(w) { .Some(std.num.clamp(w, 1, most.width)) } else { .None }, most)
             }
         }
         c.canvases[i].update(host)
@@ -216,14 +216,24 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
         let place: Place = match c.drawn[i].shape {
             .Bar { edge, size, .. } => .Bar { edge, size }
             .Panel { corner, .. } => .Panel { corner, width, height }
-            .Popup { parent, side } => {
+            .Popup { parent, side, .. } => {
                 let button = if c.place(parent) is .Some(p) { c.button(p, c.drawn[i].id, side) } else { Area { x: 0, y: 0, width: 1, height: 1 } }
                 .Popup { parent: parent.clone(), button, side, width, height }
             }
         }
         surfaces.push(Surface { id: c.drawn[i].id.clone(), output: c.drawn[i].output.clone(), place, redraw: c.canvases[i].needs_drawing() })
     }
-    Calls.reply(host.reply, ctx, std.json.encode(Reply { surfaces, actions: move actions, reset: move reset }))
+    Calls.reply(host.reply, ctx, std.json.encode(Reply { surfaces, actions: move actions, menus: c.menus(), reset: move reset }))
+}
+
+/// The tray items whose menus are open. Such a popup may have no surface yet, but its button does.
+priv fn Config.menus<My, Msg>(c: Config<My, Msg>) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.open.is_empty() { return out }
+    for d in c.drawn {
+        for t in d.targets { if t is .Popup { id, opened: .Some(.OpenMenu { item }), .. } && c.open.any({ o => o == id }) { out.push(item.clone()) } }
+    }
+    out
 }
 
 /// Reads what the previous build saved. New fields get their defaults and unknown ones are left

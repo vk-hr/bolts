@@ -229,8 +229,9 @@ fn Canvas.under_pointer(c: Canvas) -> Option<u32> { c.target_at(c.look.items) }
 
 priv fn Canvas.target_at(c: Canvas, items: Vec<Item>) -> Option<u32> {
     for item in items {
-        if item.target is .Some(t) && c.place_of(t) is .Some(r) && c.x >= r.x && c.x < r.x + r.w && c.y >= r.y && c.y < r.y + r.h { return .Some(t) }
+        // What is in a card goes before the card.
         if c.target_at(item.items) is .Some(t) { return .Some(t) }
+        if item.target is .Some(t) && c.place_of(t) is .Some(r) && c.x >= r.x && c.x < r.x + r.w && c.y >= r.y && c.y < r.y + r.h { return .Some(t) }
     }
     .None
 }
@@ -242,6 +243,10 @@ priv fn on_hit(mut l: Look, move target: u32, move cmds: ui.Cmds<u32>) -> ui.Cmd
 
 priv fn color(c: bolts.settings.Color) -> ui.Color { ui.Color.srgb(c.red, c.green, c.blue, 1.0) }
 
+priv fn tone_color(tone: bolts.Tone, theme: bolts.settings.Theme) -> ui.Color {
+    color(match tone { .Normal => theme.fg(), .Muted => theme.muted(), .Accent => theme.accent(), .Urgent => theme.urgent() })
+}
+
 priv fn font(theme: bolts.settings.Theme) -> ui.Font {
     ui.Font.sized(theme.font_size.to_f32(), if theme.font is .Some(_) { THEME_FACE } else { ui.FACE_REGULAR })
 }
@@ -250,11 +255,11 @@ priv fn style(kind: Kind, theme: bolts.settings.Theme) -> ui.Style {
     let plain = ui.Style { font: font(theme), color: .Some(color(theme.fg())) }
     let button = ui.Style {
         pad: ui.Insets.xy(INSIDE, 2.0), radius: 6.0
-        bg: .Some(ui.Color.clear()), hover_bg: .Some(color(theme.colors[1])), pressed_bg: .Some(color(theme.colors[2]))
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(color(theme.colors[2])), pressed_bg: .Some(color(theme.colors[3]))
         ..plain
     }
     match kind {
-        .Text | .Title | .Spacer | .Separator | .Picture | .Row => plain
+        .Text | .Title | .Spacer | .Separator | .Picture | .Row | .Column | .Card { .. } => plain
         .Button | .Popup { open: false } => button
         .Popup { .. } => ui.Style { bg: .Some(color(theme.colors[2])), hover_bg: .None, ..button }
         .Workspace { urgent: true, .. } => ui.Style { bg: .Some(color(theme.urgent())), color: .Some(color(theme.bg())), ..button }
@@ -294,8 +299,9 @@ priv fn put(items: Vec<Item>, l: Look, mut v: ui.View<u32>) {
 }
 
 priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
-    let plain = style(item.kind, l.theme)
     let label = item.label
+    let plain = style(item.kind, l.theme)
+    if label.tone != .Normal { plain.color = .Some(tone_color(label.tone, l.theme)) }
     // Directly in a popup or panel, not in a row there.
     let sheet = l.way is .Sheet
     match item.kind {
@@ -329,6 +335,18 @@ priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
             let inside = Look { items: [], theme: l.theme.clone(), way: .Along }
             v.row(item.key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: GAP, pad: ui.Insets.xy(INSIDE, 2.0) }) { mut v => put(item.items, inside, mut v) }
         }
+        .Column => {
+            let inside = Look { items: [], theme: l.theme.clone(), way: .Sheet }
+            v.col(item.key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v => put(item.items, inside, mut v) }
+        }
+        .Card { tone } => {
+            let edge = if tone == .Normal { color(l.theme.colors[3]) } else { tone_color(tone, l.theme) }
+            let frame = v.style(ui.Style { bg: .Some(color(l.theme.colors[1])), pad: ui.Insets.all(4.0), radius: 8.0, border: .Some(edge), border_w: 1.0 })
+            v.col(item.key, ui.Box { style: frame, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                if item.target is .Some(t) { v.on_click(t) }
+                put(item.items, l, mut v)
+            }
+        }
         .Text | .Title => {
             v.text(item.key, label.text, v.style(if sheet { ui.Style { pad: ui.Insets.xy(INSIDE, 2.0), ..plain } } else { plain }))
         }
@@ -356,7 +374,7 @@ priv fn cut_titles(l: Look, host: u64, width: f32) -> Vec<Item> needs { ui.Windo
         room -= GAP
         match item.kind {
             .Title => titles += 1
-            .Spacer | .Separator | .Row => ()
+            .Spacer | .Separator | .Row | .Column | .Card { .. } => ()
             .Picture => room -= item.label.size.to_f32()
             .Text => room -= text_width(item.label.text, l.theme, host)
             _ => {

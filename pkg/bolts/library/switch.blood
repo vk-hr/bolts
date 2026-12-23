@@ -11,6 +11,8 @@ pub struct Switched {
     pub surfaces: Vec<Drawn>
     /// What the new config asked for meanwhile. Nothing else tells you about it.
     pub actions: Vec<bolts.Action>
+    /// As in [[bolts.boundary.Reply]].
+    pub menus: Vec<str>
     /// The fields of the user's `State` that didn't fit any more, and got their defaults.
     pub reset: Vec<str>
     /// The new config crashed with the old state, so all of it was reset.
@@ -41,7 +43,7 @@ pub fn switch(mut current: Library, path: str, fonts: u64, state: bolts.State) -
 /// Opens the config and draws everything once.
 priv fn Library.start(mut l: Library, saved: [u8], popups: Vec<str>, sizes: Vec<Sized>, state: bolts.State) -> Switched needs { Native } fails { Error } {
     let reply = l.open(saved, popups, state)?
-    let out = Switched { surfaces: [], actions: reply.actions.clone(), reset: reply.reset.clone(), from_defaults: false }
+    let out = Switched { surfaces: [], actions: reply.actions.clone(), menus: [], reset: reply.reset.clone(), from_defaults: false }
     for s in reply.surfaces.clone() {
         for old in sizes {
             // The compositor sends a new size if the surface asks for one.
@@ -51,6 +53,7 @@ priv fn Library.start(mut l: Library, saved: [u8], popups: Vec<str>, sizes: Vec<
             for a in reply.actions { out.actions.push(a.clone()) }
         }
     }
+    out.menus = reply.menus.clone()
     for s in reply.surfaces { out.surfaces.push(Drawn { frame: l.draw(s.id)?, surface: bolts.boundary.Surface { redraw: false, ..s.clone() } }) }
     out
 }

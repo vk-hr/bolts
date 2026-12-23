@@ -16,7 +16,7 @@ pub fn update(mut my: State, move _msg: Msg, mut _cmds: bolts.Cmds<Msg>) { my.co
 pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
     let out = s.primary()
     v.bar(out, .Top, 32) { mut b =>
-        b.popup("menu") { mut p =>
+        b.popup("menu", "menu") { mut p =>
             p.text("A menu")
             p.row { mut r =>
                 r.text("left")
@@ -27,9 +27,9 @@ pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
             p.button(bolts.Label { text: "checked", checked: .Some(true) }, .FocusWorkspace { id: 1 })
             p.button(bolts.Label { text: "off", enabled: false }, .FocusWorkspace { id: 2 })
             p.button("play", .PlayPause { player: "one" })
-            p.popup("more") { mut q => q.button("deep", .FocusWorkspace { id: 3 }) }
+            p.popup("more", "more") { mut q => q.button("deep", .FocusWorkspace { id: 3 }) }
         }
-        b.popup("other") { mut p => p.text("Other") }
+        b.popup("other", "other") { mut p => p.text("Other") }
         b.spacer()
         for t in s.tray {
             b.menu(bolts.Label { text: t.title.clone(), picture: t.icon }, if t.only_menu { .None } else { .Some(.ActivateTray { item: t.id.clone() }) }, .OpenMenu { item: t.id.clone() }) { mut p =>
@@ -50,8 +50,8 @@ pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
 priv fn ids(r: bolts.boundary.Reply) -> Vec<str> { [s.id.clone() for s in r.surfaces] }
 
 priv const BAR: str = "eDP-1:top"
-priv const MENU: str = "eDP-1:top/0"
-priv const DEEP: str = "eDP-1:top/0/6"
+priv const MENU: str = "eDP-1:top/=menu"
+priv const DEEP: str = "eDP-1:top/=menu/=more"
 
 /// Which popup is open follows clicks, and lasts through a reload.
 fn popups(fonts: bolts.gfx.Fonts) needs { Native, DriverEnv, bolts.gfx.Native, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, bolts.glue.Error, bolts.gfx.Error, image.Error } {
@@ -103,11 +103,11 @@ fn popups(fonts: bolts.gfx.Fonts) needs { Native, DriverEnv, bolts.gfx.Native, s
     let _ = l.click(BAR, "menu")?
     assert ids(l.click(BAR, "menu")?) == [BAR]
     let _ = l.click(BAR, "menu")?
-    assert ids(l.click(BAR, "other")?) == [BAR, "eDP-1:top/1"]
-    assert ids(l.input("eDP-1:top/1", .Dismissed)?) == [BAR]
+    assert ids(l.click(BAR, "other")?) == [BAR, "eDP-1:top/=other"]
+    assert ids(l.input("eDP-1:top/=other", .Dismissed)?) == [BAR]
     // After that the button opens it, instead of closing what isn't there.
     assert ids(l.click(BAR, "other")?).len() == 2
-    assert ids(l.input("eDP-1:top/1", .Dismissed)?) == [BAR]
+    assert ids(l.input("eDP-1:top/=other", .Dismissed)?) == [BAR]
     // One without its button is gone.
     let _ = l.click(BAR, "menu")?
     s.outputs = []

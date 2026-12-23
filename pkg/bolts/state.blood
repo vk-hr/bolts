@@ -140,6 +140,9 @@ pub struct MenuItem {
     pub children: Vec<MenuItem> = []
 }
 
+/// The notifications whose time on screen isn't over, newest first.
+pub fn State.toasts(s: State) -> Vec<Notification> { [n.clone() for n in s.notifications if n.toast] }
+
 /// The time on the wall, to the second.
 @derive(Eq, Show, Copy, std.Json)
 pub struct Clock {
@@ -170,6 +173,9 @@ pub enum Action {
     ActivateTray { item: str }
     /// Has a tray item fill in its menu.
     OpenMenu { item: str }
+    /// Tells its program that the menu isn't on screen any more. Bolts does this by itself when the
+    /// popup of an `OpenMenu` closes.
+    CloseMenu { item: str }
     /// By [[MenuItem.id]].
     ChooseMenu { item: str, id: i32 }
 }

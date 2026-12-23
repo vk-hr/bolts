@@ -63,8 +63,8 @@ pub struct Scale { pub in_120ths: u32 = 120 }
 /// The size in real pixels: what the renderer draws, and what Wayland expects of a buffer.
 pub fn Size.at(s: Size, scale: Scale) -> Size { Size { width: scale.pixels(s.width), height: scale.pixels(s.height) } }
 
-/// Rounds half up.
-fn Scale.pixels(s: Scale, logical: u32) -> u32 { ((logical.to_u64() * s.in_120ths.to_u64() + 60) / 120).to_u32() }
+/// How many pixels that many logical ones are. Rounds half up.
+pub fn Scale.pixels(s: Scale, logical: u32) -> u32 { ((logical.to_u64() * s.in_120ths.to_u64() + 60) / 120).to_u32() }
 
 /// Never less than the exact scale. The renderer rounds sizes in 32-bit floats, and with a scale
 /// that is a little too small it loses a pixel wherever [[Scale.pixels]] rounds up from a half.

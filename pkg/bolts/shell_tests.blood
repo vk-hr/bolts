@@ -39,27 +39,28 @@ test "text from other programs stays on one line and is not endless" {
 test "popups come after what they belong to, and panels only with something in them" {
     let s = state("eDP-1")
     let picture = Picture { id: 3 }
-    let v = Shell.new<()>(s, ["eDP-1:top/1"])
+    let v = Shell.new<()>(s, ["eDP-1:top/=two"])
     v.bar(s.primary(), .Top, 32) { mut b =>
         b.text("one")
-        b.popup("two") { mut p =>
+        b.popup("two", "Two") { mut p =>
             p.text("line\nline")
             p.row { mut r =>
                 r.text("three")
-                r.popup(Label { picture }) { mut q => q.button("four", .Spawn { command: [] }) }
+                r.popup("three", Label { picture }) { mut q => q.button("four", .Spawn { command: [] }) }
             }
             p.button(Label { text: "five", enabled: false, checked: .Some(true) }, .Spawn { command: [] })
-            p.popup(Label { text: "six", enabled: false }) { mut q => q.text("seven") }
+            p.popup("six", Label { text: "Six", enabled: false }) { mut q => q.text("seven") }
         }
-        b.popup("empty") { mut _p => () }
+        b.popup("empty", "Empty") { mut _p => () }
+        b.popup("empty", "Empty") { mut _p => () }
     }
     v.panel("toasts", s.primary(), .TopRight, 360) { mut _p => () }
     v.panel("toasts", s.primary(), .TopRight, 360) { mut p => p.separator() }
     v.panel("toasts", s.primary(), .TopLeft, 360) { mut p => p.separator() }
     let all = v.into_surfaces()
-    assert [d.id.clone() for d in all] == ["eDP-1:top", "eDP-1:top/1", "eDP-1:top/1/1.1", "eDP-1:top/2", "eDP-1:panel:toasts", "eDP-1:panel:toasts:2"]
-    assert all[1].shape == .Popup { parent: "eDP-1:top", side: .Bottom } && all[2].shape == .Popup { parent: "eDP-1:top/1", side: .Right }
-    assert [i.kind for i in all[0].items] == [.Text, .Popup { open: true }, .Popup { open: false }]
+    assert [d.id.clone() for d in all] == ["eDP-1:top", "eDP-1:top/=two", "eDP-1:top/=two/1.=three", "eDP-1:top/=empty", "eDP-1:top/=empty:2", "eDP-1:panel:toasts", "eDP-1:panel:toasts:2"]
+    assert all[1].shape == .Popup { parent: "eDP-1:top", side: .Bottom, width: .None } && all[2].shape == .Popup { parent: "eDP-1:top/=two", side: .Right, width: .None }
+    assert [i.kind for i in all[0].items] == [.Text, .Popup { open: true }, .Popup { open: false }, .Popup { open: false }]
     assert all[1].items[0].label.text == "line\nline" && all[1].items[1].items[1].label.picture == picture
     // What is disabled does nothing.
     assert all[1].items[2].target is .None && all[1].items[3].target is .None && all[1].targets.len() == 1

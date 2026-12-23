@@ -7,10 +7,15 @@ pub struct Bar<Msg = ()> { sheet: Sheet<Msg> }
 /// What a popup or panel shows, from top to bottom.
 pub struct Panel<Msg = ()> { sheet: Sheet<Msg> }
 
-/// What a button shows, if that is more than a text.
+/// The color of a text or of a card's edge, by what it means. The theme has the colors.
+@derive(Eq, Show, Copy)
+pub enum Tone { Normal, Muted, Accent, Urgent }
+
+/// What a text or a button shows, if that is more than plain text.
 @derive(Eq, Show)
 pub struct Label {
     pub text: str = ""
+    pub tone: Tone = .Normal
     /// Before the text.
     pub picture: Picture = Picture {}
     /// Of the picture, in logical pixels.
@@ -21,15 +26,27 @@ pub struct Label {
     pub checked: Option<bool> = .None
 }
 
-/// What a button can show: a text or a [[Label]].
+/// What a text or a button can show: a string or a [[Label]].
 pub trait Labelled { fn label(l: Self) -> Label }
 impl Labelled for str { fn label(l: str) -> Label { Label { text: l.clone() } } }
 impl Labelled for Label { fn label(l: Label) -> Label { l.clone() } }
 
+/// The first `most` characters of a text, with `…` if there are more. For titles, which can be long.
+pub fn short(text: str, most: u64) -> str {
+    let bytes: [u8] = text
+    let end: u64 = 0
+    // Between characters as people see them, not in the middle of an emoji.
+    for _ in 0..most { if end < bytes.len() { end = ui.next_utf8_cluster(bytes, end, bytes.len()) } }
+    if end == bytes.len() { text.clone() } else { "${text[0..end].trim()}…" }
+}
+
 // --- Bars ---
 
 /// Text on one line.
-pub fn Bar.text<Msg>(mut b: Bar<Msg>, text: str) { b.sheet.add(Label { text: one_line(text) }, .Text) }
+pub fn Bar.text<Msg, L: Labelled>(mut b: Bar<Msg>, text: L) {
+    let l = Labelled.label(text)
+    b.sheet.add(Label { text: one_line(l.text), tone: l.tone }, .Text)
+}
 
 /// A button that has `action` done. In a popup, that also closes it, except for what is often done
 /// again: see [[Action.closes_popup]].
@@ -40,9 +57,10 @@ pub fn Bar.button<Msg, L: Labelled>(mut b: Bar<Msg>, label: L, move action: Acti
 pub fn Bar.send<Msg, L: Labelled>(mut b: Bar<Msg>, label: L, move msg: Msg) { b.sheet.press(label.label(), .Send(move msg)) }
 
 /// A button that opens what `body` describes, and closes it again. Bolts remembers which popup is
-/// open. While it has nothing in it, it doesn't show.
-pub fn Bar.popup<Msg, L: Labelled>(mut b: Bar<Msg>, label: L, body: |mut Panel<Msg>| -> ()) {
-    let key = b.sheet.next_key()
+/// open, by `id`, so that it stays open when other widgets come and go. While it has nothing in it,
+/// it doesn't show.
+pub fn Bar.popup<Msg, L: Labelled>(mut b: Bar<Msg>, id: str, label: L, body: |mut Panel<Msg>| -> ()) {
+    let key = b.sheet.named_key(id)
     b.sheet.popup(key, label.label(), .None, .None, body)
 }
 
@@ -50,13 +68,38 @@ pub fn Bar.popup<Msg, L: Labelled>(mut b: Bar<Msg>, label: L, body: |mut Panel<M
 /// left button does `click`, or opens it too if that is `None`. It is known by `opened` instead of by
 /// its place, so it stays open when others come and go.
 pub fn Bar.menu<Msg, L: Labelled>(mut b: Bar<Msg>, label: L, move click: Option<Action>, move opened: Action, body: |mut Panel<Msg>| -> ()) {
-    let key = "menu ${std.json.encode(opened)}"
-    if b.sheet.items.any({ i => i.key == key }) { key = b.sheet.next_key() }
+    let key = b.sheet.named_key(menu_key(opened))
     b.sheet.popup(key, label.label(), move click, .Some(move opened), body)
 }
 
+priv fn menu_key(opened: Action) -> str { "menu ${std.json.encode(opened)}" }
+
 /// A picture, `size` logical pixels wide and high. Without a picture it takes no room.
 pub fn Bar.picture<Msg>(mut b: Bar<Msg>, picture: Picture, size: u32) { b.sheet.add(Label { picture, size }, .Picture) }
+
+/// Widgets below each other, as in a panel. They get the room that the others in the row leave.
+pub fn Bar.column<Msg>(mut b: Bar<Msg>, body: |mut Panel<Msg>| -> ()) {
+    let key = b.sheet.next_key()
+    let p = Panel<Msg> { sheet: b.sheet.part(key) }
+    body(mut p)
+    b.sheet.join(key, .Column, .None, move p.sheet)
+}
+
+/// The tray: a button for each item. A left click does what the program wants, and a right click
+/// opens its menu. It is a [[Bar.menu]] with [[Panel.entries]] for each of [[State.tray]], which you
+/// can write yourself to change it.
+pub fn Bar.tray<Msg>(mut b: Bar<Msg>) {
+    for t in b.sheet.known.tray.clone() {
+        let label = if t.icon.id != 0 { Label { picture: t.icon, size: 20 } }
+            else { Label { text: if t.title == "" { "•" } else { short(t.title, 12) }, tone: if t.urgent { .Urgent } else { .Normal } } }
+        let click: Option<Action> = if t.only_menu { .None } else { .Some(.ActivateTray { item: t.id.clone() }) }
+        let opened = Action.OpenMenu { item: t.id.clone() }
+        let key = b.sheet.named_key(menu_key(opened))
+        let inside = b.sheet.popup_part(key)
+        inside.entries(t.id, t.menu)
+        b.sheet.join_popup(key, label, move click, .Some(move opened), move inside)
+    }
+}
 
 /// Empty room that pushes what is around it apart. Several share the room.
 pub fn Bar.spacer<Msg>(mut b: Bar<Msg>) { b.sheet.add(Label {}, .Spacer) }
@@ -81,7 +124,14 @@ pub fn Bar.title<Msg>(mut b: Bar<Msg>) {
 // --- Popups and panels ---
 
 /// Text that continues on the next line where it doesn't fit.
-pub fn Panel.text<Msg>(mut p: Panel<Msg>, text: str) { p.sheet.add(Label { text: clean(text, true) }, .Text) }
+pub fn Panel.text<Msg, L: Labelled>(mut p: Panel<Msg>, text: L) {
+    let l = Labelled.label(text)
+    p.sheet.add(Label { text: clean(l.text, true), tone: l.tone }, .Text)
+}
+
+/// Makes the popup or panel `width` logical pixels wide. Otherwise a popup is as wide as what is in it,
+/// which is much for long texts.
+pub fn Panel.width<Msg>(mut p: Panel<Msg>, width: u32) { p.sheet.width = .Some(width) }
 
 /// Like [[Bar.button]], as wide as the panel.
 pub fn Panel.button<Msg, L: Labelled>(mut p: Panel<Msg>, label: L, move action: Action) { p.sheet.press(label.label(), .Run(move action)) }
@@ -89,9 +139,9 @@ pub fn Panel.button<Msg, L: Labelled>(mut p: Panel<Msg>, label: L, move action: 
 /// Like [[Bar.send]], as wide as the panel.
 pub fn Panel.send<Msg, L: Labelled>(mut p: Panel<Msg>, label: L, move msg: Msg) { p.sheet.press(label.label(), .Send(move msg)) }
 
-/// A submenu, which opens beside its entry.
-pub fn Panel.popup<Msg, L: Labelled>(mut p: Panel<Msg>, label: L, body: |mut Panel<Msg>| -> ()) {
-    let key = p.sheet.next_key()
+/// A submenu, which opens beside its entry. `id` is as for [[Bar.popup]].
+pub fn Panel.popup<Msg, L: Labelled>(mut p: Panel<Msg>, id: str, label: L, body: |mut Panel<Msg>| -> ()) {
+    let key = p.sheet.named_key(id)
     p.sheet.popup(key, label.label(), .None, .None, body)
 }
 
@@ -104,22 +154,67 @@ pub fn Panel.separator<Msg>(mut p: Panel<Msg>) { p.sheet.add(Label {}, .Separato
 /// Widgets beside each other, as in a bar.
 pub fn Panel.row<Msg>(mut p: Panel<Msg>, body: |mut Bar<Msg>| -> ()) {
     let key = p.sheet.next_key()
-    let r = Bar<Msg> { sheet: Sheet.new<Msg>(std.mem.take(mut p.sheet.known), p.sheet.id, p.sheet.output, p.sheet.side) }
-    r.sheet.prefix = "$key."
-    r.sheet.first = p.sheet.first + p.sheet.targets.len()
+    let r = Bar<Msg> { sheet: p.sheet.part(key) }
     body(mut r)
-    let Sheet { known, items, targets, popups, .. } = move r.sheet
-    p.sheet.known = move known
-    p.sheet.targets.append_move(move targets)
-    p.sheet.popups.append_move(move popups)
-    p.sheet.items.push(bolts.boundary.Item { key: move key, label: Label {}, kind: .Row, target: .None, items: move items })
+    p.sheet.join(key, .Row, .None, move r.sheet)
+}
+
+/// A frame around what belongs together, such as a notification, with an edge in the color of `tone`.
+/// A click on it that hits no button in it does `click`. `id` identifies it when others come and go.
+pub fn Panel.card<Msg>(mut p: Panel<Msg>, id: str, tone: Tone, move click: Option<Action>, body: |mut Panel<Msg>| -> ()) {
+    let key = p.sheet.named_key(id)
+    let place: Option<u32> = if move click is .Some(action) { p.sheet.target(.Run(move action)) } else { .None }
+    let c = Panel<Msg> { sheet: p.sheet.part(key) }
+    body(mut c)
+    p.sheet.join(key, .Card { tone }, place, move c.sheet)
+}
+
+/// A notification with its picture and buttons. Its edge says how urgent it is. A click on it does
+/// what the program offers for that, or else closes it.
+pub fn Panel.notification<Msg>(mut p: Panel<Msg>, n: Notification) { p.sheet.notification(n) }
+
+// Without closures, because the compiler takes those in generic code for ones that keep what they use.
+priv fn Sheet.notification<Msg>(mut s: Sheet<Msg>, n: Notification) {
+    let tone: Tone = match n.urgency { .Low => .Muted, .Normal => .Accent, .Critical => .Urgent }
+    let key = s.named_key("${n.id}")
+    let place = s.target(.Run(if n.clickable { .OpenNotification { id: n.id } } else { .CloseNotification { id: n.id } }))
+    let card = s.part(key)
+    let top = card.part("top")
+    top.add(Label { picture: n.icon, size: 48 }, .Picture)
+    let words = top.part("words")
+    words.add(Label { text: one_line(if n.title == "" { n.app } else { n.title }) }, .Text)
+    if n.body != "" { words.add(Label { text: clean(n.body, true), tone: .Muted }, .Text) }
+    top.join("words", .Column, .None, move words)
+    top.press(Label { text: "✕" }, .Run(.CloseNotification { id: n.id }))
+    card.join("top", .Row, .None, move top)
+    if !n.choices.is_empty() {
+        let row = card.part("choices")
+        for c in n.choices { row.press(Label { text: short(c.label, 30), tone: .Accent }, .Run(.ChooseNotification { id: n.id, key: c.key.clone() })) }
+        card.join("choices", .Row, .None, move row)
+    }
+    s.join(key, .Card { tone }, place, move card)
+}
+
+/// The entries of a tray item's menu, with submenus. `item` is its [[TrayItem.id]].
+pub fn Panel.entries<Msg>(mut p: Panel<Msg>, item: str, entries: Vec<MenuItem>) { p.sheet.entries(item, entries) }
+
+priv fn Sheet.entries<Msg>(mut s: Sheet<Msg>, item: str, entries: Vec<MenuItem>) {
+    for e in entries {
+        if e.separator { s.add(Label {}, .Separator); continue }
+        let label = Label { text: e.label.clone(), picture: e.icon, enabled: e.enabled, checked: e.checked }
+        if e.children.is_empty() { s.press(label, .Run(.ChooseMenu { item: item.clone(), id: e.id })); continue }
+        let key = s.named_key("${e.id}")
+        let inside = s.popup_part(key)
+        inside.entries(item, e.children)
+        s.join_popup(key, label, .None, .None, move inside)
+    }
 }
 
 /// Whether a click on a button for this closes the popup that the button is in. It doesn't for what
 /// people do several times, or while they look at the result.
 pub fn Action.closes_popup(a: Action) -> bool {
     match a {
-        .PlayPause { .. } | .NextTrack { .. } | .PreviousTrack { .. } | .CloseNotification { .. } | .OpenMenu { .. } => false
+        .PlayPause { .. } | .NextTrack { .. } | .PreviousTrack { .. } | .CloseNotification { .. } | .OpenMenu { .. } | .CloseMenu { .. } => false
         .FocusWorkspace { .. } | .Spawn { .. } | .OpenNotification { .. } | .ChooseNotification { .. } | .ActivateTray { .. } | .ChooseMenu { .. } => true
     }
 }
@@ -129,7 +224,7 @@ pub fn Action.closes_popup(a: Action) -> bool {
 /// What widgets show without being told. It moves from one surface to the next, since copying it for
 /// each would add up.
 @derive(std.Default)
-struct Known { workspaces: Vec<Workspace> = [], window: Option<Window> = .None, open: Vec<str> = [] }
+struct Known { workspaces: Vec<Workspace> = [], window: Option<Window> = .None, tray: Vec<TrayItem> = [], toasts: Vec<Notification> = [], open: Vec<str> = [] }
 
 /// A surface while the config describes it.
 struct Sheet<Msg> {
@@ -138,13 +233,15 @@ struct Sheet<Msg> {
     output: str
     /// Where its popups open, seen from their button.
     side: Edge
+    /// From [[Panel.width]].
+    width: Option<u32> = .None
     /// Before the keys of its widgets.
     prefix: str = ""
     /// How many widgets have such a key. Not the number of items, because workspaces come and go.
     places: u64 = 0
     items: Vec<bolts.boundary.Item> = []
     targets: Vec<bolts.boundary.Target<Msg>>
-    /// The number of its first target. A row adds its own to those of the surface.
+    /// The number of its first target. A part adds its own to those of the surface.
     first: u64 = 0
     popups: Vec<bolts.boundary.Drawn<Msg>>
 }
@@ -159,13 +256,40 @@ priv fn Sheet.next_key<Msg>(mut s: Sheet<Msg>) -> str {
     "${s.prefix}${s.places - 1}"
 }
 
-priv fn Sheet.put<Msg>(mut s: Sheet<Msg>, key: str, label: Label, kind: bolts.boundary.Kind, move target: Option<bolts.boundary.Target<Msg>>) {
-    let at = (s.first + s.targets.len()).to_u32()
-    let place: Option<u32> = .None
-    if move target is .Some(t) {
-        s.targets.push(move t)
-        place = .Some(at)
+/// For a widget that the config names. A second one with the same name gets a number.
+priv fn Sheet.named_key<Msg>(s: Sheet<Msg>, id: str) -> str {
+    let (out, n) = ("${s.prefix}=$id", 1u64)
+    while s.items.any({ i => i.key == out }) {
+        n += 1
+        out = "${s.prefix}=$id:$n"
     }
+    out
+}
+
+/// A row, column or card in the sheet, to be filled and then given to [[Sheet.join]].
+priv fn Sheet.part<Msg>(mut s: Sheet<Msg>, key: str) -> Sheet<Msg> {
+    let part = Sheet.new<Msg>(std.mem.take(mut s.known), s.id, s.output, s.side)
+    part.prefix = "$key."
+    part.first = s.first + s.targets.len()
+    part
+}
+
+priv fn Sheet.join<Msg>(mut s: Sheet<Msg>, key: str, kind: bolts.boundary.Kind, target: Option<u32>, move part: Sheet<Msg>) {
+    let Sheet { known, items, targets, popups, .. } = move part
+    s.known = move known
+    s.targets.append_move(move targets)
+    s.popups.append_move(move popups)
+    s.items.push(bolts.boundary.Item { key: key.clone(), label: Label {}, kind, target, items: move items })
+}
+
+/// Adds what a click does, and returns its number.
+priv fn Sheet.target<Msg>(mut s: Sheet<Msg>, move target: bolts.boundary.Target<Msg>) -> Option<u32> {
+    s.targets.push(move target)
+    .Some((s.first + s.targets.len() - 1).to_u32())
+}
+
+priv fn Sheet.put<Msg>(mut s: Sheet<Msg>, key: str, label: Label, kind: bolts.boundary.Kind, move target: Option<bolts.boundary.Target<Msg>>) {
+    let place: Option<u32> = if move target is .Some(t) { s.target(move t) } else { .None }
     s.items.push(bolts.boundary.Item { key: key.clone(), label: label.clone(), kind, target: place })
 }
 
@@ -181,16 +305,22 @@ priv fn Sheet.press<Msg>(mut s: Sheet<Msg>, label: Label, move target: bolts.bou
 }
 
 priv fn Sheet.popup<Msg>(mut s: Sheet<Msg>, key: str, label: Label, move click: Option<Action>, move opened: Option<Action>, body: |mut Panel<Msg>| -> ()) {
-    let id = "${s.id}/$key"
-    let p = Panel<Msg> { sheet: Sheet.new<Msg>(std.mem.take(mut s.known), id, s.output, .Right) }
+    let p = Panel<Msg> { sheet: s.popup_part(key) }
     body(mut p)
-    let Sheet { known, items, targets, popups, .. } = move p.sheet
+    s.join_popup(key, label, move click, move opened, move p.sheet)
+}
+
+/// What the popup of a button shows, to be filled and then given to [[Sheet.join_popup]].
+priv fn Sheet.popup_part<Msg>(mut s: Sheet<Msg>, key: str) -> Sheet<Msg> { Sheet.new<Msg>(std.mem.take(mut s.known), "${s.id}/$key", s.output, .Right) }
+
+priv fn Sheet.join_popup<Msg>(mut s: Sheet<Msg>, key: str, label: Label, move click: Option<Action>, move opened: Option<Action>, move inside: Sheet<Msg>) {
+    let Sheet { known, id, items, targets, popups, width, .. } = move inside
     s.known = move known
     let shown = Label { text: one_line(label.text), ..label.clone() }
     let open = s.known.open.any({ o => o == id })
     s.put(key, shown, .Popup { open }, if label.enabled { .Some(.Popup { id: id.clone(), click: move click, opened: move opened }) } else { .None })
     if !label.enabled { return }
-    s.popups.push(bolts.boundary.Drawn<Msg> { id: move id, output: s.output.clone(), shape: .Popup { parent: s.id.clone(), side: s.side }, items: move items, targets: move targets })
+    s.popups.push(bolts.boundary.Drawn<Msg> { id: move id, output: s.output.clone(), shape: .Popup { parent: s.id.clone(), side: s.side, width }, items: move items, targets: move targets })
     s.popups.append_move(move popups)
 }
 

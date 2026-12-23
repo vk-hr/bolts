@@ -51,7 +51,20 @@ pub fn Shell.panel<Msg>(mut v: Shell<Msg>, id: str, output: Output, corner: Corn
     let own = v.free_id("${output.name}:panel:$id")
     let panel = Panel<Msg> { sheet: Sheet.new<Msg>(std.mem.take(mut v.known), own, output.name, .Right) }
     body(mut panel)
+    let width = panel.sheet.width ?? width
     v.add(move panel.sheet, .Panel { corner, width })
+}
+
+/// Toasts to show at once. The others follow when these go.
+priv const MAX_TOASTS: u64 = 5
+
+/// The newest notifications while their time on screen lasts, in a corner. A panel with
+/// [[Panel.notification]] for each of [[State.toasts]], which you can write yourself to change it.
+pub fn Shell.toasts<Msg>(mut v: Shell<Msg>, output: Output, corner: Corner) {
+    if output.name.is_empty() { return }
+    let p = Panel<Msg> { sheet: Sheet.new<Msg>(std.mem.take(mut v.known), v.free_id("${output.name}:panel:toasts"), output.name, .Right) }
+    for n in p.sheet.known.toasts.clone() { p.notification(Notification { body: short(n.body, 300), ..n.clone() }) }
+    v.add(move p.sheet, .Panel { corner, width: 360 })
 }
 
 /// `id`, with a number after it if another surface has it.
@@ -75,7 +88,10 @@ priv fn Shell.add<Msg>(mut v: Shell<Msg>, move s: Sheet<Msg>, move shape: bolts.
 
 /// For the generated code: a shell for `state` to describe, while the popups `open` are open.
 fn Shell.new<Msg>(state: State, open: Vec<str>) -> Shell<Msg> {
-    Shell<Msg> { known: Known { workspaces: state.workspaces.clone(), window: state.window.clone(), open: open.clone() }, surfaces: [] }
+    let toasts = state.toasts()
+    toasts.truncate(MAX_TOASTS)
+    let known = Known { workspaces: state.workspaces.clone(), window: state.window.clone(), tray: state.tray.clone(), toasts, open: open.clone() }
+    Shell<Msg> { known, surfaces: [] }
 }
 fn Shell.into_surfaces<Msg>(move v: Shell<Msg>) -> Vec<bolts.boundary.Drawn<Msg>> { move v.surfaces }
 fn Cmds.new<Msg>() -> Cmds<Msg> { Cmds<Msg> { actions: [], messages: [] } }
