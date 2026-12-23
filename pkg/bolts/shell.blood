@@ -39,7 +39,8 @@ pub fn Shell.bar<Msg>(mut v: Shell<Msg>, output: Output, edge: Edge, size: u32, 
     let bar = Bar<Msg> { state: v.state.clone(), items: [], targets: [] }
     body(mut bar)
     // Two bars may share an edge.
-    let place = "${output.name}:${std.text.show(edge)}"
+    let side = match edge { .Top => "top", .Bottom => "bottom", .Left => "left", .Right => "right" }
+    let place = "${output.name}:$side"
     let same: u64 = 0
     for b in v.bars { if b.surface.output == output.name && b.surface.edge == edge { same += 1 } }
     let id = if same == 0 { place } else { "$place:${same + 1}" }

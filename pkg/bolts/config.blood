@@ -121,7 +121,8 @@ priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, draw: |move b
     let old = std.mem.take(mut c.canvases)
     let ids = [b.surface.id.clone() for b in c.bars]
     for b in bars {
-        let (width, height) = if b.surface.edge is .Top | .Bottom { (b.length, b.surface.size) } else { (b.surface.size, b.length) }
+        let upright = b.surface.edge is .Left | .Right
+        let (width, height) = if upright { (b.surface.size, b.length) } else { (b.length, b.surface.size) }
         let found = for i in 0..ids.len() { if ids[i] == b.surface.id { break Option.Some(i) } } else { Option<u64>.None }
         match found {
             .Some(i) => {
@@ -131,7 +132,7 @@ priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, draw: |move b
                 canvas.suggest(width, height)
                 c.canvases.push(move canvas)
             }
-            .None => c.canvases.push(Canvas.open(b.items, c.state.theme, width, height))
+            .None => c.canvases.push(Canvas.open(b.items, c.state.theme, upright, width, height))
         }
     }
     c.bars = move bars

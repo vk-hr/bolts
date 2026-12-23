@@ -1,0 +1,21 @@
+namespace bolts
+
+test "a clock is written as the pattern says, in local time" {
+    // Saturday 5 October 2024, 23:07:09 in UTC.
+    let c = Clock { unix: 1_728_169_629, offset: 0 }
+    assert c.format("%H:%M") == "23:07"
+    assert c.format("%a %e %b, %I:%M %p") == "Sat  5 Oct, 11:07 PM"
+    assert c.format("%A %d %B %Y, %R") == "Saturday 05 October 2024, 23:07"
+    assert c.format("%F %T") == "2024-10-05 23:07:09"
+    // Two hours east it is tomorrow already.
+    assert Clock { unix: c.unix, offset: 7200 }.format("%d %H:%M, %I %p") == "06 01:07, 01 AM"
+    assert Clock { unix: 0, offset: 0 }.format("%I %p") == "12 AM"
+}
+
+test "patterns and times that make no sense don't crash" {
+    let c = Clock { unix: 0, offset: 0 }
+    assert c.format("") == ""
+    assert c.format("50% é %% %") == "50% é % %"
+    assert c.format("%Q%é") == "%Q%é"
+    for unix in [std.i64.MIN, std.i64.MAX] { assert Clock { unix, offset: unix }.format("%Y").len() == 4 }
+}

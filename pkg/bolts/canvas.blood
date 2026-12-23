@@ -7,7 +7,7 @@ priv const SIDE: f32 = 8.0
 priv const INSIDE: f32 = 8.0
 
 /// What `ui` draws from. A click adds the target of what was hit.
-priv struct Look { items: Vec<Item>, theme: bolts.settings.Theme, hits: Vec<u32> = [] }
+priv struct Look { items: Vec<Item>, theme: bolts.settings.Theme, upright: bool, hits: Vec<u32> = [] }
 
 /// Encodes a finished frame into flat arrays, as the renderer reads them.
 priv struct Encoder { frame: ui.engine.FrameBuffers }
@@ -37,17 +37,18 @@ struct Canvas {
     priv changed: bool = true
 }
 
-fn Canvas.open(items: Vec<Item>, theme: bolts.settings.Theme, width: u32, height: u32) -> Canvas {
+/// `upright` puts the items below each other.
+fn Canvas.open(items: Vec<Item>, theme: bolts.settings.Theme, upright: bool, width: u32, height: u32) -> Canvas {
     let (w, h) = (width.to_f32(), height.to_f32())
     let scene = ui.Scene.open<u32>(64, w, h)
     // Without this, everything that moves would ask for more frames.
     scene.prefer(.Instant)
-    Canvas { scene, encoder: Encoder { frame: ui.engine.FrameBuffers.empty() }, look: Look { items: items.clone(), theme: theme.clone() }, width: w, height: h }
+    Canvas { scene, encoder: Encoder { frame: ui.engine.FrameBuffers.empty() }, look: Look { items: items.clone(), theme: theme.clone(), upright }, width: w, height: h }
 }
 
 fn Canvas.show(mut c: Canvas, items: Vec<Item>, theme: bolts.settings.Theme) {
     if c.look.items == items && c.look.theme == theme { return }
-    c.look = Look { items: items.clone(), theme: theme.clone() }
+    c.look = Look { items: items.clone(), theme: theme.clone(), upright: c.look.upright }
     c.scene.invalidate()
     c.changed = true
 }
@@ -73,7 +74,7 @@ fn Canvas.needs_drawing(c: Canvas) -> bool { c.changed || c.scene.wants_frame_no
 priv fn Canvas.update(mut c: Canvas, host: u64) needs { ui.WindowHost } {
     if !c.scene.wants_frame_now() { return }
     c.changed = true
-    let cut = Look { items: cut_titles(c.look, host, c.width), theme: c.look.theme.clone() }
+    let cut = Look { items: cut_titles(c.look, host, c.width), theme: c.look.theme.clone(), upright: c.look.upright }
     let _ = c.scene.step_host_text_with(cut, mut c.encoder, ui.engine.HostText { handle: host }, lay_out)
 }
 
@@ -118,43 +119,45 @@ priv fn on_hit(mut l: Look, move target: u32, move cmds: ui.Cmds<u32>) -> ui.Cmd
     cmds
 }
 
-/// A Base16 colour.
-priv fn color(theme: bolts.settings.Theme, base: u64) -> ui.Color {
-    match theme.colors.get_cloned(base) {
-        .Some(c) => ui.Color.srgb(c.red, c.green, c.blue, 1.0)
-        .None => ui.Color.clear()
-    }
-}
+priv fn color(c: bolts.settings.Color) -> ui.Color { ui.Color.srgb(c.red, c.green, c.blue, 1.0) }
 
 priv fn font(theme: bolts.settings.Theme) -> ui.Font {
     ui.Font.sized(theme.font_size.to_f32(), if theme.font is .Some(_) { THEME_FACE } else { ui.FACE_REGULAR })
 }
 
 priv fn style(kind: Kind, theme: bolts.settings.Theme) -> ui.Style {
-    let plain = ui.Style { font: font(theme), color: .Some(color(theme, 0x5)) }
+    let plain = ui.Style { font: font(theme), color: .Some(color(theme.fg())) }
     let button = ui.Style {
         pad: ui.Insets.xy(INSIDE, 2.0), radius: 6.0
-        bg: .Some(ui.Color.clear()), hover_bg: .Some(color(theme, 0x1)), pressed_bg: .Some(color(theme, 0x2))
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(color(theme.colors[1])), pressed_bg: .Some(color(theme.colors[2]))
         ..plain
     }
     match kind {
         .Text | .Title | .Spacer => plain
         .Button => button
-        .Workspace { urgent: true, .. } => ui.Style { bg: .Some(color(theme, 0x8)), color: .Some(color(theme, 0x0)), ..button }
-        .Workspace { focused: true, .. } => ui.Style { bg: .Some(color(theme, 0xD)), color: .Some(color(theme, 0x0)), hover_bg: .None, pressed_bg: .None, ..button }
-        .Workspace { active: true, .. } => ui.Style { bg: .Some(color(theme, 0x2)), ..button }
-        .Workspace { .. } => ui.Style { color: .Some(color(theme, 0x4)), ..button }
+        .Workspace { urgent: true, .. } => ui.Style { bg: .Some(color(theme.urgent())), color: .Some(color(theme.bg())), ..button }
+        .Workspace { focused: true, .. } => ui.Style { bg: .Some(color(theme.accent())), color: .Some(color(theme.bg())), hover_bg: .None, pressed_bg: .None, ..button }
+        .Workspace { active: true, .. } => ui.Style { bg: .Some(color(theme.colors[2])), ..button }
+        .Workspace { .. } => ui.Style { color: .Some(color(theme.muted())), ..button }
     }
 }
 
 priv fn lay_out(l: Look, mut v: ui.View<u32>) {
-    let bar = v.style(ui.Style { bg: .Some(color(l.theme, 0x0)), pad: ui.Insets.xy(SIDE, 0.0) })
-    v.row("bar", ui.Box { style: bar, w: .Fill, h: .Fill, align: .Center, gap: GAP }) { mut v =>
-        for item in l.items {
-            let s = v.style(style(item.kind, l.theme))
-            match item.target {
-                .Some(t) => v.button_styled(item.key, item.text, s, t)
-                .None => if item.kind is .Spacer { v.spacer(item.key, .Fill, .Hug) } else { v.text(item.key, item.text, s) }
+    let pad = if l.upright { ui.Insets.xy(0.0, SIDE) } else { ui.Insets.xy(SIDE, 0.0) }
+    let bar = v.style(ui.Style { bg: .Some(color(l.theme.bg())), pad })
+    let box = ui.Box { style: bar, w: .Fill, h: .Fill, align: .Center, gap: GAP }
+    if l.upright { v.col("bar", box) { mut v => put(l, mut v) } } else { v.row("bar", box) { mut v => put(l, mut v) } }
+}
+
+priv fn put(l: Look, mut v: ui.View<u32>) {
+    for item in l.items {
+        let s = v.style(style(item.kind, l.theme))
+        match item.target {
+            .Some(t) => v.button_styled(item.key, item.text, s, t)
+            .None => match item.kind {
+                .Spacer if l.upright => v.spacer(item.key, .Hug, .Fill)
+                .Spacer => v.spacer(item.key, .Fill, .Hug)
+                _ => v.text(item.key, item.text, s)
             }
         }
     }
@@ -163,6 +166,10 @@ priv fn lay_out(l: Look, mut v: ui.View<u32>) {
 /// The items, with titles cut to the room that the others leave. `ui` would wrap them.
 priv fn cut_titles(l: Look, host: u64, width: f32) -> Vec<Item> needs { ui.WindowHost } {
     let items = l.items.clone()
+    if l.upright {
+        for item in mut items { if item.kind is .Title { item.text = cut(item.text, width, l.theme, host) } }
+        return items
+    }
     let titles: u64 = 0
     let room = width - SIDE * 2.0 - GAP * std.num.max(items.len(), 1).to_f32() + GAP
     for item in items {
