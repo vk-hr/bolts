@@ -113,10 +113,11 @@ priv fn check(config: str) -> u8 needs {
     let from = root()?
     // A folder of its own, because `run` may be using the other one.
     let options = options(config, std.path.join(cache()?, "check"), from)?
-    match bolts.supervisor.check(options, Sources.read(from)?)? {
-        .Some(output) => { std.sys.Stdio.eprintln(output); 1 }
-        .None => { std.sys.Stdio.eprintln("The config is fine."); 0 }
-    }
+    let problems = bolts.host.check_settings(config)
+    if bolts.supervisor.check(options, Sources.read(from)?)? is .Some(output) { problems.push(output) }
+    if problems.is_empty() { std.sys.Stdio.eprintln("The config is fine."); return 0 }
+    for p in problems { std.sys.Stdio.eprintln(p) }
+    1
 }
 
 priv const SETTINGS: str = "# See docs/config.md in Bolts' sources.

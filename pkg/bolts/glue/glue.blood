@@ -136,7 +136,9 @@ pub fn abi() -> u64 { bolts.boundary.abi() }
 @export("bolts_config_open")
 pub fn open(host: [u64], ctx: u64, saved: [u8], state: [u8]) -> u64 {
     provide { std.Unsafe } { provide { bolts.boundary.Calls } {
-        bolts.boundary.open<@TYPES>(host, ctx, saved, state, @STATE {}) @DRAW
+        // The compiler shows the next line to users who forgot a default.
+        let fresh = @STATE {} // Every field of your `State` needs a default
+        bolts.boundary.open<@TYPES>(host, ctx, saved, state, fresh) @DRAW
     } }
 }
 

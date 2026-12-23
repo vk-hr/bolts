@@ -25,3 +25,9 @@ fn read_theme(config: str, current: bolts.settings.Theme) -> (bolts.settings.The
 }
 
 priv fn listed(file: str, problems: Vec<bolts.settings.Problem>) -> Vec<str> { ["$file:${p.line}: ${p.message}" for p in problems] }
+
+/// What is wrong in the settings files of a config, as `FILE:LINE: MESSAGE`. It doesn't look for the font.
+pub fn check_settings(config: str) -> Vec<str> needs { std.sys.Fs } {
+    let (_, problems) = read_theme(config, bolts.settings.Theme.default())
+    problems
+}
