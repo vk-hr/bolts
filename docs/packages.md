@@ -1,0 +1,102 @@
+# Packages
+
+One repository, one Blood workspace. Folders are `pkg/<name>`. Prototypes live in `experiments/`, outside the workspace.
+
+**The rule:** a library never depends on `bolts` or any `bolts.*` package. Others can then use it through a Git dependency with a `path`.
+
+## Libraries we publish
+
+| Package | Does | Depends on | Milestone |
+|---|---|---|---|
+| `fdio` | Sends and receives file descriptors over Unix sockets. Creates shared memory. Calls libc directly, with no C source. Used by the Blood backend's examples and the copy fallback | `std` | 1 |
+| `wayland` | The Wayland client API, with its default backend in Blood, and a fake compositor for tests | `std` | 1 |
+| `wayland.libwayland` | The optional second backend for the same API. Lets a GPU driver draw to the window | `wayland`, C: `libwayland-client` | 1 |
+| `wayland.scan` | Turns protocol XML into Blood code | `xml` | 1 |
+| `wayland.protocols` | Generated code for the protocols we use | `wayland` | 1 |
+| `niri` | Typed niri requests and events | `std.json` | 1 |
+| `dbus` | D-Bus messages, authentication, calls, signals, properties and exported objects | `std` | 2 |
+| `sni` | Tray items and their menus, as a client and as a watcher | `dbus` | 2 |
+| `xkb` | Keymaps and key input, over xkbcommon | C: `libxkbcommon` | 3 |
+| `xdg` | Desktop entries, icon themes and base directories | `std` | 2 (icons), 3 (apps) |
+| `pipewire` | Devices, volume, mute and streams. No audio processing | See [decision 9](decisions/0009-pipewire.md) | 3 |
+| `pam` | Password checks on a separate thread | C: `libpam` | 4 |
+
+## Bolts itself
+
+| Package | Does | Depends on |
+|---|---|---|
+| `bolts` | What configs use: `State`, `Action`, `Shell`, widgets and theme values. No I/O | `ui` |
+| `bolts.gfx` | Draws a frame to a window, or returns its pixels | `ui`, C: see [decision 6](decisions/0006-gpu-rendering.md) |
+| `bolts.services` | Turns protocol messages into `State`, and `Action` into requests | `dbus`, `niri`, `sni`, `pipewire` |
+| `bolts.host` | The shell process: event loop, windows and the config library | all of the above, `wayland.libwayland` |
+| `bolts.cli` | The `bolts` program: supervisor, `check`, `init` and `ctl` | `bolts`, `watch` |
+| `bolts.lock` | The lock screen. Does not depend on `bolts.host` | `bolts.gfx`, `wayland.libwayland`, `xkb`, `pam` |
+
+## Pinned copy of `ui`
+
+`vendor/ui` is a copy of `pkg/ui` and the packages it needs, at a recorded upstream commit.
+
+- It is copied because `ui` cannot be built as an external package on NixOS. See [#1775](https://github.com/anomalyco/blood/issues/1775).
+- Our changes are kept as patch files in `vendor/patches/`, one per change, so an update is copy, reapply, test.
+- Only `bolts`, `bolts.gfx` and `bolts.lock` may import it. No `ui` type appears in the public config API.
+- Upstream's license and third-party notices are copied with it.
+
+## Used from upstream as they are
+
+| Need | Package |
+|---|---|
+| Settings file | `toml` |
+| Protocol XML | `xml` |
+| Watching the config | `watch` |
+| Icons and images | `svg`, `image` |
+| Launcher search | `fuzzy` |
+| JSON, polling, Unix sockets, tasks | `std` |
+
+None of these list C sources in their manifests at upstream commit `464a2ad`. Check that again before adding another, since external packages with C sources don't build on NixOS.
+
+## Protocols we need
+
+Every protocol below was advertised by niri 26.04 on 2026-12-23.
+
+| Protocol | For | Milestone |
+|---|---|---|
+| `wl_compositor`, `wl_output`, `wl_seat` | Windows, monitors, pointer | 1 |
+| `wl_shm` | Buffers for the Blood backend and the copy fallback | 1 |
+| `zwlr_layer_shell_v1` | Bars and panels | 1 |
+| `wp_fractional_scale_v1`, `wp_viewporter` | Sharp output at scales such as 1.5 | 1 |
+| `wp_cursor_shape_v1` | Pointer shape | 1 |
+| `xdg_wm_base` | Popups | 2 |
+| `xdg_activation_v1` | Raising an app from a notification | 2 |
+| `zwp_text_input_v3` | Input methods in text fields | 3 |
+| `ext_data_control_v1` | Clipboard history | 3 |
+| `ext_session_lock_v1`, `ext_idle_notifier_v1`, `zwp_idle_inhibit_manager_v1` | Lock and idle | 4 |
+| `zwp_linux_dmabuf_v1` | GPU buffers. The GPU driver speaks this itself, so we don't generate code for it | None |
+
+Workspaces and windows come from niri's own IPC. `ext_workspace_v1` and `ext_foreign_toplevel_list_v1` are the route to other compositors.
+
+## System services
+
+| Service | Through | Milestone |
+|---|---|---|
+| Battery | UPower, D-Bus | 2 |
+| Media | MPRIS, D-Bus | 2 |
+| Notifications (opt-in server) | `org.freedesktop.Notifications`, D-Bus | 2 |
+| Tray (opt-in watcher) | StatusNotifierItem, D-Bus | 2 |
+| Audio | PipeWire | 3 |
+| Network | NetworkManager, D-Bus | 3 |
+| Bluetooth | BlueZ, D-Bus | 3 |
+| Brightness | sysfs and logind | 3 |
+| Session, sleep, lid | logind, D-Bus | 4 |
+| Authorization prompts (opt-in agent) | Polkit, D-Bus | 4 |
+
+## Gaps
+
+| Gap | Effect | Plan |
+|---|---|---|
+| No Wayland client in Blood ([#797](https://github.com/anomalyco/blood/issues/797)) | Nothing can open a window without C | We write `wayland`. Our own windows use its `libwayland` backend |
+| No D-Bus client ([#170](https://github.com/anomalyco/blood/issues/170)) | No tray, media, battery or network | We write `dbus` |
+| `std` can't pass file descriptors ([#796](https://github.com/anomalyco/blood/issues/796)) | No shared-memory buffers in pure Blood | `fdio` calls libc. Remove it when `std` can |
+| External packages with C sources fail on Nix | `ui` and similar can't be ordinary dependencies | Pinned copy. Reported as [#1775](https://github.com/anomalyco/blood/issues/1775) |
+| Closures can't be stored in variables or fields | No signals or stored callbacks in configs | State, draw and messages. See [config](config.md) |
+| `wgpu-native` reserves about 200 MB of GPU memory by default ([#812](https://github.com/anomalyco/blood/issues/812)) | Too much for a bar | Build it in our flake with the memory setting upstream documents |
+| Upstream takes no outside pull requests | We can't land fixes ourselves | Issues with reproductions and patches |

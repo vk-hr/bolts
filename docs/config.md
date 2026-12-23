@@ -1,0 +1,132 @@
+# Config
+
+This is the target for what users write. **None of the code here compiles yet.** It is the design we build towards, and it changes if Blood makes part of it impossible.
+
+## Goals
+
+1. A useful bar fits on one screen.
+2. A simple config needs no message type, no update function and no setup code.
+3. More power costs more code only where it is used.
+4. Nothing from `ui` or any other library shows through.
+
+**The test:** rebuild the top line from the author's `screws` desktop in clearly less code than its 330 lines of TSX, including the tray menu.
+
+## Files
+
+```text
+~/.config/bolts/
+├── settings.toml     colors, fonts, sizes, which services run
+└── shell/
+    ├── package.blood
+    └── shell.blood
+```
+
+`bolts init` creates a working example. The directory may be read-only, for example when Home Manager installs it.
+
+## A simple bar
+
+```blood
+namespace shell
+
+pub fn shell(s: bolts.State, mut v: bolts.Shell) {
+    for out in s.outputs {
+        v.bar(out, .Top, 32) { mut b =>
+            b.workspaces(out)
+            b.spacer()
+            b.button(s.audio.label(), .ToggleMute)
+            b.text(s.clock.format("%H:%M"))
+        }
+    }
+}
+```
+
+`shell` runs again whenever something it reads changes. It describes the whole desktop each time, and Bolts works out what to open, move or redraw.
+
+## Your own state
+
+Add this only when a widget has to remember something. The names `State`, `Msg` and `update` are fixed, and Bolts finds them by name.
+
+```blood
+namespace shell
+
+@derive(std.Json)
+pub struct State { calendar_open: bool = false }
+
+pub enum Msg { ToggleCalendar }
+
+pub fn update(mut my: State, move msg: Msg, mut cmds: bolts.Cmds<Msg>) {
+    match msg {
+        .ToggleCalendar => my.calendar_open = !my.calendar_open
+    }
+}
+
+pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
+    v.bar(s.primary, .Top, 32) { mut b =>
+        b.spacer()
+        b.send(s.clock.format("%H:%M"), .ToggleCalendar)
+    }
+    if my.calendar_open {
+        v.panel("calendar", .TopRight) { mut p => p.calendar(s.clock.today) }
+    }
+}
+```
+
+`State` derives `std.Json` so that Bolts can carry it across a reload.
+
+## Why not signals
+
+Blood closures can only be passed directly to a call. They can't be kept in a variable or a struct field, so signals and stored callbacks aren't possible. Functions from state to UI are the natural fit, and they keep every change in one place.
+
+## Surfaces
+
+| Call | Opens |
+|---|---|
+| `v.bar(output, edge, size)` | A bar that reserves space |
+| `v.panel(id, anchor)` | A floating panel. Closes on Escape or an outside click |
+| `v.popup(id, parent)` | A menu attached to another element |
+| `v.overlay(id, output)` | A full-output layer, for toasts or an on-screen display |
+| `v.background(output)` | A layer behind windows |
+
+A surface's id is its identity. Keep it stable across redraws and reloads.
+
+## Actions
+
+Built-in actions cover what Bolts already knows how to do: `.ToggleMute`, `.SetVolume`, `.FocusWorkspace`, `.MediaPlayPause`, `.ToggleSurface`, `.Lock`, `.Spawn`. The same list is available from the command line:
+
+```sh
+bolts ctl toggle-mute
+bolts ctl toggle-surface calendar
+```
+
+There is no unlock action.
+
+## Settings
+
+```toml
+[theme]
+scheme = "colors.toml"       # any Base16 file, for example from Stylix or plywood
+font = "Ioskeley Mono"
+font_size = 14
+
+[services]                    # opt-in: these replace other programs
+notifications = true
+tray_watcher = true
+polkit_agent = false
+clipboard_history = false
+
+[lock]
+background = "/path/to/image.png"
+```
+
+- Settings reload without compiling.
+- A wrong value is reported on screen, and the previous value stays in use.
+- Colors use Base16 names: `base00` to `base0F`. Configs read roles such as `s.theme.fg`, which map to them.
+- The lock screen reads only this file.
+
+## Errors
+
+A broken config never leaves an empty screen. The last working version keeps running and shows the compiler's message with its file and line. `bolts check` prints the same message in a terminal.
+
+## Cost to users
+
+Everyone who writes a config needs the Blood compiler and Clang. The Nix package supplies both. Configs are native code with the user's full permissions, so only run ones you trust.

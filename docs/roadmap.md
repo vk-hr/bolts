@@ -1,0 +1,104 @@
+# Roadmap
+
+Milestones 1 to 3 are prototype quality. Milestone 4 must be production grade before anyone uses it on a real session.
+
+## Now
+
+| Work | Status |
+|---|---|
+| Design and documents | Written |
+| Experiments 2 and 3 | Passed |
+| Experiment 1 | Next |
+
+## First three experiments
+
+Each answers a question the rest depends on. Each is small. The code stays in `experiments/` for reference, and nothing in Bolts may depend on it.
+
+| # | Question | Passes when | If it fails |
+|---|---|---|---|
+| 1, next | Can a config library give UI to its host, and be replaced while running? | A one-line edit to a config using `ui` shows on screen within 1 second of saving, with the window still open and state kept | Restart the shell process on each reload |
+| 2, **passed** | Can Blood open a layer-shell bar through `libwayland` and let the renderer present to it? | A bar with text shows on niri at scale 1.5 and receives a click | Copy pixels into a shared-memory buffer |
+| 3, **passed** | Does the copied renderer build through Blood on NixOS? | `blood build` links it and the test image has text in it | Build it as a separate library in the flake and link that |
+
+Already known, from tests on 2026-12-23:
+
+- Two builds of a small library loaded into one process, one after the other.
+- One prototype passed experiments 2 and 3, on Blood 0.0.19 only. Results, and what it didn't cover, are in [decision 6](decisions/0006-gpu-rendering.md#the-prototype).
+- The renderer builds through Blood on NixOS when its C files are in our own package. A plain debug build took under 1 second. The compiler needs help to find two headers, described in the [rendering spec](specs/rendering.md#building-on-nixos).
+- The copy fallback works offscreen. Its last step, showing the copied pixels in a window, is untested.
+
+## Milestone 1: Bar
+
+A bar on niri with workspaces, the focused window's title and a clock, from a hot-reloaded config.
+
+- [ ] Workspace, tests and two Nix shells: pinned release and pinned `dev` commit
+- [ ] [`wayland`](specs/wayland.md) API, generator and `libwayland` backend
+- [ ] The Blood backend and `fdio`. The bar doesn't wait for these
+- [ ] [`niri`](specs/niri.md)
+- [ ] [`bolts.gfx`](specs/rendering.md)
+- [ ] [Supervisor, library boundary and reload](specs/reload.md)
+- [ ] `bolts` API for bars, text, buttons and workspaces
+- [ ] `settings.toml` with theme colors
+
+**Done when:**
+
+- The simple bar in [config.md](config.md) runs, adjusted for whatever syntax we learn is needed.
+- Editing it updates the bar without the window closing. A syntax error shows on screen and the old bar stays.
+- Making the config crash brings back the last working bar.
+- Unplugging and replugging a monitor works.
+- It runs for a full day beside the existing desktop.
+- It uses no CPU between clock ticks when nothing changes.
+- The same small `wayland` example opens a window with each backend.
+
+## Milestone 2: D-Bus
+
+- [ ] `dbus`, with a private bus for tests
+- [ ] Battery and media
+- [ ] Popups, then `sni` and the tray menu
+- [ ] Notification server and toasts
+- [ ] Recovery when a service restarts
+
+**Done when:** all four work in the author's bar for a week, and `dbus` has a README and an example that doesn't use Bolts.
+
+## Milestone 3: Controls
+
+- [ ] [PipeWire trial](decisions/0009-pipewire.md), then audio
+- [ ] Network and Bluetooth, including password and pairing prompts
+- [ ] Brightness and on-screen display
+- [ ] Keyboard input, text fields and a launcher
+- [ ] Optional clipboard history
+
+**Done when:** the `screws` top line is rebuilt in clearly fewer than 330 lines, tray menu included. This decides whether the config design succeeded.
+
+## Milestone 4: Security
+
+- [ ] Lock screen
+- [ ] Polkit agent
+- [ ] Idle, sleep and lid handling
+
+**Done when:**
+
+- Virtual machine tests cover a wrong password, a right password, a crash while locked, a monitor added while locked, and suspend.
+- Killing any Bolts process while locked never shows the desktop.
+- A review has looked at only this milestone's code.
+- It has been used in a nested session before a real one.
+
+## Not planned
+
+X11, other architectures, other compositors, portal backends and a graphical settings app. Other compositors are possible later through the standard protocols in [packages.md](packages.md).
+
+## Testing
+
+| When | What |
+|---|---|
+| Every change | Protocol tests on recorded bytes. UI tests that compare rendered images. No GPU or display needed for protocol tests |
+| Before merging | The real shell in a niri without a screen, with a private D-Bus |
+| Milestone 4 | Lock and Polkit in a NixOS virtual machine |
+
+Everything runs on both compilers. A failure only on `dev` is a possible Blood regression and gets a draft in [upstream](upstream/README.md).
+
+Tests never open windows on the live desktop or move its pointer. They run niri inside `cage` with `WLR_BACKENDS=headless`, in a private `XDG_RUNTIME_DIR`, so the live session can't be reached by accident. [`try.sh`](../experiments/layer-shell-bar/try.sh) shows how. It still draws on the real GPU.
+
+Measure times only on an otherwise idle machine.
+
+This isolates windows and input only. Audio, network, Bluetooth and brightness are still the real ones, so tests must not change them.
