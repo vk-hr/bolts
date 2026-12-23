@@ -35,8 +35,8 @@ priv fn Icons.add(mut icons: Icons, icon: ui.engine.IconRun, text: [u8], width: 
     let shown = match kind {
         ui.engine.ICON_EMOJI => name
         ui.engine.ICON_FILE => if name == "folder" || name.ends_with("/") { "■" } else { "□" }
-        // A symbol can also be the character itself.
-        _ => if name.is_ascii() { symbol(name) } else { name }
+        // A symbol can also be the character itself. U+FE0E asks for one in the icon's colour.
+        _ => std.text.concat(if name.is_ascii() { symbol(name) } else { name }, "\u{FE0E}")
     }
 
     let asked = icon.size_milli.to_f32() / 16.0

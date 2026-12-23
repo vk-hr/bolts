@@ -25,7 +25,7 @@ test "text is as wide as it is measured, before and after windows open" {
         assert fonts.use_font(FACE, std.sys.Env.var("BOLTS_TEST_FONT") ?? "", ui.FACE_REGULAR)
         let texts: Vec<[u8]> = [
             b"12:34", "A window title, AVAWA fi ffl", "Καλημέρα Привет Grüße", "שלום עולם", "مرحبا", "日本語 and 한국어", "👍 ok"
-            "a\u{301}e\u{308}", b"bad \xff\xfe bytes \xe2\x82", b"\xf0\x9f", b"tab\there"
+            "में हिन्दी", "👨‍👩‍👧‍👦 1️⃣ 🇩🇪", "שלום English 12.5 (مرحبا)", "a\u{301}e\u{308}", b"bad \xff\xfe bytes \xe2\x82", b"\xf0\x9f", b"tab\there"
         ]
         let faces = [FACE, ui.FACE_REGULAR, ui.FACE_BOLD, ui.FACE_MONO, FACE + 1]
         let scales = [120u32, 150, 180, 240]
@@ -51,9 +51,10 @@ test "text is as wide as it is measured, before and after windows open" {
                     let width = measured[i]
                     i += 1
                     assert measure_text(fonts.handle(Scale { in_120ths }), text, 13.0, face.to_u64(), "") == width
-                    // Aligned right, the text moves by all of the box that it doesn't need.
-                    let moved = first_column(mut r, 13.0, face, RIGHT, text)? - first_column(mut r, 13.0, face, LEFT, text)?
-                    let expected = (600.0 - width) * in_120ths.to_f32() / 120.0
+                    // Aligned right, the text moves from the middle by half of the box that it doesn't
+                    // need. Not from the left, where the box cuts off letters that start before it.
+                    let moved = first_column(mut r, 13.0, face, RIGHT, text)? - first_column(mut r, 13.0, face, CENTER, text)?
+                    let expected = (600.0 - width) / 2.0 * in_120ths.to_f32() / 120.0
                     if !(std.f32.abs(moved.to_f32() - expected) <= 1.0) { wrong.push("${std.text.from_utf8_lossy(text)} face $face scale $in_120ths: $moved, not $expected") }
                 }
             }
@@ -137,5 +138,98 @@ test "font metrics match what is drawn" {
         assert font_metrics(fonts.handle(Scale {}), 13.0, 0, mut short) == 0
         let m: [f32; 4] = [0.0; 4]
         assert font_metrics(0, 13.0, 0, mut m) == 0
+    }
+}
+
+const ARABIC: str = "هذا نص من اليمين إلى اليسار مع English في الوسط و ١٢٣ ثم المزيد من الكلمات"
+const FAMILY: str = "👨‍👩‍👧‍👦"
+
+test "text in other scripts looks right" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let r = open(Size { width: 300, height: 260 }, Scale { in_120ths: 180 }, false)?
+        defer r.close()
+        let s = Scene.new()
+        let y: f32 = 4.0
+        for line in [
+            "مرحبا (abc) English ١٢٣ 45", "Song: שלום עולם - remix 2.0", "日本語 中文 हिन्दी", "🎉 $FAMILY 🇩🇪🇯🇵 👍🏽 1️⃣ ☺ ☺️ a😀b"
+        ] {
+            s.write(6.0, y, 290.0, ui.Rect.zero(), 14.0, line)
+            y += 24.0
+        }
+        // Cut off where each goes on: at the left, and at the right.
+        s.write(6.0, y, 120.0, ui.Rect.zero(), 14.0, ARABIC)
+        s.write(150.0, y, 120.0, ui.Rect.zero(), 14.0, "日本語のテキストは単語の間")
+        for text in [ARABIC, "日本語のテキストは単語の間に空白がない$FAMILY$FAMILY$FAMILY"] {
+            y += 26.0
+            s.frame.runs.push(ui.engine.text_run(ui.Rect.new(6.0, y, 200.0, 60.0), ui.Rect.zero(), s.text.len().to_u32(), text.len().to_u32(), 14.0, FACE, LEFT, 230, 230, 235, 255))
+            s.text.push_str(text)
+            y += 36.0
+        }
+        r.draw(s.frame, s.text)?
+        assert matches("scripts", picture(mut r)?)?
+    }
+}
+
+test "an emoji of several characters is one picture" {
+    provide { Native, TestEnv, std.sys.Host } {
+        only_test_fonts()?
+        let fonts = Fonts.open()?
+        defer fonts.close()
+        let h = fonts.handle(Scale {})
+        let one = measure_text(h, "🎉", 14.0, 0, "")
+        assert one > 14.0
+        for text in [FAMILY, "👍🏽", "🇩🇪", "1️⃣", "❤️"] { assert measure_text(h, text, 14.0, 0, "") == one }
+    }
+}
+
+test "wrapped text fits in the height that ui gives it" {
+    provide { Native, TestEnv, std.sys.Host } {
+        only_test_fonts()?
+        let fonts = Fonts.open()?
+        defer fonts.close()
+        let r = open(Size { width: 300, height: 400 }, Scale { in_120ths: 180 }, true)?
+        defer r.close()
+        let font = ui.Font { size_pt: 14.0 }
+        let measure = ui.engine.HostText { handle: fonts.handle(Scale { in_120ths: 180 }) }
+        let wrong: Vec<str> = []
+        for text in [ARABIC, "日本語のテキストは単語の間に空白がない。漢字とカナ", "हिन्दी में क्षत्रिय स्त्री हिन्दी में क्षत्रिय स्त्री", "🎉$FAMILY👍🏽🇩🇪 ok $FAMILY$FAMILY$FAMILY$FAMILY"] {
+            for width in [60.0f32, 97.0, 150.0] {
+                let bytes: Vec<u8> = []
+                bytes.push_str(text)
+                let h = provide { ui.WindowHost } { measure.wrap(font, bytes, 0, bytes.len().to_u32(), width).h }
+                let shown: Vec<image.Image> = []
+                // Emoji reach a little lower than the font. A line is much higher than 3.
+                for room in [h + 3.0, h + 60.0] {
+                    let s = Scene.new()
+                    s.frame.runs.push(ui.engine.text_run(ui.Rect.new(10.0, 10.0, width, room), ui.Rect.zero(), 0, bytes.len().to_u32(), 14.0, ui.FACE_REGULAR, LEFT, 230, 230, 235, 255))
+                    r.draw(s.frame, bytes)?
+                    shown.push(picture(mut r)?)
+                }
+                if shown[0].pixels != shown[1].pixels { wrong.push("$text in $width") }
+            }
+        }
+        assert wrong == []
+    }
+}
+
+test "every character of Unicode, in bounded memory" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let r = open(Size { width: 300, height: 300 }, Scale {}, false)?
+        defer r.close()
+        let early: u64 = 0
+        let next: u32 = 32
+        while next < 0x11_0000 {
+            let text: Vec<u8> = []
+            while text.len() < 4000 && next < 0x11_0000 {
+                if next < 0xD800 || next > 0xDFFF { text.push_str(std.text.from_scalar(next)) }
+                if next % 32 < 7 { text.push(' ') }
+                next += 7
+            }
+            let s = Scene.new()
+            s.frame.runs.push(ui.engine.text_run(ui.Rect.new(0.0, 0.0, 300.0, 300.0), ui.Rect.zero(), 0, text.len().to_u32(), 14.0, ui.FACE_REGULAR, LEFT, 230, 230, 235, 255))
+            r.draw(s.frame, text)?
+            if early == 0 && next > 0x2_0000 { early = memory()? }
+        }
+        assert memory()? < early + 20
     }
 }

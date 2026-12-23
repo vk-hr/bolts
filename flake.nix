@@ -139,6 +139,7 @@
         pkgs.harfbuzz
         pkgs.freetype
         pkgs.fontconfig
+        pkgs.fribidi
       ];
 
       # Blood removes CPATH and similar variables, so extra folders go in a wrapper. The defines turn
@@ -170,6 +171,12 @@
         # Tests of drawing use these, so that pictures are the same on every machine.
         BOLTS_TEST_DRIVER = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
         BOLTS_TEST_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
+        # For what that font lacks: Chinese, Japanese and Korean, Hindi, and emoji.
+        BOLTS_TEST_FALLBACKS = pkgs.lib.concatMapStringsSep ":" (font: "${font}/share/fonts/truetype") [
+          pkgs.wqy_microhei
+          pkgs.lohit-fonts.devanagari
+          pkgs.twitter-color-emoji
+        ];
         BOLTS_TEST_BUS = "${testBus}";
       };
 

@@ -15,5 +15,6 @@ vendor/update.sh path/to/blood
 | [`0003-transparent-offscreen`](patches/0003-transparent-offscreen.patch) | Offscreen drawing was always opaque | Upstream has it |
 | [`0004-transparent-colours`](patches/0004-transparent-colours.patch) | Translucent colours were too light in windows | Upstream fixes it |
 | [`0005-measure-without-renderer`](patches/0005-measure-without-renderer.patch) | Only a renderer could register fonts, and layout measures before the first one opens | Upstream can do it |
+| [`0006-every-script`](patches/0006-every-script.patch) | Only one font stood in for missing characters, emoji had no colour, and text of mixed directions was reversed | Upstream fixes it |
 
 Left out: tests, examples, and the parts for other systems.
