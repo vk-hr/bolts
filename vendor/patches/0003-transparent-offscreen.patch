@@ -1,0 +1,14 @@
+Let offscreen drawing be transparent too. The mode is otherwise only chosen for windows.
+
+diff --git a/ui_renderer/linux/wgpu_linux.c b/ui_renderer/linux/wgpu_linux.c
+index 6943381..7cfda05 100644
+--- a/ui_renderer/linux/wgpu_linux.c
++++ b/ui_renderer/linux/wgpu_linux.c
+@@ -599,6 +599,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
+ }
+ 
+ void ui_gpu_enable_transparency(UiGpu *g) {
++    if (g->headless) g->alpha_mode = WGPUCompositeAlphaMode_Premultiplied;
+     if (g->panel_alpha_mode != WGPUCompositeAlphaMode_Auto) g->alpha_mode = g->panel_alpha_mode;
+ }
+ 

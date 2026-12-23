@@ -1,0 +1,31 @@
+Build the renderer's C files as a package of their own.
+
+diff --git a/ui_renderer/package.blood b/ui_renderer/package.blood
+new file mode 100644
+index 0000000..41bf0d0
+--- /dev/null
++++ b/ui_renderer/package.blood
+@@ -0,0 +1,15 @@
++/// `ui_renderer`: the C half of upstream's `ui` that draws, for Wayland on Linux. `bolts.gfx`
++/// declares and calls its functions.
++Package {
++    name: "ui_renderer"
++    caps: []
++    ffi: Ffi {
++        symbols: ["ui_gpu_*"]
++        linux: Link {
++            c_sources: ["linux/wgpu_linux.c", "linux/text_linux.c"]
++            include_dirs: ["linux"]
++            c_flags: ["-std=gnu23"]
++            libs: ["wgpu_native", "harfbuzz", "freetype", "fontconfig", "m"]
++        }
++    }
++}
+diff --git a/ui_renderer/ui_renderer.blood b/ui_renderer/ui_renderer.blood
+new file mode 100644
+index 0000000..4bf2d08
+--- /dev/null
++++ b/ui_renderer/ui_renderer.blood
+@@ -0,0 +1,2 @@
++/// Only here because a package needs at least one Blood file.
++namespace ui_renderer

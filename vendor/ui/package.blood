@@ -1,0 +1,17 @@
+/// `ui`: the retained UI toolkit, over the pure routing, document, handoff and render kernels; `tests`
+/// holds its tests; runnable examples live in the nested `ui.examples` package under `examples/`.
+/// `ffi` names the functions of the native window host. We provide none of them, and link the
+/// renderer through `ui_renderer` instead.
+Package {
+    name: "ui"
+    caps: []
+    deps: [
+        Dep { name: "abi" },
+        Dep { name: "ui.authority" },
+        Dep { name: "ui.doc" },
+        Dep { name: "ui.handoff" },
+        Dep { name: "ui.render_plan" },
+        Dep { name: "ui.tokens" },
+    ]
+    ffi: .Some { value: Ffi { symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*"] } }
+}

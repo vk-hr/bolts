@@ -1,0 +1,15 @@
+/// `ui_renderer`: the C half of upstream's `ui` that draws, for Wayland on Linux. `bolts.gfx`
+/// declares and calls its functions.
+Package {
+    name: "ui_renderer"
+    caps: []
+    ffi: Ffi {
+        symbols: ["ui_gpu_*"]
+        linux: Link {
+            c_sources: ["linux/wgpu_linux.c", "linux/text_linux.c"]
+            include_dirs: ["linux"]
+            c_flags: ["-std=gnu23"]
+            libs: ["wgpu_native", "harfbuzz", "freetype", "fontconfig", "m"]
+        }
+    }
+}

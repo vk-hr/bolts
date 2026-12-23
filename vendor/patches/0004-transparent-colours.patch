@@ -1,0 +1,149 @@
+Multiply transparent pixels by alpha after sRGB encoding, as Wayland and X11 expect. Without it
+translucent colours look too light: white at half opacity on 204060 shows as CBDBEB, not 90A0B0.
+
+diff --git a/ui_renderer/linux/wgpu_linux.c b/ui_renderer/linux/wgpu_linux.c
+index 7cfda05..1339570 100644
+--- a/ui_renderer/linux/wgpu_linux.c
++++ b/ui_renderer/linux/wgpu_linux.c
+@@ -103,6 +103,12 @@ struct UiGpu {
+     WGPUTextureView     target_view;
+     WGPUBuffer          readback_buf;
+     uint64_t            readback_cap;
++    // Transparent only: the frame before finish_transparent, as large as its target.
++    WGPURenderPipeline  finish_pso;
++    WGPUTexture         scene_tex;
++    WGPUTextureView     scene_view;
++    WGPUBindGroup       scene_bg;
++    uint32_t            scene_w, scene_h;
+     // The swapchain's own format, and the sRGB format the pipelines draw through views of it.
+     WGPUTextureFormat   surface_fmt;
+     WGPUTextureFormat   view_fmt;
+@@ -904,6 +910,96 @@ static WGPUTextureView acquire(UiGpu *g, WGPUTexture *frame_tex) {
+     return NULL;
+ }
+ 
++// Everything is drawn premultiplied in linear light, but compositors expect the sRGB values to be
++// premultiplied: srgb(c) * a, not srgb(c * a). A translucent colour looks too light otherwise.
++static const char finish_wgsl[] =
++    "@group(0) @binding(0) var scene: texture_2d<f32>;\n"
++    "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n"
++    "    return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);\n"
++    "}\n"
++    "fn encode(c: vec3f) -> vec3f { return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, 12.92 * c, c <= vec3f(0.0031308)); }\n"
++    "fn decode(c: vec3f) -> vec3f { return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045)); }\n"
++    "@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {\n"
++    "    let p = textureLoad(scene, vec2i(at.xy), 0);\n"
++    "    if (p.a <= 0.0 || p.a >= 1.0) { return p; }\n"
++    // The target encodes what we write, so undo that in advance.
++    "    return vec4f(decode(encode(clamp(p.rgb / p.a, vec3f(0.0), vec3f(1.0))) * p.a), p.a);\n"
++    "}\n";
++
++static void drop_scene(UiGpu *g) {
++    if (g->scene_bg) wgpuBindGroupRelease(g->scene_bg);
++    if (g->scene_view) wgpuTextureViewRelease(g->scene_view);
++    if (g->scene_tex) wgpuTextureRelease(g->scene_tex);
++    g->scene_bg = NULL; g->scene_view = NULL; g->scene_tex = NULL;
++}
++
++// Makes the pipeline once, and the texture for each new size.
++static bool prepare_scene(UiGpu *g) {
++    if (!g->finish_pso) {
++        WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
++        wgsl.code = sv(finish_wgsl);
++        WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
++        smd.nextInChain = &wgsl.chain;
++        WGPUShaderModule shader = wgpuDeviceCreateShaderModule(g->device, &smd);
++        if (!shader) return false;
++        WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
++        target.format = g->view_fmt;
++        target.writeMask = WGPUColorWriteMask_All;
++        WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
++        frag.module = shader;
++        frag.entryPoint = sv("fs");
++        frag.targetCount = 1;
++        frag.targets = &target;
++        WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
++        desc.vertex.module = shader;
++        desc.vertex.entryPoint = sv("vs");
++        desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
++        desc.multisample.count = 1;
++        desc.multisample.mask = 0xFFFFFFFFu;
++        desc.fragment = &frag;
++        g->finish_pso = wgpuDeviceCreateRenderPipeline(g->device, &desc);
++        wgpuShaderModuleRelease(shader);
++        if (!g->finish_pso) return false;
++    }
++    if (g->scene_bg && g->scene_w == g->px_w && g->scene_h == g->px_h) return true;
++    drop_scene(g);
++    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
++    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
++    td.size = (WGPUExtent3D){ g->px_w, g->px_h, 1 };
++    td.format = g->view_fmt;
++    g->scene_tex = wgpuDeviceCreateTexture(g->device, &td);
++    g->scene_view = g->scene_tex ? wgpuTextureCreateView(g->scene_tex, NULL) : NULL;
++    if (!g->scene_view) { drop_scene(g); return false; }
++    WGPUBindGroupLayout layout = wgpuRenderPipelineGetBindGroupLayout(g->finish_pso, 0);
++    WGPUBindGroupEntry be;
++    memset(&be, 0, sizeof(be));
++    be.textureView = g->scene_view;
++    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
++    bgd.layout = layout; bgd.entryCount = 1; bgd.entries = &be;
++    g->scene_bg = wgpuDeviceCreateBindGroup(g->device, &bgd);
++    wgpuBindGroupLayoutRelease(layout);
++    g->scene_w = g->px_w; g->scene_h = g->px_h;
++    if (!g->scene_bg) { drop_scene(g); return false; }
++    return true;
++}
++
++static void finish_transparent(UiGpu *g, WGPUCommandEncoder enc, WGPUTextureView view) {
++    WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
++    ca.view = view;
++    ca.loadOp = WGPULoadOp_Clear;
++    ca.storeOp = WGPUStoreOp_Store;
++    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
++    rpd.colorAttachmentCount = 1;
++    rpd.colorAttachments = &ca;
++    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
++    if (!rp) return;
++    wgpuRenderPassEncoderSetPipeline(rp, g->finish_pso);
++    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->scene_bg, 0, NULL);
++    wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
++    wgpuRenderPassEncoderEnd(rp);
++    wgpuRenderPassEncoderRelease(rp);
++}
++
+ static uint64_t present_elapsed_us(bool presented, uint64_t t0, uint64_t t1) {
+     if (!presented) return 0uLL;
+     uint64_t us = t1 > t0 ? (t1 - t0) / 1000uLL : 0uLL;
+@@ -1116,8 +1212,13 @@ uint64_t ui_gpu_render_scene(
+ 
+     bool transparent = g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||
+                        g->alpha_mode == WGPUCompositeAlphaMode_Inherit;
++    if (transparent && !prepare_scene(g)) {
++        wgpuCommandEncoderRelease(enc);
++        if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
++        return 0;
++    }
+     WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+-    ca.view = view;
++    ca.view = transparent ? g->scene_view : view;
+     ca.loadOp = WGPULoadOp_Clear;
+     ca.storeOp = WGPUStoreOp_Store;
+     ca.clearValue = (transparent || g->post_next) ? (WGPUColor){0}
+@@ -1147,6 +1248,7 @@ uint64_t ui_gpu_render_scene(
+         ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
+     wgpuRenderPassEncoderEnd(rp);
+     wgpuRenderPassEncoderRelease(rp);
++    if (transparent) finish_transparent(g, enc, view);
+     if (g->post_next) {
+         UiLinuxPostPass fn = g->post_next;
+         void *ctx = g->post_ctx;
+@@ -1553,6 +1655,8 @@ void ui_gpu_destroy(UiGpu *g) {
+     if (g->tri_buf) wgpuBufferRelease(g->tri_buf);
+     if (g->tri_pso) wgpuRenderPipelineRelease(g->tri_pso);
+     free(g->quads); free(g->glyphs); free(g->clips); free(g->strokes); free(g->imgs);
++    drop_scene(g);
++    if (g->finish_pso) wgpuRenderPipelineRelease(g->finish_pso);
+     if (g->readback_buf) wgpuBufferRelease(g->readback_buf);
+     if (g->target_view) wgpuTextureViewRelease(g->target_view);
+     if (g->target_tex) wgpuTextureRelease(g->target_tex);

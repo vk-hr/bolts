@@ -1,0 +1,2 @@
+/// Only here because a package needs at least one Blood file.
+namespace ui_renderer
