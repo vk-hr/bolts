@@ -31,6 +31,9 @@ struct Canvas {
     priv width: f32
     priv height: f32
     priv sized: bool = false
+    priv fonts: Option<u64> = .None
+    /// Goes up when the same text may have another width, since `ui` remembers widths.
+    priv fonts_changed: u64 = 0
     priv x: f32 = -1.0
     priv y: f32 = -1.0
     /// Changed since the last time it was drawn.
@@ -48,6 +51,7 @@ fn Canvas.open(items: Vec<Item>, theme: bolts.settings.Theme, upright: bool, wid
 
 fn Canvas.show(mut c: Canvas, items: Vec<Item>, theme: bolts.settings.Theme) {
     if c.look.items == items && c.look.theme == theme { return }
+    if c.look.theme != theme { c.fonts_changed += 1 }
     c.look = Look { items: items.clone(), theme: theme.clone(), upright: c.look.upright }
     c.scene.invalidate()
     c.changed = true
@@ -63,7 +67,11 @@ priv fn Canvas.set_size(mut c: Canvas, width: f32, height: f32) {
     c.width = width
     c.height = height
     let _ = c.send(.Resize { width, height })
-    // A title may have more or less room now.
+    c.lay_out_again()
+}
+
+/// A title may have more or less room now.
+priv fn Canvas.lay_out_again(mut c: Canvas) {
     c.scene.invalidate()
     c.changed = true
 }
@@ -74,8 +82,9 @@ fn Canvas.needs_drawing(c: Canvas) -> bool { c.changed || c.scene.wants_frame_no
 priv fn Canvas.update(mut c: Canvas, host: u64) needs { ui.WindowHost } {
     if !c.scene.wants_frame_now() { return }
     c.changed = true
+    std.hot.with_box_mut<Host, ()>(host) { mut h => h.fonts = c.fonts ?? h.first_fonts }
     let cut = Look { items: cut_titles(c.look, host, c.width), theme: c.look.theme.clone(), upright: c.look.upright }
-    let _ = c.scene.step_host_text_with(cut, mut c.encoder, ui.engine.HostText { handle: host }, lay_out)
+    let _ = c.scene.step_host_text_with(cut, mut c.encoder, ui.engine.HostText { handle: host, fontset_rev: c.fonts_changed }, lay_out)
 }
 
 fn Canvas.draw(mut c: Canvas, host: u64, ctx: u64, to: u64) needs { ui.WindowHost, Calls } {
@@ -101,8 +110,13 @@ fn Canvas.input(mut c: Canvas, host: u64, input: Input) -> Vec<u32> needs { ui.W
         .Press { button } => if button is .Left { c.send(.Down { x: c.x, y: c.y }) } else { [] }
         .Release { button } => if button is .Left { c.send(.Up { x: c.x, y: c.y }) } else { [] }
         .Scroll { dx, dy } => c.send(.Wheel { x: c.x, y: c.y, dx, dy })
-        .Resize { width, height } => {
+        .Resize { width, height, fonts } => {
             c.sized = true
+            if c.fonts != .Some(fonts) {
+                c.fonts = .Some(fonts)
+                c.fonts_changed += 1
+                c.lay_out_again()
+            }
             c.set_size(width.to_f32(), height.to_f32())
             []
         }

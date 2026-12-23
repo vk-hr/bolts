@@ -29,8 +29,8 @@ pub fn Error.text(e: Error) -> str {
 /// A picture of one surface, ready for `Renderer.draw(frame.buffers, frame.text)`.
 pub struct Frame { pub buffers: ui.engine.FrameBuffers, pub text: Vec<u8> }
 
-/// The size that a surface was given.
-priv struct Sized { surface: bolts.boundary.Surface, width: u32, height: u32 }
+/// A surface and the last `Resize` that it got.
+priv struct Sized { surface: bolts.boundary.Surface, size: bolts.boundary.Input }
 
 /// A loaded config.
 pub struct Library {
@@ -52,8 +52,8 @@ pub fn Library.none() -> Library {
 }
 
 /// Loads the file at `path`. Use a new name for each build, because loading the same one again
-/// returns what is already in memory. `fonts` is passed to `blood_ui_measure_text` and
-/// `blood_ui_font_metrics` as their first argument.
+/// returns what is already in memory. `fonts` is a `bolts.gfx.Fonts.handle`, for surfaces
+/// that had no `Resize` yet.
 pub fn load(path: str, fonts: u64) -> Library needs { Native } fails { Error } {
     if path.contains("\0") { fail .NotLoaded { reason: "the path has a zero byte" } }
     // RTLD_NOW and RTLD_LOCAL: every library has functions of the same names.
@@ -93,7 +93,7 @@ pub fn Library.set_state(mut l: Library, state: bolts.State) -> bolts.boundary.R
 
 /// Sends what the user did on a surface, or its new size.
 pub fn Library.input(mut l: Library, surface: str, input: bolts.boundary.Input) -> bolts.boundary.Reply needs { Native } fails { Error } {
-    if input is .Resize { width, height } { l.remember(surface, width, height) }
+    if input is .Resize { l.remember(surface, input) }
     let in = l.send(bolts.boundary.INPUT, std.json.encode(bolts.boundary.SurfaceInput { surface: surface.clone(), input }))?
     l.reply(in.reply)?
 }
@@ -145,7 +145,7 @@ priv fn Library.reply(mut l: Library, bytes: [u8]) -> bolts.boundary.Reply fails
     r
 }
 
-priv fn Library.remember(mut l: Library, id: str, width: u32, height: u32) {
+priv fn Library.remember(mut l: Library, id: str, size: bolts.boundary.Input) {
     l.sizes = [s.clone() for s in l.sizes if s.surface.id != id]
-    for s in l.surfaces { if s.id == id { l.sizes.push(Sized { surface: s.clone(), width, height }) } }
+    for s in l.surfaces { if s.id == id { l.sizes.push(Sized { surface: s.clone(), size }) } }
 }

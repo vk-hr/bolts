@@ -24,7 +24,7 @@ pub fn open<My: std.Json + std.Clone + std.Storable, Msg: std.Clone + std.Storab
     draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()
 ) -> u64 needs { Calls } {
     assert host.len() == 5
-    let h = Host { reply: host[0], frame: host[1], measure: host[2], metrics: host[3], fonts: host[4] }
+    let h = Host { reply: host[0], frame: host[1], measure: host[2], metrics: host[3], first_fonts: host[4], fonts: host[4] }
     let reset: Vec<str> = []
     let my = if saved.is_empty() { move fresh } else { restore(saved, move fresh, mut reset) }
     let c = Config<My, Msg> { state: read_state(state), my: move my, bars: [], canvases: [] }

@@ -44,7 +44,7 @@ priv fn Library.start(mut l: Library, saved: [u8], sizes: Vec<Sized>, state: bol
         for old in sizes {
             // The compositor sends a new size if the bar asks for one.
             let same = old.surface.id == s.id && old.surface.edge == s.edge && old.surface.size == s.size
-            if same { let _ = l.input(s.id, .Resize { width: old.width, height: old.height })? }
+            if same { let _ = l.input(s.id, old.size)? }
         }
         out.surfaces.push(Drawn { frame: l.draw(s.id)?, surface: bolts.boundary.Surface { redraw: false, ..s.clone() } })
     }

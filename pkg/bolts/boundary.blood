@@ -55,7 +55,9 @@ pub enum Input {
     /// Positive scrolls down and right.
     Scroll { dx: f32, dy: f32 }
     /// The size that the compositor gave it. Before that, bars are as long as their monitor.
-    Resize { width: u32, height: u32 }
+    /// `fonts` is a `bolts.gfx.Fonts.handle` for the surface's scale, since text is a little wider or
+    /// narrower on another one.
+    Resize { width: u32, height: u32, fonts: u64 }
 }
 
 @derive(Eq, Show, std.Json)
@@ -82,9 +84,10 @@ pub fn abi() -> u64 {
     hash
 }
 
-/// The addresses of the shell process's functions, as `open` gets them.
+/// The addresses of the shell process's functions, and what to give to those that measure. `open`
+/// gets them. `fonts` changes with the surface that is laid out.
 @derive(Copy)
-priv struct Host { reply: u64, frame: u64, measure: u64, metrics: u64, fonts: u64 }
+priv struct Host { reply: u64, frame: u64, measure: u64, metrics: u64, first_fonts: u64, fonts: u64 }
 
 /// Calls into the shell process. The generated code provides it.
 pub extern service Calls {
