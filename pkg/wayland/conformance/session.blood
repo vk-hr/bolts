@@ -1,0 +1,133 @@
+/// A small client that works with any connection and writes down every event it gets.
+namespace wayland.conformance
+
+/// It opens a bar. The first click on it makes it destroy a spare surface and ask for a new
+/// callback, and the second makes it give up its pointer and the pool its pixels are in.
+///
+/// Connections may give a freed number to a new object at different moments. So that a recording
+/// fits all of them, this makes no object while it's unclear whether a number is free.
+pub struct Session {
+    pub log: Vec<str>
+    pub clicks: u64
+    pub registry: wayland.protocols.WlRegistry
+    priv compositor: Option<wayland.protocols.WlCompositor>
+    priv shm: Option<wayland.protocols.WlShm>
+    priv shell: Option<wayland.protocols.ZwlrLayerShellV1>
+    priv seat: Option<wayland.protocols.WlSeat>
+    priv output: Option<wayland.protocols.WlOutput>
+    priv bar: Option<Bar>
+    priv pointer: Option<wayland.protocols.WlPointer>
+    /// Objects in the order they appeared in events. Their places go in the log, because each
+    /// connection has its own numbers.
+    priv seen: Vec<wayland.ObjectId>
+    /// 4 KiB of pixels. The connection takes it.
+    priv pixels: i32
+}
+
+@derive(Copy)
+priv struct Bar {
+    surface: wayland.protocols.WlSurface
+    spare: wayland.protocols.WlSurface
+    layer: wayland.protocols.ZwlrLayerSurfaceV1
+    pool: wayland.protocols.WlShmPool
+    buffer: wayland.protocols.WlBuffer
+    drawn: bool
+}
+
+pub fn Session.start<B: wayland.Backend>(mut conn: B, move pixels: std.os.Fd) -> Session fails { wayland.Error } {
+    let raw = std.os.into_raw(move pixels)
+    // Every connection gives the display this number.
+    let display = wayland.protocols.WlDisplay { id: wayland.ObjectId { raw: 1 } }
+    Session {
+        log: [], clicks: 0, registry: display.get_registry(mut conn)?, compositor: .None, shm: .None, shell: .None, seat: .None
+        output: .None, bar: .None, pointer: .None, seen: [], pixels: raw
+    }
+}
+
+/// Handles every event that has arrived.
+pub fn Session.run<B: wayland.Backend>(mut s: Session, mut conn: B) fails { wayland.Error } {
+    while wayland.Backend.next<B>(mut conn)? is .Some(e) {
+        s.log.push(s.describe(e))
+        s.handle(mut conn, e)?
+    }
+}
+
+priv fn Session.handle<B: wayland.Backend>(mut s: Session, mut conn: B, e: wayland.Event) fails { wayland.Error } {
+    if s.registry.event(e) is .Some(.Global { name, interface, version }) {
+        // The oldest versions that have what this uses, so that a newer compositor changes little.
+        match interface {
+            "wl_compositor" => s.compositor = .Some(s.registry.bind(mut conn, name, 4)?)
+            "wl_shm" => s.shm = .Some(s.registry.bind(mut conn, name, 1)?)
+            "zwlr_layer_shell_v1" => s.shell = .Some(s.registry.bind(mut conn, name, 1)?)
+            "wl_seat" => s.seat = .Some(s.registry.bind(mut conn, name, 5)?)
+            "wl_output" => s.output = .Some(s.registry.bind(mut conn, name, std.num.min(version, 4))?)
+            _ => ()
+        }
+        if s.bar is .None && s.output.is_some() && s.seat.is_some() { s.open(mut conn)? }
+    }
+    if s.seat is .Some(seat) && seat.event(e) is .Some(.Capabilities { capabilities }) && s.pointer is .None && capabilities.has(wayland.protocols.WlSeat.Capability.POINTER) {
+        s.pointer = .Some(seat.get_pointer(mut conn)?)
+        let _ = seat.get_keyboard(mut conn)?
+    }
+    let bar = s.bar ?? { return }
+    if bar.layer.event(e) is .Some(.Configure { serial, .. }) {
+        bar.layer.ack_configure(mut conn, serial)?
+        if bar.drawn { return }
+        bar.drawn = true
+        s.bar = .Some(bar)
+        let _ = bar.surface.frame(mut conn)?
+        bar.surface.attach(mut conn, .Some(bar.buffer), 0, 0)?
+        bar.surface.damage(mut conn, 0, 0, 32, 32)?
+        bar.surface.commit(mut conn)?
+    }
+    if s.pointer is .Some(pointer) && pointer.event(e) is .Some(.Button { state: .Pressed, .. }) {
+        s.clicks += 1
+        if s.clicks == 1 {
+            bar.spare.destroy(mut conn)?
+            let _ = bar.surface.frame(mut conn)?
+            bar.surface.commit(mut conn)?
+        } else {
+            // The rest of the click is already on its way, and must not reach us.
+            pointer.release(mut conn)?
+            bar.pool.destroy(mut conn)?
+            s.pointer = .None
+        }
+    }
+}
+
+priv fn Session.open<B: wayland.Backend>(mut s: Session, mut conn: B) fails { wayland.Error } {
+    if s.compositor is .Some(compositor) && s.shm is .Some(shm) && s.shell is .Some(shell) {
+        let surface = compositor.create_surface(mut conn)?
+        let layer = shell.get_layer_surface(mut conn, surface, .None, .Top, "conformance")?
+        layer.set_anchor(mut conn, wayland.protocols.ZwlrLayerSurfaceV1.Anchor.TOP.with(wayland.protocols.ZwlrLayerSurfaceV1.Anchor.LEFT))?
+        layer.set_size(mut conn, 32, 32)?
+        surface.commit(mut conn)?
+        let pool = shm.create_pool(mut conn, std.os.from_raw(s.pixels), 4096)?
+        let buffer = pool.create_buffer(mut conn, 0, 32, 32, 128, .Xrgb8888)?
+        s.bar = .Some(Bar { surface, spare: compositor.create_surface(mut conn)?, layer, pool, buffer, drawn: false })
+    }
+}
+
+/// Such as `#2.0 7 "wl_seat" #3`: the object, the opcode and the arguments.
+priv fn Session.describe(mut s: Session, e: wayland.Event) -> str {
+    let out = "${s.place(e.target)}.${e.opcode}"
+    for a in e.args {
+        out.push(" ")
+        out.push(match a {
+            .Int { value } => "$value"
+            .Uint { value } => "$value"
+            .Fixed { value } => "${value.to_f64()}"
+            .Str { value: .Some(text) } => "\"$text\""
+            .Object { value: .Some(id) } => s.place(id)
+            .Str { value: .None } | .Object { value: .None } | .New => "none"
+            .Array { value } => "$value"
+            .Fd { .. } => "descriptor"
+        })
+    }
+    out
+}
+priv fn Session.place(mut s: Session, id: wayland.ObjectId) -> str {
+    let at = s.seen.find_index({ i => i == id }) ?? s.seen.len()
+    if at == s.seen.len() { s.seen.push(id) }
+    "#$at"
+}

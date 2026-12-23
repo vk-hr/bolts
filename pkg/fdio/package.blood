@@ -1,6 +1,8 @@
-/// `fdio`: Unix sockets that carry file descriptors, until `std` has them.
+/// `fdio`: Unix sockets that carry file descriptors, and shared memory, until `std` has them.
 /// See https://github.com/anomalyco/blood/issues/796.
 Package {
     name: "fdio"
     caps: []
+    test_caps: [.Fs, .Env]
+    ffi: Ffi { symbols: ["sendmsg", "recvmsg", "poll", "fcntl", "unsetenv", "memfd_create", "ftruncate", "mmap", "munmap", "malloc", "free", "memcpy"] }
 }

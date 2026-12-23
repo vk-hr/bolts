@@ -1,0 +1,42 @@
+/// Memory that other programs can map too.
+namespace fdio
+
+/// A file without a name that lives in memory, mapped so that we can write to it. It can't
+/// shrink, so a program that maps it can read all of it safely.
+pub linear struct SharedMemory {
+    priv fd: i32
+    priv at: u64
+    priv len: u64
+}
+
+/// `len` zero bytes. Fails with `EINVAL` if `len` is 0.
+pub fn SharedMemory.create(len: u64) -> SharedMemory needs { Native, std.os.Libc } fails { std.os.Errno } {
+    // MFD_CLOEXEC and MFD_ALLOW_SEALING.
+    let file = std.os.from_raw(Native.memfd_create(b"fdio\0", 3)?)
+    errdefer std.os.close_quiet(move file)
+    let raw = file.borrow().raw_fd()
+    let _ = Native.ftruncate(raw, len.to_i64())?
+    // F_ADD_SEALS with F_SEAL_SEAL and F_SEAL_SHRINK, so nobody can seal it against writing either.
+    let _ = Native.fcntl(raw, 1033, 3)?
+    // PROT_READ and PROT_WRITE, then MAP_SHARED.
+    let at = Native.mmap(0, len, 3, 1, raw, 0)?
+    SharedMemory { fd: std.os.into_raw(move file), at: at.to_u64(), len }
+}
+
+pub fn SharedMemory.len(m: SharedMemory) -> u64 { m.len }
+
+/// Fails with `EINVAL`, and writes nothing, if the bytes would end after the memory does.
+pub fn SharedMemory.write(mut m: SharedMemory, at: u64, bytes: [u8]) needs { Native } fails { std.os.Errno } {
+    if at > m.len || bytes.len() > m.len - at { fail std.os.Errno { code: std.os.EINVAL } }
+    let _ = Native.write_bytes(m.at + at, bytes, bytes.len())
+}
+
+/// A descriptor to send to another program. It stays good after [[SharedMemory.close]].
+pub fn SharedMemory.share(m: SharedMemory) -> std.os.Fd needs { Native } fails { std.os.Errno } { duplicate(m.fd)? }
+
+/// Unmaps our side. The memory lives on while another program uses it.
+pub fn SharedMemory.close(move m: SharedMemory) needs { Native, std.os.Libc } {
+    let SharedMemory { fd, at, len } = move m
+    let _ = Native.munmap(at, len)
+    std.os.close_quiet(std.os.from_raw(fd))
+}

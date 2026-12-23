@@ -1,0 +1,93 @@
+/// The bar itself. Nothing here depends on how we're connected.
+namespace shm_bar
+
+/// Globals by name, as the compositor announced them.
+pub struct Globals { pub found: Vec<(str, u32, u32)> }
+
+/// The compositor doesn't have a global we need.
+@derive(Eq, Show)
+pub struct Missing { pub interface: str }
+
+/// Binds a global at the lower of its version and ours.
+pub fn Globals.bind<B: wayland.Backend, T: wayland.Object>(g: Globals, registry: wayland.protocols.WlRegistry, mut conn: B) -> T fails { wayland.Error, Missing } {
+    let ours = wayland.Object.interface<T>()
+    for (interface, name, version) in g.found {
+        if interface == ours.name { return registry.bind(mut conn, name, std.num.min(version, ours.version))? }
+    }
+    fail Missing { interface: ours.name.clone() }
+}
+
+/// Two images of one pixel, blue and orange. Each is blue, green, red and an unused byte.
+pub const IMAGES: [u8; 8] = [0xff, 0x66, 0x33, 0, 0x33, 0x99, 0xff, 0]
+
+pub struct Bar {
+    pub surface: wayland.protocols.WlSurface
+    pub layer: wayland.protocols.ZwlrLayerSurfaceV1
+    pub viewport: wayland.protocols.WpViewport
+    pub images: Vec<wayland.protocols.WlBuffer>
+    pub seat: wayland.protocols.WlSeat
+    pub pointer: Option<wayland.protocols.WlPointer>
+    pub keyboard: Option<wayland.protocols.WlKeyboard>
+    pub size: (u32, u32)
+    pub clicks: u64
+    pub closed: bool
+}
+
+/// `pool` holds [[IMAGES]].
+pub fn Bar.open<B: wayland.Backend>(pool: wayland.protocols.WlShmPool, registry: wayland.protocols.WlRegistry, globals: Globals, mut conn: B) -> Bar fails { wayland.Error, Missing } {
+    let compositor = globals.bind<B, wayland.protocols.WlCompositor>(registry, mut conn)?
+    let shell = globals.bind<B, wayland.protocols.ZwlrLayerShellV1>(registry, mut conn)?
+    let viewporter = globals.bind<B, wayland.protocols.WpViewporter>(registry, mut conn)?
+    let seat = globals.bind<B, wayland.protocols.WlSeat>(registry, mut conn)?
+    let surface = compositor.create_surface(mut conn)?
+    let viewport = viewporter.get_viewport(mut conn, surface)?
+    let layer = shell.get_layer_surface(mut conn, surface, .None, .Top, "wayland-bar")?
+    layer.set_anchor(mut conn, wayland.protocols.ZwlrLayerSurfaceV1.Anchor.TOP.with(wayland.protocols.ZwlrLayerSurfaceV1.Anchor.LEFT).with(wayland.protocols.ZwlrLayerSurfaceV1.Anchor.RIGHT))?
+    layer.set_size(mut conn, 0, 30)?
+    layer.set_exclusive_zone(mut conn, 30)?
+    let images: Vec<wayland.protocols.WlBuffer> = [
+        pool.create_buffer(mut conn, 0, 1, 1, 4, .Xrgb8888)?
+        pool.create_buffer(mut conn, 4, 1, 1, 4, .Xrgb8888)?
+    ]
+    pool.destroy(mut conn)?
+    // Nothing may be drawn before the compositor answers this with `configure`.
+    surface.commit(mut conn)?
+    Bar { surface, layer, viewport, images, seat, pointer: .None, keyboard: .None, size: (0, 0), clicks: 0, closed: false }
+}
+
+/// Handles one event and returns a line about it, if it's worth one.
+pub fn Bar.handle<B: wayland.Backend>(mut bar: Bar, mut conn: B, e: wayland.Event) -> Option<str> fails { wayland.Error } {
+    if bar.layer.event(e) is .Some(event) {
+        match event {
+            .Configure { serial, width, height } => {
+                bar.layer.ack_configure(mut conn, serial)?
+                bar.size = (width, height)
+                bar.draw(mut conn)?
+                return .Some("size ${width}x$height")
+            }
+            .Closed => { bar.closed = true; return .Some("closed") }
+        }
+    }
+    if bar.seat.event(e) is .Some(.Capabilities { capabilities }) {
+        if capabilities.has(wayland.protocols.WlSeat.Capability.POINTER) && bar.pointer is .None { bar.pointer = .Some(bar.seat.get_pointer(mut conn)?) }
+        if capabilities.has(wayland.protocols.WlSeat.Capability.KEYBOARD) && bar.keyboard is .None { bar.keyboard = .Some(bar.seat.get_keyboard(mut conn)?) }
+        return .None
+    }
+    if bar.pointer is .Some(pointer) && pointer.event(e) is .Some(event) {
+        match event {
+            .Enter { surface: .Some(s), surface_x, .. } if s == bar.surface => return .Some("pointer at ${surface_x.to_f64().to_i32()}")
+            .Button { state: .Pressed, .. } => { bar.clicks += 1; bar.draw(mut conn)?; return .Some("click ${bar.clicks}") }
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// Stretches one pixel over the whole bar.
+priv fn Bar.draw<B: wayland.Backend>(bar: Bar, mut conn: B) fails { wayland.Error } {
+    let (width, height) = bar.size
+    bar.viewport.set_destination(mut conn, width.to_i32(), height.to_i32())?
+    bar.surface.attach(mut conn, .Some(bar.images[bar.clicks % 2]), 0, 0)?
+    bar.surface.damage_buffer(mut conn, 0, 0, 1, 1)?
+    bar.surface.commit(mut conn)?
+}

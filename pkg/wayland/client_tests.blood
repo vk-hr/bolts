@@ -1,0 +1,234 @@
+/// The compositor's messages here are written by hand, word by word.
+namespace wayland.client_tests
+
+priv const DISPLAY: wayland.ObjectId = wayland.ObjectId { raw: 1 }
+const THEIRS: u32 = 0xff000000
+
+/// Has one of every kind of argument.
+priv fn box() -> wayland.Interface {
+    wayland.Interface {
+        name: "box", version: 3
+        requests: [
+            wayland.Message { name: "fill", since: 1, destroys: false, args: [.Int, .Fixed, .Str { nullable: true }, .Array, .Object { nullable: true }, .Fd] }
+            wayland.Message { name: "destroy", since: 1, destroys: true, args: [] }
+            wayland.Message { name: "split", since: 1, destroys: false, args: [.New { interface: "box" }] }
+        ]
+        events: [
+            wayland.Message { name: "filled", since: 1, destroys: false, args: [.Int, .Fixed, .Str { nullable: true }, .Array, .Object { nullable: true }, .Fd] }
+            wayland.Message { name: "ball", since: 1, destroys: false, args: [.New { interface: "ball" }] }
+            wayland.Message { name: "label", since: 1, destroys: false, args: [.Str { nullable: false }] }
+        ]
+        creates: [wayland.Interface {
+            name: "ball", version: 1, creates: []
+            requests: [wayland.Message { name: "destroy", since: 1, destroys: true, args: [] }]
+            events: [wayland.Message { name: "bounced", since: 1, destroys: false, args: [] }, wayland.Message { name: "gone", since: 1, destroys: true, args: [] }]
+        }]
+    }
+}
+
+/// A client with one box, which is object 2.
+priv fn with_box() -> (wayland.Client, wayland.ObjectId) fails { wayland.Error } {
+    let c = wayland.Client.new()
+    let b = c.create(DISPLAY, 1, [.New], box(), .Some(2))?
+    let _ = sent(mut c)
+    (c, b)
+}
+
+fn message(object: u32, opcode: u32, body: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(object)
+    out.push_u32_le((8 + body.len() * 4).to_u32() << 16 | opcode)
+    for word in body { out.push_u32_le(word) }
+    out.into_vec()
+}
+/// These descriptors don't have to exist, because the client never uses them.
+fn pretend(raw: [i32]) -> Vec<std.os.Fd> {
+    let out = Vec.new_linear<std.os.Fd>()
+    for fd in raw { out.push_linear(std.os.from_raw(fd)) }
+    out
+}
+fn numbers(move fds: Vec<std.os.Fd>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for fd in move fds { out.push(std.os.into_raw(move fd)) }
+    out
+}
+
+/// What the client wants to send, as words, with the descriptors to send and those to close.
+priv fn sent(mut c: wayland.Client) -> (Vec<u32>, Vec<i32>, Vec<i32>) {
+    let wayland.Output { bytes, fds, unused } = c.take_output()
+    ([std.bytes.load_u32_le(bytes, i * 4) for i in 0..bytes.len() / 4], numbers(move fds), numbers(move unused))
+}
+priv fn failure(mut c: wayland.Client, bytes: [u8]) -> Option<wayland.Error> {
+    try { c.feed(bytes, pretend([]))?; while c.next()?.is_some() { }; Option<wayland.Error>.None } catch { e => .Some(e) }
+}
+/// "abc" as an argument.
+priv const ABC: [u32; 2] = [4, 0x00636261]
+
+test "requests become the right bytes" {
+    let c = wayland.Client.new()
+    let b = c.create(DISPLAY, 1, [.New], box(), .Some(2))?
+    c.send(b, 0, [
+        .Int { value: -2 }, .Fixed { value: wayland.Fixed.from_f64(1.5) }, .Str { value: .Some("abcd") }
+        .Array { value: [1, 2, 3, 4, 5] }, .Object { value: .Some(b) }, .Fd { raw: 40 }
+    ])?
+    c.send(b, 0, [.Int { value: 0 }, .Fixed { value: wayland.Fixed { raw: 0 } }, .Str { value: .None }, .Array { value: [] }, .Object { value: .None }, .Fd { raw: 41 }])?
+    c.send(b, 1, [])?
+    let (words, fds, unused) = sent(mut c)
+    assert words == [
+        1, 12 << 16 | 1, 2
+        2, 44 << 16, 0xfffffffe, 384, 5, 0x64636261, 0, 5, 0x04030201, 5, 2
+        2, 28 << 16, 0, 0, 0, 0, 0
+        2, 8 << 16 | 1
+    ]
+    assert fds == [40, 41] && unused == []
+    let (nothing, none, still) = sent(mut c)
+    assert nothing == [] && none == [] && still == []
+}
+
+test "a refused request sends nothing, and gives its descriptor back to close" {
+    let (c, b) = with_box()?
+    let args: Vec<wayland.Arg> = [.Int { value: 0 }, .Fixed { value: wayland.Fixed { raw: 0 } }, .Str { value: .Some("a\0b") }, .Array { value: [] }, .Object { value: .None }, .Fd { raw: 40 }]
+    let first = try { c.send(b, 0, args)?; Option<wayland.Error>.None } catch { e => .Some(e) }
+    assert first == .Some(.BadArgument { request: "box.fill", index: 2 })
+    c.send(b, 1, [])?
+    args[2] = .Str { value: .None }
+    let second = try { c.send(b, 0, args)?; Option<wayland.Error>.None } catch { e => .Some(e) }
+    assert second == .Some(.Destroyed { object: b })
+    let (words, fds, unused) = sent(mut c)
+    assert words == [2, 8 << 16 | 1] && fds == [] && unused == [40, 40]
+}
+
+test "events keep every kind of argument" {
+    let (c, b) = with_box()?
+    // The bytes after "hi" and its NUL are padding, which can be anything.
+    let bytes = message(2, 0, [0xffffffff, 0xffffff80, 3, 0x77006968, 5, 0x04030201, 0x99999905, 2])
+    c.feed(bytes, pretend([50]))?
+    let e = c.next()? ?? { assert false; return }
+    assert e == wayland.Event { target: b, opcode: 0, args: [
+        .Int { value: -1 }, .Fixed { value: wayland.Fixed.from_f64(-0.5) }, .Str { value: .Some("hi") }
+        .Array { value: [1, 2, 3, 4, 5] }, .Object { value: .Some(b) }, .Fd { raw: 50 }
+    ] }
+    if c.take_fd(51) is .Some(fd) { let _ = std.os.into_raw(move fd); assert false }
+    if c.take_fd(50) is .Some(fd) { assert std.os.into_raw(move fd) == 50 } else { assert false }
+    c.feed(message(2, 0, [0, 0, 0, 0, 0]), pretend([51]))?
+    let empty = c.next()? ?? { assert false; return }
+    assert empty.args[2] == .Str { value: .None } && empty.args[3] == .Array { value: [] } && empty.args[4] == .Object { value: .None }
+    // Nobody took this one.
+    assert c.next()? == .None
+    assert sent(mut c).2 == [51]
+}
+
+test "a number is only used again once the compositor lets go of it" {
+    let (c, b) = with_box()?
+    c.send(b, 1, [])?
+    let second = c.create(DISPLAY, 1, [.New], box(), .Some(2))?
+    assert sent(mut c).0 == [2, 8 << 16 | 1, 1, 12 << 16 | 1, 3]
+    // Late events for the first box go nowhere, and their descriptors come back to close.
+    let late = message(2, 0, [0, 0, 0, 0, 3])
+    late.append_copy(message(1, 1, [2]))
+    c.feed(late, pretend([60]))?
+    assert c.next()? == .None
+    let third = c.create(second, 2, [.New], box(), .None)?
+    let (words, _, unused) = sent(mut c)
+    assert words == [3, 12 << 16 | 2, 2] && unused == [60]
+    // It has the same number as the first box, but isn't the same object.
+    assert third != b && c.version(b) == .None && c.version(third) == .Some(2)
+    c.feed(message(2, 2, ABC), pretend([]))?
+    assert c.next()? == .Some(wayland.Event { target: third, opcode: 2, args: [.Str { value: .Some("abc") }] })
+}
+
+test "the compositor's own objects" {
+    let (c, b) = with_box()?
+    let bytes = message(2, 1, [THEIRS])
+    bytes.append_copy(message(THEIRS, 0, []))
+    bytes.append_copy(message(THEIRS, 1, []))
+    // `gone` ended the first ball, so its number is free again.
+    bytes.append_copy(message(2, 1, [THEIRS]))
+    bytes.append_copy(message(THEIRS, 0, []))
+    c.feed(bytes, pretend([]))?
+    let first = (c.next()? ?? { assert false; return }).created(0)
+    assert c.version(first) == .Some(2)
+    assert (c.next()? ?? { assert false; return }).target == first
+    assert (c.next()? ?? { assert false; return }).target == first && c.version(first) == .None
+    let second = (c.next()? ?? { assert false; return }).created(0)
+    assert second != first && (c.next()? ?? { assert false; return }).target == second
+
+    // A ball from a box we destroyed never reaches us, nor do its events.
+    c.send(b, 1, [])?
+    let late = message(2, 1, [THEIRS + 1])
+    late.append_copy(message(THEIRS + 1, 0, []))
+    c.feed(late, pretend([]))?
+    assert c.next()? == .None
+}
+
+test "the compositor says what we did wrong" {
+    let (c, b) = with_box()?
+    let bytes = message(2, 2, ABC)
+    bytes.append_copy(message(1, 0, [2, 7, 4, 0x00646162]))
+    let why = wayland.Error.Protocol { interface: "box", code: 7, message: "bad" }
+    c.feed(bytes, pretend([]))?
+    // What came before the error still arrives.
+    assert c.next()?.is_some()
+    for _ in 0..2 { assert failure(mut c, []) == .Some(why.clone()) }
+    let refused = try { c.send(b, 1, [])?; Option<wayland.Error>.None } catch { e => .Some(e) }
+    assert refused == .Some(why)
+}
+
+test "broken messages end the connection" {
+    let cases: Vec<Vec<u8>> = [
+        [2, 0, 0, 0, 0, 0, 4, 0]                    // shorter than a header
+        [2, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0]          // not whole words
+        message(9, 0, [])                             // no such object
+        message(0, 0, [])
+        message(THEIRS, 0, [])
+        message(2, 3, [])                             // no such event
+        message(2, 0, [0, 0, 0, 0, 0])                // the descriptor is missing
+        message(2, 0, [0, 0])                         // too short
+        message(2, 2, [])
+        message(2, 2, [0])                            // needs text
+        message(2, 2, [8, 0x64636261])                // text longer than the message
+        message(2, 2, [0xffffffff, 0])
+        message(2, 2, [4, 0x64636261])                // no NUL
+        message(2, 1, [0])                            // new objects with impossible numbers
+        message(2, 1, [2])
+        message(2, 1, [THEIRS + 1])
+        message(2, 1, [0xffffffff])
+        message(1, 1, [0])                            // the end of objects that don't exist
+        message(1, 1, [3])
+        message(1, 1, [THEIRS])
+        message(1, 2, [])
+    ]
+    for bytes in cases {
+        let (c, _) = with_box()?
+        assert failure(mut c, bytes) is .Some(.Closed { .. })
+    }
+    let (c, b) = with_box()?
+    let twice = message(1, 1, [2])
+    twice.append_copy(message(1, 1, [2]))
+    c.send(b, 1, [])?
+    assert failure(mut c, twice) is .Some(.Closed { .. })
+}
+
+test "text stops at a NUL, and doesn't have to be UTF-8" {
+    let (c, _) = with_box()?
+    c.feed(message(2, 2, [4, 0x00630061]), pretend([]))?
+    c.feed(message(2, 2, [3, 0x0000ff61]), pretend([]))?
+    assert (c.next()? ?? { assert false; return }).text(0) == .Some("a")
+    assert (c.next()? ?? { assert false; return }).text(0) == .Some("a\u{fffd}")
+}
+
+test "what waits is limited" {
+    let (c, b) = with_box()?
+    let big: Vec<u8> = [0 for _ in 0..16777217]
+    assert failure(mut c, big) is .Some(.Closed { .. })
+    let (many, _) = with_box()?
+    let fds: Vec<i32> = [i.to_i32() for i in 0..1025]
+    let refused = try { many.feed([], pretend(fds))?; Option<wayland.Error>.None } catch { e => .Some(e) }
+    assert refused is .Some(.Closed { .. })
+    assert numbers(many.close()) == fds
+    let (full, on) = with_box()?
+    let args: Vec<wayland.Arg> = [.Int { value: 0 }, .Fixed { value: wayland.Fixed { raw: 0 } }, .Str { value: .None }, .Array { value: [0 for _ in 0..4000] }, .Object { value: .None }, .Fd { raw: 1 }]
+    let stopped = false
+    for _ in 0..5000 { if !stopped { full.send(on, 0, args) catch { wayland.Error.Closed { .. } => { stopped = true }, _ => assert false } } }
+    assert stopped && b == on
+}

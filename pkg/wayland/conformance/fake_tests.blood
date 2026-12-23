@@ -1,0 +1,197 @@
+/// Both connections, against the fake compositor.
+namespace wayland.conformance
+
+/// The names of the requests that arrived, and why the connection ended.
+priv struct Exchange { requests: Vec<str>, error: Option<wayland.Error> }
+
+/// Moves everything that waits, both ways.
+priv fn exchange(mut c: wayland.Client, mut fake: wayland.fake.Compositor) -> Exchange needs { std.os.Libc } {
+    let wayland.Output { bytes, fds, unused } = c.take_output()
+    fdio.close_all(move unused)
+    let error = try { fake.feed(bytes, move fds)?; Option<wayland.Error>.None } catch { e => .Some(e) }
+    let requests = answer(mut fake)
+    let wayland.Output { bytes: back, fds: with, unused: rest } = fake.take_output()
+    fdio.close_all(move rest)
+    try { c.feed(back, move with)? } catch { e => { error = .Some(e) } }
+    Exchange { requests, error }
+}
+
+/// The same over a socket. `there` is the compositor's end.
+priv fn exchange_c(mut c: wayland.libwayland.Connection, mut fake: wayland.fake.Compositor, mut there: fdio.Socket) -> Exchange
+    needs { fdio.Native, std.os.Libc, wayland.libwayland.Native } {
+    let requests: Vec<str> = []
+    let error = try {
+        c.wait(0)?
+        let fdio.Received { bytes, fds, .. } = there.receive()?
+        fake.feed(bytes, move fds)?
+        requests = answer(mut fake)
+        let wayland.Output { bytes: back, fds: with, unused } = fake.take_output()
+        fdio.close_all(move unused)
+        there.send(back, move with)?
+        c.wait(0)?
+        Option<wayland.Error>.None
+    } catch {
+        std.os.Errno { code } => .Some(.Closed { reason: "error $code" })
+        e => .Some(e)
+    }
+    Exchange { requests, error }
+}
+
+/// Reads the client's requests, and writes down their names.
+priv fn answer(mut fake: wayland.fake.Compositor) -> Vec<str> {
+    let out: Vec<str> = []
+    try { while fake.next()? is .Some(r) { out.push("${r.interface}.${r.name}") } } catch { e => out.push("refused: $e") }
+    out
+}
+priv fn drain<B: wayland.Backend>(mut c: B) -> Vec<wayland.Event> fails { wayland.Error } {
+    let out: Vec<wayland.Event> = []
+    while wayland.Backend.next<B>(mut c)? is .Some(e) { out.push(e) }
+    out
+}
+
+const DISPLAY: wayland.protocols.WlDisplay = wayland.protocols.WlDisplay { id: wayland.ObjectId { raw: 1 } }
+
+/// Opens a bar and unplugs its monitor.
+priv fn bar<B: wayland.Backend>(mut c: B, exchange: |mut B, mut wayland.fake.Compositor| -> Exchange) needs { std.os.Libc } fails { wayland.Error } {
+    let fake = wayland.fake.Compositor.new()
+    for (interface, version) in [("wl_compositor", 4u32), ("zwlr_layer_shell_v1", 4), ("wl_output", 3)] { assert fake.advertise(interface, version).is_some() }
+    let registry = DISPLAY.get_registry(mut c)?
+    let ready = DISPLAY.sync(mut c)?
+    assert exchange(mut c, mut fake).requests == ["wl_display.get_registry", "wl_display.sync"]
+    let events = drain(mut c)?
+    assert events.len() == 4
+    assert registry.event(events[2]) == .Some(.Global { name: 3, interface: "wl_output", version: 3 })
+    assert ready.event(events[3]).is_some()
+
+    let compositor: wayland.protocols.WlCompositor = registry.bind(mut c, 1, 4)?
+    let shell: wayland.protocols.ZwlrLayerShellV1 = registry.bind(mut c, 2, 4)?
+    let output: wayland.protocols.WlOutput = registry.bind(mut c, 3, 3)?
+    let surface = compositor.create_surface(mut c)?
+    let layer = shell.get_layer_surface(mut c, surface, .Some(output), .Top, "bar")?
+    surface.commit(mut c)?
+    let _ = exchange(mut c, mut fake)
+    let theirs = fake.newest("zwlr_layer_surface_v1") ?? { assert false; return }
+    let _ = fake.send(theirs, "configure", [.Uint { value: 7 }, .Uint { value: 800 }, .Uint { value: 30 }])?
+    let on = fake.newest("wl_surface") ?? { assert false; return }
+    let _ = fake.send(on, "enter", [.Object { value: fake.newest("wl_output") }])?
+    let _ = exchange(mut c, mut fake)
+    let opened = drain(mut c)?
+    assert opened.len() == 2
+    assert layer.event(opened[0]) == .Some(.Configure { serial: 7, width: 800, height: 30 })
+    assert surface.event(opened[1]) == .Some(.Enter { output: .Some(output) })
+    layer.ack_configure(mut c, 7)?
+
+    fake.withdraw(3)
+    let _ = fake.send(theirs, "closed", [])?
+    assert exchange(mut c, mut fake).requests == ["zwlr_layer_surface_v1.ack_configure"]
+    let gone = drain(mut c)?
+    assert gone.len() == 2
+    assert registry.event(gone[0]) == .Some(.GlobalRemove { name: 3 }) && layer.event(gone[1]) == .Some(.Closed)
+    // `sync` ended, so a new object can have its number, but is another object.
+    let again = DISPLAY.sync(mut c)?
+    assert again != ready && wayland.Backend.version<B>(c, ready.id) == .None
+    assert exchange(mut c, mut fake).requests == ["wl_display.sync"]
+    let last = drain(mut c)?
+    assert last.len() == 1 && ready.event(last[0]) == .None && again.event(last[0]).is_some()
+    fdio.close_all(fake.close())
+}
+
+/// Destroys objects while events for them are on their way. One of those has the descriptor `keymap`.
+priv fn late_events<B: wayland.Backend>(mut c: B, keymap: i32, exchange: |mut B, mut wayland.fake.Compositor| -> Exchange) needs { std.os.Libc } fails { wayland.Error } {
+    let fake = wayland.fake.Compositor.new()
+    for (interface, version) in [("wl_seat", 5u32), ("wl_data_device_manager", 3)] { assert fake.advertise(interface, version).is_some() }
+    let registry = DISPLAY.get_registry(mut c)?
+    let _ = exchange(mut c, mut fake)
+    let _ = drain(mut c)?
+    let seat: wayland.protocols.WlSeat = registry.bind(mut c, 1, 5)?
+    let manager: wayland.protocols.WlDataDeviceManager = registry.bind(mut c, 2, 3)?
+    let keyboard = seat.get_keyboard(mut c)?
+    let device = manager.get_data_device(mut c, seat)?
+    let _ = exchange(mut c, mut fake)
+
+    let from = fake.newest("wl_data_device") ?? { assert false; return }
+    let kept = fake.send(from, "data_offer", [.New])? ?? { assert false; return }
+    let _ = fake.send(kept, "offer", [.Str { value: .Some("text/plain") }])?
+    let _ = exchange(mut c, mut fake)
+    let events = drain(mut c)?
+    assert events.len() == 2
+    let offer = if device.event(events[0]) is .Some(.DataOffer { id }) { id } else { assert false; return }
+    assert offer.event(events[1]) == .Some(.Offer { mime_type: "text/plain" }) && wayland.Backend.version<B>(c, offer.id) == .Some(3)
+
+    // The device goes, and with it an offer it was about to make, and a keymap for a keyboard.
+    let to = fake.newest("wl_keyboard") ?? { assert false; return }
+    let _ = fake.send(to, "keymap", [.Uint { value: 1 }, .Fd { raw: keymap }, .Uint { value: 10 }])?
+    let made = fake.send(from, "data_offer", [.New])? ?? { assert false; return }
+    let _ = fake.send(made, "offer", [.Str { value: .Some("lost") }])?
+    let _ = fake.send(from, "selection", [.Object { value: .Some(kept) }])?
+    let _ = fake.send(fake.newest("wl_seat") ?? made, "name", [.Str { value: .Some("seat0") }])?
+    keyboard.release(mut c)?
+    device.release(mut c)?
+    let _ = exchange(mut c, mut fake)
+    let left = drain(mut c)?
+    assert left.len() == 1 && seat.event(left[0]) == .Some(.Name { name: "seat0" })
+    let _ = exchange(mut c, mut fake)
+    let wrong = try { keyboard.release(mut c)?; Option<wayland.Error>.None } catch { e => .Some(e) }
+    assert wrong == .Some(.Destroyed { object: keyboard.id })
+    fdio.close_all(fake.close())
+}
+
+/// Breaks a rule. Returns what the client is told.
+priv fn breaking<B: wayland.Backend>(mut c: B, exchange: |mut B, mut wayland.fake.Compositor| -> Exchange) -> Option<wayland.Error> needs { std.os.Libc } fails { wayland.Error } {
+    let fake = wayland.fake.Compositor.new()
+    let _ = fake.advertise("wl_seat", 5)
+    let registry = DISPLAY.get_registry(mut c)?
+    let _: wayland.protocols.WlSeat = registry.bind(mut c, 1, 6)?
+    let error = exchange(mut c, mut fake).error
+    if error is .None { let _ = drain(mut c) catch { e => { error = .Some(e); Vec.new<wayland.Event>() } } }
+    fdio.close_all(fake.close())
+    error
+}
+
+/// Whether every copy of the other end is closed.
+priv fn hung_up(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let byte: Vec<u8> = [0]
+    try { fd.read(mut byte)? == 0 } catch { std.os.Errno { .. } => false }
+}
+
+test "the Blood connection opens a bar, drops late events and hears of its mistakes" {
+    provide { std.os.Libc } {
+        let first = wayland.Client.new()
+        bar(mut first, { (mut c: wayland.Client, mut f: wayland.fake.Compositor) -> Exchange => exchange(mut c, mut f) })?
+        fdio.close_all(first.close())
+        let second = wayland.Client.new()
+        let (keymap, other) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move other)
+        late_events(mut second, std.os.into_raw(move keymap), { (mut c: wayland.Client, mut f: wayland.fake.Compositor) -> Exchange => exchange(mut c, mut f) })?
+        assert hung_up(other)
+        fdio.close_all(second.close())
+        let third = wayland.Client.new()
+        let told = breaking(mut third, { (mut c: wayland.Client, mut f: wayland.fake.Compositor) -> Exchange => exchange(mut c, mut f) })?
+        assert told == .Some(.Protocol { interface: "wl_registry", code: 0, message: "there is no wl_seat version 6 with name 1" })
+        fdio.close_all(third.close())
+    }
+}
+
+test "so does the libwayland connection" {
+    provide { fdio.Native, std.os.Libc, wayland.libwayland.Native } {
+        for which in 0..3 {
+            let (ours, theirs) = std.os.unix_pair()?
+            let there = fdio.Socket.from_fd(move theirs)
+            defer there.close()
+            let c = wayland.libwayland.Connection.from_fd(move ours)?
+            if which == 0 {
+                bar(mut c, { (mut c: wayland.libwayland.Connection, mut f: wayland.fake.Compositor) -> Exchange => exchange_c(mut c, mut f, mut there) })?
+            } else if which == 1 {
+                let (keymap, other) = std.os.unix_pair_nonblocking()?
+                defer std.os.close_quiet(move other)
+                late_events(mut c, std.os.into_raw(move keymap), { (mut c: wayland.libwayland.Connection, mut f: wayland.fake.Compositor) -> Exchange => exchange_c(mut c, mut f, mut there) })?
+                assert hung_up(other)
+            } else {
+                let told = breaking(mut c, { (mut c: wayland.libwayland.Connection, mut f: wayland.fake.Compositor) -> Exchange => exchange_c(mut c, mut f, mut there) })?
+                // It prints the text instead of passing it on.
+                assert told == .Some(.Protocol { interface: "wl_registry", code: 0, message: "" })
+            }
+            c.close()
+        }
+    }
+}

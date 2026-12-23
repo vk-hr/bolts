@@ -1,1 +1,40 @@
+/// The C functions, and small helpers.
 namespace fdio
+
+/// A few functions from libc. Provide it in `main`, together with `std.os.Libc`:
+/// `provide { fdio.Native, std.os.Libc } { ... }`.
+///
+/// Addresses in C memory are plain numbers, and 0 is NULL.
+pub extern service Native {
+    // `message` is a `struct msghdr`, which is seven words long.
+    priv fn sendmsg(fd: i32, @ptr message: [u64], flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    priv fn recvmsg(fd: i32, @ptr mut message: [u64], flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    priv fn poll(@ptr mut fds: [u32], n: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    priv fn fcntl(fd: i32, command: i32, ...value: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    priv fn unsetenv(@ptr name: [u8]) -> i32 = "unsetenv"
+    priv fn memfd_create(@ptr name: [u8], flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+    priv fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    priv fn mmap(at: u64, len: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> i64 fails { std.os.Errno } = "mmap"
+    priv fn munmap(at: u64, len: u64) -> i32 = "munmap"
+    priv fn malloc(size: u64) -> u64 = "malloc"
+    priv fn free(at: u64) = "free"
+    priv fn read_bytes(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
+    priv fn write_bytes(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
+}
+
+/// Closes descriptors you don't need, such as ones that came with a message you ignore.
+pub fn close_all(move fds: Vec<std.os.Fd>) needs { std.os.Libc } {
+    for fd in move fds { std.os.close_quiet(move fd) }
+}
+
+/// A second descriptor for the same file, closed in programs we start.
+priv fn duplicate(fd: i32) -> std.os.Fd needs { Native } fails { std.os.Errno } {
+    std.os.from_raw(Native.fcntl(fd, F_DUPFD_CLOEXEC, 0)?)
+}
+const F_DUPFD_CLOEXEC: i32 = 1030
+
+priv fn wrap(raw: Vec<i32>) -> Vec<std.os.Fd> {
+    let out = Vec.new_linear<std.os.Fd>()
+    for fd in raw { out.push_linear(std.os.from_raw(fd)) }
+    out
+}
