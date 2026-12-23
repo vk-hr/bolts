@@ -1,0 +1,185 @@
+/// A config with popups and a panel, as part of the test in `library_tests.blood`. How they look is
+/// compared with `images/`. One that differs is saved in `out/library/images/`.
+namespace bolts.library
+
+extern service DriverEnv { priv fn setenv(@ptr name: [u8], @ptr value: [u8], replace: i32) -> i32 = "setenv" }
+
+priv const POPUPS: str = r#"namespace shell
+
+@derive(std.Json)
+pub struct State { count: u64 = 0 }
+
+pub enum Msg { More }
+
+pub fn update(mut my: State, move _msg: Msg, mut _cmds: bolts.Cmds<Msg>) { my.count += 1 }
+
+pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
+    let out = s.primary()
+    v.bar(out, .Top, 32) { mut b =>
+        b.popup("menu") { mut p =>
+            p.text("A menu")
+            p.row { mut r =>
+                r.text("left")
+                r.spacer()
+                r.send("count ${my.count}", .More)
+            }
+            p.separator()
+            p.button(bolts.Label { text: "checked", checked: .Some(true) }, .FocusWorkspace { id: 1 })
+            p.button(bolts.Label { text: "off", enabled: false }, .FocusWorkspace { id: 2 })
+            p.button("play", .PlayPause { player: "one" })
+            p.popup("more") { mut q => q.button("deep", .FocusWorkspace { id: 3 }) }
+        }
+        b.popup("other") { mut p => p.text("Other") }
+        b.spacer()
+        for t in s.tray {
+            b.menu(bolts.Label { text: t.title.clone(), picture: t.icon }, if t.only_menu { .None } else { .Some(.ActivateTray { item: t.id.clone() }) }, .OpenMenu { item: t.id.clone() }) { mut p =>
+                for m in t.menu { p.button(m.label, .ChooseMenu { item: t.id.clone(), id: m.id }) }
+            }
+        }
+    }
+    if s.notifications.is_empty() { return }
+    v.panel("toasts", out, .TopRight, 300) { mut p =>
+        for n in s.notifications {
+            p.row { mut r => r.picture(n.icon, 24); r.text(n.title) }
+            p.text(n.body)
+        }
+    }
+}
+"#
+
+priv fn ids(r: bolts.boundary.Reply) -> Vec<str> { [s.id.clone() for s in r.surfaces] }
+
+priv const BAR: str = "eDP-1:top"
+priv const MENU: str = "eDP-1:top/0"
+priv const DEEP: str = "eDP-1:top/0/6"
+
+/// Which popup is open follows clicks, and lasts through a reload.
+fn popups(fonts: bolts.gfx.Fonts) needs { Native, DriverEnv, bolts.gfx.Native, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, bolts.glue.Error, bolts.gfx.Error, image.Error } {
+    let path = build("popups", file(POPUPS))?
+    let s = state()
+    let l = Library.none()
+    assert switch(mut l, path, fonts.handle(NORMAL), s)?.surfaces.len() == 1
+
+    let r = l.click(BAR, "menu")?
+    assert ids(r) == [BAR, MENU]
+    let .Popup { parent, button, side, width, height } = r.surfaces[1].place else { assert false; return }
+    // Below the whole bar, not only below the text.
+    assert parent == BAR && side == .Bottom && button.x < 20 && button.y == 0 && button.height == 32
+    assert width > 80 && width < 300 && height > 150 && height < 300
+    let _ = l.input(MENU, .Resize { width, height, fonts: fonts.handle(NORMAL) })?
+    let f = l.draw(MENU)?
+    for word in ["A menu", "left", "count 0", "checked", "off", "play", "more", "✓"] { assert f.words().any { w => w == word } }
+    // Everything has its room.
+    for run in f.buffers.runs {
+        let at = run.rect.to_array()
+        assert at[0] >= 0.0 && at[0] + at[2] <= width.to_f32() && at[1] >= 0.0 && at[1] + at[3] <= height.to_f32()
+    }
+    assert look("menu", f, bolts.gfx.Size { width, height }, .None)?
+
+    // `send`, what is done several times and what is disabled leave it open.
+    let sent = l.click(MENU, "count 0")?
+    assert ids(sent) == [BAR, MENU] && sent.surfaces[1].redraw
+    assert l.draw(MENU)?.words().any { w => w == "count 1" }
+    assert l.click(MENU, "off")?.actions == []
+    let played = l.click(MENU, "play")?
+    assert played.actions == [.PlayPause { player: "one" }] && ids(played) == [BAR, MENU]
+
+    // A submenu, which a reload keeps too.
+    let deep = l.click(MENU, "more")?
+    assert ids(deep) == [BAR, MENU, DEEP]
+    assert deep.surfaces[2].place is .Popup { side: .Right, .. }
+    let again = switch(mut l, path, fonts.handle(NORMAL), s)?
+    assert [d.surface.id.clone() for d in again.surfaces] == [BAR, MENU, DEEP]
+    assert again.surfaces[1].surface.place == deep.surfaces[1].place
+    assert again.surfaces[1].frame.words().any { w => w == "count 1" }
+
+    // A press on the menu closes its submenu. An action closes everything.
+    assert ids(l.click(MENU, "A menu")?) == [BAR, MENU]
+    assert ids(l.click(MENU, "more")?).len() == 3
+    let done = l.click(DEEP, "deep")?
+    assert done.actions == [.FocusWorkspace { id: 3 }] && ids(done) == [BAR]
+
+    // Its button again, another button, and a click outside.
+    let _ = l.click(BAR, "menu")?
+    assert ids(l.click(BAR, "menu")?) == [BAR]
+    let _ = l.click(BAR, "menu")?
+    assert ids(l.click(BAR, "other")?) == [BAR, "eDP-1:top/1"]
+    assert ids(l.input("eDP-1:top/1", .Dismissed)?) == [BAR]
+    // After that the button opens it, instead of closing what isn't there.
+    assert ids(l.click(BAR, "other")?).len() == 2
+    assert ids(l.input("eDP-1:top/1", .Dismissed)?) == [BAR]
+    // One without its button is gone.
+    let _ = l.click(BAR, "menu")?
+    s.outputs = []
+    assert ids(l.set_state(s)?) == []
+    s.outputs = state().outputs
+    assert ids(l.set_state(s)?) == [BAR]
+
+    tray(mut l, s.clone())?
+    toasts(mut l, s, fonts)?
+}
+
+/// A menu that something else fills in opens once it has entries.
+priv fn tray(mut l: Library, move s: bolts.State) needs { Native } fails { Error } {
+    s.tray = [bolts.TrayItem { id: "one", title: "tray" }, bolts.TrayItem { id: "two", title: "only", only_menu: true }]
+    assert ids(l.set_state(s)?) == [BAR]
+    assert l.click(BAR, "tray")?.actions == [.ActivateTray { item: "one" }]
+    let asked = l.click(BAR, "only")?
+    assert asked.actions == [.OpenMenu { item: "two" }] && ids(asked) == [BAR]
+    let asked = l.click_with(BAR, "tray", .Right)?
+    assert asked.actions == [.OpenMenu { item: "one" }] && ids(asked) == [BAR]
+    s.tray[0].menu = [bolts.MenuItem { id: 5, label: "Quit" }]
+    let filled = l.set_state(s)?
+    assert ids(filled).len() == 2
+    let menu = filled.surfaces[1].id.clone()
+    // It stays when another item comes before it.
+    s.tray = [s.tray[1].clone(), s.tray[0].clone()]
+    assert ids(l.set_state(s)?) == [BAR, menu.clone()]
+    let chosen = l.click(menu, "Quit")?
+    assert chosen.actions == [.ChooseMenu { item: "one", id: 5 }] && ids(chosen) == [BAR]
+    s.tray = []
+    let _ = l.set_state(s)?
+}
+
+/// A panel is there while the config describes it, and is as high as what is in it.
+priv fn toasts(mut l: Library, move s: bolts.State, fonts: bolts.gfx.Fonts) needs { Native, DriverEnv, bolts.gfx.Native, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError, bolts.gfx.Error, image.Error } {
+    s.notifications = [bolts.Notification { id: 1, app: "mail", title: "New mail", unix: 0, icon: bolts.Picture { id: 7 }, body: "Short" }]
+    let r = l.set_state(s)?
+    assert ids(r) == [BAR, "eDP-1:panel:toasts"]
+    let .Panel { corner: .TopRight, width: 300, height: low } = r.surfaces[1].place else { assert false; return }
+    s.notifications[0].body = "A text that is a good deal longer than one line of this panel, so that it has to go on below"
+    let .Panel { height, .. } = l.set_state(s)?.surfaces[1].place else { assert false; return }
+    assert height > low + 10
+    let _ = l.input("eDP-1:panel:toasts", .Resize { width: 300, height, fonts: fonts.handle(NORMAL) })?
+    assert look("panel", l.draw("eDP-1:panel:toasts")?, bolts.gfx.Size { width: 300, height }, .Some(7))?
+    // It scrolls when it is too high for the monitor.
+    s.notifications[0].body = "word ".repeat(1000)
+    for _ in 0..20 { s.notifications.push(s.notifications[0].clone()) }
+    let .Panel { height: most, .. } = l.set_state(s)?.surfaces[1].place else { assert false; return }
+    assert most > 700 && most < 800
+    s.notifications = []
+    assert ids(l.set_state(s)?) == [BAR]
+}
+
+/// Draws a frame with the software driver. `icon` becomes a red picture with a clear corner.
+priv fn look(name: str, f: Frame, size: bolts.gfx.Size, icon: Option<u32>) -> bool needs { DriverEnv, bolts.gfx.Native, std.sys.Env, std.sys.Fs } fails { bolts.gfx.Error, std.sys.IoError, image.Error } {
+    if std.sys.Env.var("BOLTS_TEST_DRIVER") is .Some(path) { let _ = DriverEnv.setenv(b"VK_DRIVER_FILES\0", "$path\0", 1) }
+    let r = bolts.gfx.Renderer.open(.Offscreen, size, NORMAL, true)?
+    defer r.close()
+    let _ = r.use_font(bolts.boundary.THEME_FACE, std.sys.Env.var("BOLTS_TEST_FONT") ?? "", ui.FACE_REGULAR)
+    if icon is .Some(raw) { r.put_image(ui.ImageId { raw }, bolts.gfx.Size { width: 2, height: 2 }, [0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255])? }
+    r.draw(f.buffers, f.text)?
+    let px: Vec<u8> = [0 for _ in 0..size.width.to_u64() * size.height.to_u64() * 4]
+    r.read_pixels(mut px)?
+    // From blue, green, red. Colors stay multiplied by alpha.
+    for i in 0..px.len() / 4 { let blue = px[i * 4]; px[i * 4] = px[i * 4 + 2]; px[i * 4 + 2] = blue }
+    let got = image.Image { w: size.width, h: size.height, pixels: move px }
+    let stored = "pkg/bolts/library/images/$name.png"
+    if std.sys.Fs.exists(stored)? {
+        let want = image.decode(std.sys.Fs.read(stored)?, image.Caps.default())?
+        if want.w == got.w && want.h == got.h && image.diff(want, got, image.DiffOptions.within(3))?.passed() { return true }
+    }
+    std.sys.Fs.make_dir_all("out/library/images")?
+    std.sys.Fs.write("out/library/images/$name.png", image.png_encode(got)?)?
+    false
+}

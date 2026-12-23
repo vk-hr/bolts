@@ -70,17 +70,19 @@ pub fn load(path: str, fonts: u64) -> Library needs { Native } fails { Error } {
 }
 
 /// Starts the config. `saved` is what [[Library.save]] of the previous one returned. If it is
-/// empty, the config starts from its defaults.
-pub fn Library.open(mut l: Library, saved: [u8], state: bolts.State) -> bolts.boundary.Reply needs { Native } fails { Error } {
+/// empty, the config starts from its defaults. `popups` are the ids of the popups that were open, from
+/// [[Library.popups]].
+pub fn Library.open(mut l: Library, saved: [u8], popups: Vec<str>, state: bolts.State) -> bolts.boundary.Reply needs { Native } fails { Error } {
     if l.functions.is_empty() { fail .NotLoaded { reason: "there is none yet" } }
     let host = [Native.on_reply().raw(), Native.on_frame().raw(), Native.on_measure().raw(), Native.on_metrics().raw(), l.fonts]
     let text = std.json.encode(state)
+    let open = std.json.encode(popups)
     let f = l.functions[bolts.boundary.OPEN.to_u64()]
     // A crash loses the handle, and with it everything that this one kept.
     l.broken = .None
     l.handle = 0
     let handle: u64 = 0
-    let in = l.call(|ctx| { handle = Native.open(f, host, ctx, saved, text) }) catch { Crash { message } => fail .Crashed { message } }
+    let in = l.call(|ctx| { handle = Native.open(f, host, ctx, saved, open, text) }) catch { Crash { message } => fail .Crashed { message } }
     l.handle = handle
     l.reply(in.reply)?
 }
@@ -102,6 +104,13 @@ pub fn Library.input(mut l: Library, surface: str, input: bolts.boundary.Input) 
 pub fn Library.draw(mut l: Library, surface: str) -> Frame needs { Native } fails { Error } {
     let in = l.send(bolts.boundary.DRAW, surface)?
     move in.frame
+}
+
+/// The open popups, each after the one it belongs to. None after a crash, since what is in one may
+/// have caused it.
+pub fn Library.popups(l: Library) -> Vec<str> {
+    if l.broken is .Some(_) { return [] }
+    [s.id.clone() for s in l.surfaces if s.place is .Popup { .. }]
 }
 
 /// The user's state as JSON, from the last time that everything worked. Empty if there is none.

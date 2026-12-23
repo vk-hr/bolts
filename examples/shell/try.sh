@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Runs `bolts` in compositors that nobody can see, and uses it only from outside: it edits files, clicks, and looks at
 # the screen. Usage, from the repository root:
-#   nix shell nixpkgs#{cage,sway-unwrapped,foot,wlrctl,grim,imagemagick} -c nix develop -c examples/shell/try.sh [PART...]
+#   nix shell nixpkgs#{cage,sway-unwrapped,foot,wlrctl,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
 #
-# Parts: use, crashes, ends, monitors (all four at the same time without arguments), and on an idle machine, one at a time: speed, idle.
+# Parts: use, crashes, popups, popups_away, ends, monitors (all at the same time without arguments), and on an idle machine, one at a time: speed, idle.
 # Set BOLTS to a finished program to try that one, such as `result/bin/bolts`.
+# Set SHOTS to a folder to keep screenshots of the popups.
 set -u
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
@@ -55,6 +56,42 @@ start() {
   WAYLAND_DEBUG=${debug:-} "$bolts" run --config "$config" >> "$here/log" 2>&1 &
   supervisor=$!
 }
+# A config with a state. The example has none.
+remembering() {
+  config=$here/config; "$bolts" init --config "$config" 2>> "$here/log" || fail "init"
+  cat > "$config/shell/shell.blood" <<'K'
+/// A bar on every monitor. Click the clock to see the date.
+namespace shell
+
+/// What this config remembers. Bolts keeps it when the config changes.
+@derive(Copy, std.Json)
+pub struct State { show_date: bool = false }
+
+/// What a click can mean here.
+@derive(Copy)
+pub enum Msg { ToggleDate }
+
+/// Handles a click.
+pub fn update(mut my: State, move msg: Msg, mut _cmds: bolts.Cmds<Msg>) {
+    match msg {
+        .ToggleDate => my.show_date = !my.show_date
+    }
+}
+
+/// Describes the desktop. It runs again whenever something changes.
+pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
+    for out in s.outputs {
+        v.bar(out, .Top, 32) { mut b =>
+            b.workspaces(out)
+            b.title()
+            b.spacer()
+            b.button("Terminal", .Spawn { command: ["foot"] })
+            b.send(s.clock.format(if my.show_date { "%A %d %B" } else { "%H:%M" }), .ToggleDate)
+        }
+    }
+}
+K
+}
 shell_pid() { pgrep -P "$supervisor" -f ' shell --config '; }
 
 # Only what bolts says after `mark` counts for `said`.
@@ -69,7 +106,9 @@ at() { [[ "$(grim -g "$2,$3 1x1" - | magick - -format '%[hex:p{0,0}]' info:)" =~
 colour() { until_true "${5:-10}" at "$2" "$3" "$4" && ok "$1" || fail "$1: not $2 but $(grim -g "$3,$4 1x1" - | magick - -format '%[hex:p{0,0}]' info:)"; }
 different() { [ "$(picture "${@:2}")" != "$1" ]; }
 same() { ! different "$@"; }
-click() { wlrctl pointer move -5000 -5000; wlrctl pointer move "$1" "$2"; wlrctl pointer click left; }
+# To the corner first, because wlrctl only moves from where it is. Twice, because niri doesn't move the pointer for the
+# first motion after a client closed its popup.
+click() { wlrctl pointer move -5000 -5000; wlrctl pointer move -5000 -5000; wlrctl pointer move "$1" "$2"; wlrctl pointer click left; }
 
 # The default theme.
 background=181818 panel=282828 red=AB4642
@@ -82,8 +121,8 @@ focused() { niri msg --json workspaces | tr '{' '\n' | grep '"is_focused":true' 
 
 use() {
   debug=1
-  in_niri; start
-  bar "the example shows a bar"
+  in_niri; remembering; start
+  bar "the config shows a bar"
   local width; width=$(grim - | magick - -format '%[fx:w/1.5]' info:); width=${width%.*}
   colour "the focused workspace is marked" 7CAFC2 12 16
   colour "the rest of the screen is free" 204060 400 200
@@ -134,7 +173,7 @@ use() {
 
 crashes() {
   # Let the first build become a good one.
-  in_niri; start; bar "the example shows a bar"; sleep 5.5
+  in_niri; remembering; start; bar "the config shows a bar"; sleep 5.5
   local good; good=$(picture 0 0 200 32)
   mark; edit 's/.ToggleDate => my.show_date = !my.show_date/.ToggleDate => assert my.show_date/'
   expect "builds" 'building'; sleep 2.5
@@ -162,7 +201,8 @@ crashes() {
   local foot=$!
   problem "stops when it opens"; sleep 3
   [ "$(tail -n +$((seen + 1)) "$here/log" | grep -c 'config crashed')" -le 2 ] && ok "says so once" || fail "repeats itself"
-  kill $foot; sleep 1.5; click 85 16
+  # The next try is at least a second after the last one, when the clock ticks.
+  kill $foot; sleep 2.5; click 85 16
   until_true 5 focused '"web"' && ok "and works again without it" || fail "a dead bar"
 }
 
@@ -206,7 +246,79 @@ ends() {
   kill "$program"
 }
 
-monitors() {
+# The clock's popup is below the bar, at the right edge. `width` is that of the monitor.
+open_clock() { click $((width - 25)) 16; colour "$1" $background $((width - 60)) 40; }
+closed() { colour "$1" 204060 $((width - 60)) 40; }
+popups() {
+  debug=1
+  in_niri
+  config=$here/config; "$bolts" init --config "$config" 2>> "$here/log"
+  printf '#!/bin/sh\necho started > %s/program\n' "$here" > "$here/program.sh"
+  chmod +x "$here/program.sh"; edit "s|\"foot\", \"--hold\", \"cal\", \"--year\"|\"$here/program.sh\"|"
+  start; bar "the example shows a bar"
+  local width; width=$(grim - | magick - -format '%[fx:w/1.5]' info:); width=${width%.*}
+  closed "without a popup"
+  open_clock "a click on the clock opens a popup"
+  grep -q 'xdg_popup#.*grab(' "$here/log" && ok "with a grab" || fail "no grab"
+  sleep 0.3; [ -n "${SHOTS:-}" ] && grim "$SHOTS/popup.png"
+  colour "it ends inside the monitor" 212121 $((width - 1)) 70
+  mark; click 200 300; closed "a click outside closes it"; expect "because niri says so" 'xdg_popup#.*popup_done' 1
+  open_clock "it opens again"
+  click $((width - 25)) 16; closed "a click on its button closes it"; sleep 0.5; closed "for good"
+  open_clock "it opens again"
+  click 400 16; closed "a click on the bar closes it"
+  open_clock "it opens again"
+
+  local before; before=$(picture $((width - 100)) 40 90 20)
+  local windows; windows=$(grep -c 'layer_surface_v1#.*get_popup(' "$here/log")
+  edit 's/%A, %d %B %Y/%Y %Y %Y %Y %Y %Y/'
+  until_true 10 different "$before" $((width - 100)) 40 90 20 && ok "a reload changes it" || fail "no change"
+  colour "while it is open" $background $((width - 60)) 40
+  [ "$(grep -c 'layer_surface_v1#.*get_popup(' "$here/log")" = "$windows" ] && ok "in the same window" || fail "opened another"
+  mark; click 200 300; closed "a click outside still closes it"
+
+  open_clock "it opens again"
+  echo 'pub fn oops( {' >> "$config/shell/shell.blood"
+  problem "a mistake shows"; colour "above the popup" $panel $((width - 60)) 38
+  sleep 0.3; [ -n "${SHOTS:-}" ] && grim "$SHOTS/problem.png"
+  sed -i '$d' "$config/shell/shell.blood"; no_problem "until it is fixed"
+  colour "which is still open" $background $((width - 60)) 40
+  # The entry is the last thing in it.
+  click $((width - 60)) 84
+  until_true 5 test -s "$here/program" && ok "an entry starts a program" || fail "no program"
+  closed "and closes the popup"
+
+  mark; cat > "$config/shell/shell.blood" <<'K'
+namespace shell
+@derive(Copy, std.Json)
+pub struct State {}
+@derive(Copy)
+pub enum Msg { Crash }
+pub fn update(mut _my: State, move _msg: Msg, mut _cmds: bolts.Cmds<Msg>) { assert false }
+pub fn shell(s: bolts.State, _my: State, mut v: bolts.Shell<Msg>) {
+    v.bar(s.primary(), .Top, 32) { mut b =>
+        b.spacer()
+        b.popup("Trouble") { mut p =>
+            p.send("Crash, and some more words", .Crash)
+            p.popup("Below") { mut q => q.text("Deep") }
+        }
+    }
+    v.panel("note", s.primary(), .BottomLeft, 200) { mut p => p.text("A panel") }
+}
+K
+  expect "another config" building; colour "with a panel" $background 60 $(($(grim - | magick - -format '%[fx:floor(h/1.5)]' info:) - 14))
+  open_clock "it has a popup"
+  click $((width - 60)) 76; colour "a submenu opens to the side" $background $((width - 280)) 74
+  sleep 0.3; [ -n "${SHOTS:-}" ] && grim "$SHOTS/submenu.png"
+  mark; click $((width - 100)) 52
+  expect "a crash in the popup" 'config crashed'; problem "is reported"
+  colour "beside the bar" $background 400 16
+  click 300 45; no_problem "a click hides that"; closed "the popup is gone"
+  open_clock "and opens again"
+  grep -q 'wl_display#1.error' "$here/log" && fail "a protocol error"; ok "without a protocol error"
+}
+
+in_sway() {
   cat > "$here/sway.conf" <<'K'
 output HEADLESS-1 resolution 1200x800 position 0,0 scale 1.5
 output HEADLESS-2 resolution 1000x600 position 2000,0
@@ -219,7 +331,27 @@ K
   trap 'kill -9 ${supervisor:-} 2>/dev/null; kill $compositor' EXIT
   until_true 10 socket 1 || { echo "FAIL  sway did not start"; exit 1; }
   export WAYLAND_DISPLAY
-  start
+}
+
+popups_away() {
+  local width=800
+  in_sway
+  python3 examples/shell/pointer.py &
+  pointer=$!
+  trap 'kill $pointer; kill -9 ${supervisor:-} 2>/dev/null; kill $compositor' EXIT
+  start; bar "a bar"; open_clock "a popup opens on sway"
+  for i in 1 2 3; do
+    swaymsg -q output HEADLESS-1 disable; sleep 0.5
+    colour "its monitor leaves ($i)" $background 2400 16
+    swaymsg -q output HEADLESS-1 enable; bar "and returns ($i)"
+    closed "without the popup"; open_clock "which opens again"
+  done
+  click 200 300; closed "a click outside closes it"
+  grep -q 'ended with' "$here/log" && fail "the shell ended"; ok "all in one shell"
+}
+
+monitors() {
+  in_sway; start
   bar "a bar without niri"; colour "and one on the other monitor" $background 2400 16
   for i in 1 2 3; do
     swaymsg -q output HEADLESS-1 disable; sleep 0.5
@@ -284,7 +416,7 @@ idle() {
 }
 
 parts=("$@")
-[ $# = 0 ] && parts=(use crashes ends monitors)
+[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors)
 pids=()
 for part in "${parts[@]}"; do
   mkdir -m 700 "$work/$part"

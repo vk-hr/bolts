@@ -44,7 +44,7 @@ test "a config that stopped is tried soon after a change, and less and less ofte
 }
 
 test "problems have a surface of their own on every monitor" {
-    let bar = bolts.boundary.Surface { id: "A:top", output: "A", edge: .Top, size: 32, redraw: false }
+    let bar = bolts.boundary.Surface { id: "A:top", output: "A", place: .Bar { edge: .Top, size: 32 }, redraw: false }
     let s = bolts.State {
         outputs: [bolts.Output { name: "A", width: 100, height: 100 }, bolts.Output { name: "B", width: 100, height: 100 }]
         clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default()
@@ -52,8 +52,30 @@ test "problems have a surface of their own on every monitor" {
     assert [w.id.clone() for w in wanted([bar.clone()], 0, s)] == ["A:top"]
     let all = wanted([bar.clone()], 3, s)
     assert [w.id.clone() for w in all] == ["A:top", "${PANEL}A", "${PANEL}B"]
-    assert all[0].reserve && !all[1].reserve && all[1].size == panel_size(3, s.theme)
+    assert all[0].place == .Bar { edge: .Top, size: 32, reserve: true } && !all[0].above
+    assert all[1].place == .Bar { edge: .Top, size: panel_size(3, s.theme), reserve: false } && all[1].above
     assert wanted([], 1, s).len() == 2
+}
+
+test "numbers of pictures are free again once the state doesn't have them, but not used at once" {
+    let n = Numbers {}
+    for i in 1..257u32 { assert n.take() == .Some(i) }
+    assert n.take() == .None
+    let s = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    let child = bolts.MenuItem { id: 1, label: "", icon: bolts.Picture { id: 200 } }
+    s.tray = [bolts.TrayItem { id: "", title: "", icon: bolts.Picture { id: 1 }, menu: [bolts.MenuItem { id: 0, label: "", children: [child] }] }]
+    s.players = [bolts.Player { id: "", name: "", playback: .Paused, cover: bolts.Picture { id: 3 } }]
+    s.notifications = [bolts.Notification { id: 0, app: "", title: "", unix: 0, icon: bolts.Picture { id: 4 } }]
+    assert n.sweep(s).len() == 252 && n.sweep(s).is_empty()
+    assert n.take() == .Some(2) && n.take() == .Some(5)
+}
+
+test "a picture that isn't square gets empty sides" {
+    let wide = square(bolts.pictures.Pixels { width: 3, height: 1, rgba: [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3] })
+    assert wide.width == 3 && wide.height == 3
+    assert wide.rgba[12..24].to_vec() == [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3] && wide.rgba[0..12].all({ b => b == 0 }) && wide.rgba[24..36].all({ b => b == 0 })
+    let high = square(bolts.pictures.Pixels { width: 1, height: 2, rgba: [1, 1, 1, 1, 2, 2, 2, 2] })
+    assert high.rgba == [1, 1, 1, 1, 0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0]
 }
 
 test "the panel draws every line, inside its height" {

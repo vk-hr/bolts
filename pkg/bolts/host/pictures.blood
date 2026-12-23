@@ -1,0 +1,73 @@
+/// Which pictures the shell process holds. Services add them, and the state says which are in use.
+namespace bolts.host
+
+/// The numbers in use. A new picture gets the next free one, so that a number isn't used again at once.
+@derive(Eq, Show)
+struct Numbers { priv used: Vec<u32> = [], priv last: u32 = 0 }
+
+/// Returns `None` if all are in use.
+fn Numbers.take(mut n: Numbers) -> Option<u32> {
+    for _ in 0..bolts.gfx.MAX_IMAGES {
+        n.last = n.last % bolts.gfx.MAX_IMAGES + 1
+        let next = n.last
+        if n.used.any({ u => u == next }) { continue }
+        n.used.push(next)
+        return .Some(next)
+    }
+    .None
+}
+
+/// Frees the numbers that `s` doesn't have, and returns them.
+fn Numbers.sweep(mut n: Numbers, s: bolts.State) -> Vec<u32> {
+    if n.used.is_empty() { return [] }
+    let kept: Vec<u32> = []
+    for p in s.players { kept.push(p.cover.id) }
+    for x in s.notifications { kept.push(x.icon.id) }
+    for t in s.tray {
+        kept.push(t.icon.id)
+        in_menu(t.menu, mut kept)
+    }
+    let gone = [u for u in n.used if !kept.any({ k => k == u })]
+    n.used.retain { u => kept.any { k => k == u } }
+    gone
+}
+
+priv fn in_menu(menu: Vec<bolts.MenuItem>, mut out: Vec<u32>) {
+    for m in menu {
+        out.push(m.icon.id)
+        in_menu(m.children, mut out)
+    }
+}
+
+/// Makes a picture a square with the same middle, because widgets show it as one.
+fn square(move p: bolts.pictures.Pixels) -> bolts.pictures.Pixels {
+    if p.width == p.height { return p }
+    let side = std.num.max(p.width, p.height)
+    let (left, top) = ((side - p.width) / 2, (side - p.height) / 2)
+    let out = std.bytes.Bytes.with_capacity(side.to_u64() * side.to_u64() * 4)
+    let row = p.width.to_u64() * 4
+    for y in 0..side {
+        if y < top || y >= top + p.height { empty(mut out, side); continue }
+        let from = (y - top).to_u64() * row
+        empty(mut out, left)
+        out.push_bytes(p.rgba[from..from + row])
+        empty(mut out, side - left - p.width)
+    }
+    bolts.pictures.Pixels { width: side, height: side, rgba: out.view_of().to_vec() }
+}
+
+priv fn empty(mut out: std.bytes.Bytes, pixels: u32) { for _ in 0..pixels.to_u64() * 4 { out.push_byte(0) } }
+
+/// Holds a picture for the state. It goes once the library got a state without it, so put it there
+/// right away. If it can't be shown, or there are too many, this returns no picture.
+fn Host.add_picture(mut h: Host, move p: bolts.pictures.Pixels, mut windows: bolts.windows.Windows) -> bolts.Picture needs { bolts.gfx.Native } fails { bolts.gfx.Error } {
+    let size = bolts.gfx.Size { width: p.width, height: p.height }
+    if p.width == 0 || p.height == 0 || p.width > MAX_SIDE || p.height > MAX_SIDE || !size.fits(p.rgba) { return bolts.Picture {} }
+    let .Some(id) = h.numbers.take() else { return bolts.Picture {} }
+    let s = square(move p)
+    windows.put_picture(id, bolts.gfx.Size { width: s.width, height: s.height }, s.rgba)?
+    bolts.Picture { id }
+}
+
+/// Of a picture, in pixels. Services make larger ones smaller.
+priv const MAX_SIDE: u32 = 256

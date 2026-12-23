@@ -21,13 +21,13 @@ pub struct Switched {
 /// that fails, `current` is as before. Start with [[Library.none]]. `fonts` is as for [[load]].
 pub fn switch(mut current: Library, path: str, fonts: u64, state: bolts.State) -> Switched needs { Native } fails { Error } {
     let next = load(path, fonts)?
-    let saved = current.save()
+    let (saved, popups) = (current.save(), current.popups())
     let sizes = current.sizes.clone()
-    let done = next.start(saved, sizes, state) catch {
+    let done = next.start(saved, popups, sizes, state) catch {
         Error.Crashed { message } => {
             if saved.is_empty() { fail .Crashed { message } }
             // The state may be what it can't handle.
-            let again = next.start([], sizes, state)?
+            let again = next.start([], [], sizes, state)?
             again.from_defaults = true
             again
         }
@@ -39,16 +39,18 @@ pub fn switch(mut current: Library, path: str, fonts: u64, state: bolts.State) -
 }
 
 /// Opens the config and draws everything once.
-priv fn Library.start(mut l: Library, saved: [u8], sizes: Vec<Sized>, state: bolts.State) -> Switched needs { Native } fails { Error } {
-    let reply = l.open(saved, state)?
+priv fn Library.start(mut l: Library, saved: [u8], popups: Vec<str>, sizes: Vec<Sized>, state: bolts.State) -> Switched needs { Native } fails { Error } {
+    let reply = l.open(saved, popups, state)?
     let out = Switched { surfaces: [], actions: reply.actions.clone(), reset: reply.reset.clone(), from_defaults: false }
-    for s in reply.surfaces {
+    for s in reply.surfaces.clone() {
         for old in sizes {
-            // The compositor sends a new size if the bar asks for one.
-            let same = old.surface.id == s.id && old.surface.edge == s.edge && old.surface.size == s.size
-            if same { for a in l.input(s.id, old.size)?.actions { out.actions.push(a.clone()) } }
+            // The compositor sends a new size if the surface asks for one.
+            if old.surface.id != s.id || !old.surface.place.same_size(s.place) { continue }
+            // The size of a bar decides where its popups are.
+            reply = l.input(s.id, old.size)?
+            for a in reply.actions { out.actions.push(a.clone()) }
         }
-        out.surfaces.push(Drawn { frame: l.draw(s.id)?, surface: bolts.boundary.Surface { redraw: false, ..s.clone() } })
     }
+    for s in reply.surfaces { out.surfaces.push(Drawn { frame: l.draw(s.id)?, surface: bolts.boundary.Surface { redraw: false, ..s.clone() } }) }
     out
 }
