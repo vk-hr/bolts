@@ -1,0 +1,38 @@
+/// The theme that is used until settings say otherwise, and the colors by what they are for.
+namespace bolts.settings
+
+/// "Default Dark" from the Base16 project.
+const DEFAULT_COLORS: [u32; 16] = [
+    0x181818, 0x282828, 0x383838, 0x585858, 0xb8b8b8, 0xd8d8d8, 0xe8e8e8, 0xf8f8f8
+    0xab4642, 0xdc9656, 0xf7ca88, 0xa1b56c, 0x86c1b9, 0x7cafc2, 0xba8baf, 0xa16946
+]
+
+/// The theme for an empty or missing `settings.toml`.
+pub fn Theme.default() -> Theme { Theme { colors: [Color.from_rgb(c) for c in DEFAULT_COLORS] } }
+
+/// The background of a bar or panel: `base00`.
+pub fn Theme.bg(t: Theme) -> Color { t.colors[0] }
+
+/// Normal text: `base05`.
+pub fn Theme.fg(t: Theme) -> Color { t.colors[5] }
+
+/// Text that matters less, such as an empty workspace: `base04`.
+pub fn Theme.muted(t: Theme) -> Color { t.colors[4] }
+
+/// What is active or selected: `base0D`.
+pub fn Theme.accent(t: Theme) -> Color { t.colors[13] }
+
+/// What needs attention: `base08`.
+pub fn Theme.urgent(t: Theme) -> Color { t.colors[8] }
+
+fn Color.from_rgb(rgb: u32) -> Color {
+    Color { red: (rgb >> 16 & 0xff).to_u8(), green: (rgb >> 8 & 0xff).to_u8(), blue: (rgb & 0xff).to_u8() }
+}
+
+/// Reads `#rrggbb` or `rrggbb`.
+fn Color.parse(text: str) -> Option<Color> {
+    let digits = if text.starts_with("#") { text[1..text.len()] } else { text }
+    if digits.len() != 6 { return .None }
+    let c = std.enc.hex_decode_vec(digits) catch { std.Malformed { .. } => return .None }
+    .Some(Color { red: c[0], green: c[1], blue: c[2] })
+}
