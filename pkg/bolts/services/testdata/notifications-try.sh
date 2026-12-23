@@ -3,7 +3,7 @@
 # your own buses. Usage, from the repository root:
 #   nix develop -c nix shell nixpkgs#libnotify -c pkg/bolts/services/testdata/notifications-try.sh
 set -u
-cd "$(dirname "$0")/../../../.."
+cd "$(dirname "$0")/../../../.." || exit 1
 unset DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS
 folder=$(mktemp -d /tmp/notes.XXXXXX)
 trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$folder"' EXIT
