@@ -1,8 +1,0 @@
-/// `bolts.gfx.load_test.library`: stands in for a config, so it has `ui` but no fonts and no window.
-Package {
-    name: "bolts.gfx.load_test.library"
-    entry: "bolts.gfx.load_test.library.size"
-    caps: []
-    deps: [Dep { name: "ui", allow_ffi: true }]
-    ffi: Ffi { symbols: ["load_test_*"] }
-}

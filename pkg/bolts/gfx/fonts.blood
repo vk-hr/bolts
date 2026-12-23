@@ -5,8 +5,8 @@ namespace bolts.gfx
 /// [[Renderer]], so widths match what is drawn.
 ///
 /// `ui` measures through two C functions that it finds by name: `blood_ui_measure_text` and
-/// `blood_ui_font_metrics`. A program that opens `Fonts` contains them. For a library loaded with
-/// `dlopen` to find them too, build the program with `blood build --export-rt`.
+/// `blood_ui_font_metrics`. A program that opens `Fonts` contains them. A config library has its own,
+/// which call these by address: see `bolts.library`.
 ///
 /// Use it, and what holds a [[Fonts.handle]], on one thread. The compiler makes sure that it is
 /// closed, once.

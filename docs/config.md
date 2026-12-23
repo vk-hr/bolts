@@ -1,6 +1,6 @@
 # Config
 
-This is the target for what users write. **None of the code here compiles yet.** It is the design we build towards, and it changes if Blood makes part of it impossible.
+This is what users write, or will. Bars, text, buttons, workspaces, the window's title, the clock and your own state work: see [`examples/shell`](../examples/shell/shell.blood). **Audio, panels, popups and the other surfaces don't exist yet**, so examples that use them don't compile.
 
 ## Goals
 
@@ -44,7 +44,7 @@ pub fn shell(s: bolts.State, mut v: bolts.Shell) {
 
 ## Your own state
 
-Add this only when a widget has to remember something. The names `State`, `Msg` and `update` are fixed, and Bolts finds them by name.
+Add this only when a widget has to remember something. The names `State`, `Msg` and `update` are fixed, and Bolts finds them by name. Have all three or none. Every field of `State` needs a default.
 
 ```blood
 namespace shell
@@ -61,7 +61,7 @@ pub fn update(mut my: State, move msg: Msg, mut cmds: bolts.Cmds<Msg>) {
 }
 
 pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
-    v.bar(s.primary, .Top, 32) { mut b =>
+    v.bar(s.primary(), .Top, 32) { mut b =>
         b.spacer()
         b.send(s.clock.format("%H:%M"), .ToggleCalendar)
     }
@@ -120,7 +120,7 @@ background = "/path/to/image.png"
 
 - Settings reload without compiling.
 - A wrong value is reported on screen, and the previous value stays in use.
-- Colors use Base16 names: `base00` to `base0F`. Configs read roles such as `s.theme.fg`, which map to them.
+- Colors use Base16 names: `base00` to `base0F`. Configs read roles, which map to them: `s.theme.fg()`, `bg()`, `muted()`, `accent()` and `urgent()`.
 - The lock screen reads only this file.
 
 ## Errors

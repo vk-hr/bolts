@@ -2,7 +2,7 @@
 Package {
     name: "bolts.gfx"
     caps: []
-    test_caps: [.Fs, .Env, .Process]
+    test_caps: [.Fs, .Env]
     deps: [Dep { name: "ui", allow_ffi: true }, Dep { name: "ui_renderer", allow_ffi: true }]
     test_deps: [Dep { name: "image", source: .Blood }]
     ffi: Ffi { symbols: ["ui_gpu_*", "ui_text_*", "blood_ui_*", "setenv"] }

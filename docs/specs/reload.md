@@ -5,7 +5,7 @@
 1. Watch the config directory. Follow symlinks, since Home Manager installs links into the Nix store.
 2. Wait until nothing has changed for 50 ms.
 3. Copy the sources to `$XDG_CACHE_HOME/bolts/build/`. The original may be read-only, and Blood writes a store and a lock file beside the sources.
-4. Write `glue.blood` there. It has the exported functions and connects them to the user's `shell`, `State`, `Msg` and `update`, whichever exist.
+4. Add the sources of `bolts`, because Blood builds nothing from outside the folder. Write `glue.blood`, which has the exported functions and connects them to the user's `shell`, `State`, `Msg` and `update`. `bolts.glue` decides what goes where.
 5. Run `blood build` with `--dev --emit cdylib`, writing `shell-<n>.so` with a new number each time. Loading the same path twice would return the old library.
 6. If the sources change during a build, stop it and start again.
 
@@ -17,27 +17,27 @@ The library exports one C function, `bolts_config`, which returns the addresses 
 
 | Function | Does |
 |---|---|
-| `abi` | Returns a hash of the boundary's version, the compiler and the `bolts` package |
-| `open` | Creates the config's state from the old state, or from defaults |
-| `state` | Receives the parts of `bolts.State` that changed |
-| `input` | Receives input for one surface and returns actions |
+| `abi` | Returns a hash of the boundary's version and of the types that cross |
+| `open` | Gets the host's functions. Creates the config's state from the old state, or from defaults |
+| `state` | Receives a new `bolts.State` |
+| `input` | Receives input for one surface, or its new size |
 | `draw` | Lays out one surface and hands its frame to the host |
-| `keep` | Copies the state, so that a crash can't lose it |
-| `save` | Returns that copy as JSON |
+| `save` | Returns the last good copy of the user's state as JSON |
 | `close` | Frees everything the library holds |
 
-The host exports these, and the library finds them by name:
+`open`, `state` and `input` answer with the surfaces the config wants, whether each needs drawing, and the actions to do.
+
+`open` gets the addresses of these functions of the host:
 
 | Function | Does |
 |---|---|
-| `bolts_host_frame` | Receives a frame as flat arrays: shapes, text, strokes, images and clips |
-| `blood_ui_measure_text`, `blood_ui_font_metrics` | Size text. `ui` already calls them by these names |
+| `bolts_host_reply` | Receives an answer or the saved state, as JSON |
+| `bolts_host_frame` | Receives a frame as flat arrays: shapes, text, strokes, icons, images and clips |
+| `blood_ui_measure_text`, `blood_ui_font_metrics` | Size text |
 
-Three things make that work:
+`ui` calls the last two by name. The library defines functions with those names, which call the host's. So it links and loads like any other library.
 
-- The shell is built with `blood build --export-rt`. Otherwise an executable hides its functions from libraries.
-- The library is linked with `-Wl,-z,undefs`, because these functions are missing until it is loaded. Blood has no option for it, so a wrapper around the C compiler adds it.
-- All names are looked up when the library loads. If it uses any other host function, it doesn't load.
+**Never build the shell with `blood build --export-rt`.** The library would then call the host's functions of the same names instead of its own.
 
 Rules:
 
@@ -65,7 +65,7 @@ If any step before 5 returns an error, keep the old library and show the message
 ## State
 
 - `State` and the types in it must derive `std.Json`. If one doesn't, the build fails and the compiler names the field.
-- After every update that succeeds, the library copies the state. That copy is only turned into JSON when a new library arrives.
+- After every update that succeeds and can be shown, the library copies the state. That copy is only turned into JSON when a new library arrives.
 - A new field gets its default. A removed field is dropped.
 - If the first frame of a new library crashes, the shell tries once more from defaults, and then refuses the build.
 - If the old state doesn't fit the new type, try each top-level field on its own and keep the ones that load. A nested struct is kept or reset as a whole. Show which fields were reset.

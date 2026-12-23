@@ -38,8 +38,9 @@ A bar on niri with workspaces, the focused window's title and a clock, from a ho
 - [x] [`bolts.gfx`](specs/rendering.md). Frame times with layout come with `bolts.host`
 - [x] `bolts.windows`: bars per monitor, scale and the pointer. The [copy fallback](specs/rendering.md#failures) is still missing
 - [x] [Supervisor](specs/reload.md#crashes): building, crashes and configs that hang
-- [ ] [Library boundary and reload](specs/reload.md)
-- [ ] `bolts` API for bars, text, buttons and workspaces
+- [x] [Library boundary](specs/reload.md#boundary) and switching between libraries
+- [x] [`bolts` API](config.md) for bars, text, buttons and workspaces
+- [ ] `bolts.host` and `bolts.cli`, which join it all into a running shell
 - [x] `settings.toml` with theme colors, in `bolts.settings`
 - [x] niri, reconnecting and the clock, in `bolts.services`
 

@@ -28,6 +28,8 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 | Package | Does | Depends on |
 |---|---|---|
 | `bolts` | What configs use: `State`, `Action`, `Shell`, widgets and theme values. No I/O | `ui` |
+| `bolts.glue` | Works out which files make a library of a user's config, and writes the connecting code. No I/O | None |
+| `bolts.library` | Loads such a library, calls it, survives its crashes and replaces it with the next | `bolts`, `bolts.gfx`, `ui` |
 | `bolts.gfx` | Draws a frame to a window, or returns its pixels | `ui`, C: see [decision 6](decisions/0006-gpu-rendering.md) |
 | `bolts.services` | Turns protocol messages into `State`, and `Action` into requests | `dbus`, `niri`, `sni`, `pipewire` |
 | `bolts.host` | The shell process: event loop, windows and the config library | all of the above, `bolts.windows` |
@@ -44,7 +46,7 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 
 - It is copied because `ui` cannot be built as an external package on NixOS. See [#1775](https://github.com/anomalyco/blood/issues/1775).
 - Our changes are kept as patch files in `vendor/patches/`, one per change, so an update is copy, reapply, test.
-- Only `bolts`, `bolts.gfx`, `bolts.windows` and `bolts.lock` may import it. No `ui` type appears in the public config API.
+- Only `bolts`, `bolts.gfx`, `bolts.library`, `bolts.windows` and `bolts.lock` may import it. No `ui` type appears in the public config API.
 - Upstream's license and third-party notices are copied with it.
 
 ## Used from upstream as they are
