@@ -36,7 +36,7 @@ The host does a round whenever a service says that its part changed.
 |---|---|
 | Size | What is shown, times the largest scale of a monitor in use, at most 256 pixels. Menu icons are 16, tray icons 20, notifications 48 and covers 128 logical pixels |
 | Files | Only regular ones, at most 16 MB. Opening one never waits for a pipe or a device |
-| Time | Decoding happens on the loop. After 15 ms of it, and always between two pictures, the rest of the shell gets its turn, for 4 times as long as decoding took. The slowest picture allowed took 71 ms |
+| Time | Decoding happens on the loop. After 15 ms of it, and always between two pictures, the rest of the shell gets its turn, for 4 times as long as decoding took. The slowest pictures allowed took 60 to 80 ms |
 | SVG | Only from icon folders, and at most 32 KB from a folder that a program named |
 | Looking for new icons on disk | At most every 5 seconds |
 
