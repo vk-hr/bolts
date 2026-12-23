@@ -1,0 +1,66 @@
+/// Measures text for layout, without a window or a GPU.
+namespace bolts.gfx
+
+/// The fonts that layout measures with, for the whole process. They are looked up like those of a
+/// [[Renderer]], so widths match what is drawn.
+///
+/// `ui` measures through two C functions that it finds by name: `blood_ui_measure_text` and
+/// `blood_ui_font_metrics`. A program that opens `Fonts` contains them. For a library loaded with
+/// `dlopen` to find them too, build the program with `blood build --export-rt`.
+///
+/// Use it, and what holds a [[Fonts.handle]], on one thread. The compiler makes sure that it is
+/// closed, once.
+pub linear struct Fonts { priv raw: u64 }
+
+/// Knows the system's fonts. It needs no renderer, so open it first.
+pub fn Fonts.open() -> Fonts needs { Native } fails { Error } {
+    // A program only contains the exported functions that something refers to.
+    if Native.exported_measure().is_null() || Native.exported_metrics().is_null() { fail .NoFonts }
+    let raw = Native.open_fonts(1.0)
+    if raw == 0 { fail .NoFonts }
+    Fonts { raw }
+}
+
+/// No handle may be used after this.
+pub fn Fonts.close(move f: Fonts) needs { Native } {
+    let Fonts { raw } = move f
+    Native.close_fonts(raw)
+}
+
+/// Like [[Renderer.use_font]]. Call both with the same arguments, or text is sized for another font
+/// than it is drawn with. Handles stay the same, so what caches widths by handle has to be told.
+pub fn Fonts.use_font(mut f: Fonts, face: u8, name: str, weight: u8) -> bool needs { Native } {
+    let bytes: [u8] = name
+    // Drawing treats heavier weights as bold, but measuring doesn't.
+    Native.font_face(f.raw, face.to_u32(), bytes, bytes.len(), std.num.min(weight, ui.FACE_BOLD).to_u32())
+}
+
+/// What `ui.engine.HostText.handle` needs to measure for a window with this scale. Widths depend on
+/// it a little, because fonts are fitted to the pixels.
+pub fn Fonts.handle(f: Fonts, scale: Scale) -> u64 {
+    // Addresses have 47 bits on x86-64 and arm64, which leaves room for the scale.
+    f.raw | scale.in_120ths.to_u64() << 48
+}
+
+/// What a handle was made of.
+priv fn unpack(handle: u64) -> (u64, f32) { (handle & 0xFFFF_FFFF_FFFF, Scale { in_120ths: (handle >> 48).to_u32() }.factor()) }
+
+/// The width of one line in logical pixels, or 0 if it can't be measured. `family` overrules `face`.
+@export("blood_ui_measure_text")
+pub fn measure_text(handle: u64, text: [u8], size: f32, face: u64, family: [u8]) -> f32 {
+    let (fonts, scale) = unpack(handle)
+    if fonts == 0 { return 0.0 }
+    provide { Native } { Native.measure(fonts, scale, text, size, std.num.min(face, 255).to_u32(), family) }
+}
+
+/// Writes ascent, descent, leading and capital height in logical pixels. Returns 4, or 0 if the font
+/// can't be used.
+@export("blood_ui_font_metrics")
+pub fn font_metrics(handle: u64, size: f32, face: u64, mut out: [f32]) -> u64 {
+    let (fonts, scale) = unpack(handle)
+    if fonts == 0 || out.len() < 4 { return 0 }
+    provide { Native } {
+        Native.scale_fonts(fonts, scale)
+        if Native.metrics(fonts, size, std.num.min(face, 255).to_u32(), mut out) { 4 } else { 0 }
+    }
+}

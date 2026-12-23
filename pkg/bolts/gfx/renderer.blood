@@ -16,7 +16,17 @@ pub extern service Native {
     priv fn upload_image(r: u64, image: u32, @ptr rgba: [u8], len: u64, width: u32, height: u32) -> u32 = "ui_gpu_upload_image"
     priv fn release_image(r: u64, image: u32) = "ui_gpu_release_image"
     priv fn read_pixels(r: u64, @ptr mut into: [u8], len: u64) -> u64 = "ui_gpu_read_pixels"
+    priv fn text_of(r: u64) -> u64 = "ui_gpu_text"
+    priv fn icon_runs(r: u64, count: u32) = "ui_gpu_set_icon_run_prefix"
     priv fn destroy(r: u64) = "ui_gpu_destroy"
+    fn open_fonts(scale: f32) -> u64 = "ui_text_create"
+    fn close_fonts(fonts: u64) = "ui_text_measure_destroy"
+    fn font_face(fonts: u64, face: u32, @ptr name: [u8], len: u64, weight: u32) -> bool = "ui_text_measure_face"
+    fn scale_fonts(fonts: u64, scale: f32) = "ui_text_set_scale"
+    fn measure(fonts: u64, scale: f32, text: [u8], size_pt: f32, face: u32, family: [u8]) -> f32 = "ui_text_measure"
+    fn metrics(fonts: u64, size_pt: f32, face: u32, @ptr mut out: [f32]) -> bool = "ui_text_font_metrics"
+    @c_symbol("blood_ui_measure_text") fn exported_measure() -> std.ffi.Ptr<u8>
+    @c_symbol("blood_ui_font_metrics") fn exported_metrics() -> std.ffi.Ptr<u8>
 }
 
 @derive(Eq, Show, Copy)
@@ -29,6 +39,8 @@ pub enum Error {
     BadImage
     /// Only offscreen renderers can be read, into exactly as many bytes as there are.
     NotReadable
+    /// The system has no sans-serif font, or fontconfig can't find it.
+    NoFonts
 }
 
 @derive(Eq, Show, Copy)
@@ -62,7 +74,7 @@ fn Scale.factor(s: Scale) -> f32 {
 }
 
 /// The compiler makes sure that it is closed, once.
-pub linear struct Renderer { priv raw: u64, priv offscreen: bool, priv size: Size, priv scale: Scale }
+pub linear struct Renderer { priv raw: u64, priv offscreen: bool, priv size: Size, priv scale: Scale, priv icons: Icons }
 
 /// `transparent` lets what is behind the window show where nothing is drawn. Without it that is
 /// dark grey.
@@ -75,7 +87,7 @@ pub fn Renderer.open(target: Target, size: Size, scale: Scale, transparent: bool
     let raw = Native.create(surface, size.width, size.height, scale.factor())
     if raw == 0 { fail .NoDriver }
     if transparent { Native.enable_transparency(raw) }
-    Renderer { raw, offscreen: target is .Offscreen, size, scale }
+    Renderer { raw, offscreen: target is .Offscreen, size, scale, icons: Icons {} }
 }
 
 /// Call it before the window's connection is closed.
@@ -91,23 +103,35 @@ pub fn Renderer.resize(mut r: Renderer, size: Size, scale: Scale) needs { Native
     r.scale = scale
 }
 
-/// Draws what `ui` encoded. `text` is what the text runs point into. Icons are not drawn yet.
+/// Draws what `ui` encoded. `text` is what the text runs and icons point into. Icons are drawn as
+/// characters of the system font.
 ///
 /// In a window this also attaches the buffer and commits the surface, so first send everything
 /// that belongs to the same commit, and `submit` it.
 pub fn Renderer.draw(mut r: Renderer, frame: ui.engine.FrameBuffers, text: [u8]) needs { Native } fails { Error } {
+    if frame.icons.len() == 0 { return r.render(frame, frame.runs, text, frame.clips)? }
+    let icons = std.mem.take(mut r.icons)
+    let (fonts, scale) = (Native.text_of(r.raw), r.scale.factor())
+    let count = icons.lower(frame, text, |shown, size| Native.measure(fonts, scale, shown, size, 0, ""))
+    Native.icon_runs(r.raw, count.to_u32())
+    let drawn = try { r.render(frame, icons.runs, icons.text, icons.clips)? }
+    r.icons = move icons
+    drawn?
+}
+
+priv fn Renderer.render(r: Renderer, frame: ui.engine.FrameBuffers, runs: [ui.engine.TextRun], text: [u8], clips: [ui.engine.ClipRect]) needs { Native } fails { Error } {
     let took = Native.render(
         r.raw, frame.tris, frame.tris.len().to_u32(), frame.quads, frame.quads.len().to_u32()
-        frame.runs, frame.runs.len().to_u32(), text, text.len()
+        runs, runs.len().to_u32(), text, text.len()
         frame.strokes, frame.strokes.len().to_u32(), frame.images, frame.images.len().to_u32()
-        frame.clips, frame.clips.len().to_u32(), 0.0
+        clips, clips.len().to_u32(), 0.0
     )
     if took == 0 { fail .NotDrawn }
 }
 
 /// Uses a font for text runs with this `face`, from `ui.FACE_USER` up. `name` is a family or the
 /// path of a file, and `weight` one of `ui.FACE_REGULAR` to `ui.FACE_BOLD`. Returns whether it was
-/// found: if not, the system's sans-serif font is used.
+/// found: if not, the system's sans-serif font is used. Tell [[Fonts.use_font]] the same.
 pub fn Renderer.use_font(mut r: Renderer, face: u8, name: str, weight: u8) -> bool needs { Native } {
     let bytes: [u8] = name
     Native.register_face(r.raw, face.to_u32(), bytes, bytes.len(), weight.to_u32())

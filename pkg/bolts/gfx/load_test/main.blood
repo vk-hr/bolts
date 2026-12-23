@@ -1,0 +1,31 @@
+/// Prints the size of a text as the library measured it, in 1/64 of a pixel.
+namespace bolts.gfx.load_test
+
+extern service Loader {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+}
+extern service Library { @indirect fn size(function: u64, fonts: u64, face: u32, mut out: [f32]) }
+
+@derive(Copy, Show)
+priv enum Error { NotLoaded }
+
+priv fn size(font: str) -> [f32; 2] needs { bolts.gfx.Native, Loader, Library } fails { Error, bolts.gfx.Error } {
+    let fonts = bolts.gfx.Fonts.open()?
+    defer fonts.close()
+    if !fonts.use_font(ui.FACE_USER, font, ui.FACE_REGULAR) { fail .NoFonts }
+    let now: i32 = 2
+    let library = Loader.dlopen(c"out/gfx/library.so", now)
+    let function = if library == 0 { 0 } else { Loader.dlsym(library, c"load_test_size") }
+    if function == 0 { fail .NotLoaded }
+    let out: [f32; 2] = [0.0, 0.0]
+    Library.size(function, fonts.handle(bolts.gfx.Scale { in_120ths: 180 }), ui.FACE_USER.to_u32(), mut out)
+    out
+}
+
+pub fn main() fails { Error, bolts.gfx.Error, std.sys.IoError } {
+    provide { std.Unsafe } { provide { bolts.gfx.Native, Loader, Library, std.sys.Host } {
+        let s = size(std.sys.Env.var("BOLTS_TEST_FONT") ?? "")?
+        std.sys.Stdio.write_out("${(s[0] * 64.0).to_u32()} ${(s[1] * 64.0).to_u32()}\n")?
+    } }
+}
