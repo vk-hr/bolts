@@ -116,6 +116,9 @@
         };
       });
 
+      # What our packages link.
+      libraries = [ pkgs.wayland ];
+
       shell =
         compiler:
         pkgs.mkShell {
@@ -124,8 +127,31 @@
             clang
             bintools
           ];
+          buildInputs = libraries;
           BLOOD_CC = "${clang}/bin/clang";
         };
+
+      # The packages in package.lock, because checks have no network. After changing package.lock,
+      # set outputHash to pkgs.lib.fakeHash and copy the hash that Nix reports.
+      dependencies =
+        pkgs.runCommand "bolts-dependencies"
+          {
+            nativeBuildInputs = [
+              blood
+              pkgs.git
+              pkgs.cacert
+            ];
+            outputHashMode = "recursive";
+            outputHash = "sha256-DgO4DsLWhuozSb4trUA9YDsSsmGNfERaPoty/VHMeaM=";
+          }
+          ''
+            export HOME=$TMPDIR/home BLOOD_PKG_CACHE=$out
+            mkdir -p $HOME $out
+            cp -r ${self} source
+            chmod -R u+w source
+            (cd source && blood pkg fetch)
+            rm -rf $out/git $out/ffi-symbols
+          '';
 
       # What `nix flake check` runs, with each compiler.
       check =
@@ -137,13 +163,15 @@
               clang
               bintools
             ];
+            buildInputs = libraries;
             env.BLOOD_CC = "${clang}/bin/clang";
           }
           ''
-            export HOME=$TMPDIR/home
+            export HOME=$TMPDIR/home BLOOD_PKG_CACHE=$TMPDIR/packages
             mkdir -p $HOME
+            cp -r ${dependencies} $BLOOD_PKG_CACHE
             cp -r ${self} source
-            chmod -R u+w source
+            chmod -R u+w source $BLOOD_PKG_CACHE
             cd source
             blood check
             blood test

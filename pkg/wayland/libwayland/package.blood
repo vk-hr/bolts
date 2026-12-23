@@ -1,0 +1,11 @@
+/// `wayland.libwayland`: a Wayland connection that uses the system's `libwayland-client`. Choose it
+/// when a GPU driver has to draw into your windows, because drivers only accept its objects.
+Package {
+    name: "wayland.libwayland"
+    caps: []
+    deps: [Dep { name: "wayland" }, Dep { name: "wayland.protocols" }]
+    ffi: Ffi {
+        symbols: ["wl_*", "wayland_libwayland_dispatch", "calloc", "realloc", "free", "memcpy", "strlen", "close", "poll"]
+        linux: Link { libs: ["wayland-client"] }
+    }
+}

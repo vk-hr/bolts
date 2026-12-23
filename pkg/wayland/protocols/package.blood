@@ -1,0 +1,8 @@
+/// `wayland.protocols`: Blood code for the protocols in `xml/`, written by `wayland.scan`.
+Package {
+    name: "wayland.protocols"
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "wayland" }]
+    test_deps: [Dep { name: "wayland.scan" }]
+}

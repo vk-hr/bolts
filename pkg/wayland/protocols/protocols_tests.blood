@@ -1,0 +1,51 @@
+namespace wayland.protocols
+
+const FOLDER: str = "pkg/wayland/protocols"
+
+test "the files here are what wayland.scan writes from xml/" {
+    provide { std.sys.Host } {
+        let protocols: Vec<wayland.scan.Protocol> = []
+        for name in ["cursor-shape-v1", "fractional-scale-v1", "viewporter", "wayland", "wlr-layer-shell-unstable-v1"] {
+            protocols.push(wayland.scan.parse(std.sys.Fs.read("$FOLDER/xml/$name.xml")?)?)
+        }
+        for f in wayland.scan.generate(protocols, "wayland.protocols", [])? {
+            // If this fails, run generate.sh.
+            assert std.sys.Fs.read_text("$FOLDER/${f.name}")? == f.text
+        }
+    }
+}
+
+/// Remembers what was sent.
+priv struct Recorder { sent: Vec<str> }
+impl wayland.Backend for Recorder {
+    fn send(mut b: Recorder, on: wayland.ObjectId, opcode: u32, args: [wayland.Arg]) fails { wayland.Error } {
+        b.sent.push("${on.raw}.$opcode ${args.len()}")
+    }
+    fn create(mut b: Recorder, on: wayland.ObjectId, opcode: u32, args: [wayland.Arg], interface: wayland.Interface, version: Option<u32>) -> wayland.ObjectId fails { wayland.Error } {
+        b.sent.push("${on.raw}.$opcode ${args.len()} ${interface.name} ${version ?? 0}")
+        wayland.ObjectId { raw: 100 + b.sent.len() }
+    }
+    fn next(mut b: Recorder) -> Option<wayland.Event> fails { wayland.Error } { .None }
+    fn version(b: Recorder, id: wayland.ObjectId) -> Option<u32> { .None }
+}
+
+test "methods work with any backend" {
+    let conn = Recorder { sent: [] }
+    let registry = WlRegistry { id: wayland.ObjectId { raw: 2 } }
+    let shell: ZwlrLayerShellV1 = registry.bind(mut conn, 7, 4)?
+    let surface = WlSurface { id: wayland.ObjectId { raw: 3 } }
+    let layer = shell.get_layer_surface(mut conn, surface, .None, .Top, "bar")?
+    layer.set_anchor(mut conn, ZwlrLayerSurfaceV1.Anchor.TOP.with(ZwlrLayerSurfaceV1.Anchor.LEFT))?
+    assert conn.sent == ["2.0 4 zwlr_layer_shell_v1 4", "101.0 5 zwlr_layer_surface_v1 0", "102.1 1"]
+}
+
+test "events are typed, and only for their own object" {
+    let seat = WlSeat { id: wayland.ObjectId { raw: 5 } }
+    let e = wayland.Event { target: seat.id, opcode: 0, args: [.Uint { value: 3 }] }
+    assert seat.event(e) is .Some(.Capabilities { capabilities })
+        && capabilities.has(WlSeat.Capability.POINTER) && !capabilities.has(WlSeat.Capability.TOUCH)
+    assert WlSeat { id: wayland.ObjectId { raw: 6 } }.event(e) == .None
+    assert seat.event(wayland.Event { target: seat.id, opcode: 99, args: [] }) == .None
+    assert WlOutput.Transform.from_u32(1) == .N90 && WlOutput.Transform.from_u32(77) == .Unrecognized { value: 77 }
+    assert WlOutput.Transform.Unrecognized { value: 77 }.to_u32() == 77
+}

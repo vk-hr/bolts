@@ -1,0 +1,93 @@
+/// Objects, message arguments and errors.
+namespace wayland
+
+/// An object on one connection. Only the backend that made it can use it, and it is never given
+/// to another object, so using one after destroying it fails instead of reaching a newer object.
+@derive(Copy, Eq, Hash, Show)
+pub struct ObjectId { pub raw: u64 }
+
+/// A number with 8 fractional bits, as Wayland sends positions and scroll distances.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Fixed { pub raw: i32 }
+
+/// Rounds towards zero to the nearest 1/256. Values that don't fit become the closest that does.
+pub fn Fixed.from_f64(value: f64) -> Fixed { Fixed { raw: (value * 256.0).to_i32() } }
+pub fn Fixed.to_f64(f: Fixed) -> f64 { f.raw.to_f64() / 256.0 }
+
+/// The value of one argument.
+@derive(Eq, Show)
+pub enum Arg {
+    Int { value: i32 }
+    Uint { value: u32 }
+    Fixed { value: Fixed }
+    Str { value: Option<str> }
+    /// In an event, `.None` can also mean that we already destroyed the object.
+    Object { value: Option<ObjectId> }
+    /// Where the object a request creates goes. In an event, a new object is an `Object`.
+    New
+    Array { value: Vec<u8> }
+    /// A file descriptor. The backend owns it: it closes one in a request after sending it, and one
+    /// in an event unless you take it.
+    Fd { raw: i32 }
+}
+
+/// The type of one argument.
+@derive(Eq, Show)
+pub enum Kind {
+    Int
+    Uint
+    Fixed
+    Str { nullable: bool }
+    Object { nullable: bool }
+    /// `interface` is empty when the request chooses it, as `wl_registry.bind` does.
+    New { interface: str }
+    Array
+    Fd
+}
+
+/// A request or an event. Its place in the list is its opcode.
+@derive(Eq, Show)
+pub struct Message {
+    pub name: str
+    /// The first version of the interface that has it.
+    pub since: u32
+    /// Whether the object is gone after it.
+    pub destroys: bool
+    pub args: Vec<Kind>
+}
+
+/// What a backend must know about an interface.
+@derive(Eq, Show)
+pub struct Interface {
+    pub name: str
+    pub version: u32
+    pub requests: Vec<Message>
+    pub events: Vec<Message>
+    /// The interfaces of the objects its events create.
+    pub creates: Vec<Interface>
+}
+
+/// An event as it arrives. `WlPointer.event` and the like turn it into a typed one.
+@derive(Eq, Show)
+pub struct Event {
+    pub target: ObjectId
+    pub opcode: u32
+    pub args: Vec<Arg>
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The object's version doesn't have this request yet. Nothing was sent.
+    TooOld { request: str, needs: u32, has: u32 }
+    /// The request's object, or one in its arguments, was destroyed. Nothing was sent.
+    Destroyed { object: ObjectId }
+    /// An argument has the wrong type, is missing, or holds text with a NUL. Nothing was sent.
+    BadArgument { request: str, index: u64 }
+    /// Wayland messages hold at most 4096 bytes. Nothing was sent.
+    TooLong { request: str }
+    /// The compositor ended the connection because of something we did. `message` is empty with
+    /// `libwayland`, which prints it to standard error instead.
+    Protocol { interface: str, code: u32, message: str }
+    /// The connection is gone.
+    Closed { reason: str }
+}

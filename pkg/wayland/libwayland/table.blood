@@ -1,0 +1,47 @@
+/// The tables `libwayland` needs to understand a protocol: `struct wl_interface`.
+namespace wayland.libwayland
+
+/// Builds the table for `interface`. `built` has the names and addresses of earlier ones, which
+/// must include those of the objects its events create.
+priv fn build_table(mut memory: Vec<u64>, interface: wayland.Interface, built: Vec<(str, u64)>) -> u64 needs { Native } {
+    // struct wl_interface { char *name; int version, method_count; wl_message *methods; int event_count; wl_message *events; }
+    let name = keep(mut memory, copy_in(interface.name))
+    let methods = messages(mut memory, interface.requests, built)
+    let events = messages(mut memory, interface.events, built)
+    let counts = interface.version.to_u64() | interface.requests.len() << 32
+    keep(mut memory, copy_words([name, counts, methods, interface.events.len(), events]))
+}
+
+/// Remembers memory to free with the connection.
+priv fn keep(mut memory: Vec<u64>, at: u64) -> u64 { memory.push(at); at }
+
+/// struct wl_message { char *name; char *signature; wl_interface **types; }
+priv fn messages(mut memory: Vec<u64>, list: Vec<wayland.Message>, built: Vec<(str, u64)>) -> u64 needs { Native } {
+    let words: Vec<u64> = []
+    for m in list {
+        // Types are only needed to create the objects that events bring.
+        let types: Vec<u64> = [0 for _ in 0..m.args.len()]
+        for a in 0..m.args.len() {
+            if m.args[a] is .New { interface: wanted } {
+                for (name, at) in built { if name == wanted { types[a] = at } }
+            }
+        }
+        words.push(keep(mut memory, copy_in(m.name)))
+        words.push(keep(mut memory, copy_in(signature(m))))
+        words.push(keep(mut memory, copy_words(types)))
+    }
+    keep(mut memory, copy_words(words))
+}
+
+/// Such as `3?ou`: since version 3, an object or NULL, then a number.
+priv fn signature(m: wayland.Message) -> str {
+    let out = if m.since > 1 { "${m.since}" } else { "" }
+    for a in m.args {
+        out.push(match a {
+            .Int => "i", .Uint => "u", .Fixed => "f", .New { .. } => "n", .Array => "a", .Fd => "h"
+            .Str { nullable } => if nullable { "?s" } else { "s" }
+            .Object { nullable } => if nullable { "?o" } else { "o" }
+        })
+    }
+    out
+}

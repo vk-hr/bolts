@@ -1,0 +1,79 @@
+/// Events on their way out of C.
+///
+/// `libwayland` calls [[dispatch]] for every event. The event's data is only valid during that
+/// call, so it is copied into a list in C memory, which grows as needed. No other Blood code runs
+/// inside the callback.
+namespace wayland.libwayland
+
+// The list starts with these four words: where its items are, bytes used, bytes allocated, and
+// whether memory ran out. An event is its object, opcode and argument count, then the arguments.
+// Each is its letter from the signature, a value, and for text and arrays the bytes, padded to 8.
+const LIST_WORDS: u64 = 4
+/// The value for text that is NULL.
+const NO_TEXT: u64 = 18446744073709551615
+
+priv fn put<T: std.Copy>(at: u64, move v: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(move v) }
+priv fn load<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
+
+/// Where the next `size` bytes go, which must be a multiple of 8.
+priv fn room(list: u64, size: u64) -> Option<u64> needs { Native, std.Unsafe } {
+    if load<u64>(list + 24) != 0 { return .None }
+    let used = load<u64>(list + 8)
+    let have = load<u64>(list + 16)
+    if used + size > have {
+        let want = std.num.max(have * 2, used + size + 1024)
+        let moved = Native.realloc(load<u64>(list), want)
+        if moved == 0 { put<u64>(list + 24, 1); return .None }
+        put<u64>(list, moved)
+        put<u64>(list + 16, want)
+    }
+    put<u64>(list + 8, used + size)
+    .Some(load<u64>(list) + used)
+}
+priv fn append(list: u64, word: u64) needs { Native, std.Unsafe } {
+    if room(list, 8) is .Some(at) { put<u64>(at, word) }
+}
+priv fn append_bytes(list: u64, from: u64, len: u64) needs { Native, std.Unsafe } {
+    append(list, len)
+    if room(list, padded(len)) is .Some(at) { for i in 0..len { put<u8>(at + i, load<u8>(from + i)) } }
+}
+priv fn padded(len: u64) -> u64 { (len + 7) / 8 * 8 }
+
+/// `args` is an array of `union wl_argument`, 8 bytes each. `message` is a `wl_message`, whose
+/// second word is the signature.
+@c_fn("wayland_libwayland_dispatch")
+priv fn dispatch(list: u64, target: u64, opcode: u32, message: u64, args: u64) -> i32 {
+    provide { Native, std.Unsafe } {
+        let signature = load<u64>(message + 8)
+        let count: u64 = 0
+        let at = signature
+        while load<u8>(at) != 0 { if is_type(load<u8>(at)) { count += 1 }; at += 1 }
+        append(list, target)
+        append(list, opcode.to_u64())
+        append(list, count)
+        at = signature
+        let arg = args
+        while load<u8>(at) != 0 {
+            let letter = load<u8>(at)
+            at += 1
+            if !is_type(letter) { continue }
+            append(list, letter.to_u64())
+            let word = load<u64>(arg)
+            arg += 8
+            if letter == 's' {
+                if word == 0 { append(list, NO_TEXT) } else { append_bytes(list, word, Native.strlen(word)) }
+            } else if letter == 'a' {
+                // A `wl_array` is its size, its capacity and a pointer.
+                append_bytes(list, load<u64>(word + 16), load<u64>(word))
+            } else {
+                append(list, word)
+                // Its own events can follow right away, so it must reach this list now.
+                if letter == 'n' && word != 0 { let _ = Native.wl_proxy_add_dispatcher(word, Native.dispatcher(), list, 0) }
+            }
+        }
+    }
+    0
+}
+
+/// Signatures also hold a version, and `?` for arguments that can be NULL.
+priv fn is_type(letter: u8) -> bool { letter != '?' && (letter < '0' || letter > '9') }

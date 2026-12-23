@@ -1,0 +1,65 @@
+/// The C functions, and moving data in and out of C memory.
+namespace wayland.libwayland
+
+/// `libwayland-client` and a few functions from libc. Provide it in `main`:
+/// `provide { wayland.libwayland.Native } { ... }`.
+///
+/// Addresses in C memory are plain numbers, and 0 is NULL.
+pub extern service Native {
+    priv fn wl_display_connect(name: u64) -> u64 = "wl_display_connect"
+    priv fn wl_display_connect_to_fd(fd: i32) -> u64 = "wl_display_connect_to_fd"
+    priv fn wl_display_disconnect(d: u64) = "wl_display_disconnect"
+    priv fn wl_display_get_fd(d: u64) -> i32 = "wl_display_get_fd"
+    priv fn wl_display_get_error(d: u64) -> i32 = "wl_display_get_error"
+    priv fn wl_display_get_protocol_error(d: u64, @ptr mut interface: [u64], id: u64) -> u32 = "wl_display_get_protocol_error"
+    priv fn wl_display_flush(d: u64) -> i32 fails { std.os.Errno } = "wl_display_flush"
+    priv fn wl_display_prepare_read(d: u64) -> i32 = "wl_display_prepare_read"
+    priv fn wl_display_cancel_read(d: u64) = "wl_display_cancel_read"
+    priv fn wl_display_read_events(d: u64) -> i32 = "wl_display_read_events"
+    priv fn wl_display_dispatch_pending(d: u64) -> i32 = "wl_display_dispatch_pending"
+    priv fn wl_proxy_marshal_array_flags(p: u64, opcode: u32, interface: u64, version: u32, flags: u32, @ptr args: [u64]) -> u64 = "wl_proxy_marshal_array_flags"
+    priv fn wl_proxy_add_dispatcher(p: u64, f: std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>, listener: u64, user: u64) -> i32 = "wl_proxy_add_dispatcher"
+    priv fn wl_proxy_get_listener(p: u64) -> u64 = "wl_proxy_get_listener"
+    priv fn wl_proxy_get_user_data(p: u64) -> u64 = "wl_proxy_get_user_data"
+    priv fn wl_proxy_set_user_data(p: u64, user: u64) = "wl_proxy_set_user_data"
+    priv fn wl_proxy_destroy(p: u64) = "wl_proxy_destroy"
+    @c_symbol("wayland_libwayland_dispatch") priv fn dispatcher() -> std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>
+    priv fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    priv fn realloc(p: u64, size: u64) -> u64 = "realloc"
+    priv fn free(p: u64) = "free"
+    priv fn read_bytes(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
+    priv fn read_words(@ptr mut to: [u64], from: u64, len: u64) -> u64 = "memcpy"
+    priv fn write_bytes(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
+    priv fn write_words(to: u64, @ptr from: [u64], len: u64) -> u64 = "memcpy"
+    priv fn strlen(text: u64) -> u64 = "strlen"
+    priv fn close(fd: i32) -> i32 = "close"
+    priv fn poll(@ptr mut fds: [u32], n: u64, timeout_ms: i32) -> i32 = "poll"
+}
+
+/// Zeroed memory. Without any left the program ends, as it does everywhere else in Blood.
+priv fn allocate(size: u64) -> u64 needs { Native } {
+    let at = Native.calloc(1, std.num.max(size, 8))
+    assert at != 0
+    at
+}
+/// A copy of the bytes, with a NUL after them.
+priv fn copy_in(bytes: [u8]) -> u64 needs { Native } {
+    let at = allocate(bytes.len() + 1)
+    let _ = Native.write_bytes(at, bytes, bytes.len())
+    at
+}
+priv fn copy_words(words: [u64]) -> u64 needs { Native } {
+    let at = allocate(words.len() * 8)
+    let _ = Native.write_words(at, words, words.len() * 8)
+    at
+}
+priv fn copy_out(at: u64, len: u64) -> Vec<u8> needs { Native } {
+    let out: Vec<u8> = [0 for _ in 0..len]
+    let _ = Native.read_bytes(mut out, at, len)
+    out
+}
+priv fn words_out(at: u64, count: u64) -> Vec<u64> needs { Native } {
+    let out: Vec<u64> = [0 for _ in 0..count]
+    let _ = Native.read_words(mut out, at, count * 8)
+    out
+}

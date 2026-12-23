@@ -1,0 +1,206 @@
+/// Reads protocol XML.
+namespace wayland.scan
+
+/// One element's attributes, with enough context for a useful error.
+priv struct Element { name: str, line: u64, attributes: Vec<(str, str)> }
+
+priv fn Element.optional(e: Element, name: str) -> Option<str> {
+    for (key, value) in e.attributes { if key == name { return .Some(value.clone()) } }
+    .None
+}
+priv fn Element.required(e: Element, name: str) -> str fails { Error } {
+    match e.optional(name) {
+        .Some(value) => value
+        .None => fail .MissingAttribute { element: e.name.clone(), attribute: name.clone(), line: e.line }
+    }
+}
+priv fn Element.flag(e: Element, name: str) -> bool { e.optional(name) == .Some("true") }
+priv fn Element.version(e: Element, name: str) -> Option<u32> fails { Error } {
+    match e.optional(name) { .Some(text) => .Some(number(e, name, text)?), .None => .None }
+}
+
+/// Decimal or `0x` hexadecimal. Enum values may use all 32 bits.
+priv fn number(e: Element, attribute: str, text: str) -> u32 fails { Error } {
+    let hex = std.text.starts_with(text, "0x")
+    let digits: [u8] = text
+    let value: u64 = 0
+    let from: u64 = if hex { 2 } else { 0 }
+    let ok = digits.len() > from
+    for i in from..digits.len() {
+        let c = digits[i]
+        let digit: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if hex && c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
+            else if hex && c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 }
+            else { ok = false; break }
+        value = value * (if hex { 16 } else { 10 }) + digit
+        if value > std.u32.MAX.to_u64() { ok = false; break }
+    }
+    if !ok { fail .BadValue { attribute: attribute.clone(), value: text.clone(), line: e.line } }
+    value.to_u32()
+}
+
+priv fn kind(e: Element) -> Kind fails { Error } {
+    let text = e.required("type")?
+    if text == "int" { return .Int }
+    if text == "uint" { return .Uint }
+    if text == "fixed" { return .Fixed }
+    if text == "string" { return .Str }
+    if text == "object" { return .Object }
+    if text == "new_id" { return .New }
+    if text == "array" { return .Array }
+    if text == "fd" { return .Fd }
+    fail .BadValue { attribute: "type", value: text, line: e.line }
+}
+
+/// Which element the next `arg`, `entry` or description belongs to.
+@derive(Copy, Eq)
+priv enum Place { Nowhere, Protocol, Interface, Request, Event, Enum, Entry, Arg }
+
+pub fn parse(source: [u8]) -> Protocol fails { Error } {
+    let scanner = xml.Scanner.new()
+    scanner.push(source)
+    scanner.finish()
+    let p = Protocol { name: "", copyright: "", interfaces: [] }
+    let open: Vec<Place> = []
+    // The text and summary of the description or copyright we're in.
+    let text = ""
+    let summary = ""
+    let line: u64 = 1
+    let counted: u64 = 0
+    loop {
+        let step = scanner.next() catch { _ => fail .BadXml { at: scanner.offset() } }
+        let token = match step { .Token { token } => token, .NeedMore | .Eof => break }
+        let buffer = scanner.buffer()
+        for i in counted..token.start { if buffer[i] == '\n' { line += 1 } }
+        counted = std.num.max(counted, token.start)
+        let place = if open.len() == 0 { Place.Nowhere } else { open[open.len() - 1] }
+        match token.kind {
+            .Text => text.push(xml.decode(token.content(buffer)))
+            .Cdata => text.push(std.text.from_utf8_lossy(token.content(buffer)))
+            .StartTag | .EmptyTag => {
+                let e = Element { name: std.text.from_utf8_lossy(token.qualified(buffer)), line, attributes: [] }
+                let attributes = token.attrs(buffer)
+                while attributes.next(buffer) is .Some(a) {
+                    e.attributes.push((std.text.from_utf8_lossy(a.qualified(buffer)), a.value(buffer)))
+                }
+                if e.name == "description" { summary = e.optional("summary") ?? "" }
+                if e.name == "description" || e.name == "copyright" { text = "" }
+                let next = begin(mut p, e, place)?
+                if token.kind is .StartTag { open.push(next) }
+                else if e.name == "description" { set_doc(mut p, place, join_doc(summary, "")) }
+            }
+            .EndTag => {
+                if token.named(buffer, "copyright") { p.copyright = dedent(text) }
+                if token.named(buffer, "description") {
+                    // The place of a description is that of the element around it.
+                    set_doc(mut p, place, join_doc(summary, dedent(text)))
+                }
+                open.truncate(std.num.max(open.len(), 1) - 1)
+            }
+            _ => ()
+        }
+    }
+    if p.name == "" { fail .NoProtocol }
+    p
+}
+
+/// Adds an element to the protocol and returns where its children belong.
+priv fn begin(mut p: Protocol, e: Element, place: Place) -> Place fails { Error } {
+    if e.name == "protocol" { p.name = e.required("name")?; return .Protocol }
+    if e.name == "description" || e.name == "copyright" { return place }
+    if e.name == "interface" {
+        let version = number(e, "version", e.required("version")?)?
+        p.interfaces.push(Interface { name: e.required("name")?, version, doc: "", requests: [], events: [], enums: [] })
+        return .Interface
+    }
+    let misplaced = Error.Misplaced { element: e.name.clone(), line: e.line }
+    if p.interfaces.len() == 0 { fail misplaced }
+    let i = p.interfaces.len() - 1
+    if e.name == "request" || e.name == "event" {
+        if place != .Interface { fail misplaced }
+        let m = Message {
+            name: e.required("name")?, doc: "", since: e.version("since")? ?? 1
+            deprecated: e.version("deprecated-since")?, destructor: e.optional("type") == .Some("destructor"), args: []
+        }
+        if e.name == "event" { p.interfaces[i].events.push(m); return .Event }
+        p.interfaces[i].requests.push(m)
+        return .Request
+    }
+    if e.name == "enum" {
+        if place != .Interface { fail misplaced }
+        p.interfaces[i].enums.push(Enum { name: e.required("name")?, doc: "", since: e.version("since")? ?? 1, bitfield: e.flag("bitfield"), entries: [] })
+        return .Enum
+    }
+    if e.name == "entry" {
+        if place != .Enum { fail misplaced }
+        let value = number(e, "value", e.required("value")?)?
+        let entry = Entry {
+            name: e.required("name")?, doc: join_doc(e.optional("summary") ?? "", ""), value
+            since: e.version("since")? ?? 1, deprecated: e.version("deprecated-since")?
+        }
+        let n = p.interfaces[i].enums.len() - 1
+        p.interfaces[i].enums[n].entries.push(entry)
+        return .Entry
+    }
+    if e.name == "arg" {
+        let arg = Arg {
+            name: e.required("name")?, kind: kind(e)?, summary: e.optional("summary") ?? "", interface: e.optional("interface")
+            nullable: e.flag("allow-null"), values: e.optional("enum")
+        }
+        match place {
+            .Request => { let n = p.interfaces[i].requests.len() - 1; p.interfaces[i].requests[n].args.push(arg) }
+            .Event => { let n = p.interfaces[i].events.len() - 1; p.interfaces[i].events[n].args.push(arg) }
+            _ => fail misplaced
+        }
+        return .Arg
+    }
+    // Elements added to the format later don't have to stop us.
+    .Nowhere
+}
+
+priv fn set_doc(mut p: Protocol, place: Place, move doc: str) {
+    if p.interfaces.len() == 0 { return }
+    let i = p.interfaces.len() - 1
+    match place {
+        .Interface => p.interfaces[i].doc = move doc
+        .Request => { let n = p.interfaces[i].requests.len() - 1; p.interfaces[i].requests[n].doc = move doc }
+        .Event => { let n = p.interfaces[i].events.len() - 1; p.interfaces[i].events[n].doc = move doc }
+        .Enum => { let n = p.interfaces[i].enums.len() - 1; p.interfaces[i].enums[n].doc = move doc }
+        .Entry => {
+            let n = p.interfaces[i].enums.len() - 1
+            let k = p.interfaces[i].enums[n].entries.len() - 1
+            p.interfaces[i].enums[n].entries[k].doc = move doc
+        }
+        _ => ()
+    }
+}
+
+/// The summary as a sentence, then the text.
+priv fn join_doc(summary: str, body: str) -> str {
+    let words = std.text.trim(summary)
+    // Summaries are written like "create new surface".
+    let first: [u8] = words
+    let out = if first.len() > 0 && first[0] >= 'a' && first[0] <= 'z' {
+        "${std.text.from_scalar(first[0].to_u32() - 32)}${words[1..words.len()]}"
+    } else { words.clone() }
+    if out != "" && !std.text.ends_with(out, ".") { out.push(".") }
+    // Some files break a summary over two lines.
+    out = std.text.join([std.text.trim(l) for l in out.split("\n")], " ")
+    if out != "" && body != "" { out.push("\n\n") }
+    out.push(body)
+    out
+}
+
+/// Removes the indentation every line shares, and blank lines at both ends.
+priv fn dedent(text: str) -> str {
+    let lines: Vec<str> = [std.text.trim_end(std.text.replace(l, "\t", "        ")) for l in text.split("\n")]
+    let shared = std.u64.MAX
+    for l in lines { if l != "" { shared = std.num.min(shared, l.len() - std.text.trim_start(l).len()) } }
+    let out = ""
+    for l in lines {
+        if l == "" && out == "" { continue }
+        if out != "" { out.push("\n") }
+        if l != "" { out.push(l[shared..l.len()]) }
+    }
+    std.text.trim_end(out)
+}

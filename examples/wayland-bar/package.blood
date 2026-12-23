@@ -1,0 +1,12 @@
+/// `wayland-bar`: a coloured bar at the top of the screen that changes colour when clicked.
+Package {
+    name: "wayland_bar"
+    entry: "wayland_bar.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "wayland" }
+        Dep { name: "wayland.protocols" }
+        Dep { name: "wayland.libwayland", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["memfd_create"] }
+}

@@ -1,0 +1,216 @@
+/// These play the compositor on the other end of a socket, byte by byte.
+namespace wayland.libwayland
+
+/// Queues one message. Its size and opcode share the second word.
+priv fn message(mut out: std.bytes.Bytes, object: u32, opcode: u32, body: [u8]) {
+    out.push_u32_le(object)
+    out.push_u32_le((8 + body.len()).to_u32() << 16 | opcode)
+    out.push_bytes(body)
+}
+priv fn number(mut out: std.bytes.Bytes, value: u32) { out.push_u32_le(value) }
+priv fn text(mut out: std.bytes.Bytes, value: str) {
+    out.push_u32_le((value.len() + 1).to_u32())
+    out.push_str(value)
+    out.push_byte(0)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+priv fn numbers(values: Vec<u32>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for v in values { out.push_u32_le(v) }
+    out
+}
+
+/// What the client sent since the last call, as words.
+priv fn received(fd: std.os.Fd) -> Vec<u32> needs { std.os.Libc } fails { std.os.Errno } {
+    let raw: Vec<u8> = [0 for _ in 0..8192]
+    let n = fd.read(mut raw)?
+    [raw[i * 4].to_u32() | raw[i * 4 + 1].to_u32() << 8 | raw[i * 4 + 2].to_u32() << 16 | raw[i * 4 + 3].to_u32() << 24 for i in 0..n / 4]
+}
+priv fn write_all(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.write_all(fd, bytes.view_of())?
+}
+/// Everything that has arrived.
+priv fn drain(mut c: Connection) -> Vec<wayland.Event> fails { wayland.Error } {
+    let out: Vec<wayland.Event> = []
+    while c.next()? is .Some(e) { out.push(e) }
+    out
+}
+
+test "requests reach the compositor in order, and only after submitting" {
+    provide { Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let c = Connection.from_fd(move ours)?
+        let registry = c.display().get_registry(mut c)?
+        let compositor: wayland.protocols.WlCompositor = registry.bind(mut c, 7, 4)?
+        let surface = compositor.create_surface(mut c)?
+        surface.damage(mut c, -1, 2, 3, 4)?
+        surface.destroy(mut c)?
+        c.wait(0)?
+        assert received(theirs)? == [
+            1, 12 << 16 | 1, 2                                                          // get_registry → 2
+            2, 40 << 16 | 0, 7, 14, 0x635f6c77, 0x6f706d6f, 0x6f746973, 0x72, 4, 3      // bind "wl_compositor" → 3
+            3, 12 << 16 | 0, 4                                                          // create_surface → 4
+            4, 24 << 16 | 2, 0xffffffff, 2, 3, 4                                        // damage
+            4, 8 << 16 | 0                                                              // destroy
+        ]
+        assert c.version(compositor.id) == .Some(4) && c.version(surface.id) == .None
+        let gone = try { surface.commit(mut c)?; wayland.Error.Closed { reason: "worked" } } catch { e => e }
+        assert gone == .Destroyed { object: surface.id }
+        c.close()
+    }
+}
+
+test "events arrive with their text, objects and arrays" {
+    provide { Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let c = Connection.from_fd(move ours)?
+        let registry = c.display().get_registry(mut c)?
+        let seat: wayland.protocols.WlSeat = registry.bind(mut c, 1, 5)?
+        let compositor: wayland.protocols.WlCompositor = registry.bind(mut c, 2, 4)?
+        let surface = compositor.create_surface(mut c)?
+        let keyboard = seat.get_keyboard(mut c)?
+        let manager: wayland.protocols.WlDataDeviceManager = registry.bind(mut c, 3, 3)?
+        let device = manager.get_data_device(mut c, seat)?
+        c.wait(0)?
+
+        // libwayland numbers objects from 2 in the order they were made, and the compositor's from 0xff000000.
+        let out = std.bytes.Bytes.new()
+        let global = numbers([9])
+        text(mut global, "wl_output")
+        number(mut global, 4)
+        message(mut out, 2, 0, global)
+        message(mut out, 6, 1, numbers([33, 5, 8, 30, 48]))
+        // A new object, then an event for it in the same batch.
+        message(mut out, 8, 0, numbers([0xff000000]))
+        let mime = std.bytes.Bytes.new()
+        text(mut mime, "text/plain")
+        message(mut out, 0xff000000, 0, mime)
+        write_all(theirs, out)?
+        c.wait(1000)?
+
+        let events = drain(mut c)?
+        assert events.len() == 4
+        assert registry.event(events[0]) == .Some(.Global { name: 9, interface: "wl_output", version: 4 })
+        assert keyboard.event(events[1]) == .Some(.Enter { serial: 33, surface: .Some(surface), keys: [30, 0, 0, 0, 48, 0, 0, 0] })
+        assert device.event(events[2]) is .Some(.DataOffer { id: offer })
+            && offer.event(events[3]) == .Some(.Offer { mime_type: "text/plain" })
+            && c.version(offer.id) == .Some(3)
+        c.close()
+    }
+}
+
+test "events for destroyed objects are dropped" {
+    provide { Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let c = Connection.from_fd(move ours)?
+        let registry = c.display().get_registry(mut c)?
+        let compositor: wayland.protocols.WlCompositor = registry.bind(mut c, 1, 4)?
+        let output: wayland.protocols.WlOutput = registry.bind(mut c, 2, 3)?
+        let kept = compositor.create_surface(mut c)?
+        let destroyed = compositor.create_surface(mut c)?
+        let callback = c.display().sync(mut c)?
+        c.wait(0)?
+        let out = std.bytes.Bytes.new()
+        message(mut out, 5, 0, numbers([4]))
+        message(mut out, 6, 0, numbers([4]))
+        message(mut out, 7, 0, numbers([77]))
+        write_all(theirs, out)?
+        c.wait(1000)?
+
+        // They have arrived, but nobody has looked at them yet.
+        destroyed.destroy(mut c)?
+        output.release(mut c)?
+        c.wait(0)?
+        let events = drain(mut c)?
+        assert events.len() == 2
+        assert kept.event(events[0]) == .Some(.Enter { output: .None })
+        // `done` also ends its object.
+        assert callback.event(events[1]) == .Some(.Done { callback_data: 77 })
+        assert c.version(callback.id) == .None
+        c.close()
+    }
+}
+
+test "many events at once all arrive" {
+    provide { Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let c = Connection.from_fd(move ours)?
+        let registry = c.display().get_registry(mut c)?
+        c.wait(0)?
+        let out = std.bytes.Bytes.new()
+        for i in 0..5000 { message(mut out, 2, 1, numbers([i.to_u32()])) }
+        write_all(theirs, out)?
+        let events: Vec<wayland.Event> = []
+        while events.len() < 5000 { c.wait(1000)?; for e in drain(mut c)? { events.push(e.clone()) } }
+        assert events.len() == 5000
+        assert registry.event(events[4999]) == .Some(.GlobalRemove { name: 4999 })
+        c.close()
+    }
+}
+
+priv fn failure(mut c: Connection) -> Option<wayland.Error> needs { Native } {
+    for _ in 0..3 { c.wait(100) catch { e => return .Some(e) } }
+    .None
+}
+
+test "says why the compositor ended the connection" {
+    provide { Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        errdefer std.os.close_quiet(move theirs)
+        let c = Connection.from_fd(move ours)?
+        let registry = c.display().get_registry(mut c)?
+        let compositor: wayland.protocols.WlCompositor = registry.bind(mut c, 1, 4)?
+        let _ = compositor.create_surface(mut c)?
+        c.wait(0)?
+        // Closing with requests unread would discard the reason.
+        let _ = received(theirs)?
+        let body = numbers([4, 2])
+        text(mut body, "bad size")
+        let out = std.bytes.Bytes.new()
+        message(mut out, 1, 0, body)
+        write_all(theirs, out)?
+        std.os.close_quiet(move theirs)
+        let why = failure(mut c)
+        assert why == .Some(.Protocol { interface: "wl_surface", code: 2, message: "" })
+        c.close()
+    }
+}
+
+test "notices that the compositor left" {
+    provide { Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        errdefer std.os.close_quiet(move theirs)
+        let c = Connection.from_fd(move ours)?
+        std.os.close_quiet(move theirs)
+        let why = failure(mut c)
+        assert why is .Some(.Closed { .. })
+        c.close()
+    }
+}
+
+test "a descriptor in a request is closed once, even if the request fails" {
+    provide { Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let c = Connection.from_fd(move ours)?
+        let registry = c.display().get_registry(mut c)?
+        let shm: wayland.protocols.WlShm = registry.bind(mut c, 1, 2)?
+        for fails in [false, true] {
+            if fails { shm.release(mut c)? }
+            let (sent, other) = std.os.unix_pair()?
+            defer std.os.close_quiet(move other)
+            let made = try { let _ = shm.create_pool(mut c, move sent, 4096)?; true } catch { wayland.Error.Destroyed { .. } => false, _ => ? }
+            assert made != fails
+            c.wait(0)?
+            if !fails { continue }
+            // Reading gets the end only once every copy of the other side is closed.
+            let byte: Vec<u8> = [0]
+            assert other.read(mut byte)? == 0
+        }
+        c.close()
+    }
+}

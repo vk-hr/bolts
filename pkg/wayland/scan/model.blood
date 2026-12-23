@@ -1,0 +1,63 @@
+/// A protocol as its XML describes it, before any Blood names are chosen.
+namespace wayland.scan
+
+@derive(Eq, Show)
+pub struct Protocol { pub name: str, pub copyright: str, pub interfaces: Vec<Interface> }
+
+@derive(Eq, Show)
+pub struct Interface {
+    pub name: str
+    pub version: u32
+    pub doc: str
+    pub requests: Vec<Message>
+    pub events: Vec<Message>
+    pub enums: Vec<Enum>
+}
+
+/// A request or an event. Its place in the list is its opcode.
+@derive(Eq, Show)
+pub struct Message {
+    pub name: str
+    pub doc: str
+    pub since: u32
+    pub deprecated: Option<u32>
+    pub destructor: bool
+    pub args: Vec<Arg>
+}
+
+@derive(Eq, Show)
+pub struct Arg {
+    pub name: str
+    pub kind: Kind
+    pub summary: str
+    /// For `Object` and `New`, the interface if there's only one it can be.
+    pub interface: Option<str>
+    pub nullable: bool
+    /// The enum whose values it holds: `name` in the same interface, or `interface.name`.
+    pub values: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Int, Uint, Fixed, Str, Object, New, Array, Fd }
+
+@derive(Eq, Show)
+pub struct Enum { pub name: str, pub doc: str, pub since: u32, pub bitfield: bool, pub entries: Vec<Entry> }
+
+@derive(Eq, Show)
+pub struct Entry { pub name: str, pub doc: str, pub value: u32, pub since: u32, pub deprecated: Option<u32> }
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The file isn't XML, or ends in the middle.
+    BadXml { at: u64 }
+    /// The file is XML, but not a protocol.
+    NoProtocol
+    MissingAttribute { element: str, attribute: str, line: u64 }
+    BadValue { attribute: str, value: str, line: u64 }
+    /// An element is somewhere it can't be, such as an `arg` outside a request.
+    Misplaced { element: str, line: u64 }
+    /// Two files describe the same interface, such as the unstable and stable ones of a protocol.
+    DuplicateInterface { name: str }
+    /// An event creates an object of an interface that isn't in any of the files.
+    MissingInterface { name: str, used_by: str }
+}

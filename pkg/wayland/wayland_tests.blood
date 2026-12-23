@@ -1,0 +1,44 @@
+namespace wayland
+
+priv fn thing() -> Interface {
+    Interface {
+        name: "thing", version: 3, events: [], creates: []
+        requests: [
+            Message { name: "say", since: 1, destroys: false, args: [.Str { nullable: false }, .Object { nullable: true }] }
+            Message { name: "shout", since: 3, destroys: false, args: [] }
+        ]
+    }
+}
+priv fn checked(version: u32, opcode: u32, args: [Arg]) -> Option<Error> {
+    check_request(thing(), version, opcode, args) catch { e => return .Some(e) }
+    .None
+}
+
+test "requests are checked before they are sent" {
+    assert checked(1, 0, [.Str { value: .Some("hi") }, .Object { value: .None }]) == .None
+    assert checked(2, 1, []) == .Some(.TooOld { request: "thing.shout", needs: 3, has: 2 })
+    assert checked(3, 1, []) == .None
+    assert checked(1, 0, [.Str { value: .None }, .Object { value: .None }]) == .Some(.BadArgument { request: "thing.say", index: 0 })
+    assert checked(1, 0, [.Str { value: .Some("a\0b") }, .Object { value: .None }]) == .Some(.BadArgument { request: "thing.say", index: 0 })
+    assert checked(1, 0, [.Str { value: .Some("a") }]) == .Some(.BadArgument { request: "thing.say", index: 1 })
+    assert checked(1, 1, [.New]) == .Some(.TooOld { request: "thing.shout", needs: 3, has: 1 })
+    assert checked(3, 1, [.New]) == .Some(.BadArgument { request: "thing.shout", index: 0 })
+}
+
+test "a message holds at most 4096 bytes" {
+    // 8 for the header, 4 for the length, 4 for the object, and the text with its NUL.
+    assert checked(1, 0, [.Str { value: .Some(std.text.repeat("x", 4079)) }, .Object { value: .None }]) == .None
+    assert checked(1, 0, [.Str { value: .Some(std.text.repeat("x", 4080)) }, .Object { value: .None }]) == .Some(.TooLong { request: "thing.say" })
+}
+
+test "fixed-point numbers" {
+    assert Fixed.from_f64(1.5) == Fixed { raw: 384 }
+    assert Fixed.from_f64(-0.25).to_f64() == -0.25
+    assert Fixed.from_f64(1.0e12).raw == std.i32.MAX
+}
+
+test "reading an argument that isn't there gives zero" {
+    let e = Event { target: ObjectId { raw: 1 }, opcode: 0, args: [.Uint { value: 7 }] }
+    assert e.uint(0) == 7 && e.int(0) == 0 && e.uint(9) == 0 && e.fd(1) == -1
+    assert e.text(0) == .None && e.object(0) == .None
+}

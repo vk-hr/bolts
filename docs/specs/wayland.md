@@ -18,10 +18,14 @@ One API for objects, requests and events, with two backends behind it. See [deci
 
 ```blood
 pub trait Backend {
-    fn send(mut b: Self, on: ObjectId, req: Request) -> ObjectId fails { Error }
+    fn send(mut b: Self, on: ObjectId, opcode: u32, args: [Arg]) fails { Error }
+    fn create(mut b: Self, on: ObjectId, opcode: u32, args: [Arg], interface: Interface, version: Option<u32>) -> ObjectId fails { Error }
     fn next(mut b: Self) -> Option<Event> fails { Error }
+    fn version(b: Self, id: ObjectId) -> Option<u32>
 }
 ```
+
+None of these do I/O, with either backend. Requests are checked and queued, and events have already arrived. Blood requires this: a function that calls C must say so in its signature, and shared protocol code can't.
 
 `ObjectId` is opaque, because each backend identifies objects its own way. Generated protocol code uses only this trait, so it works with both. What differs is how bytes move:
 
@@ -70,12 +74,16 @@ Broken input returns an error. It never traps, because the compositor is outside
 Calls `libwayland-client` from Blood through `extern service`. No C source.
 
 ```blood
+// All but `raw_display` and `wants_write` also need `wayland.libwayland.Native`, which `main` provides.
 pub fn Connection.open() -> Connection fails { Error }
 pub fn Connection.poll_fd(c: Connection) -> i32
-pub fn Connection.prepare(mut c: Connection)                 // before polling: send and get ready to read
-pub fn Connection.finish(mut c: Connection, readable: bool)  // after polling: read, or cancel the read
-pub fn Connection.raw_display(c: Connection) -> std.ffi.Ptr<u8>
-pub fn Connection.raw_surface(c: Connection, s: ObjectId) -> std.ffi.Ptr<u8>
+pub fn Connection.prepare(mut c: Connection) -> bool fails { Error }       // before polling: send, and get ready to read
+pub fn Connection.wants_write(c: Connection) -> bool                       // whether to also poll for writing
+pub fn Connection.finish(mut c: Connection, readable: bool) fails { Error }  // after polling: read, or cancel the read
+pub fn Connection.submit(mut c: Connection) fails { Error }                // before the GPU driver draws
+pub fn Connection.raw_display(c: Connection) -> u64
+pub fn Connection.raw_object(mut c: Connection, id: ObjectId) -> u64 fails { Error }
+pub fn Connection.close(move c: Connection)
 ```
 
 The prototype showed how to do this:
@@ -83,7 +91,9 @@ The prototype showed how to do this:
 - **Requests** go through `wl_proxy_marshal_array_flags`. It takes an array, so no variadic C calls are needed.
 - **Events** all arrive in one Blood function registered with `wl_proxy_add_dispatcher`. It copies the event into a queue and returns. No other Blood code runs inside a C callback.
 - **Event data** such as strings is only valid during that callback, so it must be copied there. Queues grow as needed and never drop events. The prototype's fixed queue did drop them when full.
-- **Interface tables** for protocols that `libwayland` doesn't include are built from the generator's output. The core ones come from `libwayland` and must be used as they are.
+- **Interface tables** are built from the generator's output, for the core protocol too, so every interface works the same way. Tested on niri without a GPU driver. `bolts.host` still has to confirm that drivers accept surfaces made this way.
+- **Memory** in C is only touched through `memcpy`, because Blood lets no library read raw memory outside a C callback.
+- **The GPU driver sends its own requests** when it draws, ahead of any that still wait. Call `submit` before drawing.
 - **Reading** follows `prepare_read`, `flush`, `poll`, then `read_events` or `cancel_read`, then `dispatch_pending`. The GPU driver reads the same connection with its own queue, and skipping a step can hang or lose events.
 
 If a flush can't send everything, also poll for writing and flush again.

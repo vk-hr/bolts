@@ -1,0 +1,100 @@
+namespace wayland.scan
+
+const SAMPLE: str = r#"<?xml version="1.0"?>
+<protocol name="lamp_v1">
+  <copyright>
+    Copyright someone
+  </copyright>
+  <interface name="lamp" version="3">
+    <description summary="a &quot;lamp&quot;">
+	It has a switch.
+	  - indented
+    </description>
+    <enum name="mode" bitfield="true">
+      <entry name="on" value="0x1" summary="shines"/>
+      <entry name="90" value="0x80000000"/>
+    </enum>
+    <enum name="colour">
+      <entry name="unrecognized" value="0"/>
+      <entry name="red" value="1"/>
+      <entry name="scarlet" value="1" since="2"/>
+    </enum>
+    <request name="set_mode"><arg name="mode" type="uint" enum="mode" summary="how"/></request>
+    <request name="move" since="2">
+      <arg name="on" type="object" interface="table" allow-null="true"/>
+      <arg name="namespace" type="string"/>
+    </request>
+    <request name="get_bulb"><arg name="id" type="new_id" interface="bulb"/></request>
+    <request name="destroy" type="destructor" since="3" deprecated-since="3"/>
+    <event name="colour"><arg name="colour" type="int" enum="lamp.colour"/></event>
+    <event name="bulb"><arg name="id" type="new_id" interface="bulb"/></event>
+  </interface>
+  <interface name="bulb" version="1"/>
+</protocol>"#
+
+priv fn failure(source: str) -> Option<Error> {
+    let _ = parse(source) catch { e => return .Some(e) }
+    .None
+}
+priv fn sample() -> str fails { Error } { generate([parse(SAMPLE)?], "home", [])?[0].text.clone() }
+
+test "reads a protocol" {
+    let p = parse(SAMPLE)?
+    assert p.name == "lamp_v1" && p.copyright == "Copyright someone"
+    let lamp = p.interfaces[0].clone()
+    assert lamp.version == 3 && lamp.requests.len() == 4 && lamp.events.len() == 2
+    assert lamp.doc == "A \"lamp\".\n\nIt has a switch.\n  - indented"
+    assert lamp.enums[0].bitfield && lamp.enums[0].entries[1].value == 2147483648
+    assert lamp.enums[0].entries[0].doc == "Shines."
+    assert lamp.requests[1].since == 2 && lamp.requests[1].args[0].nullable
+    assert lamp.requests[3].destructor && lamp.requests[3].deprecated == .Some(3)
+}
+
+test "writes methods, events and enums" {
+    let text = sample()?
+    for part in [
+        "// Copyright someone\nnamespace home\n"
+        "pub fn Lamp.set_mode<B: wayland.Backend>(on: Lamp, mut conn: B, mode: Lamp.Mode) fails"
+        // Words Blood reserves get an underscore, and an interface we don't have is a plain id.
+        "pub fn Lamp.move_<B: wayland.Backend>(on: Lamp, mut conn: B, on_: Option<wayland.ObjectId>, namespace_: str) fails"
+        "pub fn Lamp.get_bulb<B: wayland.Backend>(on: Lamp, mut conn: B) -> Bulb fails"
+        "{ name: \"destroy\", since: 3, destroys: true, args: [] }"
+        "/// Deprecated since version 3.\npub fn Lamp.destroy"
+        "pub const Lamp.Mode.N90: Lamp.Mode = Lamp.Mode { bits: 2147483648 }"
+        "0 => .Colour { colour: Lamp.Colour.from_u32(e.int(0).to_u32()) }"
+        "1 => .Bulb { id: Bulb { id: e.created(0) } }"
+        "creates: [BULB]"
+        // A protocol's own `unrecognized` keeps its name, and ours moves aside.
+        "        .Unrecognized_ { value } => value\n"
+        "        1 => .Red\n        _ =>"
+    ] {
+        if !std.text.contains(text, part) { assert part == text }
+    }
+}
+
+test "imported protocols are referred to by their namespace" {
+    let table = parse("<protocol name='t'><interface name='table' version='1'/></protocol>")?
+    let text = generate([parse(SAMPLE)?], "home", [Import { ns: "shop", protocols: [table] }])?[0].text.clone()
+    assert std.text.contains(text, "on_: Option<shop.Table>")
+}
+
+test "says what is wrong with a file" {
+    assert failure("<protocol name='a'><interface name='b' version='1'>") == .None
+    assert failure("not a protocol") == .Some(.NoProtocol)
+    assert failure("") == .Some(.NoProtocol)
+    assert failure("<protocol name='a'>\n<interface name='b'/></protocol>") == .Some(.MissingAttribute { element: "interface", attribute: "version", line: 2 })
+    assert failure("<protocol name='a'><interface name='b' version='4294967296'/></protocol>") == .Some(.BadValue { attribute: "version", value: "4294967296", line: 1 })
+    assert failure("<protocol name='a'><interface name='b' version='0x'/></protocol>") == .Some(.BadValue { attribute: "version", value: "0x", line: 1 })
+    assert failure("<protocol name='a'><request name='b'/></protocol>") == .Some(.Misplaced { element: "request", line: 1 })
+    assert failure("<protocol name='a'><interface name='b' version='1'><arg name='c' type='int'/></interface></protocol>") == .Some(.Misplaced { element: "arg", line: 1 })
+}
+
+test "refuses protocols that can't work together" {
+    let p = parse(SAMPLE)?
+    let twice = try { let _ = generate([p.clone(), p.clone()], "home", [])?; Option<Error>.None } catch { e => .Some(e) }
+    assert twice == .Some(.DuplicateInterface { name: "lamp" })
+    let lonely = p.clone()
+    lonely.interfaces.truncate(1)
+    let missing = try { let _ = generate([lonely], "home", [])?; Option<Error>.None } catch { e => .Some(e) }
+    assert missing == .Some(.MissingInterface { name: "bulb", used_by: "lamp.bulb" })
+}

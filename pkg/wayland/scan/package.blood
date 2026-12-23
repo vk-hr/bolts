@@ -1,0 +1,7 @@
+/// `wayland.scan`: reads Wayland protocol XML and writes Blood source for it. It does no I/O:
+/// `wayland.scan.cli` is the command.
+Package {
+    name: "wayland.scan"
+    caps: []
+    deps: [Dep { name: "xml", source: .Blood }]
+}

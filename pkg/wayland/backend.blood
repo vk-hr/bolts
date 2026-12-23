@@ -1,0 +1,86 @@
+/// The trait both connections implement, and the checks they share.
+namespace wayland
+
+/// A handle for one interface, such as `WlSurface`.
+pub trait Object {
+    fn interface() -> Interface;
+    fn from_id(id: ObjectId) -> Self;
+    fn id(o: Self) -> ObjectId;
+}
+
+pub fn optional<T: Object>(id: Option<ObjectId>) -> Option<T> {
+    if id is .Some(found) { .Some(Object.from_id<T>(found)) } else { .None }
+}
+pub fn optional_id<T: Object>(o: Option<T>) -> Option<ObjectId> {
+    if o is .Some(found) { .Some(Object.id<T>(found)) } else { .None }
+}
+
+/// A connection. Protocol code only uses this, so it works with every backend.
+///
+/// None of these do I/O. Requests wait in order until the program lets the backend send them, and
+/// events have already arrived. Failed requests are not sent, and close their descriptors too.
+pub trait Backend {
+    /// Queues a request. If it is a destructor, `on` can't be used afterwards.
+    fn send(mut b: Self, on: ObjectId, opcode: u32, args: [Arg]) fails { Error };
+    /// Queues a request that creates an object, which can be used right away. Without a version, the object gets that of `on`.
+    fn create(mut b: Self, on: ObjectId, opcode: u32, args: [Arg], interface: Interface, version: Option<u32>) -> ObjectId fails { Error };
+    /// The next event that has arrived.
+    fn next(mut b: Self) -> Option<Event> fails { Error };
+    /// The version of a live object.
+    fn version(b: Self, id: ObjectId) -> Option<u32>;
+}
+
+const MAX_MESSAGE: u64 = 4096
+
+/// For backends: checks everything about a request except whether its objects are alive.
+pub fn check_request(on: Interface, version: u32, opcode: u32, args: [Arg]) fails { Error } {
+    let message = on.requests[opcode.to_u64()]
+    if version < message.since {
+        fail .TooOld { request: "${on.name}.${message.name}", needs: message.since, has: version }
+    }
+    let size: u64 = 8
+    for i in 0..std.num.max(args.len(), message.args.len()) {
+        if i >= args.len() || i >= message.args.len() || !fits(message.args[i], args[i]) {
+            fail .BadArgument { request: "${on.name}.${message.name}", index: i }
+        }
+        size += wire_size(args[i])
+    }
+    if size > MAX_MESSAGE { fail .TooLong { request: "${on.name}.${message.name}" } }
+}
+
+priv fn fits(kind: Kind, arg: Arg) -> bool {
+    match arg {
+        .Int { .. } => kind is .Int
+        .Uint { .. } => kind is .Uint
+        .Fixed { .. } => kind is .Fixed
+        .Str { value: .Some(text) } => kind is .Str { .. } && !std.text.contains(text, "\0")
+        .Str { value: .None } => kind is .Str { nullable: true }
+        .Object { value } => kind is .Object { nullable: true } || (value.is_some() && kind is .Object { .. })
+        .New => kind is .New { .. }
+        .Array { .. } => kind is .Array
+        .Fd { .. } => kind is .Fd
+    }
+}
+
+/// Bytes the argument takes in a message. Text ends with a NUL, and everything is padded to 4.
+priv fn wire_size(arg: Arg) -> u64 {
+    match arg {
+        .Str { value: .Some(text) } => 4 + (text.len() + 4) / 4 * 4
+        .Array { value } => 4 + (value.len() + 3) / 4 * 4
+        .Fd { .. } => 0
+        _ => 4
+    }
+}
+
+// Generated code reads events with these. A backend builds events from the interface's own
+// tables, so the types always match, and a mistake there gives zero instead of a trap.
+
+pub fn Event.int(e: Event, i: u64) -> i32 { if i < e.args.len() && e.args[i] is .Int { value } { value } else { 0 } }
+pub fn Event.uint(e: Event, i: u64) -> u32 { if i < e.args.len() && e.args[i] is .Uint { value } { value } else { 0 } }
+pub fn Event.fixed(e: Event, i: u64) -> Fixed { if i < e.args.len() && e.args[i] is .Fixed { value } { value } else { Fixed { raw: 0 } } }
+pub fn Event.fd(e: Event, i: u64) -> i32 { if i < e.args.len() && e.args[i] is .Fd { raw } { raw } else { -1 } }
+pub fn Event.object(e: Event, i: u64) -> Option<ObjectId> { if i < e.args.len() && e.args[i] is .Object { value } { value } else { .None } }
+pub fn Event.text(e: Event, i: u64) -> Option<str> { if i < e.args.len() && e.args[i] is .Str { value } { value.clone() } else { .None } }
+pub fn Event.array(e: Event, i: u64) -> Vec<u8> { if i < e.args.len() && e.args[i] is .Array { value } { value.clone() } else { [] } }
+/// The object an event made.
+pub fn Event.created(e: Event, i: u64) -> ObjectId { e.object(i) ?? ObjectId { raw: 0 } }

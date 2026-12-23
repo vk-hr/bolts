@@ -1,0 +1,55 @@
+/// Turns the names in a protocol into Blood names.
+namespace wayland.scan
+
+/// `wl_shm_pool` → `WlShmPool`, `90` → `N90`.
+pub fn type_name(name: str) -> str {
+    let out = ""
+    let upper = true
+    let bytes: [u8] = name
+    for c in bytes {
+        if c == '_' || c == '-' { upper = true; continue }
+        out.push_scalar(if upper && c >= 'a' && c <= 'z' { c.to_u32() - 32 } else { c.to_u32() })
+        upper = false
+    }
+    after_digit(out, "N")
+}
+
+/// `wl_shm_pool` → `WL_SHM_POOL`.
+pub fn const_name(name: str) -> str {
+    let out = ""
+    let bytes: [u8] = name
+    for c in bytes { out.push_scalar(if c >= 'a' && c <= 'z' { c.to_u32() - 32 } else { c.to_u32() }) }
+    after_digit(out, "N")
+}
+
+/// Names can't start with a digit.
+priv fn after_digit(name: str, letter: str) -> str {
+    let bytes: [u8] = name
+    if bytes.len() > 0 && bytes[0] >= '0' && bytes[0] <= '9' { "$letter$name" } else { name.clone() }
+}
+
+/// Words Blood doesn't accept as the name of a parameter or a field.
+const RESERVED: [str; 32] = [
+    "namespace", "priv", "fn", "struct", "enum", "const", "test", "requires", "ensures", "mut", "move", "let", "if", "else"
+    "match", "loop", "for", "recur", "continue", "while", "return", "break", "region", "self", "true", "false", "provide", "try"
+    // Names the generated methods use themselves.
+    "on", "conn", "Self", "_"
+]
+/// Words it doesn't accept after a dot, and the functions every handle has.
+const RESERVED_METHODS: [str; 6] = ["copy", "move", "mut", "event", "interface", "from_id"]
+
+pub fn field_name(name: str) -> str { suffixed(after_digit(name, "n"), RESERVED) }
+pub fn method_name(name: str) -> str { suffixed(after_digit(name, "n"), RESERVED_METHODS) }
+
+priv fn suffixed(name: str, taken: [str]) -> str {
+    for t in taken { if t == name { return "${name}_" } }
+    name.clone()
+}
+
+/// Adds `_` until the name is new, then remembers it.
+priv fn unique(mut seen: Vec<str>, name: str) -> str {
+    let out = name.clone()
+    while seen.contains(out) { out.push("_") }
+    seen.push(out.clone())
+    out
+}

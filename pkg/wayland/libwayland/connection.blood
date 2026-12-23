@@ -1,0 +1,380 @@
+/// A connection to the compositor.
+///
+/// Requests wait in `todo` until [[Connection.submit]], because only functions that need
+/// [[Native]] may call C.
+namespace wayland.libwayland
+
+/// End it with [[Connection.close]]. Don't use it from two threads.
+pub struct Connection {
+    priv display: u64
+    /// The list [[dispatch]] fills.
+    priv list: u64
+    priv objects: std.Map<u64, Entry>
+    /// Object numbers to `wl_proxy *`. An object is only missing here while its request waits.
+    priv proxies: std.Map<u64, u64>
+    /// The last object number we gave out.
+    priv last: u64
+    /// Every interface used so far. Those that events create come before their creator.
+    priv interfaces: Vec<wayland.Interface>
+    /// Names and C tables of the first of `interfaces`. The rest are built when needed.
+    priv tables: Vec<(str, u64)>
+    priv memory: Vec<u64>
+    priv todo: Vec<Step>
+    priv events: std.VecDeque<wayland.Event>
+    /// Descriptors of the last event that nobody has taken yet.
+    priv fds: Vec<i32>
+    /// Whether the socket had no room for everything.
+    priv unsent: bool
+}
+
+/// `interface` is a place in `interfaces`.
+@derive(Copy)
+priv struct Entry { interface: u64, version: u32 }
+
+/// The object a request creates.
+@derive(Copy)
+priv struct Made { number: u64, entry: Entry }
+
+/// Something to do in C.
+priv enum Step {
+    Request { on: u64, opcode: u32, args: Vec<wayland.Arg>, destroys: bool, makes: Option<Made> }
+    /// Our side of an object is done, and the compositor already knows.
+    Forget { object: u64 }
+    Close { fd: i32 }
+}
+
+const DISPLAY: u64 = 1
+
+/// Connects to the compositor named by `$WAYLAND_DISPLAY`, or to the socket in `$WAYLAND_SOCKET`.
+pub fn Connection.open() -> Connection needs { Native } fails { wayland.Error } { start(Native.wl_display_connect(0))? }
+
+/// Uses a socket that is already connected.
+pub fn Connection.from_fd(move fd: std.os.Fd) -> Connection needs { Native } fails { wayland.Error } {
+    start(Native.wl_display_connect_to_fd(std.os.into_raw(move fd)))?
+}
+
+priv fn start(display: u64) -> Connection needs { Native } fails { wayland.Error } {
+    if display == 0 { fail .Closed { reason: "can't connect to the compositor" } }
+    let c = Connection {
+        display, list: allocate(LIST_WORDS * 8), objects: std.Map.new(), proxies: std.Map.new(), last: DISPLAY, interfaces: [], tables: []
+        memory: [], todo: [], events: std.VecDeque.new(), fds: [], unsent: false
+    }
+    let interface = c.register(wayland.protocols.WL_DISPLAY)
+    c.objects.insert(DISPLAY, Entry { interface, version: 1 })
+    c.proxies.insert(DISPLAY, display)
+    c
+}
+
+/// The object everything else comes from. Its events are handled here and never reach you.
+pub fn Connection.display(c: Connection) -> wayland.protocols.WlDisplay {
+    wayland.protocols.WlDisplay { id: wayland.ObjectId { raw: DISPLAY } }
+}
+
+/// Ends the connection without sending what still waits. First destroy anything a GPU driver made
+/// from it.
+pub fn Connection.close(move c: Connection) needs { Native } {
+    for step in c.todo {
+        match step {
+            .Request { args, .. } => close_fds(args)
+            .Close { fd } => { let _ = Native.close(fd) }
+            .Forget { .. } => ()
+        }
+    }
+    while c.events.pop_front() is .Some(e) { close_fds(e.args) }
+    for fd in c.fds { let _ = Native.close(fd) }
+    for proxy in c.proxies.values() { if proxy != c.display { Native.wl_proxy_destroy(proxy) } }
+    Native.wl_display_disconnect(c.display)
+    for at in c.memory { Native.free(at) }
+    Native.free(words_out(c.list, 1)[0])
+    Native.free(c.list)
+}
+
+// --- Waiting for events ---
+//
+// Call `next` until it returns `.None`, then `prepare`, wait for `poll_fd`, and `finish`.
+
+/// The descriptor to wait on. Leave reading and writing to `prepare` and `finish`.
+pub fn Connection.poll_fd(c: Connection) -> i32 needs { Native } { Native.wl_display_get_fd(c.display) }
+
+/// Sends requests and gets ready to read. Returns whether to wait: if not, events are already
+/// here, so only look at your other descriptors. After it succeeds, always call
+/// [[Connection.finish]].
+pub fn Connection.prepare(mut c: Connection) -> bool needs { Native } fails { wayland.Error } {
+    c.submit()?
+    while Native.wl_display_prepare_read(c.display) != 0 {
+        if Native.wl_display_dispatch_pending(c.display) < 0 { fail c.problem() }
+        c.collect()?
+    }
+    c.flush() catch { e => { Native.wl_display_cancel_read(c.display); fail e } }
+    c.events.is_empty()
+}
+
+/// Whether to also wait until the descriptor can be written to.
+pub fn Connection.wants_write(c: Connection) -> bool { c.unsent }
+
+/// Reads events, if the descriptor was ready to read.
+pub fn Connection.finish(mut c: Connection, readable: bool) needs { Native } fails { wayland.Error } {
+    if !readable { Native.wl_display_cancel_read(c.display) }
+    else if Native.wl_display_read_events(c.display) < 0 { fail c.problem() }
+    if Native.wl_display_dispatch_pending(c.display) < 0 { fail c.problem() }
+    c.collect()?
+}
+
+/// Sends requests, then waits for events. For programs with nothing else to wait for. A negative
+/// timeout waits forever.
+pub fn Connection.wait(mut c: Connection, timeout_ms: i32) needs { Native } fails { wayland.Error } {
+    let timeout = if c.prepare()? { timeout_ms } else { 0 }
+    // struct pollfd { int fd; short events, revents; }, with POLLIN 1 and POLLOUT 4.
+    let events: u32 = if c.unsent { 5 } else { 1 }
+    let fds: Vec<u32> = [c.poll_fd().to_u32(), events]
+    let ready = Native.poll(mut fds, 1, timeout)
+    let returned = fds[1] >> 16
+    // Reading also reports errors and a closed connection.
+    c.finish(ready > 0 && returned != 0 && returned != 4)?
+}
+
+priv fn Connection.flush(mut c: Connection) needs { Native } fails { wayland.Error } {
+    c.unsent = false
+    let _ = Native.wl_display_flush(c.display) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { c.unsent = true; return }
+            // The compositor may have said why before it left. Reading will find out.
+            if code == std.os.EPIPE { return }
+            fail c.problem()
+        }
+    }
+}
+
+/// Why the connection stopped working.
+priv fn Connection.problem(c: Connection) -> wayland.Error needs { Native } {
+    let code = Native.wl_display_get_error(c.display)
+    if code != std.os.EPROTO { return .Closed { reason: "the connection ended: ${std.os.Errno { code }.name()}" } }
+    let interface: Vec<u64> = [0]
+    let value = Native.wl_display_get_protocol_error(c.display, mut interface, 0)
+    let name = if interface[0] == 0 { "" } else {
+        let at = words_out(interface[0], 1)[0]
+        std.text.from_utf8_lossy(copy_out(at, Native.strlen(at)))
+    }
+    .Protocol { interface: name, code: value, message: "" }
+}
+
+// --- For GPU drivers ---
+
+/// The `wl_display *`. It is valid until [[Connection.close]].
+pub fn Connection.raw_display(c: Connection) -> u64 { c.display }
+
+/// The object as a C pointer, such as a `wl_surface *`. It is valid until the object is destroyed.
+pub fn Connection.raw_object(mut c: Connection, id: wayland.ObjectId) -> u64 needs { Native } fails { wayland.Error } {
+    c.submit()?
+    c.proxies.lookup(id.raw) ?? { fail .Destroyed { object: id } }
+}
+
+// --- Requests ---
+
+impl wayland.Backend for Connection {
+    fn send(mut c: Connection, on: wayland.ObjectId, opcode: u32, args: [wayland.Arg]) fails { wayland.Error } {
+        c.queue(on, opcode, args, .None)?
+    }
+
+    fn create(mut c: Connection, on: wayland.ObjectId, opcode: u32, args: [wayland.Arg], interface: wayland.Interface, version: Option<u32>) -> wayland.ObjectId fails { wayland.Error } {
+        // Without a parent, `queue` fails.
+        let inherited = c.version(on) ?? 0
+        let entry = Entry { interface: c.register(interface), version: version ?? inherited }
+        c.queue(on, opcode, args, .Some(Made { number: c.last + 1, entry }))?
+        c.last += 1
+        c.objects.insert(c.last, entry)
+        wayland.ObjectId { raw: c.last }
+    }
+
+    fn next(mut c: Connection) -> Option<wayland.Event> fails { wayland.Error } {
+        for fd in c.fds { c.todo.push(.Close { fd }) }
+        c.fds.clear()
+        while c.events.pop_front() is .Some(e) {
+            // We may have destroyed objects since it arrived.
+            if c.objects.lookup(e.target.raw) is .Some(entry) {
+                for i in 0..e.args.len() {
+                    if e.args[i] is .Object { value: .Some(id) } && !c.objects.contains(id.raw) { e.args[i] = .Object { value: .None } }
+                    if e.args[i] is .Fd { raw } { c.fds.push(raw) }
+                }
+                if c.interfaces[entry.interface].events[e.opcode.to_u64()].destroys {
+                    let _ = c.objects.remove(e.target.raw)
+                    c.todo.push(.Forget { object: e.target.raw })
+                }
+                return .Some(e)
+            }
+            for a in e.args { if a is .Fd { raw } { c.todo.push(.Close { fd: raw }) } }
+        }
+        .None
+    }
+
+    fn version(c: Connection, id: wayland.ObjectId) -> Option<u32> { .Some(c.objects.lookup(id.raw)?.version) }
+}
+
+/// Keeps a descriptor from the last event. Call it before the next [[wayland.Backend.next]], which
+/// closes the ones you didn't take.
+pub fn Connection.take_fd(mut c: Connection, raw: i32) -> Option<std.os.Fd> {
+    let before = c.fds.len()
+    c.fds = [fd for fd in c.fds if fd != raw]
+    if c.fds.len() == before { .None } else { .Some(std.os.from_raw(raw)) }
+}
+
+/// The place of an interface in `interfaces`, after adding it and those its events create.
+priv fn Connection.register(mut c: Connection, interface: wayland.Interface) -> u64 {
+    for i in 0..c.interfaces.len() { if c.interfaces[i].name == interface.name { return i } }
+    for child in interface.creates { let _ = c.register(child) }
+    c.interfaces.push(interface.clone())
+    c.interfaces.len() - 1
+}
+
+/// Checks a request and adds it to `todo`.
+priv fn Connection.queue(mut c: Connection, on: wayland.ObjectId, opcode: u32, args: [wayland.Arg], makes: Option<Made>) fails { wayland.Error } {
+    let destroys = c.check(on, opcode, args) catch {
+        e => {
+            for a in args { if a is .Fd { raw } { c.todo.push(.Close { fd: raw }) } }
+            fail e
+        }
+    }
+    if destroys { let _ = c.objects.remove(on.raw) }
+    c.todo.push(.Request { on: on.raw, opcode, args: [a.clone() for a in args], destroys, makes })
+}
+
+/// Returns whether the request destroys its object.
+priv fn Connection.check(c: Connection, on: wayland.ObjectId, opcode: u32, args: [wayland.Arg]) -> bool fails { wayland.Error } {
+    let entry = c.objects.lookup(on.raw) ?? { fail .Destroyed { object: on } }
+    wayland.check_request(c.interfaces[entry.interface], entry.version, opcode, args)?
+    for a in args { if a is .Object { value: .Some(id) } && !c.objects.contains(id.raw) { fail .Destroyed { object: id } } }
+    c.interfaces[entry.interface].requests[opcode.to_u64()].destroys
+}
+
+/// Hands waiting requests to `libwayland`, which sends them in the next [[Connection.prepare]].
+///
+/// A GPU driver sends requests of its own when it draws. Call this first, so that yours, such as
+/// answering a `configure`, come before them.
+pub fn Connection.submit(mut c: Connection) needs { Native } fails { wayland.Error } {
+    let steps = std.mem.take(mut c.todo)
+    while c.tables.len() < c.interfaces.len() {
+        let interface = c.interfaces[c.tables.len()].clone()
+        let at = build_table(mut c.memory, interface, c.tables)
+        c.tables.push((interface.name.clone(), at))
+    }
+    let failed = false
+    for step in steps {
+        match step {
+            .Close { fd } => { let _ = Native.close(fd) }
+            .Forget { object } => { if c.proxies.remove(object) is .Some(proxy) { Native.wl_proxy_destroy(proxy) } }
+            .Request { on, opcode, args, destroys, makes } => {
+                if !failed && !c.marshal(on, opcode, args, destroys, makes) { failed = true }
+                close_fds(args)
+            }
+        }
+    }
+    if failed { fail c.problem() }
+}
+
+/// Returns whether it worked.
+priv fn Connection.marshal(mut c: Connection, on: u64, opcode: u32, args: Vec<wayland.Arg>, destroys: bool, makes: Option<Made>) -> bool needs { Native } {
+    let proxy = c.proxies.lookup(on) ?? { return false }
+    // Copied by libwayland before it returns.
+    let borrowed: Vec<u64> = []
+    // One `union wl_argument` each.
+    let words: Vec<u64> = []
+    for a in args {
+        words.push(match a {
+            .Int { value } => value.to_u32().to_u64()
+            .Uint { value } => value.to_u64()
+            .Fixed { value } => value.raw.to_u32().to_u64()
+            .Fd { raw } => raw.to_u32().to_u64()
+            .Object { value: .Some(id) } => c.proxies.lookup(id.raw) ?? 0
+            .Str { value: .Some(text) } => keep(mut borrowed, copy_in(text))
+            .Array { value } => {
+                let data = keep(mut borrowed, copy_in(value))
+                keep(mut borrowed, copy_words([value.len(), value.len(), data]))
+            }
+            .Object { value: .None } | .Str { value: .None } | .New => 0
+        })
+    }
+    let flags: u32 = if destroys { 1 } else { 0 }
+    let worked = true
+    if makes is .Some(Made { number, entry }) {
+        let made = Native.wl_proxy_marshal_array_flags(proxy, opcode, c.tables[entry.interface].1, entry.version, flags, words)
+        if made == 0 { worked = false } else {
+            let _ = Native.wl_proxy_add_dispatcher(made, Native.dispatcher(), c.list, number)
+            c.proxies.insert(number, made)
+        }
+    } else {
+        let _ = Native.wl_proxy_marshal_array_flags(proxy, opcode, 0, 0, flags, words)
+    }
+    for at in borrowed { Native.free(at) }
+    if destroys { let _ = c.proxies.remove(on) }
+    worked
+}
+
+priv fn close_fds(args: Vec<wayland.Arg>) needs { Native } {
+    for a in args { if a is .Fd { raw } { let _ = Native.close(raw) } }
+}
+
+// --- Events ---
+
+/// Turns what [[dispatch]] stored into events, and gives new objects their numbers.
+priv fn Connection.collect(mut c: Connection) needs { Native } fails { wayland.Error } {
+    let head = words_out(c.list, LIST_WORDS)
+    if head[3] != 0 { fail .Closed { reason: "out of memory" } }
+    let words = words_out(head[0], head[1] / 8)
+    let _ = Native.write_words(c.list + 8, [0], 8)
+    let at: u64 = 0
+    while at < words.len() {
+        let target = Native.wl_proxy_get_user_data(words[at])
+        let opcode = words[at + 1].to_u32()
+        let count = words[at + 2]
+        at += 3
+        let args: Vec<wayland.Arg> = []
+        for i in 0..count {
+            let letter = words[at].to_u8()
+            let word = words[at + 1]
+            at += 2
+            args.push(match letter {
+                'i' => .Int { value: word.to_i32() }
+                'u' => .Uint { value: word.to_u32() }
+                'f' => .Fixed { value: wayland.Fixed { raw: word.to_i32() } }
+                'h' => .Fd { raw: word.to_i32() }
+                's' => if word == NO_TEXT { .Str { value: .None } } else {
+                    let text = std.text.from_utf8_lossy(bytes_of(words, at, word))
+                    at += padded(word) / 8
+                    .Str { value: .Some(text) }
+                }
+                'a' => {
+                    let bytes = bytes_of(words, at, word)
+                    at += padded(word) / 8
+                    .Array { value: bytes }
+                }
+                'n' => .Object { value: c.adopt(target, opcode, i, word) }
+                // A driver has objects on this connection too. Those aren't ours to hand out.
+                _ => if word != 0 && Native.wl_proxy_get_listener(word) == c.list {
+                    .Object { value: .Some(wayland.ObjectId { raw: Native.wl_proxy_get_user_data(word) }) }
+                } else { .Object { value: .None } }
+            })
+        }
+        c.events.push_back(wayland.Event { target: wayland.ObjectId { raw: target }, opcode, args })
+    }
+}
+
+/// The first `len` bytes of the words from `at`.
+priv fn bytes_of(words: Vec<u64>, at: u64, len: u64) -> Vec<u8> { [(words[at + i / 8] >> (i % 8 * 8)).to_u8() for i in 0..len] }
+
+/// Gives an object that an event created a number.
+priv fn Connection.adopt(mut c: Connection, target: u64, opcode: u32, arg: u64, proxy: u64) -> Option<wayland.ObjectId> needs { Native } {
+    // Even if we don't know its creator any more, later events can still point at it.
+    c.last += 1
+    Native.wl_proxy_set_user_data(proxy, c.last)
+    c.proxies.insert(c.last, proxy)
+    let parent = c.objects.lookup(target)?
+    if c.interfaces[parent.interface].events[opcode.to_u64()].args[arg] is .New { interface: name } {
+        for place in 0..c.interfaces.len() {
+            if c.interfaces[place].name == name {
+                c.objects.insert(c.last, Entry { interface: place, version: parent.version })
+                return .Some(wayland.ObjectId { raw: c.last })
+            }
+        }
+    }
+    .None
+}

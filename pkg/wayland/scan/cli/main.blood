@@ -1,0 +1,42 @@
+/// The command:
+///
+///     wayland-scan --namespace NAME --out FOLDER [--import NAME FILE.xml]... FILE.xml...
+namespace wayland.scan.cli
+
+const USAGE: str = "usage: wayland-scan --namespace NAME --out FOLDER [--import NAME FILE.xml]... FILE.xml...\n"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let ns = ""
+    let folder = ""
+    let protocols: Vec<wayland.scan.Protocol> = []
+    let imports: Vec<wayland.scan.Import> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let left = args.len() - i - 1
+        if args[i] == "--namespace" && left >= 1 { ns = args[i + 1].clone(); i += 2; continue }
+        if args[i] == "--out" && left >= 1 { folder = args[i + 1].clone(); i += 2; continue }
+        if args[i] == "--import" && left >= 2 {
+            match load(args[i + 2]) { .Some(p) => imports.push(wayland.scan.Import { ns: args[i + 1].clone(), protocols: [p] }), .None => return 1 }
+            i += 3
+            continue
+        }
+        if std.text.starts_with(args[i], "-") { std.sys.Stdio.eprintln(USAGE); return 2 }
+        match load(args[i]) { .Some(p) => protocols.push(p), .None => return 1 }
+        i += 1
+    }
+    if ns == "" || folder == "" || protocols.len() == 0 { std.sys.Stdio.eprintln(USAGE); return 2 }
+    let files = wayland.scan.generate(protocols, ns, imports) catch { e => { std.sys.Stdio.eprintln("wayland-scan: $e"); return 1 } }
+    for f in files {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(f.text)
+        std.sys.Fs.write("$folder/${f.name}", bytes.into_vec()) catch { e => { std.sys.Stdio.eprintln("wayland-scan: $e"); return 1 } }
+    }
+    0
+}
+
+priv fn load(path: str) -> Option<wayland.scan.Protocol> needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = std.sys.Fs.read(path) catch { e => { std.sys.Stdio.eprintln("wayland-scan: $e"); return .None } }
+    let p = wayland.scan.parse(bytes) catch { e => { std.sys.Stdio.eprintln("wayland-scan: $path: $e"); return .None } }
+    .Some(p)
+}

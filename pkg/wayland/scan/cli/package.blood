@@ -1,0 +1,7 @@
+/// `wayland.scan.cli`: the command that writes Blood source from Wayland protocol XML.
+Package {
+    name: "wayland.scan.cli"
+    entry: "wayland.scan.cli.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "wayland.scan" }]
+}
