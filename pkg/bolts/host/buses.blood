@@ -29,6 +29,7 @@ struct Heard { events: Vec<dbus.Event> = [], lost: bool = false }
 
 fn Bus.new(name: str, address: str) -> Bus needs { std.sys.Stdio } {
     let paths = dbus.socket_paths(address) catch { dbus.Invalid { reason } => { std.sys.Stdio.eprintln("the address of the $name bus is wrong: $reason"); [] } }
+    if paths.is_empty() && address != "" { std.sys.Stdio.eprintln("no connection to the $name bus: Bolts can only use an address with unix:path=") }
     Bus { name: name.clone(), paths, connection: dbus.Connection.new() }
 }
 

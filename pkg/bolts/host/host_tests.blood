@@ -8,7 +8,10 @@ test "a build error is cut to its first lines" {
     assert lines[7] == "… and 17 more lines"
     assert first_lines("Broken.", "") == ["Broken."]
     // Not cut in the middle of a character.
-    assert first_lines("", "é".repeat(10_000))[1] == "é".repeat(200)
+    assert first_lines("", "é".repeat(10_000))[1] == "é".repeat(50)
+    // The place at the end of a long line can be seen.
+    let long = first_lines("", "[check] rejected something: ${"word ".repeat(30)}at shell/shell.blood:12:3")
+    assert long.all({ l => l.len() <= 100 }) && long[long.len() - 1].ends_with("shell/shell.blood:12:3")
 }
 
 test "of a crash the reason and the last lines are shown" {

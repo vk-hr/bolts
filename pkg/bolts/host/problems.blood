@@ -49,7 +49,10 @@ fn some_of(problems: Vec<str>) -> Vec<str> {
     out
 }
 
-/// The lines that aren't empty, without control characters.
+/// About as many bytes as fit on a small monitor. The compiler puts the place at the end of a line.
+priv const WRAP: u64 = 100
+
+/// The lines that aren't empty, without control characters. Long ones continue on the next.
 priv fn readable(text: str) -> Vec<str> {
     let out: Vec<str> = []
     for line in text.lines() {
@@ -60,7 +63,17 @@ priv fn readable(text: str) -> Vec<str> {
             let b = line.byte(i)
             bytes.push_byte(if b < 32 || b == 127 { ' ' } else { b })
         }
-        out.push(bytes.to_str() ?? "")
+        let rest = bytes.to_str() ?? ""
+        while rest.len() > WRAP {
+            let cut = rest.floor_char_boundary(WRAP)
+            // Between words, if there are any in the second half.
+            let at = cut
+            while at > cut / 2 && rest.byte(at) != ' ' { at -= 1 }
+            if at == cut / 2 { at = cut }
+            out.push(rest[0..at].clone())
+            rest = "    ${rest[at..].trim()}"
+        }
+        out.push(rest)
     }
     out
 }
