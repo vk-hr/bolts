@@ -1,0 +1,319 @@
+/// The rules, without a bus: calls go in as events, and signals are read from what would be sent.
+namespace bolts.services.notifications_tests
+
+const SECOND: u64 = 1_000_000_000
+
+struct Desk { n: bolts.services.Notifications, bus: dbus.Connection, state: bolts.State, pictures: bolts.services.Pictures, load: Vec<bolts.services.Load> = [] }
+
+fn Desk.new() -> Desk fails { dbus.Invalid, dbus.Ended } {
+    let bus = dbus.Connection.new()
+    let n = bolts.services.Notifications.new(mut bus)?
+    bus.feed("DATA\r\nOK 0\r\n")
+    let _ = bus.next()?
+    let _ = sent(mut bus)?
+    let state = bolts.State { clock: bolts.Clock { unix: 1000, offset: 0 }, theme: bolts.settings.Theme.default() }
+    Desk { n, bus, state, pictures: bolts.services.Pictures.new() }
+}
+
+/// Everything that would go to the bus.
+fn sent(mut bus: dbus.Connection) -> Vec<dbus.Message> fails { dbus.Invalid } {
+    // The authentication comes first.
+    let bytes = bus.output().view_of()
+    let at: u64 = 0
+    while at < bytes.len() && bytes[at] != 'l' { at += 1 }
+    let out: Vec<dbus.Message> = []
+    while at < bytes.len() {
+        let size = dbus.Message.size(bytes[at..])? ?? 0
+        if dbus.Message.decode(bytes[at..at + size])? is .Some(m) { out.push(m) }
+        at += size
+    }
+    let len = bytes.len()
+    bus.sent(len)
+    out
+}
+
+/// A `Notify` from `:1.7`.
+struct Note {
+    app: str = "app", replaces: u32 = 0, icon: str = "", title: str = "title", body: str = ""
+    actions: Vec<str> = [], hints: Vec<(str, dbus.Value)> = [], timeout: i32 = -1, sender: str = ":1.7"
+}
+
+fn call(member: str, sender: str, move body: Vec<dbus.Value>) -> dbus.Event {
+    .Call { message: dbus.Message { kind: .Call, serial: 9, sender: sender.clone(), path: "/org/freedesktop/Notifications", interface: "org.freedesktop.Notifications", member: member.clone(), body } }
+}
+
+/// Sends it, and returns the number from the answer.
+fn Desk.notify(mut d: Desk, move note: Note, now: u64) -> u32 fails { dbus.Invalid } {
+    let Note { app, replaces, icon, title, body, actions, hints, timeout, sender } = move note
+    let values: Vec<dbus.Value> = [.Str(app), .Uint32(replaces), .Str(icon), .Str(title), .Str(body), dbus.strs(actions), dbus.dict(move hints), .Int32(timeout)]
+    let _ = d.n.handle(mut d.bus, call("Notify", sender, move values), now)
+    for m in sent(mut d.bus)? { if m.kind == .Return { return m.body[0].u32() ?? 0 } }
+    0
+}
+
+/// What the state has now.
+fn Desk.shown(mut d: Desk) -> Vec<bolts.Notification> {
+    d.pictures.begin()
+    d.n.fill(mut d.pictures, mut d.state)
+    d.load = d.pictures.end().load
+    d.state.notifications.clone()
+}
+
+fn Desk.ids(mut d: Desk) -> Vec<u32> { [s.id for s in d.shown()] }
+
+/// The signals since the last look, such as `:1.7 NotificationClosed 1 2`.
+fn Desk.signals(mut d: Desk) -> Vec<str> fails { dbus.Invalid } {
+    let out: Vec<str> = []
+    for m in sent(mut d.bus)? {
+        if m.kind != .Signal { continue }
+        let last = if m.body[1].str() is .Some(s) { s.to_owned() } else { "${m.body[1].u32() ?? 0}" }
+        out.push("${m.to} ${m.member} ${m.body[0].u32() ?? 0} $last")
+    }
+    out
+}
+
+test "a notification arrives with everything" {
+    let d = Desk.new()?
+    let id = d.notify(Note { app: "Mail", title: "Hello\nyou", body: "<b>1 &lt; 2</b>\nend", actions: ["default", "", "reply", "Reply", "reply", "Again", "gone", "", "odd"] }, 0)?
+    let _ = d.notify(Note {}, 0)?
+    assert id == 1
+    assert d.shown()[1] == bolts.Notification {
+        id: 1, app: "Mail", title: "Hello you", body: "1 < 2\nend", urgency: .Normal, clickable: true, unix: 1000, toast: true
+        choices: [bolts.Choice { key: "reply", label: "Reply" }, bolts.Choice { key: "gone", label: "gone" }]
+    }
+    assert d.ids() == [2, 1]
+    // The date is when it came, not now.
+    d.state.clock.unix = 2000
+    assert d.shown()[1].unix == 1000
+}
+
+test "a toast ends in time, and the notification stays" {
+    let d = Desk.new()?
+    let normal = d.notify(Note {}, 0)?
+    let short = d.notify(Note { timeout: 1500, hints: [("transient", .Bool(true))] }, 0)?
+    let never = d.notify(Note { timeout: 0 }, 0)?
+    let critical = d.notify(Note { timeout: 10, hints: [("urgency", .Byte(2))] }, 0)?
+    let _ = d.n.wake(mut d.bus, SECOND / 20)
+    assert d.n.wake_at() == .Some(SECOND * 3 / 2)
+    assert !d.n.wake(mut d.bus, SECOND)
+    assert d.n.wake(mut d.bus, SECOND * 3 / 2)
+    assert d.ids() == [critical, never, normal]
+    assert d.signals()? == [":1.7 NotificationClosed $short 1"]
+    assert d.n.wake_at() == .Some(5 * SECOND)
+    assert d.n.wake(mut d.bus, 5 * SECOND)
+    assert [(s.id, s.toast) for s in d.shown()] == [(critical, true), (never, true), (normal, false)]
+    // It is still there, so it isn't closed.
+    assert d.signals()? == [] && d.n.wake_at() is .None
+}
+
+test "urgency and yes or no come in several types" {
+    let d = Desk.new()?
+    for v in [dbus.Value.Byte(0), .Uint32(0), .Int32(0)] { let _ = d.notify(Note { hints: [("urgency", v.clone())] }, 0)? }
+    let _ = d.notify(Note { hints: [("urgency", .Int32(2))] }, 0)?
+    let _ = d.notify(Note { hints: [("urgency", .Byte(9))] }, 0)?
+    let _ = d.notify(Note { hints: [("urgency", .Str("high"))] }, 0)?
+    assert [s.urgency for s in d.shown()] == [.Normal, .Normal, .Critical, .Low, .Low, .Low]
+    let d = Desk.new()?
+    let _ = d.notify(Note { timeout: 1, hints: [("transient", .Int32(1))] }, 0)?
+    let _ = d.notify(Note { timeout: 1, hints: [("transient", .Int32(0))] }, 0)?
+    let _ = d.n.wake(mut d.bus, SECOND)
+    assert d.ids() == [2]
+}
+
+test "an action goes to the sender and closes, unless it is resident" {
+    let d = Desk.new()?
+    let a = d.notify(Note { sender: ":1.1", actions: ["default", "", "yes", "Yes"] }, 0)?
+    let b = d.notify(Note { sender: ":1.2", actions: ["default", "", "yes", "Yes"], hints: [("resident", .Bool(true))] }, 0)?
+    let c = d.notify(Note { sender: ":1.3" }, 0)?
+    assert d.n.act(mut d.bus, .ChooseNotification { id: a, key: "yes" }, 0)
+    assert d.signals()? == [":1.1 ActionInvoked $a yes", ":1.1 NotificationClosed $a 2"]
+    assert !d.n.act(mut d.bus, .OpenNotification { id: b }, 0)
+    assert d.signals()? == [":1.2 ActionInvoked $b default"]
+    // Nothing that the program didn't offer.
+    assert !d.n.act(mut d.bus, .ChooseNotification { id: b, key: "no" }, 0)
+    assert !d.n.act(mut d.bus, .OpenNotification { id: c }, 0)
+    assert !d.n.act(mut d.bus, .CloseNotification { id: 77 }, 0)
+    assert !d.n.act(mut d.bus, .FocusWorkspace { id: 1 }, 0)
+    assert d.signals()? == []
+    assert d.n.act(mut d.bus, .CloseNotification { id: b }, 0)
+    assert d.signals()? == [":1.2 NotificationClosed $b 2"]
+    assert d.ids() == [c]
+    let _ = d.n.handle(mut d.bus, call("CloseNotification", ":1.9", [.Uint32(c)]), SECOND)
+    assert d.signals()? == [":1.3 NotificationClosed $c 3"]
+    assert d.ids() == []
+}
+
+test "a notification is replaced in its place" {
+    let d = Desk.new()?
+    let a = d.notify(Note { timeout: 1000 }, 0)?
+    let b = d.notify(Note {}, 0)?
+    let _ = d.n.wake(mut d.bus, SECOND)
+    assert d.notify(Note { replaces: a, title: "new", sender: ":1.8" }, SECOND)? == a
+    let s = d.shown()
+    assert [i.id for i in s] == [b, a] && s[1].title == "new" && s[1].toast
+    assert d.signals()? == []
+    let _ = d.n.act(mut d.bus, .CloseNotification { id: a }, SECOND)
+    assert d.signals()? == [":1.8 NotificationClosed $a 2"]
+}
+
+test "senders may choose numbers, and ours don't collide with them" {
+    let d = Desk.new()?
+    assert d.notify(Note { replaces: 3 }, 0)? == 3
+    assert d.notify(Note {}, 0)? == 4
+    assert d.notify(Note { replaces: std.u32.MAX }, 0)? == std.u32.MAX
+    assert d.notify(Note {}, 0)? == 5
+    // One that is gone comes back under its number, but we don't give that to anyone else.
+    let _ = d.n.act(mut d.bus, .CloseNotification { id: 3 }, 0)
+    assert d.notify(Note {}, 0)? == 6
+    assert d.notify(Note { replaces: 3 }, 0)? == 3
+    assert d.ids() == [3, 6, 5, std.u32.MAX, 4]
+}
+
+test "the state holds 100, and senders of older ones hear about it" {
+    let d = Desk.new()?
+    for _ in 0..102 { let _ = d.notify(Note {}, 0)? }
+    let ids = d.ids()
+    assert ids.len() == 100 && ids[0] == 102 && ids[99] == 3
+    // Replacing removes none.
+    let _ = d.notify(Note { replaces: 50 }, 0)?
+    assert d.ids().len() == 100
+}
+
+test "a flood is told 20 times a second, and nothing is missed" {
+    let d = Desk.new()?
+    let told: u64 = 0
+    for i in 0..1000 {
+        let now = i * SECOND / 1000
+        if d.n.wake_at() is .Some(at) && at <= now && d.n.wake(mut d.bus, now) { told += 1 }
+        let hint: Vec<dbus.Value> = [.Str(""), .Uint32(0), .Str(""), .Str("$i"), .Str(""), dbus.strs([]), dbus.dict([]), .Int32(-1)]
+        if d.n.handle(mut d.bus, call("Notify", ":1.7", move hint), now) { told += 1 }
+    }
+    assert told == 20
+    assert d.n.wake_at() == .Some(SECOND)
+    assert d.n.wake(mut d.bus, SECOND)
+    assert d.shown()[0].title == "999"
+    // What the user does shows at once.
+    let _ = d.notify(Note {}, SECOND + 1)?
+    assert d.n.act(mut d.bus, .CloseNotification { id: 1000 }, SECOND + 2)
+}
+
+/// An image of one color, 2 by 2.
+fn image(gray: u8, channels: i32) -> dbus.Value {
+    let data: Vec<u8> = []
+    for _ in 0..2 * 2 * channels.to_u64() { data.push(gray) }
+    .Struct([.Int32(2), .Int32(2), .Int32(2 * channels), .Bool(channels == 4), .Int32(8), .Int32(channels), .Bytes(data)])
+}
+
+/// Where the picture of one with these comes from.
+fn source(icon: str, move hints: Vec<(str, dbus.Value)>) -> Option<bolts.services.Source> fails { dbus.Invalid, dbus.Ended } {
+    let d = Desk.new()?
+    let _ = d.notify(Note { icon: icon.clone(), hints }, 0)?
+    let s = d.shown()
+    if d.load.is_empty() { assert s[0].icon.id == 0; return .None }
+    assert s[0].icon.id == d.load[0].id && d.load[0].size == 64
+    .Some(d.load[0].source.clone())
+}
+
+test "pictures go in the order of the specification" {
+    let hints: Vec<(str, dbus.Value)> = [
+        ("icon_data", image(5, 4)), ("image_path", .Str("old")), ("image-path", .Str("new")), ("image_data", image(2, 4)), ("image-data", image(1, 3))
+    ]
+    let order: Vec<str> = []
+    loop {
+        match source("own", hints.clone())? {
+            .Some(.Pixels { pixels }) => order.push("${pixels.rgba[0]}")
+            .Some(.Icon { name, app, .. }) => order.push("$name $app")
+            _ => order.push("?")
+        }
+        if hints.is_empty() { break }
+        let _ = hints.pop()?
+    }
+    assert order == ["1", "2", "new false", "old false", "own true", "own true"]
+    assert source("", [("icon_data", image(5, 4))])? is .Some(.Pixels(_))
+    // One that can't be used doesn't hide the next.
+    let broken: dbus.Value = .Struct([.Int32(200), .Int32(200), .Int32(800), .Bool(true), .Int32(8), .Int32(4), .Bytes([1])])
+    assert source("own", [("image-data", broken), ("image_data", .Str("x")), ("image-path", .Str("https://example.org/a.png"))])? == .Some(.Icon { name: "own", app: true })
+    assert source("", [])? is .None
+}
+
+test "paths and addresses are files" {
+    let cases = [
+        ("/a b.png", "/a b.png"), ("/a%20b.png", "/a%20b.png"), ("file:///a%20%C3%BC.png", "/a ü.png"), ("file:/a.png", "/a.png"), ("file://localhost/a.png", "/a.png")
+        ("file://example.org/a.png", ""), ("file:///a%2", ""), ("file:///a%zz", ""), ("file:///a%00b", ""), ("file:///%ff", ""), ("file:", ""), ("../a", ""), ("http://example.org/a", "")
+    ]
+    for (address, path) in cases {
+        let got = match source(address, [])? { .Some(.File { path }) => path.clone(), .None => "", _ => "other" }
+        assert got == path
+    }
+}
+
+test "markup goes, and everything else stays" {
+    let cases = [
+        ("plain", "plain")
+        ("<b>a</b> <i>b</i> <u>c</u>", "a b c")
+        ("see <a href=\"https://example.org/?a=1&amp;b=2\">this</a>", "see this")
+        ("<img src='/a.png' alt=\"a &amp; b\"/>!", "a & b!")
+        ("a<br>b<br/>c<p>d</p>e", "a\nb\ncd\ne")
+        ("<span foreground=\"red\" size='large'>x</span>", "x")
+        ("<b><i>crossed</b></i>", "crossed")
+        ("&lt;b&gt; &amp;amp; &quot;&apos; &#65;&#x42;&#x1F600;", "<b> &amp; \"' AB😀")
+        // Not markup, so it is shown.
+        ("1 < 2 && 3 > 2 & so", "1 < 2 && 3 > 2 & so")
+        ("Vec<T>, List<A> and <me@example.org>", "Vec<T>, List<A> and <me@example.org>")
+        ("a<b and c>d", "a<b and c>d")
+        ("use <b> and <img> or </i>", "use <b> and <img> or </i>")
+        ("cut <b>off <a href=\"x", "cut <b>off <a href=\"x")
+        ("<b onclick=x>a</b>", "<b onclick=x>a</b>")
+        ("&nope; &#0; &#xD800; &#x110000; &#; &#x; &#99999999; &", "&nope; &#0; &#xD800; &#x110000; &#; &#x; &#99999999; &")
+        ("<", "<"), ("</", "</"), ("<b", "<b"), ("<b ", "<b"), ("<b a=", "<b a="), ("&", "&"), ("", "")
+        // Lines stay, and other control characters go.
+        ("a\r\nb\rc\nd\u{2028}e\u{85}f", "a\nb\nc\nd\ne\nf")
+        ("\n a\tb\u{1b}[31m\u{7f}\u{9b}&#7; \n", "a b[31m")
+    ]
+    for (raw, text) in cases { assert bolts.services.notification_body(raw) == text }
+    assert bolts.services.notification_line(" a\r\nb <b>&amp;\u{1}") == "a b <b>&amp;"
+}
+
+test "text is cut between characters, and markup of any size is quick" {
+    assert bolts.services.notification_line(std.text.repeat("ü", 5000)) == std.text.repeat("ü", 512)
+    assert bolts.services.notification_line("a${std.text.repeat("ü", 5000)}").len() == 1023
+    // The limit is for what is shown.
+    assert bolts.services.notification_body(std.text.repeat("<b>x</b>", 1000)) == std.text.repeat("x", 1000)
+    for part in ["<b>", "</b>", "<b ", "<a x=\"", "<a x='<a x=\"", "&", "&#", "<b><i></b></i>"] {
+        assert bolts.services.notification_body(std.text.repeat(part, 1_000_000)).len() <= 1024
+    }
+}
+
+test "any text is safe" (seed: u64) {
+    let parts = ["<", ">", "/", "b", "a", "br", "img", " ", "=", "\"", "'", "&", "#", "x", "65", ";", "amp", "\n", "\r", "\u{85}", "\u{2028}", "é", "😀", "\u{1}"]
+    let r = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let raw = ""
+        for _ in 0..r.below(40) { raw.push(parts[r.below(parts.len())]) }
+        for text in [bolts.services.notification_body(raw), bolts.services.notification_line(raw)] {
+            assert std.text.trim(text) == text
+            assert !text.contains("\r") && !text.contains("\u{1}") && !text.contains("\u{85}")
+        }
+        assert !bolts.services.notification_line(raw).contains("\n")
+    }
+}
+
+/// One notification of a flood: text with markup, two actions, and an image of 64 by 64.
+pub fn bench_notify(mut b: std.perf.Bencher) -> u64 {
+    let bus = dbus.Connection.new()
+    let n = bolts.services.Notifications.new(mut bus) catch { dbus.Invalid { .. } => return 0 }
+    // Without this, the connection keeps every answer until it is let in.
+    bus.feed("DATA\r\nOK 0\r\n")
+    let _ = bus.next() catch { dbus.Ended { .. } => return 0 }
+    let pixels: dbus.Value = .Struct([.Int32(64), .Int32(64), .Int32(256), .Bool(true), .Int32(8), .Int32(4), .Bytes(Vec.zeroed_u8(16384))])
+    let body = std.text.repeat("<b>Some</b> text &amp; more\n", 20)
+    let event = call("Notify", ":1.7", [.Str("app"), .Uint32(0), .Str(""), .Str("title"), .Str(body), dbus.strs(["default", "", "a", "A"]), dbus.dict([("image-data", pixels)]), .Int32(-1)])
+    let now: u64 = 0
+    let total: u64 = 0
+    while b.step() {
+        now += SECOND / 1000
+        if n.handle(mut bus, event, now) { total += 1 }
+        if bus.output().len() > 0 { let len = bus.output().len(); bus.sent(len) }
+    }
+    total
+}

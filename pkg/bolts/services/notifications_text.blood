@@ -1,0 +1,188 @@
+/// Text of notifications, made safe to show.
+namespace bolts.services
+
+/// Bytes of a text to keep.
+const MAX_NOTE_TEXT: u64 = 1024
+/// Bytes of a text to look at. The rest can't matter, unless almost all of it is markup.
+const MAX_NOTE_RAW: u64 = 16384
+
+/// The tags that programs use: those of the specification, then others that Pango or Qt know.
+const TAGS: [str; 19] = ["b", "i", "u", "a", "br", "p", "img", "span", "font", "big", "small", "s", "sub", "sup", "tt", "strong", "em", "div", "code"]
+
+/// A tag from `start` to `end`. If it is `removed`, `text` replaces it.
+priv struct Tag { start: u64, end: u64, removed: bool, text: str = "" }
+
+/// Where a tag ends, and what is in it.
+priv struct Parsed { end: u64, name: u64, close: bool, alone: bool, attributes: u64, alt: str }
+
+/// A body without its markup. Line breaks stay. Only what is certainly markup goes: a tag of
+/// [[TAGS]] that is well formed and has its other half. We don't offer `body-markup`, so programs
+/// that ask send plain text, which can have `a < b` or `Vec<T>` in it.
+fn notification_body(raw: str) -> str {
+    let text = head(raw, MAX_NOTE_RAW)
+    let b: [u8] = text
+    let tags = find_tags(text)
+    let out = ""
+    let at: u64 = 0
+    for t in tags {
+        if !t.removed { continue }
+        push_decoded(mut out, text[at..t.start])
+        push_decoded(mut out, t.text)
+        at = t.end
+    }
+    push_decoded(mut out, text[at..b.len()])
+    tidy(out, true)
+}
+
+/// A title, a name or a label. These have no markup, and get one line.
+fn notification_line(raw: str) -> str { tidy(head(raw, MAX_NOTE_RAW), false) }
+
+priv fn head(text: str, len: u64) -> str { text[0..text.floor_char_boundary(len)].clone() }
+
+priv fn find_tags(text: str) -> Vec<Tag> {
+    let b: [u8] = text
+    let tags: Vec<Tag> = []
+    // For each name, the tags that were opened and not closed yet.
+    let open: Vec<Vec<u64>> = [[] for _ in TAGS]
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_byte(b, at, b.len(), '<')
+        if at == b.len() { return tags }
+        let .Some(p) = parse_tag(text, at) else { at += 1; continue }
+        let name = TAGS[p.name]
+        let tag = Tag { start: at, end: p.end, removed: true }
+        at = p.end
+        if name == "br" || name == "p" && p.close { tag.text = "\n" }
+        else if name == "img" {
+            // Without attributes, someone writes about HTML.
+            if p.attributes == 0 { continue }
+            tag.text = p.alt.clone()
+        }
+        else if p.close {
+            let i = open[p.name].pop() catch { std.NotFound { .. } => continue }
+            tags[i].removed = true
+        }
+        else if !p.alone && name != "p" {
+            open[p.name].push(tags.len())
+            tag.removed = false
+        }
+        tags.push(tag)
+    }
+}
+
+/// Reads the tag at `start`, where a `<` is. It never looks beyond the next `<`, so reading all of
+/// them takes time in proportion to the text.
+priv fn parse_tag(text: str, start: u64) -> Option<Parsed> {
+    let b: [u8] = text
+    let at = start + 1
+    let close = at < b.len() && b[at] == '/'
+    if close { at += 1 }
+    let from = at
+    while at < b.len() && b[at] >= 'a' && b[at] <= 'z' { at += 1 }
+    let word = text[from..at].clone()
+    let name = TAGS.find_index({ t => t == word })?
+    let p = Parsed { end: 0, name, close, alone: false, attributes: 0, alt: "" }
+    loop {
+        let gap = at
+        while at < b.len() && is_space(b[at]) { at += 1 }
+        if at == b.len() { return .None }
+        if b[at] == '>' { p.end = at + 1; return .Some(p) }
+        if !close && b[at] == '/' && at + 1 < b.len() && b[at + 1] == '>' {
+            p.alone = true
+            p.end = at + 2
+            return .Some(p)
+        }
+        if close || at == gap { return .None }
+        let key = at
+        while at < b.len() && is_key(b[at]) { at += 1 }
+        if at == key || at + 1 >= b.len() || b[at] != '=' { return .None }
+        let is_alt = text[key..at] == "alt"
+        let quote = b[at + 1]
+        if quote != '"' && quote != '\'' { return .None }
+        let value = at + 2
+        at = value
+        while at < b.len() && b[at] != quote && b[at] != '<' { at += 1 }
+        if at == b.len() || b[at] == '<' { return .None }
+        if is_alt { p.alt = text[value..at].clone() }
+        p.attributes += 1
+        at += 1
+    }
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+priv fn is_key(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == ':' }
+
+/// Adds text with its entities decoded. An `&` that starts none is just that.
+priv fn push_decoded(mut out: str, text: str) {
+    let b: [u8] = text
+    let at: u64 = 0
+    loop {
+        let next = std.bytes.find_byte(b, at, b.len(), '&')
+        out.push(text[at..next])
+        if next == b.len() { return }
+        at = next + 1
+        // The longest one is `&#x10FFFF;`.
+        let end = std.bytes.find_byte(b, at, std.num.min(b.len(), at + 10), ';')
+        let known: Option<u32> = if end < b.len() && b[end] == ';' { entity(text[at..end]) } else { .None }
+        if known is .Some(c) {
+            out.push_scalar(c)
+            at = end + 1
+        } else { out.push("&") }
+    }
+}
+
+priv fn entity(name: str) -> Option<u32> {
+    match name.clone() {
+        "amp" => return .Some('&')
+        "lt" => return .Some('<')
+        "gt" => return .Some('>')
+        "quot" => return .Some('"')
+        "apos" => return .Some('\'')
+        "nbsp" => return .Some(0xa0)
+        _ => ()
+    }
+    let b: [u8] = name
+    if b.len() < 2 || b[0] != '#' { return .None }
+    let hex = b[1] == 'x'
+    let digits = b[(if hex { 2 } else { 1 })..]
+    if digits.is_empty() { return .None }
+    let n: u32 = 0
+    for c in digits {
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' }
+            else if hex && c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if hex && c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else { return .None }
+        // At most 8 digits, so 64 bits aren't needed if we stop at the largest character.
+        n = n * (if hex { 16 } else { 10 }) + d.to_u32()
+        if n > 0x10ffff { return .None }
+    }
+    if n == 0 || n >= 0xd800 && n < 0xe000 { .None } else { .Some(n) }
+}
+
+/// Removes control characters and the space around, and cuts the text. If not `lines`, line breaks
+/// become spaces.
+priv fn tidy(text: str, lines: bool) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b[at]
+        let second: u8 = if at + 1 < b.len() { b[at + 1] } else { 0 }
+        // The characters to replace: how long they are, and whether they break the line.
+        let (len, breaks): (u64, bool) = if c == '\n' { (1, true) }
+            else if c == '\r' { (1, second != '\n') }
+            else if c < 0x20 || c == 0x7f { (1, false) }
+            // U+0080 to U+009F, where U+0085 is a line break.
+            else if c == 0xc2 && second < 0xa0 { (2, second == 0x85) }
+            // U+2028 and U+2029, which separate lines and paragraphs.
+            else if c == 0xe2 && second == 0x80 && (b[at + 2] == 0xa8 || b[at + 2] == 0xa9) { (3, true) }
+            else { at += 1; continue }
+        out.push_bytes(b[done..at])
+        if breaks { out.push_str(if lines { "\n" } else { " " }) } else if c == '\t' { out.push_str(" ") }
+        at += len
+        done = at
+    }
+    out.push_bytes(b[done..])
+    head(std.text.trim(std.text.from_utf8_lossy(out.view_of())), MAX_NOTE_TEXT)
+}
