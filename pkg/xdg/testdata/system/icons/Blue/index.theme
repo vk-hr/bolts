@@ -1,0 +1,25 @@
+[Icon Theme]
+Name=Blue
+Name[de]=Blau
+# Base inherits from Blue again.
+Inherits=Base
+Directories=16x16/apps,32x32/apps, scalable/apps,
+ScaledDirectories=32x32@2/apps
+
+[16x16/apps]
+Size=16
+Type=Fixed
+Context=Applications
+
+[32x32/apps]
+Size=32
+
+[32x32@2/apps]
+Size=32
+Scale=2
+
+[scalable/apps]
+Size=64
+MinSize=48
+MaxSize=256
+Type=Scalable

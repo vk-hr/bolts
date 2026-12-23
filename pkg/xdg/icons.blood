@@ -1,2 +1,327 @@
-/// See docs/specs/popups.md.
+/// Finds icons by name in the installed themes.
 namespace xdg
+
+/// The most themes one search goes through.
+priv const MAX_THEMES: u64 = 32
+/// File names on Linux have at most 255 bytes, and ours still need `.svg`.
+priv const MAX_NAME: u64 = 251
+/// How many parts of a name are taken away at most.
+priv const MAX_PARTS: u64 = 8
+
+/// The folders that hold icon themes and loose icons, the most important first: `~/.icons`, `icons`
+/// in `$XDG_DATA_HOME` and in each of `$XDG_DATA_DIRS`, then their `pixmaps`.
+pub fn icon_folders() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME")
+    let data: Vec<str> = []
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(own) { data.push(own.clone()) }
+    else if home is .Some(h) { data.push("$h/.local/share") }
+    data.append_move((std.sys.Env.var_non_empty("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share").split(":"))
+    // The base directory specification says to ignore relative ones.
+    data.retain(|d| d.starts_with("/"))
+    let out: Vec<str> = []
+    if home is .Some(h) { out.push("$h/.icons") }
+    for d in data { out.push("$d/icons") }
+    for d in data { out.push("$d/pixmaps") }
+    if !out.contains("/usr/share/pixmaps") { out.push("/usr/share/pixmaps") }
+    out
+}
+
+/// What to look for.
+pub struct Search {
+    /// The icon's name, or the absolute path of a file.
+    pub name: str
+    /// The size it is shown at, before scaling.
+    pub size: u32
+    /// The monitor's scale, rounded up.
+    pub scale: u32 = 1
+    pub theme: str = "hicolor"
+    /// Folders to look in before all others, such as a tray item's `IconThemePath`.
+    pub first: Vec<str> = []
+    /// Look for `input-mouse` if the theme has no `input-mouse-usb`, before trying the next theme.
+    /// Turn it off for an app's own icon: `visual-studio-code` isn't a kind of `visual`.
+    pub shorten: bool = true
+    /// Take `.svg` files too. Without it only `.png`.
+    pub svg: bool = true
+}
+
+/// Finds icons, and remembers what the folders hold. See [[Icons.refresh]].
+pub struct Icons {
+    priv bases: Vec<str>
+    priv themes: Vec<Theme>
+    /// The files directly in `bases`.
+    priv loose: Vec<Folder>
+    /// The state of every folder that something here depends on.
+    priv seen: Vec<Seen>
+}
+
+/// A theme, spread over all the bases that have a folder with its name.
+priv struct Theme { name: str, index: Index, folders: Vec<Folder> }
+
+/// One folder with icons.
+priv struct Folder {
+    path: str
+    /// Its place in the theme's index. 0 for a loose one.
+    dir: u64 = 0
+    /// Its files, sorted. `None` until a search needs them.
+    files: Option<Vec<str>> = .None
+}
+
+priv struct Seen { path: str, stamp: Option<Stamp> }
+
+/// Which folder is at a path, and when it last changed. The first part matters for links, which is
+/// how NixOS switches to other packages.
+@derive(Copy, Eq)
+priv struct Stamp { id: Option<std.sys.FileId>, modified: std.time.Timestamp }
+
+/// Finds icons in `bases`, the most important first. [[icon_folders]] has the usual ones. Reads
+/// nothing yet.
+pub fn Icons.new(move bases: Vec<str>) -> Icons {
+    Icons { bases, themes: [], loose: [], seen: [] }
+}
+
+/// The path of the file that suits best, or `None`. It isn't opened, so it may still be damaged,
+/// very large, or gone.
+///
+/// The first search in a theme reads its folders, and later ones only memory and one file's status.
+pub fn Icons.find(mut icons: Icons, search: Search) -> Option<str> needs { std.sys.Fs } {
+    if search.name.starts_with("/") { return if is_file(search.name) { .Some(search.name.clone()) } else { .None } }
+    let name = without_ending(search.name)
+    if !is_name(name) { return .None }
+    let size = std.num.clamp(search.size, 1, 65_536).to_i64()
+    let scale = std.num.clamp(search.scale, 1, 64).to_i64()
+
+    let chain = icons.chain(search.theme)
+    for base in search.first {
+        if find_first(icons, chain, base, files(name, search.svg), size, scale) is .Some(path) { return .Some(path.clone()) }
+    }
+    let names: Vec<str> = if search.shorten { shorter(name) } else { [name.clone()] }
+    let wanted: Vec<Vec<str>> = []
+    for n in names { wanted.push(files(n, search.svg)) }
+    for t in chain {
+        for w in wanted {
+            if icons.find_in_theme(t, w, size, scale) is .Some(path) { return .Some(path.clone()) }
+        }
+    }
+    for w in wanted {
+        if icons.find_loose(w) is .Some(path) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+/// Forgets everything if a folder changed since it was read, and says whether it did. Then paths
+/// found before may be out of date too.
+///
+/// It asks for the status of each folder read so far. The specification suggests at most once in 5
+/// seconds. A new folder inside a theme only counts once the theme's own folder changes, which
+/// installers see to.
+pub fn Icons.refresh(mut icons: Icons) -> bool needs { std.sys.Fs } {
+    for s in icons.seen {
+        if stamp(s.path) != s.stamp { icons.clear(); return true }
+    }
+    false
+}
+
+/// Forgets everything that was read.
+pub fn Icons.clear(mut icons: Icons) {
+    icons.themes.clear()
+    icons.loose.clear()
+    icons.seen.clear()
+}
+
+/// The theme, those it inherits from and at last hicolor, as places in `themes`. Each comes once, so
+/// themes that inherit from each other are fine.
+priv fn Icons.chain(mut icons: Icons, theme: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    // The next one is at the end. Parents go before what was waiting.
+    let waiting: Vec<str> = [theme.clone()]
+    while out.len() < MAX_THEMES - 1 {
+        let name = waiting.pop() catch { NotFound { .. } => break }
+        if name == "hicolor" || !is_name(name) { continue }
+        let t = icons.theme(name)
+        if out.contains(t) { continue }
+        out.push(t)
+        let parents = icons.themes[t].index.parents.view_of()
+        for i in 0..parents.len() { waiting.push(parents[parents.len() - 1 - i].clone()) }
+    }
+    out.push(icons.theme("hicolor"))
+    out
+}
+
+/// The place of a theme in `themes`. Reads it first if it is new. One that doesn't exist is empty.
+priv fn Icons.theme(mut icons: Icons, name: str) -> u64 needs { std.sys.Fs } {
+    for i in 0..icons.themes.len() {
+        if icons.themes[i].name == name { return i }
+    }
+    let index: Option<Index> = .None
+    // Each base's folder for this theme, with the names in it.
+    let roots: Vec<(str, Vec<str>)> = []
+    for i in 0..icons.bases.len() {
+        let root = "${icons.bases[i]}/$name"
+        let inside = icons.read(root)
+        if inside.is_empty() { continue }
+        if index is .None {
+            index = try { .Some(Index.parse(std.sys.Fs.read_regular_bounded("$root/index.theme", MAX_INDEX)?.view_of())) } catch { std.sys.IoError { .. } => .None }
+        }
+        roots.push((root, inside))
+    }
+    let known = index ?? (if name == "hicolor" { Index.hicolor() } else { Index {} })
+    let folders: Vec<Folder> = []
+    for d in 0..known.dirs.len() {
+        let path = known.dirs[d].path.clone()
+        let top = path[0..std.text.find_byte_in(path, 0, path.len(), '/')].clone()
+        for r in roots {
+            // hicolor lists hundreds of folders that nobody has.
+            if has(r.1, top) { folders.push(Folder { path: "${r.0}/$path", dir: d }) }
+        }
+    }
+    icons.themes.push(Theme { name: name.clone(), index: known, folders })
+    icons.themes.len() - 1
+}
+
+/// The names in a folder, sorted. Empty if it can't be read.
+priv fn Icons.read(mut icons: Icons, path: str) -> Vec<str> needs { std.sys.Fs } {
+    // The stamp comes first, so a change in between is noticed later.
+    icons.seen.push(Seen { path: path.clone(), stamp: stamp(path) })
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return [] }
+    for e in move entries { out.push(move e.name) }
+    out
+}
+
+/// The best of the `wanted` files in one theme. The first folder meant for this size wins, else the one
+/// whose size is closest.
+priv fn Icons.find_in_theme(mut icons: Icons, t: u64, wanted: [str], size: i64, scale: i64) -> Option<str> needs { std.sys.Fs } {
+    for f in 0..icons.themes[t].folders.len() {
+        let d = icons.themes[t].folders[f].dir
+        if !icons.themes[t].index.dirs[d].matches(size, scale) { continue }
+        icons.list(t, f)
+        let png_first = icons.themes[t].index.dirs[d].is_exact()
+        if icons.themes[t].folders[f].file(wanted, png_first) is .Some(path) { return .Some(path.clone()) }
+    }
+    let best: Option<str> = .None
+    let least = std.i64.MAX
+    for f in 0..icons.themes[t].folders.len() {
+        let distance = icons.themes[t].index.dirs[icons.themes[t].folders[f].dir].distance(size, scale)
+        if distance >= least { continue }
+        icons.list(t, f)
+        if icons.themes[t].folders[f].file(wanted, false) is .Some(path) { best = .Some(path.clone()); least = distance }
+    }
+    best
+}
+
+/// A file that belongs to no theme.
+priv fn Icons.find_loose(mut icons: Icons, wanted: [str]) -> Option<str> needs { std.sys.Fs } {
+    if icons.loose.is_empty() {
+        for i in 0..icons.bases.len() {
+            let path = icons.bases[i].clone()
+            let files = icons.read(path)
+            icons.loose.push(Folder { path, files: .Some(files) })
+        }
+    }
+    for f in icons.loose {
+        if f.file(wanted, false) is .Some(path) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+/// Reads the files of one folder of a theme, unless that happened before.
+priv fn Icons.list(mut icons: Icons, t: u64, f: u64) needs { std.sys.Fs } {
+    if icons.themes[t].folders[f].files is .Some(_) { return }
+    let path = icons.themes[t].folders[f].path.clone()
+    icons.themes[t].folders[f].files = .Some(icons.read(path))
+}
+
+/// Looks in a folder from [[Search.first]], for loose files and then for the themes. Another program
+/// names it, so nothing about it is remembered.
+priv fn find_first(icons: Icons, chain: [u64], base: str, wanted: [str], size: i64, scale: i64) -> Option<str> needs { std.sys.Fs } {
+    if !base.starts_with("/") || base.contains("\0") { return .None }
+    if existing(base, wanted, false) is .Some(path) { return .Some(path.clone()) }
+    for t in chain {
+        let root = "$base/${icons.themes[t].name}"
+        let best: Option<str> = .None
+        let least = std.i64.MAX
+        for d in icons.themes[t].index.dirs {
+            let distance = if d.matches(size, scale) { -1 } else { d.distance(size, scale) }
+            if distance >= least { continue }
+            if existing("$root/${d.path}", wanted, distance < 0 && d.is_exact()) is .Some(path) { best = .Some(path.clone()); least = distance }
+        }
+        if best is .Some(_) { return best }
+    }
+    .None
+}
+
+priv fn existing(folder: str, wanted: [str], png_first: bool) -> Option<str> needs { std.sys.Fs } {
+    for i in 0..wanted.len() {
+        let path = "$folder/${wanted[if png_first { wanted.len() - 1 - i } else { i }]}"
+        if is_file(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// The path of the first `wanted` file that is here. Links that lead nowhere don't count.
+priv fn Folder.file(f: Folder, wanted: [str], png_first: bool) -> Option<str> needs { std.sys.Fs } {
+    let .Some(files) = f.files else { return .None }
+    for i in 0..wanted.len() {
+        let at = if png_first { wanted.len() - 1 - i } else { i }
+        if has(files, wanted[at]) {
+            let path = "${f.path}/${wanted[at]}"
+            if is_file(path) { return .Some(path) }
+        }
+    }
+    .None
+}
+
+/// The files that can hold an icon, usually the best first: an SVG gets sharper than a PNG can. Only
+/// a PNG made for exactly the size asked for goes before it.
+priv fn files(name: str, svg: bool) -> Vec<str> {
+    if svg { ["$name.svg", "$name.png"] } else { ["$name.png"] }
+}
+
+priv fn Dir.is_exact(d: Dir) -> bool { d.kind != .Scalable }
+
+/// The name, then what is left without its last parts. An icon named `*-symbolic` stays one as long
+/// as possible.
+priv fn shorter(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let symbolic = name.ends_with("-symbolic")
+    let plain = if symbolic { name[0..name.len() - 9].clone() } else { name.clone() }
+    let kept: Vec<str> = if symbolic { ["-symbolic", ""] } else { [""] }
+    for ending in kept {
+        let rest = plain.clone()
+        for _ in 0..MAX_PARTS {
+            out.push("$rest$ending")
+            let cut = rest.rsplit_once("-") catch { NotFound { .. } => break }
+            if cut.before.is_empty() { break }
+            rest = cut.before.clone()
+        }
+    }
+    out
+}
+
+/// Names shouldn't have a file's ending, but some programs send one.
+priv fn without_ending(name: str) -> str {
+    for ending in [".png", ".svg", ".xpm"] {
+        if name.ends_with(ending) { return name[0..name.len() - ending.len()].clone() }
+    }
+    name.clone()
+}
+
+/// Whether this can name a file or folder, and nothing outside its folder.
+priv fn is_name(name: str) -> bool {
+    name.len() > 0 && name.len() <= MAX_NAME && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
+}
+
+priv fn has(sorted: [str], name: str) -> bool {
+    let i = sorted.partition_point(|s| s < name)
+    i < sorted.len() && sorted[i] == name
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    s.kind is .File
+}
+
+priv fn stamp(path: str) -> Option<Stamp> needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    .Some(Stamp { id: s.file_id(), modified: s.modified })
+}

@@ -1,6 +1,89 @@
 /// Decodes pictures from other programs. All of them are untrusted.
 namespace bolts.pictures
 
+/// The longest side of a decoded picture. The renderer holds no larger ones.
+pub const MAX_SIDE: u32 = 256
+/// The largest file [[decode]] reads, and the largest raw picture.
+pub const MAX_BYTES: u64 = 16_777_216
+/// The most pixels a PNG or JPEG may have before it is made smaller: 4096 by 4096.
+pub const MAX_PIXELS: u64 = 16_777_216
+
 /// Pixels from the top left, 4 bytes each: red, green, blue and alpha, not multiplied.
 @derive(Eq, Show)
 pub struct Pixels { pub width: u32, pub height: u32, pub rgba: Vec<u8> }
+
+/// Why there is no picture.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// Not a PNG, JPEG or SVG, or a kind of one that can't be read.
+    Unsupported
+    Damaged
+    /// Too many bytes or pixels, or too much to draw.
+    TooLarge
+}
+
+/// Decodes a PNG, JPEG or SVG file, told apart by its bytes. The result is at most `size` on each
+/// side, and never more than [[MAX_SIDE]]. An SVG is drawn to fill that. Others only get smaller.
+///
+/// Icons take well under a millisecond, and the largest JPEG allowed 0.2 seconds. But an SVG made to
+/// be slow, with 1700 circles and huge strokes, took 16 seconds at 256 and 0.4 at 24. So ask for the
+/// size you show, and don't let files from strangers hold up an event loop.
+pub fn decode(bytes: [u8], size: u32) -> Pixels fails { Error } {
+    if bytes.len() > MAX_BYTES { fail .TooLarge }
+    let side = std.num.clamp(size, 1, MAX_SIDE)
+    if bytes.starts_with(b"\x89PNG") { return shrink(read(bytes, .None)?, side)? }
+    if bytes.starts_with(b"\xff\xd8") { return shrink(read(bytes, .Some(side))?, side)? }
+    draw(bytes, side)?
+}
+
+/// Gives every pixel one color and keeps how solid it is, for icons named `*-symbolic`.
+pub fn Pixels.recolor(mut p: Pixels, red: u8, green: u8, blue: u8) {
+    let at: u64 = 0
+    while at + 4 <= p.rgba.len() {
+        p.rgba[at] = red
+        p.rgba[at + 1] = green
+        p.rgba[at + 2] = blue
+        at += 4
+    }
+}
+
+/// Reads a PNG, or a JPEG that will be made smaller to `jpeg_side`.
+priv fn read(bytes: [u8], jpeg_side: Option<u32>) -> image.Image fails { Error } {
+    let caps = image.Caps { max_pixels: MAX_PIXELS, ..image.Caps.default() }
+    try {
+        let header = image.inspect(bytes, caps)?
+        match jpeg_side {
+            .None => image.decode(bytes, caps)?
+            .Some(side) => {
+                // A JPEG can be read at a fraction of its size. Twice what is asked for stays sharp.
+                let eighths: u32 = 8
+                let longest = std.num.max(header.w, header.h)
+                while eighths > 1 && longest * eighths / 16 >= side * 2 { eighths /= 2 }
+                image.jpeg_decode_with(bytes, caps, image.JpegOptions { scale: eighths })?
+            }
+        }
+    } catch { e => fail reason(e) }
+}
+
+/// Makes a picture fit in `side` by `side`, keeping its shape.
+priv fn shrink(move from: image.Image, side: u32) -> Pixels fails { Error } {
+    let longest = std.num.max(from.w, from.h)
+    if longest <= side { return Pixels { width: from.w, height: from.h, rgba: move from.pixels } }
+    let width = scaled(from.w, side, longest)
+    let height = scaled(from.h, side, longest)
+    let to = try { image.resize_with_cap(from, width, height, MAX_PIXELS)? } catch { e => fail reason(e) }
+    Pixels { width: to.w, height: to.h, rgba: move to.pixels }
+}
+
+priv fn scaled(length: u32, side: u32, longest: u32) -> u32 {
+    let n = (length.to_u64() * side.to_u64() + longest.to_u64() / 2) / longest.to_u64()
+    std.num.max(n.to_u32(), 1)
+}
+
+priv fn reason(e: image.Error) -> Error {
+    match e {
+        .Malformed => .Damaged
+        .Unsupported => .Unsupported
+        .PixelLimit { .. } => .TooLarge
+    }
+}

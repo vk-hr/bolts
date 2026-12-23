@@ -1,0 +1,221 @@
+/// Draws SVG files, with what the `svg` package leaves out: limits, and classes.
+///
+/// `svg` ignores style sheets. Most Breeze and Papirus icons get their color from one, as in
+/// `.ColorScheme-Text { color: #dfdfdf }`, and would come out black. So the declarations of a class
+/// are written into every tag that has it, before `svg` sees the file.
+///
+/// It also paints nothing where a radial gradient belongs. Those become linear ones, which have the
+/// right colors in the wrong places.
+namespace bolts.pictures
+
+/// The largest SVG file. The largest in the Papirus, Breeze and Adwaita themes has 306 KB.
+pub const MAX_SVG_BYTES: u64 = 524_288
+/// How deep `svg` follows `use` elements that lead to others.
+priv const MAX_USE_DEPTH: u64 = 16
+priv const MAX_RULES: u64 = 256
+priv const MAX_DECLARATIONS: u64 = 1024
+priv const MAX_CLASSES: u64 = 16
+/// What a file may cost to draw: its bytes, and [[TAG_COST]] for each tag. The most in those themes is
+/// 492_770. `svg` can't be interrupted, so this is all that bounds the time.
+priv const MAX_COST: u64 = 600_000
+priv const TAG_COST: u64 = 300
+
+priv struct Rule { name: str, declarations: str }
+
+/// Where an element starts or ends: how much there is to draw before it.
+@derive(Copy)
+priv struct Place { cost: u64, uses: u64 }
+
+priv struct Named { id: str, from: Place, to: Place }
+
+/// What a file holds that decides how long drawing it takes.
+priv struct Work {
+    here: Place
+    named: Vec<Named>
+    /// The id that each `use` draws again, in the file's order.
+    uses: Vec<str>
+}
+
+priv fn draw(bytes: [u8], side: u32) -> Pixels fails { Error } {
+    if bytes.len() > MAX_SVG_BYTES { fail .TooLarge }
+    let text = prepare(bytes)?
+    let size = side.to_u64()
+    let surface = try {
+        // Ask for the full width first. A tall picture gets the full height instead.
+        let wide = try { svg.probe_svg_viewport(text, size, 0)?.height <= size } catch { svg.Error.CanvasTooLarge { .. } => false, _ => ? }
+        if wide { svg.render(text, size, 0)? } else { svg.render(text, 0, size)? }
+    } catch {
+        svg.Error.CanvasTooLarge { .. } => fail .TooLarge
+        svg.Error.InvalidDimension => fail .Damaged
+    }
+    Pixels { width: surface.width.to_u32(), height: surface.height.to_u32(), rgba: move surface.pixels }
+}
+
+/// Checks a file, and returns it with the declarations of its classes written into the tags.
+priv fn prepare(bytes: [u8]) -> Vec<u8> fails { Error } {
+    let scanner = xml.Scanner.with_options(xml.Options { reject_duplicate_attrs: false })
+    scanner.push(bytes)
+    scanner.finish()
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() + bytes.len() / 8)
+    let copied: u64 = 0
+    let rules: Vec<Rule> = []
+    let in_style = false
+    let work = Work { here: Place { cost: 0, uses: 0 }, named: [], uses: [] }
+    let open: Vec<Option<u64>> = []
+    let started = false
+    loop {
+        // Text that isn't XML at all fails before its first tag.
+        let step = try { scanner.next()? } catch { _ => fail (if started { Error.Damaged } else { Error.Unsupported }) }
+        let .Token { token } = step else { break }
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if !started && !token.named(bytes, "svg") { fail .Unsupported }
+                started = true
+                let whole = token.kind is .EmptyTag
+                if token.attr(bytes, "class") is .Some(a) {
+                    if rules.len() > 0 {
+                        let end = token.end - if whole { 2 } else { 1 }
+                        out.push_bytes(bytes[copied..end])
+                        copied = end
+                        apply(rules, a.value(bytes), mut out)
+                        if out.len() > 2 * MAX_SVG_BYTES { fail .TooLarge }
+                    }
+                }
+                let named = work.start(token, bytes)
+                if !whole { open.push(named) } else { work.finish(named) }
+                in_style = !whole && token.named(bytes, "style")
+            }
+            .EndTag => {
+                work.finish(open.pop() ?? .None)
+                in_style = false
+            }
+            .Text | .Cdata => if in_style { read_rules(std.text.from_utf8_lossy(token.content(bytes)), mut rules) }
+            _ => ()
+        }
+    }
+    if !started { fail .Unsupported }
+    for named in open { work.finish(named) }
+    work.check()?
+    out.push_bytes(bytes[copied..])
+    without_radial(mut out)
+    out
+}
+
+/// Renames radial gradients to linear ones. Both names have the same length.
+priv fn without_radial(mut text: Vec<u8>) {
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(text.view_of(), at, text.len(), b"radialGradient")
+        if at == text.len() { return }
+        let linear = b"linear"
+        for i in 0..linear.len() { text[at + i] = linear[i] }
+        at += linear.len()
+    }
+}
+
+/// Adds the rules of a style sheet that are for one class each. Others are rare in icons.
+priv fn read_rules(sheet: str, mut rules: Vec<Rule>) {
+    let text = without_comments(sheet)
+    let at: u64 = 0
+    while rules.len() < MAX_RULES {
+        let open = std.text.find_byte_in(text, at, text.len(), '{')
+        let close = std.text.find_byte_in(text, open, text.len(), '}')
+        if close == text.len() { return }
+        let declarations = attributes(text[open + 1..close])
+        let selectors = text[at..open].clone()
+        for selector in selectors.split(",") {
+            let name = selector.trim()
+            if name.starts_with(".") && rules.len() < MAX_RULES && declarations.len() <= MAX_DECLARATIONS {
+                rules.push(Rule { name: name[1..].clone(), declarations: declarations.clone() })
+            }
+        }
+        at = close + 1
+    }
+}
+
+priv fn without_comments(sheet: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while std.text.find_sub_in(sheet, at, sheet.len(), "/*") is .Some(from) {
+        out.push(sheet[at..from])
+        let .Some(to) = std.text.find_sub_in(sheet, from + 2, sheet.len(), "*/") else { return out }
+        at = to + 2
+    }
+    out.push(sheet[at..])
+    out
+}
+
+/// Turns `fill: red; x: y` into ` fill="red"`, with the properties that `svg` knows. Nothing else
+/// may pass: an `id` or `href` from here would escape the count of what there is to draw.
+priv fn attributes(declarations: str) -> str {
+    let out = ""
+    for one in declarations.split(";") {
+        let pair = one.split_once(":") catch { NotFound { .. } => continue }
+        let name = pair.before.trim()
+        let value = pair.after.trim()
+        if !is_property(name) || value.contains("\"") || value.contains("<") || value.contains("&") { continue }
+        out.push(" $name=\"$value\"")
+    }
+    out
+}
+
+priv fn is_property(name: str) -> bool {
+    match name {
+        "color" | "display" | "fill" | "fill-opacity" | "fill-rule" | "opacity" | "stop-color" | "stop-opacity" => true
+        "stroke" | "stroke-linecap" | "stroke-linejoin" | "stroke-miterlimit" | "stroke-opacity" | "stroke-width" => true
+        "visibility" => true
+        _ => false
+    }
+}
+
+/// Writes what the rules say about an element's classes. The last one wins, as in CSS.
+priv fn apply(rules: [Rule], classes: str, mut out: Vec<u8>) {
+    let names = classes.split_whitespace()
+    if names.len() > MAX_CLASSES { return }
+    for rule in rules {
+        if names.contains(rule.name) { out.push_bytes(rule.declarations) }
+    }
+}
+
+/// Counts a tag. The result belongs to its end, if it has an id.
+priv fn Work.start(mut w: Work, token: xml.Token, bytes: [u8]) -> Option<u64> {
+    let from = w.here
+    w.here.cost += TAG_COST + (token.end - token.start)
+    if token.named(bytes, "use") {
+        if token.attr(bytes, "href") is .Some(a) {
+            let target = std.text.from_utf8_lossy(a.raw_value(bytes)).trim()
+            if target.starts_with("#") {
+                w.uses.push(target[1..].clone())
+                w.here.uses += 1
+            }
+        }
+    }
+    let .Some(a) = token.attr(bytes, "id") else { return .None }
+    w.named.push(Named { id: std.text.from_utf8_lossy(a.raw_value(bytes)), from, to: w.here })
+    .Some(w.named.len() - 1)
+}
+
+priv fn Work.finish(mut w: Work, named: Option<u64>) {
+    if named is .Some(i) { w.named[i].to = w.here }
+}
+
+/// Refuses a file that takes too long to draw. A small one can ask for a lot with nested `use`.
+priv fn Work.check(mut w: Work) fails { Error } {
+    // Of two elements with the same id `svg` takes the first, which stays first here.
+    w.named.sort_by(|a, b| a.id.cmp(b.id))
+    let left = MAX_COST
+    w.spend(Place { cost: 0, uses: 0 }, w.here, 0, mut left)?
+}
+
+priv fn Work.spend(w: Work, from: Place, to: Place, depth: u64, mut left: u64) fails { Error } {
+    let cost = to.cost - from.cost
+    if cost > left { fail .TooLarge }
+    left -= cost
+    if depth > MAX_USE_DEPTH { return }
+    for target in w.uses[from.uses..to.uses] {
+        let i = w.named.view_of().partition_point(|n| n.id < target)
+        if i < w.named.len() && w.named[i].id == target {
+            w.spend(w.named[i].from, w.named[i].to, depth + 1, mut left)?
+        }
+    }
+}

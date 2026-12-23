@@ -1,0 +1,84 @@
+/// Pixels that come without a file format, over D-Bus.
+namespace bolts.pictures
+
+/// One size of a tray item's icon: an entry of `IconPixmap` in StatusNotifierItem.
+pub struct Pixmap {
+    pub width: i32
+    pub height: i32
+    /// 4 bytes per pixel: alpha, red, green and blue.
+    pub argb: Vec<u8>
+}
+
+/// The entry that suits `size` best: the smallest that is large enough, else the largest. Entries
+/// whose bytes don't match their size are skipped. The result is at most `size` on each side.
+pub fn from_pixmaps(pixmaps: [Pixmap], size: u32) -> Pixels fails { Error } {
+    let side = std.num.clamp(size, 1, MAX_SIDE)
+    let best: Option<u64> = .None
+    for i in 0..pixmaps.len() {
+        if !pixmaps[i].usable() { continue }
+        let better = if best is .Some(b) { closer(pixmaps[i].longest(), pixmaps[b].longest(), side) } else { true }
+        if better { best = .Some(i) }
+    }
+    let .Some(i) = best else { fail .Damaged }
+    let from = pixmaps[i].argb.view_of()
+    let rgba: Vec<u8> = Vec.with_capacity(from.len())
+    let at: u64 = 0
+    while at < from.len() {
+        rgba.push(from[at + 1])
+        rgba.push(from[at + 2])
+        rgba.push(from[at + 3])
+        rgba.push(from[at])
+        at += 4
+    }
+    shrink(image.Image { w: pixmaps[i].width.to_u32(), h: pixmaps[i].height.to_u32(), pixels: move rgba }, side)?
+}
+
+priv fn Pixmap.longest(p: Pixmap) -> u32 { std.num.max(p.width, p.height).to_u32() }
+
+priv fn Pixmap.usable(p: Pixmap) -> bool {
+    if p.width <= 0 || p.height <= 0 || p.argb.len() > MAX_BYTES { return false }
+    p.width.to_u64() * p.height.to_u64() * 4 == p.argb.len()
+}
+
+/// Whether an entry with side `a` suits `side` better than one with side `b`.
+priv fn closer(a: u32, b: u32, side: u32) -> bool {
+    if a >= side && b >= side { a < b } else { a > b }
+}
+
+/// The `image-data` hint of a notification, with its fields in the order they are sent.
+pub struct ImageData {
+    pub width: i32
+    pub height: i32
+    /// Bytes from the start of one row to the next.
+    pub rowstride: i32
+    pub has_alpha: bool
+    pub bits_per_sample: i32
+    pub channels: i32
+    /// Red, green, blue and, with `has_alpha`, alpha.
+    pub data: Vec<u8>
+}
+
+/// Reads an `image-data` hint. The result is at most `size` on each side.
+pub fn from_image_data(from: ImageData, size: u32) -> Pixels fails { Error } {
+    let channels: u64 = if from.has_alpha { 4 } else { 3 }
+    if from.bits_per_sample != 8 || from.channels.to_i64() != channels.to_i64() { fail .Unsupported }
+    if from.width <= 0 || from.height <= 0 || from.rowstride <= 0 { fail .Damaged }
+    if from.data.len() > MAX_BYTES { fail .TooLarge }
+    let width = from.width.to_u64()
+    let height = from.height.to_u64()
+    let stride = from.rowstride.to_u64()
+    let row = width * channels
+    // The last row may end without padding.
+    if row > stride || (height - 1) * stride + row > from.data.len() { fail .Damaged }
+    let rgba: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height {
+        let line = from.data[y * stride..y * stride + row]
+        for x in 0..width {
+            rgba.push(line[x * channels])
+            rgba.push(line[x * channels + 1])
+            rgba.push(line[x * channels + 2])
+            rgba.push(if from.has_alpha { line[x * channels + 3] } else { 255 })
+        }
+    }
+    shrink(image.Image { w: from.width.to_u32(), h: from.height.to_u32(), pixels: move rgba }, std.num.clamp(size, 1, MAX_SIDE))?
+}

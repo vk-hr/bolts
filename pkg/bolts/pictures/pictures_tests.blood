@@ -1,0 +1,79 @@
+namespace bolts.pictures.pictures_tests
+
+/// Tests run from the workspace root.
+priv fn file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("pkg/bolts/pictures/testdata/$name")?
+}
+
+pub fn at(p: bolts.pictures.Pixels, x: u32, y: u32) -> [u8; 4] {
+    let i = (y.to_u64() * p.width.to_u64() + x.to_u64()) * 4
+    [p.rgba[i], p.rgba[i + 1], p.rgba[i + 2], p.rgba[i + 3]]
+}
+
+/// Whether every channel is at most `by` away.
+priv fn near(a: [u8; 4], b: [u8; 4], by: i64) -> bool {
+    for i in 0..4u64 {
+        if (a[i].to_i64() - b[i].to_i64()).abs() > by { return false }
+    }
+    true
+}
+
+test "a png keeps its size and transparency" {
+    let p = bolts.pictures.decode(provide { std.sys.Host } { file("halves.png")? }, 64)?
+    assert (p.width, p.height, p.rgba.len()) == (8, 4, 128)
+    assert at(p, 0, 0) == [255, 0, 0, 255]
+    assert at(p, 7, 3) == [0, 0, 255, 128]
+}
+
+test "a large jpeg gets smaller and keeps its shape" {
+    for name in ["wide.jpg", "wide-progressive.jpg"] {
+        for (size, height) in [(64u32, 32u32), (100, 50), (1, 1), (0, 1), (256, 128), (5000, 128)] {
+            let p = bolts.pictures.decode(provide { std.sys.Host } { file(name)? }, size)?
+            assert p.width == std.num.clamp(size, 1, 256) && p.height == height
+            assert p.rgba.len() == (p.width * p.height * 4).to_u64()
+        }
+        let p = bolts.pictures.decode(provide { std.sys.Host } { file(name)? }, 64)?
+        assert near(at(p, 8, 16), [200, 30, 30, 255], 4)
+        assert near(at(p, 56, 16), [30, 30, 200, 255], 4)
+    }
+}
+
+test "colors don't bleed out of see-through pixels when a picture gets smaller" {
+    let p = bolts.pictures.decode(provide { std.sys.Host } { file("halves.png")? }, 2)?
+    assert (p.width, p.height) == (2, 1)
+    assert near(at(p, 0, 0), [255, 0, 0, 255], 40)
+    assert near(at(p, 1, 0), [0, 0, 255, 128], 40)
+}
+
+test "a size claimed in the header is checked first" {
+    let bytes = provide { std.sys.Host } { file("claims-20000.png")? }
+    assert try { bolts.pictures.decode(bytes, 64)? } is .Err(bolts.pictures.Error.TooLarge)
+}
+
+test "what isn't a picture, and damaged ones" {
+    for text in ["", "\0", "GIF89a", "BM", "RIFF0000WEBP", "hello", "<", "<html><svg/></html>", "<?xml version=\"1.0\"?>"] {
+        assert try { bolts.pictures.decode(text, 64)? } is .Err(bolts.pictures.Error.Unsupported)
+    }
+    for name in ["halves.png", "wide.jpg", "wide-progressive.jpg"] {
+        let whole = provide { std.sys.Host } { file(name)? }
+        // Without its last part a JPEG may still give a picture.
+        assert try { bolts.pictures.decode(whole[0..40], 64)? } is .Err(_)
+        for end in 0..whole.len() {
+            if end > 2000 { break }
+            let _ = try { bolts.pictures.decode(whole[0..end], 16)?.width } catch { bolts.pictures.Error.Unsupported | bolts.pictures.Error.Damaged | bolts.pictures.Error.TooLarge => 0u32 }
+        }
+        for i in 0..whole.len() {
+            if i > 2000 { break }
+            let bad = whole.clone()
+            bad[i] = bad[i] ^ 0x55
+            let _ = try { bolts.pictures.decode(bad, 16)?.width } catch { bolts.pictures.Error.Unsupported | bolts.pictures.Error.Damaged | bolts.pictures.Error.TooLarge => 0u32 }
+        }
+    }
+}
+
+test "recolor changes the color and keeps the shape" {
+    let p = bolts.pictures.decode(provide { std.sys.Host } { file("halves.png")? }, 64)?
+    p.recolor(1, 2, 3)
+    assert at(p, 0, 0) == [1, 2, 3, 255]
+    assert at(p, 7, 0) == [1, 2, 3, 128]
+}
