@@ -118,7 +118,6 @@ K
   expect "says that the logical size changed" '^outputs: winit '
   mark; WAYLAND_DISPLAY=wayland-0 wlr-randr --output HEADLESS-1 --custom-mode 1000x700
   expect "follows the output's size" '^drew top [0-9]+x50 as 99[0-9]x100 '
-  # niri's own scale of the nested window rounds the height, so only the width is fixed.
   tell "hide side"; tell "hide top"
 
   tell "cycle 20"; expect "opens and closes 20 times" '^cycled$' 300
