@@ -1,0 +1,20 @@
+/// The time on the wall.
+namespace bolts.services
+
+const SECOND: i64 = 1_000_000_000
+
+/// Sets the time in `s`, and says whether that changed it. `offset` is
+/// `std.sys.Clock.zone_offset(now)`, which follows `/etc/localtime` or `TZ`. Ask for it each time,
+/// because daylight saving changes it.
+pub fn set_clock(mut s: bolts.State, now: std.time.Timestamp, offset: i64) -> bool {
+    let clock = bolts.Clock { unix: std.i64.div_floor(now.ns, SECOND), offset }
+    if s.clock == clock { return false }
+    s.clock = clock
+    true
+}
+
+/// How long after `now` the clock next changes: at the start of the next second. Never zero.
+pub fn until_tick(now: std.time.Timestamp) -> std.time.Duration {
+    let into = now.ns % SECOND
+    std.time.Duration { ns: if into < 0 { -into } else { SECOND - into } }
+}

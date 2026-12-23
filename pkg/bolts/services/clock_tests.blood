@@ -1,0 +1,60 @@
+namespace bolts.services.clock_tests
+
+const SECOND: i64 = 1_000_000_000
+
+fn state() -> bolts.State {
+    bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+}
+
+fn at(text: str) -> std.time.Timestamp fails { std.Malformed } { std.time.parse_rfc3339(text)? }
+
+/// Central Europe around the end of summer time in 2026.
+layer Berlin: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn sleep(_d: std.time.Duration) { () }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        // 2026-10-25T01:00:00Z
+        if t.ns < 1_792_890_000_000_000_000 { 7200 } else { 3600 }
+    }
+}
+
+test "the clock changes once a second" {
+    let s = state()
+    let t = at("2026-12-23T10:00:00.25Z")?
+    assert bolts.services.set_clock(mut s, t, 3600)
+    assert s.clock == bolts.Clock { unix: 1_798_020_000, offset: 3600 }
+    assert !bolts.services.set_clock(mut s, std.time.Timestamp { ns: t.ns + SECOND / 2 }, 3600)
+    assert bolts.services.set_clock(mut s, std.time.Timestamp { ns: t.ns + SECOND }, 3600)
+}
+
+test "waking after until_tick is exactly the next second" {
+    let s = state()
+    for ns in [0i64, 1, SECOND - 1, SECOND, 1_798_020_000_250_000_000, -1, -SECOND, -SECOND - 1] {
+        let now = std.time.Timestamp { ns }
+        let wait = bolts.services.until_tick(now).ns
+        assert wait > 0 && wait <= SECOND
+        let _ = bolts.services.set_clock(mut s, now, 0)
+        assert !bolts.services.set_clock(mut s, std.time.Timestamp { ns: ns + wait - 1 }, 0)
+        assert bolts.services.set_clock(mut s, std.time.Timestamp { ns: ns + wait }, 0)
+    }
+}
+
+test "local time follows the end of summer time" {
+    let s = state()
+    let local: Vec<str> = []
+    for text in ["2026-10-25T00:59:59Z", "2026-10-25T01:00:00Z"] {
+        let now = at(text)?
+        let offset = provide { Berlin } { std.sys.Clock.zone_offset(now)? }
+        assert bolts.services.set_clock(mut s, now, offset)
+        let shown = std.time.at_offset(std.time.Timestamp { ns: s.clock.unix * SECOND }, s.clock.offset)
+        local.push(std.time.format_time(shown.time))
+    }
+    assert local == ["02:59:59", "02:00:00"]
+}
+
+test "a new offset alone is a change" {
+    let s = state()
+    assert bolts.services.set_clock(mut s, std.time.Timestamp { ns: 0 }, 60)
+    assert !bolts.services.set_clock(mut s, std.time.Timestamp { ns: 0 }, 60)
+}
