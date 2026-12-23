@@ -1,0 +1,23 @@
+/// Finding the Wayland compositor.
+namespace fdio
+
+/// Connects to the compositor: through the open socket in `$WAYLAND_SOCKET` if there is one, and
+/// otherwise to the one that `$WAYLAND_DISPLAY` names, which is `wayland-0` if that isn't set.
+///
+/// `$WAYLAND_SOCKET` is only good once, so this removes it from the environment. Fails with
+/// `EINVAL` if it isn't a number, and with `ENOENT` if a name needs `$XDG_RUNTIME_DIR` and that
+/// isn't set.
+pub fn connect_wayland() -> Socket needs { Native, std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    if std.sys.Env.var_non_empty("WAYLAND_SOCKET") is .Some(text) {
+        let _ = Native.unsetenv(b"WAYLAND_SOCKET\0")
+        let fd = std.num.parse_i32(text) catch { _ => fail std.os.Errno { code: std.os.EINVAL } }
+        if fd < 0 { fail std.os.Errno { code: std.os.EINVAL } }
+        // 2 is F_SETFD and 1 is FD_CLOEXEC. This also fails if it isn't open.
+        let _ = Native.fcntl(fd, 2, 1)?
+        return Socket.from_fd(std.os.from_raw(fd))
+    }
+    let name = std.sys.Env.var_non_empty("WAYLAND_DISPLAY") ?? "wayland-0"
+    if std.text.starts_with(name, "/") { return Socket.connect(name)? }
+    let folder = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? { fail std.os.Errno { code: std.os.ENOENT } }
+    Socket.connect("$folder/$name")?
+}
