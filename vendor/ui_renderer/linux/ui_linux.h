@@ -177,6 +177,10 @@ uint32_t       ui_text_shape_band(
 bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
 const uint8_t *ui_text_atlas(const UiText *t);
 float          ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, const uint8_t *family, uint64_t family_len);
+// The same as ui_text_register_face and ui_text_destroy, for a UiText that no renderer owns:
+// ui_text_measure keeps its own list of faces, which only ui_gpu_register_face added to.
+bool           ui_text_measure_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+void           ui_text_measure_destroy(UiText *t);
 // out[0..4] = ascent, descent (positive), leading, cap height in points.
 bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
 

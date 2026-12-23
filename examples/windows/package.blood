@@ -1,0 +1,14 @@
+/// `windows-demo`: opens surfaces as standard input says, and prints what happens to them.
+Package {
+    name: "windows_demo"
+    entry: "windows_demo.main"
+    caps: [.Stdio, .Fs, .Clock]
+    deps: [
+        Dep { name: "bolts.windows", allow_ffi: true }
+        Dep { name: "bolts.gfx", allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "wayland" }
+        Dep { name: "wayland.libwayland", allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

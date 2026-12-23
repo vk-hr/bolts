@@ -1,0 +1,93 @@
+/// Turns what `wl_pointer` says into what happened on our surfaces. Pure code.
+namespace bolts.windows
+
+@derive(Eq, Show, Copy)
+pub enum Button { Left, Middle, Right }
+
+/// Something the pointer did.
+@derive(Eq, Show, Copy)
+pub enum Action {
+    Enter
+    /// Also comes when the surface closes. A button that was held gets no `Release` then.
+    Leave
+    Motion
+    Press { button: Button }
+    /// Comes to the surface of the `Press`, even if the pointer isn't over it any more.
+    Release { button: Button }
+    /// Distances in logical pixels. Positive is down and right.
+    Scroll { right: f64, down: f64 }
+}
+
+/// Something the pointer did on a surface. `x` and `y` are logical pixels from its top left.
+@derive(Eq, Show)
+pub struct Input { pub surface: str, pub x: f64, pub y: f64, pub action: Action }
+
+/// The pointer's shape over our surfaces.
+@derive(Eq, Show, Copy)
+pub enum Cursor {
+    Arrow
+    /// For things that can be clicked.
+    Hand
+    /// For text that can be selected.
+    Text
+}
+
+fn Cursor.shape(c: Cursor) -> wayland.protocols.WpCursorShapeDeviceV1.Shape {
+    match c { .Arrow => .Default, .Hand => .Pointer, .Text => .Text }
+}
+
+struct Pointer {
+    /// The surface it is over.
+    over: Option<str> = .None
+    x: f64 = 0.0
+    y: f64 = 0.0
+    /// What belongs together with what comes next, until `frame`.
+    group: Vec<Input> = []
+}
+
+priv fn Pointer.push(mut p: Pointer, action: Action) {
+    if p.over is .Some(surface) { p.group.push(Input { surface: surface.clone(), x: p.x, y: p.y, action }) }
+}
+
+fn Pointer.enter(mut p: Pointer, surface: str, x: wayland.Fixed, y: wayland.Fixed) {
+    p.leave()
+    p.over = .Some(surface.clone())
+    p.x = x.to_f64()
+    p.y = y.to_f64()
+    p.push(.Enter)
+}
+
+fn Pointer.leave(mut p: Pointer) {
+    p.push(.Leave)
+    p.over = .None
+}
+
+fn Pointer.move_to(mut p: Pointer, x: wayland.Fixed, y: wayland.Fixed) {
+    p.x = x.to_f64()
+    p.y = y.to_f64()
+    p.push(.Motion)
+}
+
+/// `code` is from Linux's `input-event-codes.h`. Other buttons are ignored.
+fn Pointer.button(mut p: Pointer, code: u32, state: wayland.protocols.WlPointer.ButtonState) {
+    let button: Button = match code { 0x110 => .Left, 0x111 => .Right, 0x112 => .Middle, _ => return }
+    p.push(if state is .Pressed { .Press { button } } else { .Release { button } })
+}
+
+/// Both axes of one movement come as one `Scroll`.
+fn Pointer.scroll(mut p: Pointer, axis: wayland.protocols.WlPointer.Axis, value: wayland.Fixed) {
+    let (right, down) = match axis {
+        .HorizontalScroll => (value.to_f64(), 0.0f64)
+        .VerticalScroll => (0.0f64, value.to_f64())
+        .Unrecognized { .. } => return
+    }
+    let last = p.group.len()
+    if last > 0 && p.group[last - 1].action is .Scroll { right: r, down: d } {
+        p.group[last - 1].action = .Scroll { right: r + right, down: d + down }
+        return
+    }
+    p.push(.Scroll { right, down })
+}
+
+/// The end of a group: what happened since the last one.
+fn Pointer.frame(mut p: Pointer) -> Vec<Input> { std.mem.take(mut p.group) }

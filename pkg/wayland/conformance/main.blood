@@ -1,0 +1,38 @@
+/// Records what a real compositor sends to a [[Session]]. `record.sh` runs this.
+namespace wayland.conformance
+
+/// Prints one line for each read: how many descriptors came, and the bytes in hexadecimal. Ends
+/// when nothing has arrived for a second after the second click.
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { wayland.Error, std.os.Errno, std.sys.IoError } {
+    let recording = provide { fdio.Native, std.os.Libc } { record()? }
+    std.sys.Stdio.write_out(recording)?
+}
+
+priv fn record() -> std.bytes.Bytes needs { std.sys.Env, fdio.Native, std.os.Libc } fails { wayland.Error, std.os.Errno } {
+    let socket = fdio.connect_wayland()?
+    defer socket.close()
+    let out = std.bytes.Bytes.new()
+    let client = wayland.Client.new()
+    let s = Session.start(mut client, pixels()?)?
+    loop {
+        let wayland.Output { bytes, fds, unused } = client.take_output()
+        fdio.close_all(move unused)
+        socket.send(bytes, move fds)?
+        socket.wait(if s.clicks < 2 { -1 } else { 1000 })?
+        let fdio.Received { bytes: got, fds: with, ended } = socket.receive()?
+        if got.len() > 0 { out.push_str("${with.len_linear()} ${std.enc.hex_str(got)}\n") }
+        let nothing = got.len() == 0
+        client.feed(got, move with)?
+        s.run(mut client)?
+        if ended || (nothing && s.clicks >= 2) { break }
+    }
+    fdio.close_all(client.close())
+    out
+}
+
+/// Something to show.
+pub fn pixels() -> std.os.Fd needs { fdio.Native, std.os.Libc } fails { std.os.Errno } {
+    let m = fdio.SharedMemory.create(4096)?
+    defer m.close()
+    m.share()?
+}

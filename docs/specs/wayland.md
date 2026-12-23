@@ -45,8 +45,11 @@ Pure code, `caps: []`. It holds the connection's state and no socket.
 ```blood
 pub fn Client.new() -> Client
 pub fn Client.feed(mut c: Client, bytes: [u8], move fds: Vec<std.os.Fd>) fails { Error }
-pub fn Client.take_output(mut c: Client) -> Output   // bytes and descriptors to send
+pub fn Client.take_output(mut c: Client) -> Output   // bytes and descriptors to send, and descriptors to close
+pub fn Client.close(move c: Client) -> Vec<std.os.Fd> // the descriptors that are left, to close
 ```
+
+The client can't close descriptors, because that is I/O. So it gives back the ones that nobody needs.
 
 ### Messages
 
@@ -65,9 +68,9 @@ pub fn Client.take_output(mut c: Client) -> Output   // bytes and descriptors to
 
 ### Errors
 
-`wl_display.error` is fatal. Report the object, its interface, the code and the text. The shell then exits and the supervisor restarts it.
+`wl_display.error` is fatal. Report the interface, the code and the text. The shell then exits and the supervisor restarts it.
 
-Broken input returns an error. It never traps, because the compositor is outside our control.
+Broken input returns an error from `next`, after the events that came before it. It never traps, because the compositor is outside our control.
 
 ## `libwayland` backend
 
@@ -138,7 +141,7 @@ Attaching a buffer before step 4 is a protocol error. Opening the renderer doesn
 
 Bind the lower of what the compositor offers and what we generated. If a required global is missing, exit with a message naming it.
 
-Required in milestone 1: `wl_compositor`, `wl_output`, `wl_seat`, `zwlr_layer_shell_v1`. Without fractional scale or cursor shape, continue with whole-number scaling or the default pointer.
+Required in milestone 1: `wl_compositor`, `wl_seat`, `zwlr_layer_shell_v1`. Starting without a monitor is fine: windows open when one comes. Without fractional scale or cursor shape, continue with whole-number scaling or the default pointer.
 
 ### Pointer
 

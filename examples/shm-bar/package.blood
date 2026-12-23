@@ -1,0 +1,13 @@
+/// `shm-bar`: the bar from `wayland-bar`, connected in pure Blood. It doesn't link `libwayland`.
+Package {
+    name: "shm_bar"
+    entry: "shm_bar.main"
+    caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "bar" }
+        Dep { name: "wayland" }
+        Dep { name: "wayland.protocols" }
+        Dep { name: "fdio", allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

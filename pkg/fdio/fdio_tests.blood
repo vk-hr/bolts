@@ -1,0 +1,251 @@
+namespace fdio
+
+priv fn none() -> Vec<std.os.Fd> { Vec.new_linear<std.os.Fd>() }
+priv fn one(move fd: std.os.Fd) -> Vec<std.os.Fd> { let v = none(); v.push_linear(move fd); v }
+
+/// Whether nobody has the other end of a pair any more. Doesn't wait.
+priv fn hung_up(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let byte: Vec<u8> = [0]
+    try { fd.read(mut byte)? == 0 } catch { std.os.Errno { .. } => false }
+}
+priv fn failure(mut s: Socket, bytes: [u8], move fds: Vec<std.os.Fd>) -> i32 needs { Native, std.os.Libc } {
+    try { s.send(bytes, move fds)?; 0 } catch { std.os.Errno { code } => code }
+}
+
+/// Writes to a descriptor, and checks that programs we start don't get it: F_GETFD gives FD_CLOEXEC.
+priv fn greets(fd: std.os.Fd) -> bool needs { Native, std.os.Libc } {
+    try { std.os.write_all(fd, "x")?; Native.fcntl(fd.borrow().raw_fd(), 1, 0)? == 1 } catch { std.os.Errno { .. } => false }
+}
+/// A file of that size, or an invalid descriptor.
+priv fn file_of(size: u64) -> std.os.Fd needs { Native, std.os.Libc } {
+    try {
+        let m = SharedMemory.create(size)?
+        defer m.close()
+        m.share()?
+    } catch { std.os.Errno { .. } => std.os.from_raw(-1) }
+}
+
+test "bytes and a descriptor arrive, and the descriptor works" {
+    provide { Native, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        let left = Socket.from_fd(move a)
+        defer left.close()
+        let right = Socket.from_fd(move b)
+        defer right.close()
+        let (sent, other) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move other)
+        left.send("hello", one(move sent))?
+        right.wait(1000)?
+        let Received { bytes, fds, ended } = right.receive()?
+        assert bytes == b"hello" && !ended && fds.len_linear() == 1
+        for fd in move fds { assert greets(fd); std.os.close_quiet(move fd) }
+        let byte: Vec<u8> = [0, 0]
+        assert other.read(mut byte)? == 1 && byte[0] == 'x'
+        // That was the only copy left, so sending had closed ours.
+        assert hung_up(other)
+    }
+}
+
+test "nothing has arrived" {
+    provide { Native, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        defer std.os.close_quiet(move b)
+        let s = Socket.from_fd(move a)
+        defer s.close()
+        s.wait(0)?
+        let Received { bytes, fds, ended } = s.receive()?
+        assert bytes.len() == 0 && !ended
+        close_all(move fds)
+    }
+}
+
+test "many descriptors arrive in order, none later than the bytes sent with them" {
+    provide { Native, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        let left = Socket.from_fd(move a)
+        defer left.close()
+        let right = Socket.from_fd(move b)
+        defer right.close()
+        let list = none()
+        let sizes: Vec<u64> = []
+        for i in 0..100 {
+            list.push_linear(file_of(i + 1))
+            sizes.push(i + 1)
+        }
+        left.send("0123456789", move list)?
+        assert !left.wants_write()
+        let got: Vec<u64> = []
+        let bytes: u64 = 0
+        while bytes < 10 {
+            let part = right.receive()?
+            let Received { bytes: more, fds, .. } = move part
+            assert more.len() > 0
+            for fd in move fds { got.push(fd.lseek(0, 2) ?? 0); std.os.close_quiet(move fd) }
+            bytes += more.len()
+            // The last bytes are the ones whose place nobody knows.
+            if bytes == 10 { assert got.len() == 100 }
+        }
+        assert got == sizes
+    }
+}
+
+test "what doesn't fit waits, and arrives whole" {
+    provide { Native, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        let left = Socket.from_fd(move a)
+        defer left.close()
+        let right = Socket.from_fd(move b)
+        defer right.close()
+        let big: Vec<u8> = [(i % 251).to_u8() for i in 0..1000000]
+        left.send(big, none())?
+        assert left.wants_write()
+        let got = std.bytes.Bytes.new()
+        while got.len() < big.len() {
+            left.wait(0)?
+            let Received { bytes, fds, .. } = right.receive()?
+            close_all(move fds)
+            got.push_bytes(bytes)
+        }
+        assert std.bytes.eq(got.view_of(), big) && !left.wants_write()
+    }
+}
+
+test "what the other side sent before it left can still be read" {
+    provide { Native, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        let left = Socket.from_fd(move a)
+        defer left.close()
+        {
+            let right = Socket.from_fd(move b)
+            defer right.close()
+            right.send("bye", none())?
+        }
+        let (sent, other) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move other)
+        left.send("too late", one(move sent))?
+        assert hung_up(other) && !left.wants_write()
+        let first = left.receive()?
+        let Received { bytes, fds, ended } = move first
+        assert bytes == b"bye" && !ended
+        close_all(move fds)
+        let Received { bytes: rest, fds: more, ended: over } = left.receive()?
+        assert rest.len() == 0 && over
+        close_all(move more)
+    }
+}
+
+test "descriptors that were never sent are closed" {
+    provide { Native, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        defer std.os.close_quiet(move b)
+        let s = Socket.from_fd(move a)
+        errdefer Socket.close(move s)
+        let (first, first_other) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move first_other)
+        assert failure(mut s, [], one(move first)) == std.os.EINVAL
+        // Fill the socket, so that the next one has to wait.
+        let big: Vec<u8> = [0 for _ in 0..1000000]
+        s.send(big, none())?
+        let (second, second_other) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move second_other)
+        s.send("x", one(move second))?
+        assert !hung_up(second_other)
+        s.close()
+        assert hung_up(first_other) && hung_up(second_other)
+    }
+}
+
+test "what waits is limited" {
+    provide { Native, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        defer std.os.close_quiet(move b)
+        let s = Socket.from_fd(move a)
+        defer s.close()
+        let big: Vec<u8> = [0 for _ in 0..9000000]
+        assert failure(mut s, big, none()) == 0
+        assert failure(mut s, big, none()) == std.os.ENOBUFS
+    }
+}
+
+/// 5000 bytes, of which the last two aren't zero. Our own mapping is gone.
+priv fn filled() -> std.os.Fd needs { Native, std.os.Libc } fails { std.os.Errno } {
+    let m = SharedMemory.create(5000)?
+    defer m.close()
+    m.write(4998, [7, 8])?
+    m.share()?
+}
+
+test "shared memory can be read through its descriptor, and can't shrink" {
+    provide { Native, std.os.Libc } {
+        let fd = filled()?
+        defer std.os.close_quiet(move fd)
+        let end: Vec<u8> = [0, 0, 0]
+        assert fd.pread(mut end, 4997)? == 3 && end == [0, 7, 8]
+        let shrunk = try { std.os.ftruncate(mut fd, 10)?; 0 } catch { std.os.Errno { code } => code }
+        assert shrunk == std.os.EPERM
+        let m = SharedMemory.create(5000)?
+        defer m.close()
+        assert m.len() == 5000
+        m.write(4998, [7, 8])?
+        for (at, len) in [(4999u64, 2u64), (5001, 0), (18446744073709551615, 1)] {
+            let zeros: Vec<u8> = [0 for _ in 0..len]
+            let code = try { m.write(at, zeros)?; 0 } catch { std.os.Errno { code } => code }
+            assert code == std.os.EINVAL
+        }
+        let empty = try { let none = SharedMemory.create(0)?; none.close(); 0 } catch { std.os.Errno { code } => code }
+        assert empty == std.os.EINVAL
+    }
+}
+
+/// Connects with only these variables set, and returns what the compositor says or the error.
+priv fn greeting(variables: [(str, str)]) -> (str, i32) needs { Native, std.os.Libc } fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(variables)?) } {
+        try {
+            let s = connect_wayland()?
+            defer s.close()
+            s.wait(1000)?
+            let Received { bytes, fds, .. } = s.receive()?
+            close_all(move fds)
+            (std.text.from_utf8_lossy(bytes), 0)
+        } catch { std.os.Errno { code } => ("", code) }
+    }
+}
+
+test "finds the compositor" {
+    provide { Native, std.os.Libc, std.sys.Host } {
+        // The path of a socket holds about 100 bytes, and `$TMPDIR` can be longer than that.
+        let folder = std.r#test.TempDir.new_in("/tmp", "fdio")?
+        defer folder.close()?
+        for name in ["wayland-0", "other"] {
+            let listener = std.os.unix_listen(folder.join(name)?, 4)?
+            defer std.os.close_quiet(move listener)
+            let path = folder.join(name)?
+            let runtime = ("XDG_RUNTIME_DIR", folder.path().clone())
+            let ways: Vec<Vec<(str, str)>> = [[("WAYLAND_DISPLAY", path)], [("WAYLAND_DISPLAY", name.clone()), runtime.clone()]]
+            if name == "wayland-0" { ways.push([runtime.clone()]) }
+            for way in ways {
+                provide { std.sys.Env.Fixed(std.sys.EnvMap.from(way)?) } {
+                    let s = connect_wayland()?
+                    defer s.close()
+                    let there = std.os.unix_accept(listener)?
+                    defer std.os.close_quiet(move there)
+                    std.os.write_all(there, "hi")?
+                    s.wait(1000)?
+                    let Received { bytes, fds, .. } = s.receive()?
+                    assert bytes == b"hi"
+                    close_all(move fds)
+                }
+            }
+        }
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let number = std.os.into_raw(move ours)
+        std.os.write_all(theirs, "hello")?
+        assert greeting([("WAYLAND_SOCKET", "$number"), ("WAYLAND_DISPLAY", "/nowhere")])? == ("hello", 0)
+        assert greeting([("WAYLAND_SOCKET", "x")])? == ("", std.os.EINVAL)
+        assert greeting([("WAYLAND_SOCKET", "-1")])? == ("", std.os.EINVAL)
+        assert greeting([("WAYLAND_SOCKET", "999999")])? == ("", std.os.EBADF)
+        assert greeting([])? == ("", std.os.ENOENT)
+        assert greeting([("WAYLAND_DISPLAY", "/nowhere/socket")])? == ("", std.os.ENOENT)
+    }
+}

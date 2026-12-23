@@ -1,1 +1,504 @@
+/// Windows that stick to the edge of a monitor, such as bars.
+///
+/// Say with [[Windows.want]] which surfaces should exist, then repeat this:
+///
+/// 1. Take events with [[Windows.next]] until there are none.
+/// 2. [[Windows.draw]] each surface that [[Windows.ready]] lists.
+/// 3. [[Windows.prepare]], wait for [[Windows.poll_fd]] and anything else, and [[Windows.finish]].
+///
+/// `examples/windows` is a complete program.
 namespace bolts.windows
+
+/// The compositor doesn't have something we can't do without.
+@derive(Eq, Show)
+pub struct Missing { pub interface: str }
+
+@derive(Eq, Show)
+pub enum Event {
+    /// Look at [[Windows.outputs]].
+    OutputsChanged
+    /// What the pointer did at one moment, in order.
+    Pointer { inputs: Vec<Input> }
+}
+
+/// The compositor's globals, for windows.
+@derive(Copy)
+priv struct Globals {
+    registry: wayland.protocols.WlRegistry
+    compositor: wayland.protocols.WlCompositor
+    shell: wayland.protocols.ZwlrLayerShellV1
+    seat: wayland.protocols.WlSeat
+    outputs: Option<ZxdgOutputManagerV1>
+    /// Both or neither. Without them, scales are whole numbers.
+    fractional: Option<(wayland.protocols.WpFractionalScaleManagerV1, wayland.protocols.WpViewporter)>
+    cursors: Option<wayland.protocols.WpCursorShapeManagerV1>
+}
+
+priv struct Screen { global: u32, output: wayland.protocols.WlOutput, logical: Option<ZxdgOutputV1>, details: Details }
+
+@derive(Copy)
+priv struct Mouse {
+    pointer: wayland.protocols.WlPointer
+    shape: Option<wayland.protocols.WpCursorShapeDeviceV1>
+    /// Of the last time it entered one of our surfaces.
+    serial: Option<u32>
+}
+
+/// The Wayland side of a [[Shown]] with the same key.
+@derive(Copy)
+priv struct Window {
+    key: u64
+    global: u32
+    surface: wayland.protocols.WlSurface
+    layer: wayland.protocols.ZwlrLayerSurfaceV1
+    fractional: Option<(wayland.protocols.WpFractionalScaleV1, wayland.protocols.WpViewport)>
+    /// Answered when the surface may be drawn again.
+    frame: Option<wayland.protocols.WlCallback>
+}
+
+priv linear struct Drawing { key: u64, transparent: bool, renderer: bolts.gfx.Renderer }
+
+@derive(Eq, Show)
+priv struct Font { face: u8, name: str, weight: u8 }
+
+/// All our windows and their connection. End it with [[Windows.close]].
+pub linear struct Windows {
+    priv conn: wayland.libwayland.Connection
+    priv namespace_: str
+    priv globals: Globals
+    priv screens: Vec<Screen>
+    priv plan: Plan
+    priv windows: Vec<Window>
+    /// Renderers of the windows that were drawn. They use the window's surface, so they go first.
+    priv drawings: Vec<Drawing>
+    priv fonts: Vec<Font>
+    priv pointer: Pointer
+    /// The window that `pointer` is over.
+    priv over: Option<u64>
+    priv mouse: Option<Mouse>
+    priv cursor: Cursor
+    priv events: std.VecDeque<Event>
+    /// Between `prepare` and `finish`.
+    priv reading: bool
+}
+
+/// Connects to the compositor and waits until it has described its monitors. `name` tells the
+/// compositor whose surfaces these are, for its layer rules.
+pub fn Windows.open(name: str) -> Windows needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, Missing } {
+    Windows.start(wayland.libwayland.Connection.open()?, name)?
+}
+
+fn Windows.start(move conn: wayland.libwayland.Connection, name: str) -> Windows needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, Missing } {
+    let found: Vec<(str, u32, u32)> = []
+    let registry = conn.display().get_registry(mut conn)?
+    let globals = connect(mut conn, registry, mut found) catch {
+        e => { conn.close(); fail e }
+    }
+    let w = Windows {
+        conn: move conn, namespace_: name.clone(), globals, screens: [], plan: Plan {}, windows: [], drawings: Vec.new_linear<Drawing>(), fonts: []
+        pointer: Pointer {}, over: .None, mouse: .None, cursor: .Arrow, events: std.VecDeque.new(), reading: false
+    }
+    errdefer w.close()
+    for (interface, global, version) in found { if interface == "wl_output" { w.add_screen(global, version)? } }
+    let described = w.conn.display().sync(mut w.conn)?
+    let waiting = true
+    while waiting {
+        w.conn.wait(-1)?
+        while w.conn.next()? is .Some(e) {
+            if described.event(e) is .Some(_) { waiting = false } else { w.handle(e)? }
+        }
+    }
+    // The caller hasn't seen the outputs before, so nothing about them changed.
+    w.events.clear()
+    w
+}
+
+/// Finds the globals. `found` gets every one there is: interface, number and version.
+priv fn connect(mut conn: wayland.libwayland.Connection, registry: wayland.protocols.WlRegistry, mut found: Vec<(str, u32, u32)>) -> Globals needs { wayland.libwayland.Native } fails { wayland.Error, Missing } {
+    let listed = conn.display().sync(mut conn)?
+    let waiting = true
+    while waiting {
+        conn.wait(-1)?
+        while conn.next()? is .Some(e) {
+            if registry.event(e) is .Some(.Global { name, interface, version }) { found.push((interface.clone(), name, version)) }
+            if listed.event(e) is .Some(_) { waiting = false }
+        }
+    }
+    let scales: Option<wayland.protocols.WpFractionalScaleManagerV1> = bind(mut conn, registry, found)?
+    let viewports: Option<wayland.protocols.WpViewporter> = bind(mut conn, registry, found)?
+    Globals {
+        registry
+        compositor: require(bind(mut conn, registry, found)?)?
+        shell: require(bind(mut conn, registry, found)?)?
+        seat: require(bind(mut conn, registry, found)?)?
+        outputs: bind(mut conn, registry, found)?
+        fractional: if scales is .Some(s) && viewports is .Some(v) { .Some((s, v)) } else { .None }
+        cursors: bind(mut conn, registry, found)?
+    }
+}
+
+/// Binds a global at the lower of its version and ours.
+priv fn bind<T: wayland.Object>(mut conn: wayland.libwayland.Connection, registry: wayland.protocols.WlRegistry, found: Vec<(str, u32, u32)>) -> Option<T> fails { wayland.Error } {
+    let ours = wayland.Object.interface<T>()
+    for (interface, global, version) in found {
+        if interface == ours.name { return .Some(registry.bind(mut conn, global, std.num.min(version, ours.version))?) }
+    }
+    .None
+}
+
+priv fn require<T: wayland.Object>(move bound: Option<T>) -> T fails { Missing } {
+    if move bound is .Some(object) { object } else { fail Missing { interface: wayland.Object.interface<T>().name.clone() } }
+}
+
+/// Closes everything and ends the connection.
+pub fn Windows.close(move w: Windows) needs { wayland.libwayland.Native, bolts.gfx.Native } {
+    let Windows { conn, drawings, .. } = move w
+    drawings.drain_with { move d => d.close() }
+    conn.close()
+}
+
+priv fn Drawing.close(move d: Drawing) needs { bolts.gfx.Native } {
+    let Drawing { renderer, .. } = move d
+    renderer.close()
+}
+
+// --- What should exist ---
+
+/// The connected monitors.
+pub fn Windows.outputs(w: Windows) -> Vec<Output> { [m.output.clone() for m in w.plan.monitors] }
+
+/// Says which surfaces should exist, in place of the last time. Those with an id that is already
+/// open stay open and change where they differ, unless they move to another output. Those whose
+/// output isn't connected open when it comes. Of surfaces with the same id, only the first counts.
+///
+/// Call it at any time. It takes effect in the next [[Windows.prepare]].
+pub fn Windows.want(mut w: Windows, move surfaces: Vec<Surface>) { w.plan.want(move surfaces) }
+
+/// Asks for a new frame, because what the surface shows has changed.
+pub fn Windows.redraw(mut w: Windows, id: str) { w.plan.redraw(id) }
+
+/// Uses a font for text runs with this `face`, on every surface. See [[bolts.gfx.Renderer.use_font]].
+pub fn Windows.use_font(mut w: Windows, face: u8, name: str, weight: u8) needs { bolts.gfx.Native } {
+    let font = Font { face, name: name.clone(), weight }
+    if w.fonts.any({ f => f == font }) { return }
+    w.fonts.retain { f => f.face != face }
+    w.fonts.push(font)
+    for i in 0..w.drawings.len_linear() { let _ = w.drawings[i].renderer.use_font(face, name, weight) }
+    for s in mut w.plan.shown { s.changed = true }
+}
+
+/// Sets the pointer's shape, if the compositor lets programs choose one by name.
+pub fn Windows.set_cursor(mut w: Windows, cursor: Cursor) fails { wayland.Error } {
+    if w.cursor == cursor { return }
+    w.cursor = cursor
+    w.show_cursor()?
+}
+
+priv fn Windows.show_cursor(mut w: Windows) fails { wayland.Error } {
+    if w.mouse is .Some(Mouse { shape: .Some(device), serial: .Some(serial), .. }) { device.set_shape(mut w.conn, serial, w.cursor.shape())? }
+}
+
+// --- Waiting ---
+
+/// The descriptor to wait on until it can be read. Leave reading to [[Windows.finish]].
+pub fn Windows.poll_fd(w: Windows) -> i32 needs { wayland.libwayland.Native } { w.conn.poll_fd() }
+
+/// Whether to also wait until the descriptor can be written to.
+pub fn Windows.wants_write(w: Windows) -> bool { w.conn.wants_write() }
+
+/// Opens, changes and closes surfaces, sends all that to the compositor and gets ready to wait.
+/// Returns whether to wait: if not, something is already here, so only look at your other
+/// descriptors. After it succeeds, always call [[Windows.finish]].
+pub fn Windows.prepare(mut w: Windows) -> bool needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error } {
+    w.stop_reading()?
+    for step in std.mem.take(mut w.plan.todo) {
+        match step {
+            .Open { key, global, surface } => w.open_window(key, global, surface)?
+            .Change { key, surface } => {
+                if w.windows.find_index({ x => x.key == key }) is .Some(i) {
+                    let window = w.windows[i]
+                    window.layout(mut w.conn, surface)?
+                    window.surface.commit(mut w.conn)?
+                }
+            }
+            .Close { key } => w.close_window(key)?
+        }
+    }
+    let quiet = w.conn.prepare()?
+    w.reading = true
+    quiet && w.events.is_empty()
+}
+
+/// Reads what the compositor sent, if the descriptor could be read. Then look at [[Windows.next]]
+/// and [[Windows.ready]].
+pub fn Windows.finish(mut w: Windows, readable: bool) needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error } {
+    if w.reading {
+        w.reading = false
+        w.conn.finish(readable)?
+    }
+    while w.conn.next()? is .Some(e) { w.handle(e)? }
+}
+
+/// The GPU driver reads the same connection, and would wait forever for a read that we only
+/// prepared.
+priv fn Windows.stop_reading(mut w: Windows) needs { wayland.libwayland.Native } fails { wayland.Error } {
+    if !w.reading { return }
+    w.reading = false
+    w.conn.finish(false)?
+}
+
+/// The next thing that happened.
+pub fn Windows.next(mut w: Windows) -> Option<Event> { w.events.pop_front() }
+
+// --- Drawing ---
+
+/// The surfaces to draw now, with the size a frame must have. Hidden ones aren't listed, and
+/// neither are those that show their last frame and didn't change.
+pub fn Windows.ready(w: Windows) -> Vec<Ready> { w.plan.ready() }
+
+/// Draws a frame on a surface that [[Windows.ready]] listed. For others it does nothing. `text` is
+/// what the text runs of the frame point into.
+///
+/// The first frame of a surface takes much longer than the others, about 50 ms. A frame that isn't
+/// shown is no error, because the surface may be going away. It becomes ready again, and only the
+/// third failure in a row is reported.
+pub fn Windows.draw(mut w: Windows, id: str, frame: ui.engine.FrameBuffers, text: [u8]) needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, bolts.gfx.Error } {
+    let ready = w.plan.ready()
+    let .Some(r) = ready.find_index({ r => r.id == id }) else { return }
+    let .Some(s) = w.plan.shown.find_index({ s => s.surface.id == id }) else { return }
+    let (key, transparent) = (w.plan.shown[s].key, w.plan.shown[s].surface.transparent)
+    let .Some(i) = w.windows.find_index({ x => x.key == key }) else { return }
+    w.stop_reading()?
+    if w.present(i, ready[r], transparent, frame, text)? is .Some(problem) {
+        w.close_drawing(key)
+        // The answer comes after everything the compositor has to say about the window.
+        w.windows[i].frame = .Some(w.conn.display().sync(mut w.conn)?)
+        if w.plan.failed(key) { fail problem }
+        return
+    }
+    w.plan.drew(key)
+}
+
+/// Returns why the frame can't be shown, if so.
+priv fn Windows.present(mut w: Windows, i: u64, r: Ready, transparent: bool, frame: ui.engine.FrameBuffers, text: [u8]) -> Option<bolts.gfx.Error> needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error } {
+    let window = w.windows[i]
+    if w.drawing(window.key) is .Some(d) && w.drawings[d].transparent != transparent { w.close_drawing(window.key) }
+    if w.drawing(window.key) is .None {
+        let target = bolts.gfx.Target.Window { display: w.conn.raw_display(), surface: w.conn.raw_object(window.surface.id)? }
+        let renderer = bolts.gfx.Renderer.open(target, r.size, r.scale, transparent) catch { e => return .Some(e) }
+        for f in w.fonts { let _ = renderer.use_font(f.face, f.name, f.weight) }
+        w.drawings.push_linear(Drawing { key: window.key, transparent, renderer: move renderer })
+    }
+    w.windows[i].frame = .Some(window.begin(mut w.conn, r)?)
+    w.conn.submit()?
+    if w.drawing(window.key) is .Some(d) {
+        w.drawings[d].renderer.resize(r.size, r.scale)
+        w.drawings[d].renderer.draw(frame, text) catch { e => return .Some(e) }
+    }
+    .None
+}
+
+/// What belongs to the commit that drawing makes, and so has to be sent before it. Returns the
+/// callback for the next frame.
+priv fn Window.begin(window: Window, mut conn: wayland.libwayland.Connection, r: Ready) -> wayland.protocols.WlCallback fails { wayland.Error } {
+    if window.fractional is .Some((_, viewport)) { viewport.set_destination(mut conn, r.size.width.to_i32(), r.size.height.to_i32())? }
+    else { window.surface.set_buffer_scale(mut conn, (r.scale.in_120ths / 120).to_i32())? }
+    window.surface.frame(mut conn)?
+}
+
+priv fn Windows.drawing(w: Windows, key: u64) -> Option<u64> {
+    for i in 0..w.drawings.len_linear() { if w.drawings[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn Windows.close_drawing(mut w: Windows, key: u64) needs { bolts.gfx.Native } {
+    if w.drawing(key) is .Some(d) {
+        let drawing = w.drawings.remove(d) catch { std.NotFound { .. } => return }
+        drawing.close()
+    }
+}
+
+// --- Opening and closing ---
+
+priv fn Windows.open_window(mut w: Windows, key: u64, global: u32, wanted: Surface) fails { wayland.Error } {
+    // If the output has gone since, a step to close it follows.
+    let .Some(s) = w.screens.find_index({ s => s.global == global }) else { return }
+    let output = w.screens[s].output
+    let surface = w.globals.compositor.create_surface(mut w.conn)?
+    let layer = w.globals.shell.get_layer_surface(mut w.conn, surface, .Some(output), .Top, w.namespace_)?
+    let window = Window { key, global, surface, layer, fractional: .None, frame: .None }
+    if w.globals.fractional is .Some((scales, viewports)) {
+        window.fractional = .Some((scales.get_fractional_scale(mut w.conn, surface)?, viewports.get_viewport(mut w.conn, surface)?))
+    } else {
+        w.plan.rescale(key, w.screens[s].details.whole_scale())
+    }
+    window.layout(mut w.conn, wanted)?
+    // Nothing may be drawn before the compositor answers this with `configure`.
+    surface.commit(mut w.conn)?
+    w.windows.push(window)
+}
+
+/// Takes effect with the next commit.
+priv fn Window.layout(window: Window, mut conn: wayland.libwayland.Connection, s: Surface) fails { wayland.Error } {
+    let (top, bottom) = (wayland.protocols.ZwlrLayerSurfaceV1.Anchor.TOP, wayland.protocols.ZwlrLayerSurfaceV1.Anchor.BOTTOM)
+    let (left, right) = (wayland.protocols.ZwlrLayerSurfaceV1.Anchor.LEFT, wayland.protocols.ZwlrLayerSurfaceV1.Anchor.RIGHT)
+    let (anchor, width, height) = match s.edge {
+        .Top => (top.with(left).with(right), 0u32, s.size)
+        .Bottom => (bottom.with(left).with(right), 0u32, s.size)
+        .Left => (left.with(top).with(bottom), s.size, 0u32)
+        .Right => (right.with(top).with(bottom), s.size, 0u32)
+    }
+    window.layer.set_anchor(mut conn, anchor)?
+    window.layer.set_size(mut conn, width, height)?
+    window.layer.set_exclusive_zone(mut conn, if s.reserve { s.size.to_i32() } else { 0 })?
+}
+
+priv fn Windows.close_window(mut w: Windows, key: u64) needs { bolts.gfx.Native } fails { wayland.Error } {
+    let .Some(i) = w.windows.find_index({ x => x.key == key }) else { return }
+    let window = w.windows[i]
+    w.windows.retain { x => x.key != key }
+    if w.over == .Some(key) { w.over = .None; w.pointer.leave(); w.push_inputs() }
+    w.close_drawing(key)
+    if window.fractional is .Some((scaler, viewport)) {
+        scaler.destroy(mut w.conn)?
+        viewport.destroy(mut w.conn)?
+    }
+    window.layer.destroy(mut w.conn)?
+    window.surface.destroy(mut w.conn)?
+}
+
+// --- Events ---
+
+priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Native } fails { wayland.Error } {
+    if w.globals.registry.event(e) is .Some(event) {
+        match event {
+            .Global { name, interface, version } => if interface == "wl_output" { w.add_screen(name, version)? }
+            .GlobalRemove { name } => w.remove_screen(name)?
+        }
+        return
+    }
+    if w.globals.seat.event(e) is .Some(.Capabilities { capabilities }) {
+        w.use_pointer(capabilities.has(wayland.protocols.WlSeat.Capability.POINTER))?
+        return
+    }
+    if w.mouse is .Some(mouse) && mouse.pointer.event(e) is .Some(event) { w.handle_pointer(mouse, event)?; return }
+    for i in 0..w.windows.len() {
+        let window = w.windows[i]
+        if window.layer.event(e) is .Some(event) {
+            match event {
+                .Configure { serial, width, height } => {
+                    window.layer.ack_configure(mut w.conn, serial)?
+                    w.plan.configure(window.key, width, height)
+                }
+                .Closed => {
+                    w.plan.closed(window.key)
+                    w.close_window(window.key)?
+                }
+            }
+            return
+        }
+        if window.fractional is .Some((scaler, _)) && scaler.event(e) is .Some(.PreferredScale { scale }) {
+            w.plan.rescale(window.key, bolts.gfx.Scale { in_120ths: scale })
+            return
+        }
+        if window.frame is .Some(frame) && frame.event(e) is .Some(_) {
+            w.windows[i].frame = .None
+            w.plan.presented(window.key)
+            return
+        }
+    }
+    for i in 0..w.screens.len() {
+        if w.screens[i].output.event(e) is .Some(event) {
+            if event is .Done { w.screen_changed(i) } else { w.screens[i].details.apply(event) }
+            return
+        }
+        if w.screens[i].logical is .Some(logical) && logical.event(e) is .Some(event) {
+            match event {
+                .LogicalSize { width, height } => w.screens[i].details.logical = .Some(bolts.gfx.Size { width: positive(width), height: positive(height) })
+                // Before version 3 it had a `done` of its own.
+                .Done => w.screen_changed(i)
+                _ => ()
+            }
+            return
+        }
+    }
+}
+
+/// Follows a monitor. It counts as connected once it has a name.
+priv fn Windows.add_screen(mut w: Windows, global: u32, version: u32) fails { wayland.Error } {
+    let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, global, std.num.min(version, wayland.protocols.WL_OUTPUT.version))?
+    let logical: Option<ZxdgOutputV1> = if w.globals.outputs is .Some(manager) { .Some(manager.get_xdg_output(mut w.conn, output)?) } else { .None }
+    w.screens.push(Screen { global, output, logical, details: Details {} })
+}
+
+/// The compositor has described everything that is new about a monitor.
+priv fn Windows.screen_changed(mut w: Windows, i: u64) {
+    let screen = w.screens[i]
+    let output = screen.details.output()
+    let scale = screen.details.whole_scale()
+    let global = screen.global
+    // The first `done` can come before the exact size.
+    if output.name == "" || (screen.logical is .Some(_) && screen.details.logical is .None) { return }
+    if w.plan.connect(global, output) { w.events.push_back(.OutputsChanged) }
+    if w.globals.fractional is .None {
+        for x in w.windows { if x.global == global { w.plan.rescale(x.key, scale) } }
+    }
+}
+
+priv fn Windows.remove_screen(mut w: Windows, global: u32) fails { wayland.Error } {
+    let .Some(i) = w.screens.find_index({ s => s.global == global }) else { return }
+    let output = w.screens[i].output
+    if w.screens[i].logical is .Some(logical) { logical.destroy(mut w.conn)? }
+    w.screens.retain { s => s.global != global }
+    // Older versions can't be given back.
+    if (wayland.Backend.version(w.conn, output.id) ?? 0) >= 3 { output.release(mut w.conn)? }
+    if w.plan.disconnect(global) { w.events.push_back(.OutputsChanged) }
+}
+
+/// Follows the seat gaining or losing its pointer.
+priv fn Windows.use_pointer(mut w: Windows, present: bool) fails { wayland.Error } {
+    if w.mouse is .Some(mouse) {
+        if present { return }
+        w.mouse = .None
+        w.over = .None
+        w.pointer.leave()
+        w.push_inputs()
+        if mouse.shape is .Some(shape) { shape.destroy(mut w.conn)? }
+        if (wayland.Backend.version(w.conn, mouse.pointer.id) ?? 0) >= 3 { mouse.pointer.release(mut w.conn)? }
+    } else if present {
+        let pointer = w.globals.seat.get_pointer(mut w.conn)?
+        let shape: Option<wayland.protocols.WpCursorShapeDeviceV1> = if w.globals.cursors is .Some(manager) { .Some(manager.get_pointer(mut w.conn, pointer)?) } else { .None }
+        w.mouse = .Some(Mouse { pointer, shape, serial: .None })
+    }
+}
+
+priv fn Windows.handle_pointer(mut w: Windows, mouse: Mouse, event: wayland.protocols.WlPointer.Event) fails { wayland.Error } {
+    let ends = event is .Frame
+    match event {
+        .Enter { serial, surface: .Some(surface), surface_x, surface_y } => {
+            let .Some(i) = w.windows.find_index({ x => x.surface == surface }) else { return }
+            let key = w.windows[i].key
+            let .Some(s) = w.plan.shown.find_index({ s => s.key == key }) else { return }
+            w.over = .Some(key)
+            w.pointer.enter(w.plan.shown[s].surface.id, surface_x, surface_y)
+            w.mouse = .Some(Mouse { serial: .Some(serial), ..mouse })
+            w.show_cursor()?
+        }
+        .Leave { .. } => {
+            w.over = .None
+            w.pointer.leave()
+            w.mouse = .Some(Mouse { serial: .None, ..mouse })
+        }
+        .Motion { surface_x, surface_y, .. } => w.pointer.move_to(surface_x, surface_y)
+        .Button { button, state, .. } => w.pointer.button(button, state)
+        .Axis { axis, value, .. } => w.pointer.scroll(axis, value)
+        _ => ()
+    }
+    // Before version 5 there are no groups.
+    if ends || (wayland.Backend.version(w.conn, mouse.pointer.id) ?? 0) < 5 { w.push_inputs() }
+}
+
+priv fn Windows.push_inputs(mut w: Windows) {
+    let inputs = w.pointer.frame()
+    if !inputs.is_empty() { w.events.push_back(.Pointer { inputs }) }
+}

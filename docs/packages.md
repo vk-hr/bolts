@@ -8,8 +8,10 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 
 | Package | Does | Depends on | Milestone |
 |---|---|---|---|
-| `fdio` | Sends and receives file descriptors over Unix sockets. Creates shared memory. Calls libc directly, with no C source. Used by the Blood backend's examples and the copy fallback | `std` | 1 |
-| [`wayland`](../pkg/wayland/README.md) | The Wayland client API, with its default backend in Blood, and a fake compositor for tests | `std` | 1 |
+| [`fdio`](../pkg/fdio/README.md) | Sends and receives file descriptors over Unix sockets. Creates shared memory. Calls libc directly, with no C source. Used by the Blood backend's examples and the copy fallback | `std` | 1 |
+| [`wayland`](../pkg/wayland/README.md) | The Wayland client API, with its default backend in Blood | `std` | 1 |
+| `wayland.fake` | The compositor's side of a connection, for testing clients. No I/O | `wayland`, `wayland.protocols` | 1 |
+| `wayland.conformance` | Tests that both backends behave the same, with traffic recorded from niri | all of `wayland`, `fdio` | 1 |
 | `wayland.libwayland` | The optional second backend for the same API. Lets a GPU driver draw to the window | `wayland`, `wayland.protocols`, C: `libwayland-client` | 1 |
 | `wayland.scan` | Turns protocol XML into Blood code. `wayland.scan.cli` is its command | `xml` | 1 |
 | `wayland.protocols` | Generated code for the protocols we use | `wayland` | 1 |
@@ -41,7 +43,7 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 
 - It is copied because `ui` cannot be built as an external package on NixOS. See [#1775](https://github.com/anomalyco/blood/issues/1775).
 - Our changes are kept as patch files in `vendor/patches/`, one per change, so an update is copy, reapply, test.
-- Only `bolts`, `bolts.gfx` and `bolts.lock` may import it. No `ui` type appears in the public config API.
+- Only `bolts`, `bolts.gfx`, `bolts.windows` and `bolts.lock` may import it. No `ui` type appears in the public config API.
 - Upstream's license and third-party notices are copied with it.
 
 ## Used from upstream as they are
@@ -68,6 +70,7 @@ Every protocol below was advertised by niri 26.04 on 2026-12-23.
 | `wl_shm` | Buffers for the Blood backend and the copy fallback | 1 |
 | `zwlr_layer_shell_v1` | Bars and panels | 1 |
 | `wp_fractional_scale_v1`, `wp_viewporter` | Sharp output at scales such as 1.5 | 1 |
+| `xdg_output_unstable_v1` | The logical size of a monitor at such scales. `wl_output` only has whole-number scales | 1 |
 | `wp_cursor_shape_v1` | Pointer shape | 1 |
 | `xdg_wm_base` | Popups | 2 |
 | `xdg_activation_v1` | Raising an app from a notification | 2 |

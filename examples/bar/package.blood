@@ -1,0 +1,6 @@
+/// `bar`: the window that `shm-bar` and `wayland-bar` show, each through its own connection.
+Package {
+    name: "bar"
+    caps: []
+    deps: [Dep { name: "wayland" }, Dep { name: "wayland.protocols" }]
+}

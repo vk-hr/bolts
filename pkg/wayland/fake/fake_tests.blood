@@ -1,0 +1,92 @@
+namespace wayland.fake
+
+/// Moves everything that waits, both ways, and returns the requests, as `interface.name`.
+priv fn exchange(mut c: wayland.Client, mut fake: Compositor) -> Vec<str> {
+    let wayland.Output { bytes, fds, unused } = c.take_output()
+    for fd in move unused { let _ = std.os.into_raw(move fd) }
+    let out: Vec<str> = []
+    try { fake.feed(bytes, move fds)?; while fake.next()? is .Some(r) { out.push("${r.interface}.${r.name}") } } catch { e => out.push("refused: $e") }
+    let wayland.Output { bytes: back, fds: with, unused: rest } = fake.take_output()
+    for fd in move rest { let _ = std.os.into_raw(move fd) }
+    try { c.feed(back, move with)? } catch { e => out.push("ended: $e") }
+    out
+}
+/// What the client is told after doing something wrong.
+priv fn told(mut c: wayland.Client, mut fake: Compositor) -> str {
+    assert exchange(mut c, mut fake).any({ r => std.text.starts_with(r, "refused") })
+    try { while c.next()?.is_some() { }; "nothing" } catch { wayland.Error.Protocol { interface, message, .. } => "$interface: $message", e => "$e" }
+}
+priv fn start(globals: [(str, u32)]) -> (wayland.Client, Compositor, wayland.protocols.WlRegistry) fails { wayland.Error } {
+    let c = wayland.Client.new()
+    let fake = Compositor.new()
+    for (interface, version) in globals { assert fake.advertise(interface, version).is_some() }
+    let display: wayland.protocols.WlDisplay = c.display()
+    let registry = display.get_registry(mut c)?
+    let _ = exchange(mut c, mut fake)
+    (c, fake, registry)
+}
+
+test "globals come and go" {
+    let (c, fake, registry) = start([("wl_output", 4)])?
+    assert registry.event(c.next()? ?? { assert false; return }) == .Some(.Global { name: 1, interface: "wl_output", version: 4 })
+    assert fake.advertise("wl_nonsense", 1) == .None && fake.advertise("wl_seat", 7) == .Some(2)
+    fake.withdraw(1)
+    let _ = exchange(mut c, mut fake)
+    assert registry.event(c.next()? ?? { assert false; return }) == .Some(.Global { name: 2, interface: "wl_seat", version: 7 })
+    assert registry.event(c.next()? ?? { assert false; return }) == .Some(.GlobalRemove { name: 1 })
+}
+
+test "a descriptor in a request can be taken" {
+    let (c, fake, registry) = start([("wl_shm", 1)])?
+    let shm: wayland.protocols.WlShm = registry.bind(mut c, 1, 1)?
+    let _ = shm.create_pool(mut c, std.os.from_raw(70), 4096)?
+    let wayland.Output { bytes, fds, unused } = c.take_output()
+    for fd in move unused { let _ = std.os.into_raw(move fd) }
+    fake.feed(bytes, move fds)?
+    let _ = fake.next()?
+    let r = fake.next()? ?? { assert false; return }
+    assert r.name == "create_pool" && r.args[1] == .Fd { raw: 70 } && r.args[2] == .Int { value: 4096 }
+    if fake.take_fd(70) is .Some(fd) { assert std.os.into_raw(move fd) == 70 } else { assert false }
+    let left = fake.close()
+    assert left.is_empty_linear()
+    for fd in move left { let _ = std.os.into_raw(move fd) }
+}
+
+test "a client that breaks the rules is told why" {
+    let (c, fake, registry) = start([("wl_seat", 5)])?
+    let _: wayland.protocols.WlSeat = registry.bind(mut c, 9, 5)?
+    assert told(mut c, mut fake) == "wl_registry: there is no wl_seat version 5 with name 9"
+
+    let (d, other, second) = start([("wl_seat", 5)])?
+    let _: wayland.protocols.WlOutput = second.bind(mut d, 1, 1)?
+    assert told(mut d, mut other) == "wl_registry: there is no wl_output version 1 with name 1"
+}
+
+test "raw requests that no client of ours would send" {
+    // An unknown object, an unknown request, and a new object out of order.
+    for (object, opcode, body, why) in [(9u32, 0u32, 5u32, "object 9 doesn't exist"), (1, 9, 2, "wl_display has no request 9"), (1, 0, 5, "a new object can't have number 5")] {
+        let fake = Compositor.new()
+        let bytes = std.bytes.Bytes.new()
+        for word in [object, 12 << 16 | opcode, body] { bytes.push_u32_le(word) }
+        fake.feed(bytes.into_vec(), Vec.new_linear<std.os.Fd>())?
+        let got = try { let _ = fake.next()?; "nothing" } catch { wayland.Error.Protocol { message, .. } => message, e => "$e" }
+        assert got == why
+    }
+}
+
+test "events are checked too" {
+    let (c, fake, registry) = start([("wl_output", 2)])?
+    let _: wayland.protocols.WlOutput = registry.bind(mut c, 1, 2)?
+    let _ = exchange(mut c, mut fake)
+    let output = fake.newest("wl_output") ?? { assert false; return }
+    let _ = fake.send(output, "scale", [.Int { value: 2 }])?
+    let results: Vec<Option<wayland.Error>> = []
+    for (event, arg) in [("name", wayland.Arg.Str { value: .Some("x") }), ("scale", .Uint { value: 2 }), ("nonsense", .New)] {
+        results.push(try { let _ = fake.send(output, event, [arg.clone()])?; Option<wayland.Error>.None } catch { e => .Some(e) })
+    }
+    assert results == [
+        .Some(.TooOld { request: "wl_output.name", needs: 4, has: 2 })
+        .Some(.BadArgument { request: "wl_output.scale", index: 0 })
+        .Some(.BadArgument { request: "wl_output.nonsense", index: 0 })
+    ]
+}

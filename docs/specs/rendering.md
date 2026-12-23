@@ -21,7 +21,9 @@ All of them need `bolts.gfx.Native`. The compiler rejects a program that forgets
 
 `Target` is either a window, given as the raw display and surface from the `libwayland` backend, or offscreen. Tests and the fallback use offscreen.
 
-A frame is what `ui` encodes: shapes, strokes, text runs, images and clips. Its icons aren't drawn yet, because upstream does that in the window code we left out.
+A frame is what `ui` encodes: shapes, strokes, text runs, images and clips. Icons are drawn as characters of the system font, as upstream does on Linux. Arrows and a few others look fine, but a bell is `!` and a clock is `o`, so real bars should use an icon font or images.
+
+Layout has to know how wide text is before anything is drawn. `bolts.gfx.Fonts` measures it without a window or a GPU, and gives the widths that the renderer draws. A theme's font has to be set in both.
 
 The copied renderer provides this through `ui_gpu_create`, `ui_gpu_render` or `ui_gpu_render_scene`, and `ui_gpu_read_pixels`.
 
@@ -66,9 +68,12 @@ On the test laptop a bar of 1920×32 at scale 1.5 is 2880×48 pixels.
 
 | Question | Why |
 |---|---|
-| Does closing a monitor during a draw block the event loop? | The driver may be waiting for a window that is gone |
-| Can renderers share one GPU device? | Opening one took 40 to 80 ms, which adds up over many surfaces |
-| How much GPU memory do three surfaces use? | One uses about 40 MB, see below |
+| Can renderers share one GPU device? | Opening one took 40 to 80 ms, and each uses about 43 MB of GPU memory. Both add up over many surfaces |
+
+Answered, on one Intel GPU:
+
+- **Closing a monitor during a draw doesn't block the event loop.** Tried in sway, 20 times per run while drawing all the time. The slowest draw took 67 to 221 ms, including opening renderers again.
+- **Three surfaces use about 129 MB of GPU memory**, 42 to 43 MB each, because each renderer has its own device.
 
 ## Failures
 

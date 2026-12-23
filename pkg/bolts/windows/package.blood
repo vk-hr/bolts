@@ -1,7 +1,13 @@
 /// `bolts.windows`: layer-shell windows on Wayland, drawn by `bolts.gfx`.
+///
+/// `xdg_output_unstable_v1.blood` was written by `wayland.scan`:
+///
+///     wayland-scan --namespace bolts.windows --import wayland.protocols pkg/wayland/protocols/xml/wayland.xml \
+///         --out pkg/bolts/windows pkg/bolts/windows/xml/xdg-output-unstable-v1.xml
 Package {
     name: "bolts.windows"
     caps: []
+    test_caps: [.Fs]
     deps: [
         Dep { name: "bolts.gfx", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }
@@ -9,5 +15,6 @@ Package {
         Dep { name: "wayland.protocols" }
         Dep { name: "wayland.libwayland", allow_ffi: true }
     ]
+    test_deps: [Dep { name: "wayland.scan" }]
     ffi: Ffi {}
 }

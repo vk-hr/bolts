@@ -1,0 +1,44 @@
+namespace bolts.windows
+
+const FOLDER: str = "pkg/bolts/windows"
+
+test "xdg_output_unstable_v1.blood is what wayland.scan writes from xml/" {
+    provide { std.sys.Host } {
+        // How to write it again is in the comment of package.blood.
+        let core = wayland.scan.parse(std.sys.Fs.read("pkg/wayland/protocols/xml/wayland.xml")?)?
+        let ours = wayland.scan.parse(std.sys.Fs.read("$FOLDER/xml/xdg-output-unstable-v1.xml")?)?
+        for f in wayland.scan.generate([ours], "bolts.windows", [wayland.scan.Import { ns: "wayland.protocols", protocols: [core] }])? {
+            assert std.sys.Fs.read_text("$FOLDER/${f.name}")? == f.text
+        }
+    }
+}
+
+/// Plays a compositor that has only these globals, and returns what is missing.
+priv fn missing(globals: Vec<str>) -> str needs { wayland.libwayland.Native, bolts.gfx.Native, std.os.Libc } fails { std.os.Errno, wayland.Error } {
+    let (ours, theirs) = std.os.unix_pair()?
+    defer std.os.close_quiet(move theirs)
+    let conn = wayland.libwayland.Connection.from_fd(move ours)?
+    let out = std.bytes.Bytes.new()
+    for name in globals {
+        let padded = (name.len() + 4) / 4 * 4
+        // wl_registry is object 2, and this its event 0.
+        for word in [2u32, (20 + padded).to_u32() << 16, 1, (name.len() + 1).to_u32()] { out.push_u32_le(word) }
+        out.push_str(name)
+        for _ in name.len()..padded { out.push_byte(0) }
+        out.push_u32_le(1)
+    }
+    // The answer to `sync`, object 3.
+    for word in [3u32, 12 << 16, 0] { out.push_u32_le(word) }
+    std.os.write_all(theirs, out.view_of())?
+    let windows = Windows.start(move conn, "test") catch { Missing { interface } => return interface, _ => ? }
+    windows.close()
+    ""
+}
+
+test "a compositor without a global we need is an error that names it" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, std.os.Libc } {
+        assert missing([])? == "wl_compositor"
+        assert missing(["wl_compositor", "wl_seat"])? == "zwlr_layer_shell_v1"
+        assert missing(["wl_compositor", "zwlr_layer_shell_v1"])? == "wl_seat"
+    }
+}

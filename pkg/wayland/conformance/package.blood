@@ -1,0 +1,16 @@
+/// `wayland.conformance`: checks that every connection behaves the same, against a fake compositor
+/// and against traffic recorded from a real one. Its program makes the recording.
+Package {
+    name: "wayland.conformance"
+    entry: "wayland.conformance.main"
+    caps: [.Env, .Stdio]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "wayland" }
+        Dep { name: "wayland.protocols" }
+        Dep { name: "wayland.fake" }
+        Dep { name: "wayland.libwayland", allow_ffi: true }
+        Dep { name: "fdio", allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

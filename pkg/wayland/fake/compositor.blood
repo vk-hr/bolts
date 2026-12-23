@@ -1,0 +1,237 @@
+/// The compositor's side of a connection, for one client.
+///
+/// It keeps track of the client's objects, checks every request the way a compositor would, and
+/// answers `sync`, `get_registry` and `bind`. All other events are up to the test.
+namespace wayland.fake
+
+pub struct Compositor {
+    priv inbox: wayland.Inbox
+    priv out: std.bytes.Bytes
+    priv sending: Vec<i32>
+    priv unused: Vec<i32>
+    /// Descriptors of the last request that nobody has taken yet.
+    priv fds: Vec<i32>
+    priv objects: std.Map<u32, Thing>
+    /// Counts objects, to tell which is the newest.
+    priv made: u64
+    priv globals: Vec<Global>
+    /// The last global's name.
+    priv last_name: u32
+    /// The highest number the client has used, and the next of ours.
+    priv highest: u32
+    priv next: u32
+}
+
+@derive(Copy)
+priv struct Thing { interface: u64, version: u32, order: u64 }
+
+/// Something the client can bind.
+priv struct Global { name: u32, interface: str, version: u32 }
+
+/// A request that arrived. An object it made is an `Arg.Object`.
+@derive(Eq, Show)
+pub struct Request {
+    pub object: wayland.ObjectId
+    pub interface: str
+    pub name: str
+    pub args: Vec<wayland.Arg>
+}
+
+const DISPLAY: u32 = 1
+const FIRST: u32 = 0xff000000
+
+/// What it understands: everything in `wayland.protocols`.
+const INTERFACES: [wayland.Interface; 31] = [
+    wayland.protocols.WL_DISPLAY, wayland.protocols.WL_REGISTRY, wayland.protocols.WL_CALLBACK
+    wayland.protocols.WL_COMPOSITOR, wayland.protocols.WL_SHM_POOL, wayland.protocols.WL_SHM
+    wayland.protocols.WL_BUFFER, wayland.protocols.WL_DATA_OFFER, wayland.protocols.WL_DATA_SOURCE
+    wayland.protocols.WL_DATA_DEVICE, wayland.protocols.WL_DATA_DEVICE_MANAGER, wayland.protocols.WL_SHELL
+    wayland.protocols.WL_SHELL_SURFACE, wayland.protocols.WL_SURFACE, wayland.protocols.WL_SEAT
+    wayland.protocols.WL_POINTER, wayland.protocols.WL_KEYBOARD, wayland.protocols.WL_TOUCH
+    wayland.protocols.WL_OUTPUT, wayland.protocols.WL_REGION, wayland.protocols.WL_SUBCOMPOSITOR
+    wayland.protocols.WL_SUBSURFACE, wayland.protocols.WL_FIXES
+    wayland.protocols.WP_CURSOR_SHAPE_MANAGER_V1, wayland.protocols.WP_CURSOR_SHAPE_DEVICE_V1
+    wayland.protocols.WP_FRACTIONAL_SCALE_MANAGER_V1, wayland.protocols.WP_FRACTIONAL_SCALE_V1
+    wayland.protocols.WP_VIEWPORTER, wayland.protocols.WP_VIEWPORT
+    wayland.protocols.ZWLR_LAYER_SHELL_V1, wayland.protocols.ZWLR_LAYER_SURFACE_V1
+]
+
+pub fn Compositor.new() -> Compositor {
+    let c = Compositor {
+        inbox: wayland.Inbox.new(), out: std.bytes.Bytes.new(), sending: [], unused: [], fds: [], objects: std.Map.new()
+        made: 0, globals: [], last_name: 0, highest: DISPLAY, next: FIRST
+    }
+    c.objects.insert(DISPLAY, Thing { interface: 0, version: 1, order: 0 })
+    c
+}
+
+/// Adds a global, such as an output, and tells the client. Returns its name, or `.None` if this
+/// doesn't know the interface.
+pub fn Compositor.advertise(mut c: Compositor, interface: str, version: u32) -> Option<u32> {
+    let _ = find(interface)?
+    c.last_name += 1
+    c.globals.push(Global { name: c.last_name, interface: interface.clone(), version })
+    for r in c.all("wl_registry") { c.event(r, 0, [.Uint { value: c.last_name }, .Str { value: .Some(interface.clone()) }, .Uint { value: version }], 0) }
+    .Some(c.last_name)
+}
+
+/// Removes a global and tells the client, as when a monitor is unplugged. What the client already
+/// bound stays.
+pub fn Compositor.withdraw(mut c: Compositor, name: u32) {
+    c.globals.retain({ g => g.name != name })
+    for r in c.all("wl_registry") { c.event(r, 1, [.Uint { value: name }], 0) }
+}
+
+/// Adds what the client sent.
+pub fn Compositor.feed(mut c: Compositor, bytes: [u8], move fds: Vec<std.os.Fd>) fails { wayland.Error } { c.inbox.feed(bytes, move fds)? }
+
+/// The next request, after answering it if it's one that this answers. A request that breaks the
+/// protocol fails with the reason, which the client is told too.
+pub fn Compositor.next(mut c: Compositor) -> Option<Request> fails { wayland.Error } {
+    c.unused.append_copy(c.fds)
+    c.fds.clear()
+    let header = c.inbox.peek()? ?? { return .None }
+    let object = header.object
+    let thing = c.objects.lookup(object) ?? { fail c.refuse(DISPLAY, 0, "object $object doesn't exist") }
+    let interface = INTERFACES[thing.interface].clone()
+    let opcode = header.opcode.to_u64()
+    if opcode >= interface.requests.len() { fail c.refuse(object, 1, "${interface.name} has no request $opcode") }
+    let message = interface.requests[opcode].clone()
+    let what = "${interface.name}.${message.name}"
+    if thing.version < message.since { fail c.refuse(object, 1, "$what needs version ${message.since}, not ${thing.version}") }
+    let args = c.inbox.take(header, message.args) catch { e => { let _ = c.refuse(object, 1, "$what is broken"); fail e } }
+    for i in 0..args.len() {
+        if args[i] is .Fd { raw } { c.fds.push(raw) }
+        if args[i] is .Object { value: .Some(id) } {
+            if message.args[i] is .New { interface: name } {
+                let (made, version) = if name == "" { c.bound(object, args)? } else { (name.clone(), thing.version) }
+                c.adopt(id.raw.to_u32(), made, version)?
+            } else if !c.objects.contains(id.raw.to_u32()) { fail c.refuse(object, 0, "object ${id.raw} in $what doesn't exist") }
+        }
+    }
+    if message.destroys { c.forget(object) }
+    if object == DISPLAY && args[0] is .Object { value: .Some(id) } {
+        let made = id.raw.to_u32()
+        if message.name == "sync" { c.event(made, 0, [.Uint { value: 0 }], 0); c.forget(made) }
+        else { for g in c.globals.clone() { c.event(made, 0, [.Uint { value: g.name }, .Str { value: .Some(g.interface.clone()) }, .Uint { value: g.version }], 0) } }
+    }
+    .Some(Request { object: wayland.ObjectId { raw: object.to_u64() }, interface: interface.name, name: message.name, args })
+}
+
+/// Keeps a descriptor from the last request. Call it before the next [[Compositor.next]].
+pub fn Compositor.take_fd(mut c: Compositor, raw: i32) -> Option<std.os.Fd> {
+    let before = c.fds.len()
+    c.fds.retain({ fd => fd != raw })
+    if c.fds.len() == before { .None } else { .Some(std.os.from_raw(raw)) }
+}
+
+/// The client's newest object of an interface that still exists.
+pub fn Compositor.newest(c: Compositor, interface: str) -> Option<wayland.ObjectId> {
+    let list = c.all(interface)
+    if list.is_empty() { .None } else { .Some(wayland.ObjectId { raw: list[list.len() - 1].to_u64() }) }
+}
+
+/// Sends an event. `Arg.New` makes an object, which is returned. The event's descriptors are
+/// closed once they're sent. Fails, and sends nothing, if the object has no such event in its
+/// version or the arguments don't fit it.
+pub fn Compositor.send(mut c: Compositor, on: wayland.ObjectId, event: str, args: [wayland.Arg]) -> Option<wayland.ObjectId> fails { wayland.Error } {
+    let (opcode, creates) = c.check(on, event, args) catch {
+        e => {
+            for a in args { if a is .Fd { raw } { c.unused.push(raw) } }
+            fail e
+        }
+    }
+    let number = on.raw.to_u32()
+    if creates is .Some((place, version)) {
+        let made = c.next
+        c.next += 1
+        c.add(made, place, version)
+        c.event(number, opcode, args, made)
+        .Some(wayland.ObjectId { raw: made.to_u64() })
+    } else {
+        c.event(number, opcode, args, 0)
+        .None
+    }
+}
+
+/// Returns the event's opcode, and the interface and version of an object it makes.
+priv fn Compositor.check(c: Compositor, on: wayland.ObjectId, event: str, args: [wayland.Arg]) -> (u32, Option<(u64, u32)>) fails { wayland.Error } {
+    let thing = c.objects.lookup(on.raw.to_u32()) ?? { fail .Destroyed { object: on } }
+    let interface = INTERFACES[thing.interface].clone()
+    let opcode = interface.events.find_index({ m => m.name == event }) ?? { fail .BadArgument { request: "${interface.name}.$event", index: 0 } }
+    // The rules for events are the same as for requests.
+    wayland.check_request(wayland.Interface { requests: interface.events.clone(), events: [], ..interface }, thing.version, opcode.to_u32(), args)?
+    let creates: Option<(u64, u32)> = .None
+    for kind in interface.events[opcode].args {
+        if kind is .New { interface: name } && find(name) is .Some(place) { creates = .Some((place, thing.version)) }
+    }
+    (opcode.to_u32(), creates)
+}
+
+/// Ends the connection with a protocol error, as a compositor does when a client breaks a rule.
+/// Returns the error the client gets.
+pub fn Compositor.refuse(mut c: Compositor, object: u32, code: u32, message: str) -> wayland.Error {
+    c.event(DISPLAY, 0, [.Object { value: .Some(wayland.ObjectId { raw: object.to_u64() }) }, .Uint { value: code }, .Str { value: .Some(message.clone()) }], 0)
+    let interface = if c.objects.lookup(object) is .Some(t) { INTERFACES[t.interface].name.clone() } else { "" }
+    .Protocol { interface, code, message: message.clone() }
+}
+
+/// What to send to the client.
+pub fn Compositor.take_output(mut c: Compositor) -> wayland.Output {
+    let bytes = std.mem.replace(mut c.out, std.bytes.Bytes.new()).into_vec()
+    let sending = std.mem.take(mut c.sending)
+    let unused = std.mem.take(mut c.unused)
+    wayland.Output.from_raw(move bytes, sending, unused)
+}
+
+/// Returns every descriptor it still has, for you to close.
+pub fn Compositor.close(move c: Compositor) -> Vec<std.os.Fd> {
+    let all = c.inbox.close()
+    for fds in [c.sending, c.unused, c.fds] { for raw in fds { all.push_linear(std.os.from_raw(raw)) } }
+    all
+}
+
+priv fn find(interface: str) -> Option<u64> {
+    for i in 0..INTERFACES.len() { if INTERFACES[i].name == interface { return .Some(i) } }
+    .None
+}
+/// The numbers of all objects of an interface, oldest first.
+priv fn Compositor.all(c: Compositor, interface: str) -> Vec<u32> {
+    let found: Vec<(u64, u32)> = []
+    for number in c.objects.keys() {
+        if c.objects.lookup(number) is .Some(t) && INTERFACES[t.interface].name == interface { found.push((t.order, number)) }
+    }
+    found.sort()
+    [number for (_, number) in found]
+}
+
+priv fn Compositor.event(mut c: Compositor, on: u32, opcode: u32, args: [wayland.Arg], new: u32) {
+    wayland.encode(mut c.out, mut c.sending, on, opcode, args, new)
+}
+priv fn Compositor.add(mut c: Compositor, number: u32, interface: u64, version: u32) {
+    c.made += 1
+    c.objects.insert(number, Thing { interface, version, order: c.made })
+}
+priv fn Compositor.forget(mut c: Compositor, number: u32) {
+    let _ = c.objects.remove(number)
+    if number < FIRST { c.event(DISPLAY, 1, [.Uint { value: number }], 0) }
+}
+
+/// Adds an object that the client made.
+priv fn Compositor.adopt(mut c: Compositor, number: u32, interface: str, version: u32) fails { wayland.Error } {
+    // A client uses its numbers in order, and again once they're free.
+    if number > c.highest + 1 || number >= FIRST || c.objects.contains(number) { fail c.refuse(DISPLAY, 0, "a new object can't have number $number") }
+    let place = find(interface) ?? { fail c.refuse(DISPLAY, 1, "unknown interface $interface") }
+    c.highest = std.num.max(c.highest, number)
+    c.add(number, place, version)
+}
+
+/// The interface and version that a `bind` asks for.
+priv fn Compositor.bound(mut c: Compositor, registry: u32, args: Vec<wayland.Arg>) -> (str, u32) fails { wayland.Error } {
+    let e = wayland.Event { target: wayland.ObjectId { raw: 0 }, opcode: 0, args: args.clone() }
+    let (name, interface, version) = (e.uint(0), e.text(1) ?? "", e.uint(2))
+    for g in c.globals {
+        if g.name == name && g.interface == interface && version >= 1 && version <= g.version { return (interface, version) }
+    }
+    fail c.refuse(registry, 0, "there is no $interface version $version with name $name")
+}

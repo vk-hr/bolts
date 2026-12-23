@@ -1,0 +1,263 @@
+/// A connection in pure Blood. It does no I/O: you move the bytes and descriptors.
+namespace wayland
+
+/// Turns requests into bytes, and bytes into events.
+///
+/// Send what [[Client.take_output]] returns, pass what arrives to [[Client.feed]], then call
+/// `next` until it returns `.None`. End it with [[Client.close]].
+pub struct Client {
+    priv inbox: Inbox
+    priv out: std.bytes.Bytes
+    /// Descriptors to send with `out`.
+    priv sending: Vec<i32>
+    /// Descriptors to close.
+    priv unused: Vec<i32>
+    /// Descriptors of the last event that nobody has taken yet.
+    priv fds: Vec<i32>
+    /// Our objects by number. 0 is never one.
+    priv ours: Vec<Slot>
+    /// Objects the compositor made, by number from `THEIRS`.
+    priv theirs: Vec<Slot>
+    /// Numbers in `ours` that can be used again.
+    priv free: Vec<u32>
+    /// Every interface used so far, with those that events create.
+    priv interfaces: Vec<Interface>
+    /// Why the connection ended.
+    priv ended: Option<Error>
+}
+
+/// What we know about a number. The interface stays after the object is gone, so that late events
+/// for it can still be read and dropped.
+@derive(Copy)
+priv struct Slot {
+    /// How many earlier objects had this number. It's the upper half of an [[ObjectId]].
+    earlier: u32
+    /// A place in `interfaces`.
+    interface: u64
+    version: u32
+    alive: bool
+    /// Whether the compositor still knows the number. Until it says otherwise, we can't use it again.
+    known: bool
+}
+
+const DISPLAY: u32 = 1
+/// The first number that belongs to the compositor.
+const THEIRS: u32 = 0xff000000
+
+/// The same as in `wayland.protocols`, which depends on this package.
+const DISPLAY_INTERFACE: Interface = Interface {
+    name: "wl_display", version: 1, creates: []
+    requests: [
+        Message { name: "sync", since: 1, destroys: false, args: [.New { interface: "wl_callback" }] }
+        Message { name: "get_registry", since: 1, destroys: false, args: [.New { interface: "wl_registry" }] }
+    ]
+    events: [
+        Message { name: "error", since: 1, destroys: false, args: [.Object { nullable: false }, .Uint, .Str { nullable: false }] }
+        Message { name: "delete_id", since: 1, destroys: false, args: [.Uint] }
+    ]
+}
+
+pub fn Client.new() -> Client {
+    let none = Slot { earlier: 0, interface: 0, version: 0, alive: false, known: false }
+    let display = Slot { earlier: 0, interface: 0, version: 1, alive: true, known: true }
+    Client {
+        inbox: Inbox.new(), out: std.bytes.Bytes.new(), sending: [], unused: [], fds: [], ours: [none, display], theirs: []
+        free: [], interfaces: [DISPLAY_INTERFACE.clone()], ended: .None
+    }
+}
+
+/// The object everything else comes from: `let display: wayland.protocols.WlDisplay = client.display()`.
+/// Its events are handled here and never reach you.
+pub fn Client.display<T: Object>(c: Client) -> T { Object.from_id<T>(ObjectId { raw: DISPLAY.to_u64() }) }
+
+/// Adds what has arrived, in any pieces. A descriptor must come no later than the bytes it was
+/// sent with. Fails if the connection has ended, or if far too much waits for `next`.
+pub fn Client.feed(mut c: Client, bytes: [u8], move fds: Vec<std.os.Fd>) fails { Error } {
+    c.inbox.feed(bytes, move fds) catch { e => fail c.end(e) }
+    if c.ended is .Some(e) { fail e.clone() }
+}
+
+/// What to send, and which descriptors to close. Call it after using the client, before waiting.
+pub fn Client.take_output(mut c: Client) -> Output {
+    let bytes = std.mem.replace(mut c.out, std.bytes.Bytes.new()).into_vec()
+    let sending = std.mem.take(mut c.sending)
+    let unused = std.mem.take(mut c.unused)
+    Output.from_raw(move bytes, sending, unused)
+}
+
+/// Keeps a descriptor from the last event. Call it before the next [[Backend.next]], which
+/// gives up the ones you didn't take.
+pub fn Client.take_fd(mut c: Client, raw: i32) -> Option<std.os.Fd> {
+    let before = c.fds.len()
+    c.fds.retain({ fd => fd != raw })
+    if c.fds.len() == before { .None } else { .Some(std.os.from_raw(raw)) }
+}
+
+/// Ends the connection. Returns every descriptor it still has, for you to close.
+pub fn Client.close(move c: Client) -> Vec<std.os.Fd> {
+    let all = c.inbox.close()
+    for fds in [c.sending, c.unused, c.fds] { for raw in fds { all.push_linear(std.os.from_raw(raw)) } }
+    all
+}
+
+impl Backend for Client {
+    fn send(mut c: Client, on: ObjectId, opcode: u32, args: [Arg]) fails { Error } {
+        let _ = c.queue(on, opcode, args, .None)?
+    }
+
+    fn create(mut c: Client, on: ObjectId, opcode: u32, args: [Arg], interface: Interface, version: Option<u32>) -> ObjectId fails { Error } {
+        let place = c.register(interface)
+        c.queue(on, opcode, args, .Some((place, version)))?
+    }
+
+    fn next(mut c: Client) -> Option<Event> fails { Error } {
+        c.unused.append_copy(c.fds)
+        c.fds.clear()
+        if c.ended is .Some(e) { fail e.clone() }
+        c.advance() catch { e => fail c.end(e) }
+    }
+
+    fn version(c: Client, id: ObjectId) -> Option<u32> { .Some(c.live(id)?.version) }
+}
+
+/// Remembers the first reason.
+priv fn Client.end(mut c: Client, e: Error) -> Error {
+    if c.ended is .None { c.ended = .Some(e.clone()) }
+    e.clone()
+}
+
+// --- Objects ---
+
+/// Whatever has this number, or had it last.
+priv fn Client.slot(c: Client, number: u32) -> Option<Slot> {
+    let (slots, at) = if number >= THEIRS { (c.theirs.view_of(), number - THEIRS) } else { (c.ours.view_of(), number) }
+    if number != 0 && at.to_u64() < slots.len() { .Some(slots[at.to_u64()]) } else { .None }
+}
+priv fn Client.live(c: Client, id: ObjectId) -> Option<Slot> {
+    let s = c.slot(id.wire())?
+    if s.alive && s.earlier.to_u64() == id.raw >> 32 { .Some(s) } else { .None }
+}
+priv fn id_of(number: u32, s: Slot) -> ObjectId { ObjectId { raw: s.earlier.to_u64() << 32 | number.to_u64() } }
+
+/// Nobody can use the object from here on.
+priv fn Client.retire(mut c: Client, number: u32) {
+    if number >= THEIRS { c.theirs[(number - THEIRS).to_u64()].alive = false; return }
+    c.ours[number.to_u64()].alive = false
+    c.release(number)
+}
+/// Makes one of our numbers free if both sides are done with it.
+priv fn Client.release(mut c: Client, number: u32) {
+    let s = c.ours[number.to_u64()]
+    if !s.alive && !s.known && s.earlier < std.u32.MAX { c.free.push(number) }
+}
+
+/// The place of an interface in `interfaces`, after adding it and those its events create.
+priv fn Client.register(mut c: Client, interface: Interface) -> u64 {
+    for i in 0..c.interfaces.len() { if c.interfaces[i].name == interface.name { return i } }
+    c.interfaces.push(interface.clone())
+    let place = c.interfaces.len() - 1
+    for child in interface.creates { let _ = c.register(child) }
+    place
+}
+
+// --- Requests ---
+
+/// Checks and writes a request. `makes` is the interface and version of a new object. Returns the object it makes, or else the one it was sent to.
+priv fn Client.queue(mut c: Client, on: ObjectId, opcode: u32, args: [Arg], makes: Option<(u64, Option<u32>)>) -> ObjectId fails { Error } {
+    let parent = c.check(on, opcode, args) catch {
+        e => {
+            for a in args { if a is .Fd { raw } { c.unused.push(raw) } }
+            fail e
+        }
+    }
+    let made = on
+    let number: u32 = 0
+    if makes is .Some((interface, version)) {
+        let fresh = Slot { earlier: 0, interface, version: version ?? parent.version, alive: true, known: true }
+        if !c.free.is_empty() {
+            number = c.free.pop() ?? 0
+            fresh.earlier = c.ours[number.to_u64()].earlier + 1
+            c.ours[number.to_u64()] = fresh
+        } else {
+            number = c.ours.len().to_u32()
+            c.ours.push(fresh)
+        }
+        made = id_of(number, fresh)
+    }
+    encode(mut c.out, mut c.sending, on.wire(), opcode, args, number)
+    if c.interfaces[parent.interface].requests[opcode.to_u64()].destroys { c.retire(on.wire()) }
+    made
+}
+
+/// Returns what the request is sent to.
+priv fn Client.check(c: Client, on: ObjectId, opcode: u32, args: [Arg]) -> Slot fails { Error } {
+    if c.ended is .Some(e) { fail e.clone() }
+    let s = c.live(on) ?? { fail .Destroyed { object: on } }
+    check_request(c.interfaces[s.interface], s.version, opcode, args)?
+    for a in args { if a is .Object { value: .Some(id) } && c.live(id).is_none() { fail .Destroyed { object: id } } }
+    // Each request takes at least 8 bytes, so this also keeps our numbers far below the compositor's.
+    if c.out.len() > MAX_WAITING { fail .Closed { reason: "the compositor doesn't read what we send" } }
+    s
+}
+
+// --- Events ---
+
+/// Reads messages up to the next one that is for you.
+priv fn Client.advance(mut c: Client) -> Option<Event> fails { Error } {
+    while c.inbox.peek()? is .Some(header) {
+        let target = c.slot(header.object) ?? { fail broken("an event for object ${header.object}, which never existed") }
+        let interface = c.interfaces[target.interface]
+        if header.opcode.to_u64() >= interface.events.len() { fail broken("event ${header.opcode} for a ${interface.name}, which has fewer") }
+        let message = interface.events[header.opcode.to_u64()].clone()
+        let args = c.inbox.take(header, message.args)?
+        if header.object == DISPLAY { c.handle(header.opcode, args)?; continue }
+        for a in args { if a is .Fd { raw } { if target.alive { c.fds.push(raw) } else { c.unused.push(raw) } } }
+        for i in 0..args.len() {
+            if args[i] is .Object { value: .Some(id) } {
+                args[i] = .Object { value: if message.args[i] is .New { interface: name } { c.adopt(id.wire(), name, target)? } else { c.find(id.wire())? } }
+            }
+        }
+        // We destroyed it, and the compositor hadn't heard yet.
+        if !target.alive { continue }
+        if message.destroys { c.retire(header.object) }
+        return .Some(Event { target: id_of(header.object, target), opcode: header.opcode, args })
+    }
+    .None
+}
+
+/// An object in an event, or `.None` if we destroyed it.
+priv fn Client.find(c: Client, number: u32) -> Option<ObjectId> fails { Error } {
+    let s = c.slot(number) ?? { fail broken("an event with object $number, which never existed") }
+    if s.alive { .Some(id_of(number, s)) } else { .None }
+}
+
+/// An object that an event creates. If we destroyed its creator, it's gone from the start, and only
+/// kept so that its events can be dropped.
+priv fn Client.adopt(mut c: Client, number: u32, interface: str, creator: Slot) -> Option<ObjectId> fails { Error } {
+    let place = c.interfaces.find_index({ i => i.name == interface }) ?? { fail broken("a new object of an unknown interface, $interface") }
+    let fresh = Slot { earlier: 0, interface: place, version: creator.version, alive: creator.alive, known: true }
+    // The compositor uses its numbers in order, and again only after the object is gone.
+    if number < THEIRS || (number - THEIRS).to_u64() > c.theirs.len() { fail broken("a new object with number $number") }
+    let at = (number - THEIRS).to_u64()
+    if at == c.theirs.len() { c.theirs.push(fresh) } else {
+        let old = c.theirs[at]
+        if old.alive || old.earlier == std.u32.MAX { fail broken("a new object with number $number, which is in use") }
+        fresh.earlier = old.earlier + 1
+        c.theirs[at] = fresh
+    }
+    if fresh.alive { .Some(id_of(number, fresh)) } else { .None }
+}
+
+/// An event of `wl_display`.
+priv fn Client.handle(mut c: Client, opcode: u32, args: Vec<Arg>) fails { Error } {
+    let e = Event { target: ObjectId { raw: DISPLAY.to_u64() }, opcode, args: args.clone() }
+    if opcode == 0 {
+        let interface = if c.slot(e.created(0).wire()) is .Some(s) { c.interfaces[s.interface].name.clone() } else { "" }
+        fail .Protocol { interface, code: e.uint(1), message: e.text(2) ?? "" }
+    }
+    let number = e.uint(0)
+    if number < THEIRS && c.slot(number) is .Some(s) && s.known {
+        c.ours[number.to_u64()].known = false
+        c.release(number)
+    } else { fail broken("the end of object $number, which doesn't exist") }
+}

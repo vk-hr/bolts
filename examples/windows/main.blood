@@ -1,0 +1,171 @@
+/// Shows an event loop around `bolts.windows` that also waits for something else: commands on
+/// standard input, one on each line.
+///
+///     show ID OUTPUT top|bottom|left|right SIZE [float] [clear]    open it, or change it
+///     hide ID
+///     redraw ID         in the other colour
+///     cursor arrow|hand|text
+///     cycle COUNT       open and close a surface that often, on the first output
+///     stats             memory and descriptors in use
+///     quit
+namespace windows_demo
+
+const STDIN: i32 = 0
+const WAYLAND: std.sys.Token = std.sys.Token { raw: 1 }
+const COMMANDS: std.sys.Token = std.sys.Token { raw: 2 }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { wayland.Error, bolts.gfx.Error, bolts.windows.Missing, std.sys.IoError, std.Malformed } {
+    provide { wayland.libwayland.Native, bolts.gfx.Native } {
+        let demo = Demo {}
+        let windows = bolts.windows.Windows.open("windows-demo")?
+        defer windows.close()
+        demo.run(mut windows)?
+    }
+}
+
+priv struct Demo {
+    surfaces: Vec<bolts.windows.Surface> = []
+    /// Those drawn in the second colour.
+    orange: Vec<str> = []
+    /// Openings left of `cycle`.
+    cycles: u64 = 0
+    done: bool = false
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn Demo.run(mut demo: Demo, mut windows: bolts.windows.Windows) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, bolts.gfx.Error, std.sys.IoError, std.Malformed } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not close the poller") } }
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut poller, windows.poll_fd(), WAYLAND, readable)?
+    std.sys.Poll.register(mut poller, STDIN, COMMANDS, readable)?
+    let input = std.bytes.Bytes.new()
+    print_outputs(windows)?
+    while !demo.done {
+        while windows.next() is .Some(event) {
+            match event {
+                .OutputsChanged => print_outputs(windows)?
+                .Pointer { inputs } => for i in inputs { say("pointer ${i.surface} ${i.x} ${i.y} ${i.action}")? }
+            }
+        }
+        for r in windows.ready() { demo.draw(mut windows, r)? }
+
+        let wait = windows.prepare()? && demo.cycles == 0
+        std.sys.Poll.modify(mut poller, windows.poll_fd(), WAYLAND, if windows.wants_write() { readable.with(.Writable) } else { readable })?
+        let ready: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut ready, if wait { .None } else { .Some(1000000) })?
+        windows.finish(ready.any({ e => e.token == WAYLAND && (e.readable || e.hangup) }))?
+
+        if ready.any({ e => e.token == COMMANDS }) {
+            if std.sys.Stdio.read_in(mut input)? == 0 { return }
+            let text = std.text.from_utf8_lossy(input.view_of())
+            // The last piece has no newline yet.
+            let lines = std.text.split(text, "\n")
+            for i in 0..lines.len() - 1 { demo.command(mut windows, lines[i])? }
+            input.clear()
+            input.push_str(lines[lines.len() - 1])
+        }
+    }
+}
+
+priv fn print_outputs(windows: bolts.windows.Windows) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let names = [" ${o.name} ${o.width}x${o.height}" for o in windows.outputs()]
+    say("outputs:${std.text.join(names, "")}")?
+}
+
+priv fn Demo.command(mut demo: Demo, mut windows: bolts.windows.Windows, line: str) needs { std.sys.Stdio, std.sys.Fs } fails { wayland.Error, std.sys.IoError, std.Malformed } {
+    let words = std.text.split(line, " ")
+    match words[0] {
+        "show" if words.len() >= 5 => {
+            let edge: bolts.windows.Edge = match words[3] { "bottom" => .Bottom, "left" => .Left, "right" => .Right, _ => .Top }
+            let size = std.num.parse_u64(words[4]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            let surface = bolts.windows.Surface {
+                id: words[1].clone(), output: words[2].clone(), edge, size: size.to_u32()
+                reserve: !words.any({ w => w == "float" }), transparent: words.any { w => w == "clear" }
+            }
+            if demo.surfaces.find_index({ s => s.id == surface.id }) is .Some(i) { demo.surfaces[i] = surface } else { demo.surfaces.push(surface) }
+        }
+        "hide" if words.len() == 2 => { let id = words[1].clone(); demo.surfaces.retain { s => s.id != id } }
+        "redraw" if words.len() == 2 => {
+            let id = words[1].clone()
+            if demo.orange.any({ o => o == id }) { demo.orange.retain { o => o != id } } else { demo.orange.push(id.clone()) }
+            windows.redraw(id)
+        }
+        "cursor" if words.len() == 2 => windows.set_cursor(match words[1] { "hand" => .Hand, "text" => .Text, _ => .Arrow })?
+        "cycle" if words.len() == 2 => {
+            demo.cycles = std.num.parse_u64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            demo.open_cycle(windows)
+        }
+        "stats" => stats()?
+        "quit" => demo.done = true
+        _ => say("unknown command: $line")?
+    }
+    windows.want(demo.surfaces.clone())
+}
+
+priv fn Demo.open_cycle(mut demo: Demo, windows: bolts.windows.Windows) {
+    for o in windows.outputs() {
+        demo.surfaces.push(bolts.windows.Surface { id: "cycle", output: o.name.clone(), edge: .Bottom, size: 30 })
+        return
+    }
+}
+
+priv fn Demo.draw(mut demo: Demo, mut windows: bolts.windows.Windows, r: bolts.windows.Ready) needs { std.sys.Stdio, std.sys.Clock, wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, bolts.gfx.Error, std.sys.IoError } {
+    let (width, height) = (r.size.width.to_f32(), r.size.height.to_f32())
+    let frame = ui.engine.FrameBuffers.empty()
+    let orange = demo.orange.any { o => o == r.id }
+    // The left third is solid, the middle is half transparent, and the right third is empty.
+    fill(mut frame, 0.0, width / 3.0, height, if orange { ui.Color.srgb(0xff, 0x99, 0x33, 1.0) } else { ui.Color.srgb(0x33, 0x66, 0xff, 1.0) })
+    fill(mut frame, width / 3.0, width / 3.0, height, ui.Color.srgb(255, 255, 255, 0.5))
+    let text: [u8] = r.id
+    frame.runs.push(ui.engine.text_run(ui.Rect.new(8.0, 5.0, 200.0, 20.0), ui.Rect.zero(), 0, text.len().to_u32(), 13.0, ui.FACE_REGULAR, 0, 255, 255, 255, 255))
+    let start = std.sys.Clock.now()
+    windows.draw(r.id, frame, text)?
+    let took = (std.sys.Clock.now() - start) / 1000000
+    if r.id != "cycle" {
+        let real = r.size.at(r.scale)
+        return say("drew ${r.id} ${r.size.width}x${r.size.height} as ${real.width}x${real.height} in $took ms")?
+    }
+    if demo.cycles == 0 { return }
+    demo.surfaces.retain { s => s.id != "cycle" }
+    windows.want(demo.surfaces.clone())
+    demo.cycles -= 1
+    if demo.cycles == 0 { return say("cycled")? }
+    // Close this one first.
+    let _ = windows.prepare()?
+    windows.finish(false)?
+    demo.open_cycle(windows)
+    windows.want(demo.surfaces.clone())
+}
+
+priv fn fill(mut frame: ui.engine.FrameBuffers, x: f32, w: f32, h: f32, color: ui.Color) {
+    frame.quads.push(ui.engine.quad(ui.Rect.new(x, 0.0, w, h), ui.Rect.zero(), ui.engine.QUAD_RECT, 0, 0.0, 0.0, color, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0))
+}
+
+/// The number on the first line that starts with `name`, or 0.
+priv fn number(text: str, name: str) -> u64 {
+    for line in text.lines() {
+        if !line.starts_with(name) { continue }
+        for word in std.text.split(line, " ") { for part in std.text.split(word, "\t") { return std.num.parse_u64(part) catch { std.Malformed { .. } | std.Overflow { .. } => continue } } }
+    }
+    0
+}
+
+priv fn stats() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let memory = number(std.sys.Fs.read_text("/proc/self/status")?, "VmRSS:")
+    let fds = std.sys.Fs.list("/proc/self/fd")?
+    // One client of the GPU can have several descriptors, which all report the same.
+    let clients: Vec<(u64, u64)> = []
+    for fd in fds {
+        // It may be the one that listed the folder.
+        let info = std.sys.Fs.read_text("/proc/self/fdinfo/${fd.name}") catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        let client = number(info, "drm-client-id:")
+        let total: u64 = 0
+        for line in info.lines() { if line.starts_with("drm-total-") && !line.starts_with("drm-total-cycles") { total += number(line, "drm-total-") } }
+        if total > 0 && !clients.any({ c => c.0 == client }) { clients.push((client, total)) }
+    }
+    let gpu: u64 = 0
+    for c in clients { gpu += c.1 }
+    say("stats: memory $memory kB, gpu $gpu kB, descriptors ${fds.len()}")?
+}
