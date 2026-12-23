@@ -19,7 +19,7 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 | `dbus` | D-Bus messages, authentication, calls, signals, properties and exported objects | `std` | 2 |
 | `sni` | Tray items and their menus, as a client and as a watcher | `dbus` | 2 |
 | `xkb` | Keymaps and key input, over xkbcommon | C: `libxkbcommon` | 3 |
-| `xdg` | Icon themes, later desktop entries | `std` | 2 (icons), 3 (apps) |
+| [`xdg`](../pkg/xdg/README.md) | Icon themes, later desktop entries | `std` | 2 (icons), 3 (apps) |
 | `pipewire` | Devices, volume, mute and streams. No audio processing | See [decision 9](decisions/0009-pipewire.md) | 3 |
 | `pam` | Password checks on a separate thread | C: `libpam` | 4 |
 
@@ -31,7 +31,7 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 | `bolts.glue` | Works out which files make a library of a user's config, and writes the connecting code. No I/O | None |
 | `bolts.library` | Loads such a library, calls it, survives its crashes and replaces it with the next | `bolts`, `bolts.gfx`, `ui` |
 | `bolts.gfx` | Draws a frame to a window, or returns its pixels | `ui`, C: see [decision 6](decisions/0006-gpu-rendering.md) |
-| `bolts.pictures` | Decodes icons, covers and pixels from other programs to one format and size. No I/O | `image`, `svg` |
+| `bolts.pictures` | Decodes icons, covers and pixels from other programs to one format and size. No I/O | `image`, `svg`, `xml` |
 | `bolts.services` | Turns protocol messages into `State`, and `Action` into requests | `dbus`, `niri`, `sni`, `pipewire` |
 | `bolts.host` | The shell process: event loop, windows, the config library, and the bar that shows problems | all of the above, `bolts.windows`, `bolts.control` |
 | `bolts.settings` | Reads `settings.toml` | `toml` |

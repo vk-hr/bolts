@@ -44,6 +44,12 @@ App icons, covers and tray icons are pixels that the config never sees. `bolts.P
 
 The `xdg` library finds icons by name, following the [icon theme specification](https://specifications.freedesktop.org/icon-theme-spec/latest/). It reads folders, so its functions need `Fs`. `bolts.pictures` decodes what it finds: PNG, JPEG and SVG, from files or bytes, and the raw pixels that notifications and tray items send. All of it is untrusted: sizes are limited before decoding, and a picture that can't be read is no picture.
 
+- PNG and JPEG have at most 4096 by 4096 pixels, and SVG files 512 KB.
+- The `svg` package can't be interrupted, and a file made to be slow still takes seconds. So SVG is only drawn from icon folders, including a tray item's `IconThemePath`, and at the size that is shown. Files that a notification or a player names by path must be PNG or JPEG.
+- It draws no clip paths, masks or filters. Of 1768 icons compared with librsvg, 30 look clearly different.
+- For an app's own icon, names aren't shortened: `discord-canary` isn't `discord`.
+- No standard says where the user's icon theme is set, so `settings.toml` gets `theme.icons`.
+
 ## Done when
 
 - [ ] A click on a bar's button opens a popup, and a click outside closes it, on a real niri
