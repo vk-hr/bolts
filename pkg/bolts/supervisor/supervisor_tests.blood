@@ -83,7 +83,7 @@ test "the whole cycle: build, reload, break, crash early, crash later, give up o
         p.save("two")?
         p.expect(mut s, "drew two")?
         run_for(mut s, 200)?
-        assert std.sys.Fs.read_text("${p.dir}/cache/good")? == "2\n"
+        assert std.sys.Fs.read_text("${p.dir}/cache/good")? == "2\n${p.dir}/config"
         assert p.libraries()? == ["shell-2.so"]
 
         p.save("broken")?
@@ -155,6 +155,27 @@ test "the next supervisor starts with the last good build" {
         assert p.libraries()? == ["shell-1.so"]
         p.expect(mut s, "drew one")?
         p.expect(mut s, "BuildFailed")?
+    }
+}
+
+test "another config doesn't start with this one's build" {
+    provide { std.sys.Host, std.sys.ProcSys, bolts.supervisor.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place.new(t.path())?
+        {
+            let s = bolts.supervisor.Supervisor.open(p.options(), Extra {})?
+            defer s.close()
+            p.expect(mut s, "drew one")?
+            run_for(mut s, 200)?
+        }
+        p.save("broken")?
+        std.sys.Fs.rename("${p.dir}/config", "${p.dir}/other")?
+        let options = bolts.supervisor.Options { config: "${p.dir}/other", ..p.options() }
+        let s = bolts.supervisor.Supervisor.open(move options, Extra {})?
+        defer s.close()
+        p.expect(mut s, "BuildFailed")?
+        assert p.libraries()?.is_empty()
     }
 }
 

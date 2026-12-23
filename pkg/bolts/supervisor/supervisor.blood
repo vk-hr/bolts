@@ -82,7 +82,7 @@ pub fn Supervisor.open<P: Packager>(move options: Options, move packager: P) -> 
     std.sys.Fs.make_dir_all(cache)?
     let watcher = Watcher.open(options.config)?
     let lock = lock_cache(cache) catch { e => { watcher.close(); fail e } }
-    let good = read_good(cache)
+    let good = read_good(cache, options.config)
     let (rules, commands) = Rules.start(std.sys.Clock.now(), options.timing, good, good ?? 0)
     let s = Supervisor { options, packager, rules, lock, watcher, build: .None, shell: .None, events: std.VecDeque.new() }
     try {
@@ -273,7 +273,7 @@ priv fn Supervisor.carry_out<P: Packager>(mut s: Supervisor<P>, commands: Vec<Co
                 }
                 s.tell(message)
             }
-            .MarkGood { build } => { write_good(cache, build)?; delete_builds(cache) { n => n < build }? }
+            .MarkGood { build } => { write_good(cache, s.options.config, build)?; delete_builds(cache) { n => n < build }? }
             .MarkBad { build } => {
                 std.sys.Stdio.eprintln("bolts: build $build is bad")
                 delete_builds(cache) { n => n == build }?

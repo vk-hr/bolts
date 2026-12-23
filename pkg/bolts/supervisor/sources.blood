@@ -2,7 +2,7 @@
 ///
 ///     build/          the sources, and what the compiler keeps beside them
 ///     shell-<n>.so    build n
-///     good            the number of the last good build
+///     good            the number of the last good build, and the folder of its config
 ///     lock            held while a supervisor runs
 namespace bolts.supervisor
 
@@ -71,15 +71,18 @@ priv fn built(cache: str) -> Vec<(u64, str)> needs { std.sys.Fs } fails { std.sy
     out
 }
 
-/// The good build from last time, if its library is still there.
-priv fn read_good(cache: str) -> Option<u64> needs { std.sys.Fs } {
+/// The good build of this config from last time, if its library is still there. The folder may have
+/// been used for another config since.
+priv fn read_good(cache: str, config: str) -> Option<u64> needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(std.path.join(cache, "good")) ?? { return .None }
-    let n = std.num.parse_u64(text.trim()) ?? { return .None }
+    let end = std.text.find(text, "\n") ?? { return .None }
+    if text[end + 1..text.len()] != config { return .None }
+    let n = std.num.parse_u64(text[0..end]) ?? { return .None }
     if std.sys.Fs.exists(library(cache, n)) ?? false { .Some(n) } else { .None }
 }
 
-priv fn write_good(cache: str, build: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write_atomic(std.path.join(cache, "good"), "$build\n")?
+priv fn write_good(cache: str, config: str, build: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(std.path.join(cache, "good"), "$build\n$config")?
 }
 
 /// Deletes the files of every build that `gone` names.
