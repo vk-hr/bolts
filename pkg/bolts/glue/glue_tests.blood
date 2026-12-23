@@ -1,0 +1,62 @@
+namespace bolts.glue
+
+priv fn glue_of(b: Build) -> str {
+    for f in b.files { if f.path == "glue/glue.blood" { return f.text.clone() } }
+    ""
+}
+
+priv fn message(sources: Vec<str>) -> str {
+    let config = [File { path: "shell.blood", text: s.clone() } for s in sources]
+    try { let _ = prepare(config, "/bolts")?; "" } catch { Error { message } => message.clone() }
+}
+
+priv const SIMPLE: str = "namespace shell\npub fn shell(s: bolts.State, mut v: bolts.Shell) {}\n"
+
+test "a config without a state of its own needs only a shell" {
+    let b = prepare([File { path: "shell.blood", text: SIMPLE }], "/bolts")?
+    let glue = glue_of(b)
+    assert glue.contains("open<bolts.boundary.Nothing, ()>") && !glue.contains("shell.update")
+    assert b.files.any({ f => f.path == "shell/shell.blood" && f.text == SIMPLE })
+    assert b.files.any({ f => f.path == "shell/package.blood" })
+    assert b.copies.any({ c => c.from == "/bolts/vendor/ui" && c.to == "ui" })
+}
+
+test "the config's own package file is used" {
+    let own = File { path: "package.blood", text: "Package { name: \"shell\" }" }
+    let b = prepare([own.clone(), File { path: "shell.blood", text: SIMPLE }], "/bolts")?
+    let packages = [f.text.clone() for f in b.files if f.path == "shell/package.blood"]
+    assert packages == [own.text]
+}
+
+test "State, Msg and update are found in any file, but only at the top level" {
+    let b = prepare([
+        File { path: "shell.blood", text: "/// A shell.\nnamespace shell\n\n@derive(std.Json)\npub struct State { open: bool = false }\npub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {}\n" }
+        File { path: "parts/more.blood", text: "namespace shell\npub enum Msg { Toggle }\npub fn update(mut my: State, move msg: Msg, mut cmds: bolts.Cmds<Msg>) {}" }
+    ], "/bolts")?
+    assert glue_of(b).contains("open<shell.State, shell.Msg>")
+
+    let tricky = r##"namespace shell
+// pub struct State {}
+/// pub enum Msg {}
+const A: str = "pub struct State { ${show("}")} \" $${ pub enum Msg {}"
+const B: str = r#"" pub fn update() "#
+const C: str = """ " pub fn update() """
+const D: u8 = '"'
+const E: u8 = '\''
+fn State.update() {}
+fn other() { { pub struct State {} } }
+pub fn shell(s: bolts.State, mut v: bolts.Shell) {}
+"##
+    assert message([tricky]) == ""
+    // Another namespace has names of its own.
+    assert message([SIMPLE, "namespace shell.parts\npub struct State {}"]) == ""
+}
+
+test "what is wrong with a config is said in words" {
+    assert message([]) == "There is no `pub fn shell` in `namespace shell`."
+    assert message(["namespace shell\nfn shell() {}"]) == "`shell` is private. Write `pub fn shell`."
+    assert message([SIMPLE, "namespace shell\npub struct State {}"]) == "`State`, `Msg` and `update` belong together, but there is no `Msg` and no `update`."
+    for broken in ["", "namespace", "namespace shell \"\\", "\"$${\"$${", "r##\"", "'", "}}}", "namespace shell pub fn"] { assert message([broken.clone()]) != "" }
+    let outside = try { let _ = prepare([File { path: "../x.blood", text: "" }], "/")?; "" } catch { e => e.message.clone() }
+    assert outside == "../x.blood is not inside the config"
+}
