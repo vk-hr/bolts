@@ -126,7 +126,9 @@ background = "/path/to/image.png"
 
 ## Errors
 
-A broken config never leaves an empty screen. The last working version keeps running and shows the compiler's message with its file and line. A click hides the message. `bolts check` prints the same message in a terminal.
+A broken config never leaves an empty screen. The last working version keeps running and shows the compiler's message with its file and line. A click hides the message. `bolts check` prints the same message in a terminal, and what is wrong in `settings.toml` except for a font that doesn't exist.
+
+A config can also crash while it runs, for example with `s.outputs[0]` while no monitor is on. Bolts starts it again, and if that doesn't help, tries again when something on the desktop changes.
 
 ## Cost to users
 

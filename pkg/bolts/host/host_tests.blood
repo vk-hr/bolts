@@ -27,6 +27,22 @@ test "a config that keeps crashing isn't started again" {
     assert may_restart(mut crashes, 200 * second)
 }
 
+test "a config that stopped is tried soon after a change, and less and less often without one" {
+    let second: u64 = 1_000_000_000
+    let r = Retry {}
+    r.failed(100 * second)
+    // The try that follows the crash at once doesn't count twice.
+    r.failed(100 * second + 1)
+    assert !r.due(101 * second) && r.due(102 * second + 1)
+    r.failed(103 * second)
+    assert !r.due(106 * second) && r.due(107 * second)
+    r.soon()
+    assert !r.due(103 * second + 1) && r.due(104 * second)
+    let now = 200 * second
+    for _ in 0..20 { r.failed(now); now += 100 * second }
+    assert r.due(now)
+}
+
 test "problems have a surface of their own on every monitor" {
     let bar = bolts.boundary.Surface { id: "A:top", output: "A", edge: .Top, size: 32, redraw: false }
     let s = bolts.State {

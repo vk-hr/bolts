@@ -73,3 +73,24 @@ fn may_restart(mut crashes: Vec<u64>, now: u64) -> bool {
     crashes.push(now)
     crashes.len() < CRASH_LIMIT
 }
+
+priv const SECOND: u64 = 1_000_000_000
+/// The longest time between two tries, in nanoseconds.
+priv const LONGEST: u64 = 64 * SECOND
+
+/// When to try a config again that stopped. What it crashed on may be gone, such as having no
+/// monitor. With nothing but the clock changing, it waits twice as long after each try.
+@derive(Eq, Show, Copy)
+struct Retry { priv tried: u64 = 0, priv wait: u64 = SECOND }
+
+fn Retry.due(r: Retry, now: u64) -> bool { now - r.tried >= r.wait }
+
+fn Retry.failed(mut r: Retry, now: u64) {
+    // A crash right after a try belongs to it.
+    if r.tried != 0 && now - r.tried < SECOND { r.tried = now; return }
+    r.tried = now
+    r.wait = std.num.min(r.wait * 2, LONGEST)
+}
+
+/// Something changed that may help.
+fn Retry.soon(mut r: Retry) { r.wait = SECOND }

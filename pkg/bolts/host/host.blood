@@ -14,9 +14,12 @@ priv struct Host {
     library: bolts.library.Library
     /// The library's file.
     path: str = ""
-    /// Whether the library can be asked anything. After too many crashes its bars stay, but dead.
+    /// Whether the library can be asked anything. If it can't be started again, its bars stay, but dead.
     alive: bool = false
     crashes: Vec<u64> = []
+    retry: Retry = Retry {}
+    /// What the last crash said.
+    crash: str = ""
     /// What the config wants open.
     surfaces: Vec<bolts.boundary.Surface> = []
     /// Ids to draw again.
@@ -59,16 +62,18 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
 } fails { wayland.Error, bolts.gfx.Error } {
     while windows.next() is .Some(event) {
         match event {
-            .OutputsChanged => { h.state.outputs = outputs(windows); h.news = true }
+            .OutputsChanged => { h.state.outputs = outputs(windows); h.changed() }
             .Pointer { inputs } => for i in inputs { h.point(i, fonts) }
         }
     }
     let wall = std.sys.Clock.wall()
     if bolts.services.set_clock(mut h.state, wall, std.sys.Clock.zone_offset(wall) ?? h.state.clock.offset) { h.news = true }
-    if h.link.connect(std.sys.Clock.now(), mut h.state) { h.news = true }
+    if h.link.connect(std.sys.Clock.now(), mut h.state) { h.changed() }
     if h.news {
         h.news = false
         if h.alive { h.heard(try { h.library.set_state(h.state)? }, fonts) }
+        // If it isn't time yet, the clock brings the next news within a second.
+        else if h.path != "" && h.retry.due(std.sys.Clock.now()) { h.start_again(fonts) }
     }
     while h.actions.pop_front() is .Some(action) { h.act(action) }
 
@@ -83,10 +88,16 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     for a in h.link.asked { fds.push(a.fd) }
     let ready = wait_any(fds, if windows.wants_write() { wayland_fd } else { -1 }, if quiet { h.patience() } else { 0 })
     windows.finish(ready[1])?
-    if ready[2] && h.link.hear(std.sys.Clock.now(), mut h.state) { h.news = true }
+    if ready[2] && h.link.hear(std.sys.Clock.now(), mut h.state) { h.changed() }
     h.link.hear_answers(ready[3..ready.len()])
     if ready[0] { return h.listen(mut fonts, mut windows) }
     true
+}
+
+/// Notes that something else than the time changed, which may be what a crashed config needs.
+priv fn Host.changed(mut h: Host) {
+    h.news = true
+    h.retry.soon()
 }
 
 /// How long to wait, in milliseconds: until the next second, or until niri may be back.
@@ -126,17 +137,32 @@ priv fn Host.heard(mut h: Host, answer: Result<bolts.boundary.Reply, bolts.libra
     }
 }
 
-/// Starts the config again, with its state from before the crash.
+/// Starts the config again, unless it crashed too often lately. Then it has to wait for its next try.
 priv fn Host.crashed(mut h: Host, e: bolts.library.Error, fonts: bolts.gfx.Fonts) needs { bolts.library.Native, std.sys.Clock, std.sys.Stdio } {
-    let message = e.text()
-    std.sys.Stdio.eprintln(message)
     h.alive = false
-    if may_restart(mut h.crashes, std.sys.Clock.now()) {
-        let path = h.path.clone()
-        try { h.replace(path, fonts)? } catch { again => std.sys.Stdio.eprintln("it can't be started again: ${again.text()}") }
+    h.crash = e.text()
+    std.sys.Stdio.eprintln(h.crash)
+    let now = std.sys.Clock.now()
+    h.retry.failed(now)
+    if may_restart(mut h.crashes, now) { h.start_again(fonts) } else { h.report_crash() }
+}
+
+/// Starts the crashed config, with its state from before the crash and what is on the desktop now.
+priv fn Host.start_again(mut h: Host, fonts: bolts.gfx.Fonts) needs { bolts.library.Native, std.sys.Clock, std.sys.Stdio } {
+    let path = h.path.clone()
+    try { h.replace(path, fonts)? } catch {
+        again => {
+            h.retry.failed(std.sys.Clock.now())
+            // Not the same words with every try.
+            if again.text() != h.crash { h.crash = again.text(); std.sys.Stdio.eprintln(h.crash) }
+        }
     }
     // Last, because a config that starts clears the problems.
-    h.report(first_lines(if h.alive { "The config was started again." } else { "The config stopped, and starts again when it changes." }, message))
+    h.report_crash()
+}
+
+priv fn Host.report_crash(mut h: Host) {
+    h.report(first_lines(if h.alive { "The config was started again." } else { "The config stopped. It is tried again when something changes." }, h.crash))
 }
 
 /// Puts the library at `path` in the place of the one that runs. If that fails, nothing changes.
@@ -239,6 +265,7 @@ priv fn Host.load(mut h: Host, build: u64, library: str, fonts: bolts.gfx.Fonts)
         }
     }
     h.crashes.clear()
+    h.retry = Retry {}
     tell(.Loaded { build })
     // `switch` has made every frame.
     tell(.Ready { build })
@@ -259,7 +286,7 @@ priv fn Host.read_settings(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows:
     for p in problems { std.sys.Stdio.eprintln(p) }
     h.state.theme = theme
     h.problems.settings = some_of(problems)
-    h.news = true
+    h.changed()
     h.redraw_panels()
 }
 

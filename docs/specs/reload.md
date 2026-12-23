@@ -74,7 +74,7 @@ If any step before 5 returns an error, keep the old library and show the message
 
 ## Crashes
 
-Most crashes only stop the config. The shell keeps its windows, shows the message, and starts the same library again with the user's state from before the crash. At the third crash in 30 seconds it doesn't: the bars stay as they were last drawn, and wait for the next build. The table is for crashes that end the shell.
+Most crashes only stop the config. The shell keeps its windows, shows the message, and starts the same library again with the user's state from before the crash. If it crashes again at once, or for the third time in 30 seconds, its bars stay as they were last drawn and don't react. The shell then tries it again when something on the desktop changes, at most once a second, because what it crashed on may be gone. While only the clock changes, it waits twice as long after each try, up to 64 seconds. The table is for crashes that end the shell.
 
 | Situation | Supervisor does |
 |---|---|
@@ -85,7 +85,9 @@ Most crashes only stop the config. The shell keeps its windows, shows the messag
 | Three crashes in 30 seconds, the last one without user code | Gives up with an error, and systemd starts it again |
 | Config changes after that | Builds and tries again |
 
-Both the log and the screen show Blood's trap message, with its file and line.
+Both the log and the screen show Blood's trap message, with its file and line. For a stack overflow, Blood only gives addresses.
+
+The cache folder belongs to one config at a time. The last good build is only used again for the config folder that it came from.
 
 A build is good once it has drawn every surface and run for 5 seconds.
 

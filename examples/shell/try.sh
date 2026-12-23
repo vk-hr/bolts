@@ -50,7 +50,7 @@ K
 }
 start() {
   export XDG_CACHE_HOME=$here/cache
-  config=$here/config
+  : "${config:=$here/config}"
   [ -d "$config" ] || "$bolts" init --config "$config" 2>> "$here/log" || fail "init"
   WAYLAND_DEBUG=${debug:-} "$bolts" run --config "$config" >> "$here/log" 2>&1 &
   supervisor=$!
@@ -125,7 +125,11 @@ use() {
   colour "a wrong value is reported" FF0000 1 45
   expect "with its line" '^settings.toml:3: theme.font_size: must be'
   said 'bolts: building' && fail "built for a setting"; ok "without a build"
+  "$bolts" check --config "$config" > "$here/check" 2>&1 && fail "check finds nothing"
+  grep -q '^settings.toml:3: theme.font_size' "$here/check" && ok "check finds it too" || fail "check: $(cat "$here/check")"
   click 300 60; no_problem "a click hides it"
+  mark; edit 's/show_date: bool = false/show_date: bool/'
+  expect "a missing default is explained" 'Every field of your `State` needs a default'
 }
 
 crashes() {
@@ -151,6 +155,15 @@ crashes() {
   bar "the last good one returns"; problem "with the reason"
   until_true 5 same "$good" 0 0 200 32 && ok "as it was" || fail "another bar"
   edit '/^    while true {}/d'; no_problem "all is well once it is fixed"
+
+  mark; edit 's/^pub fn shell(.*/&\n    if s.window is .Some(w) \&\& w.title == "Trouble" { assert false }/'
+  expect "a config that can't stand one window" 'building'; sleep 2.5
+  foot -T Trouble sleep 100 2> "$here/foot.log" &
+  local foot=$!
+  problem "stops when it opens"; sleep 3
+  [ "$(tail -n +$((seen + 1)) "$here/log" | grep -c 'config crashed')" -le 2 ] && ok "says so once" || fail "repeats itself"
+  kill $foot; sleep 1.5; click 85 16
+  until_true 5 focused '"web"' && ok "and works again without it" || fail "a dead bar"
 }
 
 # Busy for a while, and not only starting.
@@ -218,9 +231,19 @@ K
   problem "a mistake shows on one monitor"; colour "and on the other" $red 2001 45
   swaymsg -q output HEADLESS-1 disable; sleep 0.5; swaymsg -q output HEADLESS-1 enable
   problem "also after it was away"
+  sed -i '$d' "$config/shell/shell.blood"; no_problem "until it is fixed"
+  mark; edit 's/^pub fn shell(.*/&\n    let _first = s.outputs[0]/'; expect "a config that needs a monitor" 'building'; sleep 2.5
+  swaymsg -q output HEADLESS-1 disable; swaymsg -q output HEADLESS-2 disable
+  expect "stops without one" 'config crashed'
+  swaymsg -q output HEADLESS-1 enable; swaymsg -q output HEADLESS-2 enable
+  bar "and works again with one"; colour "on both" $background 2400 16
+  # Long enough to become a good build, which another config must not start with.
+  sleep 3; until_true 5 grep -q . "$here/cache/bolts/good" || fail "no good build"
   kill -TERM "$supervisor"; wait "$supervisor"
-  mark; start; expect "with no config that works" 'the build failed'
+  mark; config=$here/other; cp -r "$here/config" "$config"; echo 'pub fn oops( {' >> "$config/shell/shell.blood"
+  start; expect "with no config that works" 'the build failed'
   problem "the problem still shows"; colour "on both" $red 2001 45
+  at $background 400 16 && fail "the bar of another config"; ok "and nothing of another config"
 }
 
 speed() {
