@@ -14,10 +14,10 @@ pub struct SourceFile { pub path: str, pub bytes: Vec<u8> }
 @derive(Eq, Show)
 pub struct Unusable { pub message: str }
 
-/// Makes a package that can be built from the user's files.
+/// Makes something that can be built from the user's files.
 pub trait Packager {
-    /// Files to add to the user's, or to use in place of theirs.
-    fn extra(p: Self, files: [SourceFile]) -> Vec<SourceFile> fails { Unusable };
+    /// Every file of the build. `files` are those of the user's code, with paths relative to it.
+    fn package(p: Self, files: [SourceFile]) -> Vec<SourceFile> fails { Unusable };
 }
 
 /// Reads the user's files.

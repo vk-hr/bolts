@@ -4,14 +4,16 @@
 /// what to do. It writes everything it hears and does to a log, and crashes when the settings say so.
 namespace bolts.supervisor.supervisor_tests
 
-/// Adds one file, as the real one will add `glue.blood`.
+/// Adds one file. The real one adds many.
 @derive(Copy)
 struct Extra {}
 impl bolts.supervisor.Packager for Extra {
-    fn extra(_p: Extra, files: [bolts.supervisor.SourceFile]) -> Vec<bolts.supervisor.SourceFile> fails { bolts.supervisor.Unusable } {
+    fn package(_p: Extra, files: [bolts.supervisor.SourceFile]) -> Vec<bolts.supervisor.SourceFile> fails { bolts.supervisor.Unusable } {
         for f in files { if f.path == "unusable" { fail bolts.supervisor.Unusable { message: "unusable" } } }
         let text: [u8] = "extra ${files.len()}\n"
-        [bolts.supervisor.SourceFile { path: "extra", bytes: [b for b in text] }]
+        let out = files.to_vec()
+        out.push(bolts.supervisor.SourceFile { path: "extra", bytes: [b for b in text] })
+        out
     }
 }
 

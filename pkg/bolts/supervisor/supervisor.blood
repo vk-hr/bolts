@@ -258,9 +258,7 @@ priv fn Supervisor.carry_out<P: Packager>(mut s: Supervisor<P>, commands: Vec<Co
 }
 
 priv fn Supervisor.start_build<P: Packager>(mut s: Supervisor<P>, number: u64) needs { Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys } fails { std.sys.IoError, Unusable } {
-    let files = read_sources(s.watcher.scan()?)?
-    let extra = s.packager.extra(files)?
-    files.append_move(move extra)
+    let files = s.packager.package(read_sources(s.watcher.scan()?)?)?
     let dir = std.path.join(s.options.cache, "build")
     write_sources(dir, files)?
     let command = s.options.build.clone()

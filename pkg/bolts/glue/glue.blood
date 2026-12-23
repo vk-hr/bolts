@@ -6,18 +6,10 @@ namespace bolts.glue
 @derive(Eq, Show)
 pub struct File { pub path: str, pub text: str }
 
-/// A file or a whole folder to copy. Blood doesn't build sources from outside the folder, or
-/// through links.
+/// A file or a whole folder to copy into the build folder. Blood doesn't build sources from outside
+/// it, or through links. `to` is relative to it.
 @derive(Eq, Show)
 pub struct Copy { pub from: str, pub to: str }
-
-/// What the build folder has to hold. All paths are relative to it, except [[Copy.from]].
-@derive(Eq, Show)
-pub struct Build {
-    pub files: Vec<File>
-    /// Do these once for each version of Bolts. They don't depend on the config.
-    pub copies: Vec<Copy>
-}
 
 /// Why the config can't be built, for the user to read.
 @derive(Eq, Show)
@@ -26,9 +18,19 @@ pub struct Error { pub message: str }
 /// The function to build: `blood build --dev --emit cdylib bolts_config.table -o <library>`.
 pub const ENTRY: str = "bolts_config.table"
 
-/// `config` holds the `.blood` files of the user's `shell` folder, with paths relative to it.
-/// `bolts` is the folder that Bolts' own sources are in, with `pkg` and `vendor`.
-pub fn prepare(config: Vec<File>, bolts: str) -> Build fails { Error } {
+/// Bolts' own sources, which every build needs. `bolts` is the folder that they are in, with `pkg`
+/// and `vendor`.
+pub fn copies(bolts: str) -> Vec<Copy> {
+    let out = [Copy { from: "$bolts/pkg/bolts/$name.blood", to: "bolts/$name.blood" } for name in SOURCES]
+    // Without the code that reads settings.toml, which needs a package from the network.
+    for name in ["types", "theme"] { out.push(Copy { from: "$bolts/pkg/bolts/settings/$name.blood", to: "bolts/settings/$name.blood" }) }
+    for name in ["ui", "abi"] { out.push(Copy { from: "$bolts/vendor/$name", to: name.clone() }) }
+    out
+}
+
+/// The other files of the build, with paths relative to its folder. `config` holds the `.blood` files
+/// of the user's `shell` folder, with paths relative to that. They end up in `shell/`.
+pub fn prepare(config: Vec<File>) -> Vec<File> fails { Error } {
     let names = Names {}
     let files: Vec<File> = []
     let packaged = false
@@ -46,11 +48,7 @@ pub fn prepare(config: Vec<File>, bolts: str) -> Build fails { Error } {
     files.push(File { path: "bolts/settings/package.blood", text: SETTINGS_PACKAGE })
     files.push(File { path: "glue/package.blood", text: GLUE_PACKAGE })
     files.push(File { path: "glue/glue.blood", text: glue(own) })
-    let copies = [Copy { from: "$bolts/pkg/bolts/$name.blood", to: "bolts/$name.blood" } for name in SOURCES]
-    // Without the code that reads settings.toml, which needs a package from the network.
-    for name in ["types", "theme"] { copies.push(Copy { from: "$bolts/pkg/bolts/settings/$name.blood", to: "bolts/settings/$name.blood" }) }
-    for name in ["ui", "abi"] { copies.push(Copy { from: "$bolts/vendor/$name", to: name.clone() }) }
-    Build { files, copies }
+    files
 }
 
 /// The files of the `bolts` package, without its tests.
