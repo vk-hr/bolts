@@ -1,0 +1,97 @@
+/// Workspaces and the focused window, from niri. See docs/specs/niri.md.
+namespace bolts.services
+
+/// Bytes of a title or name to keep: more than fits on a screen.
+const MAX_TEXT: u64 = 512
+const MAX_RETRY: u64 = 30
+
+/// Owns `workspaces` and `window` in [[bolts.State]]. Keep one for as long as the shell runs.
+///
+/// On each new connection, send `niri.Request.EventStream.encode()`, then pass everything that
+/// arrives to [[Niri.receive]]. Call [[Niri.lost]] when it ends or can't be made.
+pub struct Niri {
+    priv reader: niri.EventReader
+    priv state: niri.State
+    /// Seconds to wait after the next loss.
+    priv retry: u64
+}
+
+pub fn Niri.new() -> Niri { Niri { reader: niri.EventReader.new(), state: niri.State {}, retry: 1 } }
+
+/// What came of some bytes.
+@derive(Eq, Show)
+pub struct Received {
+    /// `bolts.State` is different now.
+    pub changed: bool = false
+    /// Niri won't send events here. Close the connection and call [[Niri.lost]].
+    pub refused: bool = false
+    /// Lines for the log. They quote what niri sent, cut to a sensible length.
+    pub log: Vec<str> = []
+}
+
+/// Follows bytes from the event stream, in whatever pieces they arrive.
+pub fn Niri.receive(mut n: Niri, bytes: [u8], mut s: bolts.State) -> Received {
+    let r = Received {}
+    n.reader.feed(bytes)
+    while n.reader.next() is .Some(m) {
+        match m {
+            .Event { event } => {
+                n.state.apply(event.clone())
+                n.retry = 1
+            }
+            .Refused { message } => {
+                r.refused = true
+                r.log.push("niri refused to send events: ${cut(message)}")
+            }
+            .Invalid { line, reason } => r.log.push("niri sent a line that can't be read: $reason: ${cut(line)}")
+            .Started | .Unknown => ()
+        }
+    }
+    r.changed = n.show(mut s)
+    r
+}
+
+/// What to do after losing a connection.
+@derive(Eq, Show, Copy)
+pub struct Lost {
+    /// `bolts.State` is different now.
+    pub changed: bool
+    /// Seconds to wait before connecting again. Doubles up to 30 until niri sends events.
+    pub retry_after: u64
+}
+
+/// Forgets everything, because niri sends its full state on the next connection.
+pub fn Niri.lost(mut n: Niri, mut s: bolts.State) -> Lost {
+    let retry_after = n.retry
+    n.reader = niri.EventReader.new()
+    n.state = niri.State {}
+    n.retry = std.num.min(retry_after * 2, MAX_RETRY)
+    Lost { changed: n.show(mut s), retry_after }
+}
+
+/// What to send niri for this action, on a connection of its own, or `.None` if it isn't for niri.
+/// Read the answer with `niri.Reply.decode`.
+pub fn niri_request(action: bolts.Action) -> Option<str> {
+    match action {
+        .FocusWorkspace { id } => .Some(niri.Request.FocusWorkspace { id }.encode())
+        .Spawn { .. } => .None
+    }
+}
+
+/// Puts what configs see in `s`, and says whether that changed it.
+priv fn Niri.show(n: Niri, mut s: bolts.State) -> bool {
+    let workspaces: Vec<bolts.Workspace> = [bolts.Workspace {
+        id: w.id, index: w.idx, name: w.name.clone().map({ move t => cut(t) }), output: w.output.clone()
+        active: w.is_active, focused: w.is_focused, urgent: w.is_urgent
+    } for w in n.state.workspaces]
+    let window: Option<bolts.Window> = if n.state.focused_window() is .Some(w) {
+        .Some(bolts.Window { title: cut(w.title.clone() ?? ""), app: cut(w.app_id.clone() ?? "") })
+    } else { .None }
+    if s.workspaces == workspaces && s.window == window { return false }
+    s.workspaces = workspaces
+    s.window = window
+    true
+}
+
+/// Programs choose their titles, and one can be of any length.
+priv fn cut(text: str) -> str { text[0..text.floor_char_boundary(MAX_TEXT)].clone() }
