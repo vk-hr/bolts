@@ -1,0 +1,338 @@
+/// The desktop's notification server. See docs/specs/services.md.
+namespace bolts.services
+
+const SERVER: str = "org.freedesktop.Notifications"
+const SERVER_PATH: str = "/org/freedesktop/Notifications"
+const MAX_NOTES: u64 = 100
+/// Buttons of one notification.
+const MAX_CHOICES: u64 = 8
+/// Pixels on each side of a notification's picture.
+const NOTE_PICTURE: u32 = 64
+const MS: u64 = 1_000_000
+/// How long a notification is a toast, if its sender doesn't say.
+const TOAST_TIME: u64 = 5000 * MS
+/// The least time between two redraws that other programs cause.
+const PACE: u64 = 50 * MS
+/// The key of the action that a click on the notification itself does.
+const DEFAULT: str = "default"
+
+/// Why a notification is gone, as the specification numbers it.
+@derive(Copy)
+priv enum Closed { Expired, Dismissed, ByCall }
+
+priv struct Held {
+    /// Its `icon` and `unix` are set by `fill`.
+    note: bolts.Notification
+    /// Who gets the signals about it: the unique name of the program that sent it last.
+    sender: str
+    picture: Option<Source>
+    /// When its time as a toast is up. `None` is never, or already over.
+    until: Option<u64>
+    /// Goes when its time is up.
+    transient: bool
+    /// Stays when one of its actions was chosen.
+    resident: bool
+    /// Whether `unix` is set.
+    dated: bool = false
+}
+
+/// Fills in `notifications` of [[bolts.State]]. Create one only if the user turned it on, and a new
+/// one on every new connection to the session bus.
+pub struct Notifications {
+    /// Oldest first, at most [[MAX_NOTES]].
+    priv held: Vec<Held> = []
+    /// The last number we gave out.
+    priv last: u32 = 0
+    /// When we last said that something changed, and whether something did since.
+    priv told: Option<u64> = .None
+    priv untold: bool = false
+    priv problem: Option<str> = .None
+}
+
+/// Offers the service, and waits in the queue if another program has the name.
+pub fn Notifications.new(mut bus: dbus.Connection) -> Notifications fails { dbus.Invalid } {
+    bus.export(SERVER_PATH, dbus.Interface {
+        name: SERVER.clone()
+        methods: [
+            dbus.Method {
+                name: "Notify"
+                takes: [("app_name", "s"), ("replaces_id", "u"), ("app_icon", "s"), ("summary", "s"), ("body", "s"), ("actions", "as"), ("hints", "a{sv}"), ("expire_timeout", "i")]
+                returns: [("id", "u")]
+            }
+            dbus.Method { name: "CloseNotification", takes: [("id", "u")] }
+            dbus.Method { name: "GetCapabilities", returns: [("capabilities", "as")] }
+            dbus.Method { name: "GetServerInformation", returns: [("name", "s"), ("vendor", "s"), ("version", "s"), ("spec_version", "s")] }
+        ]
+        signals: [
+            dbus.SignalSpec { name: "NotificationClosed", args: [("id", "u"), ("reason", "u")] }
+            dbus.SignalSpec { name: "ActionInvoked", args: [("id", "u"), ("action_key", "s")] }
+        ]
+    })?
+    bus.request_name(SERVER, dbus.NameOptions {})?
+    Notifications {}
+}
+
+/// Why no notifications arrive, for the screen. `None` once they do.
+pub fn Notifications.problem(n: Notifications) -> Option<str> { n.problem.clone() }
+
+/// Takes every event of the connection. Returns whether `fill` gives something else now. If a
+/// program sends very many, that is said at most 20 times a second, and [[Notifications.wake]] says
+/// the rest.
+pub fn Notifications.handle(mut n: Notifications, mut bus: dbus.Connection, event: dbus.Event, now: u64) -> bool {
+    let changed = match event {
+        .Call { message } if message.path == SERVER_PATH && (message.interface == SERVER || message.interface == "") => n.serve(mut bus, message, now)
+        .NameAcquired { name } if name == SERVER => { n.problem = .None; false }
+        .NameTaken { name, .. } if name == SERVER => {
+            n.problem = .Some("Another program shows the notifications. Bolts does once that one ends.")
+            false
+        }
+        .NameRefused { name, failure } if name == SERVER => {
+            n.problem = .Some("The session bus doesn't let Bolts show notifications: ${notification_line(failure.message)}")
+            false
+        }
+        .NameLost { name } if name == SERVER => {
+            let had = !n.held.is_empty()
+            n.held = []
+            had
+        }
+        _ => false
+    }
+    if !changed { return false }
+    if n.told is .Some(at) && now < at + PACE {
+        n.untold = true
+        return false
+    }
+    n.tell(now)
+}
+
+/// Replaces `notifications`. `state.clock` must be right, because it dates the new ones.
+pub fn Notifications.fill(mut n: Notifications, mut pictures: Pictures, mut state: bolts.State) {
+    let out: Vec<bolts.Notification> = Vec.with_capacity(n.held.len())
+    let i = n.held.len()
+    while i > 0 {
+        i -= 1
+        if !n.held[i].dated {
+            n.held[i].note.unix = state.clock.unix
+            n.held[i].dated = true
+        }
+        let note = n.held[i].note.clone()
+        if n.held[i].picture is .Some(p) { note.icon = pictures.number(p, NOTE_PICTURE) }
+        out.push(note)
+    }
+    state.notifications = out
+}
+
+/// Does what the user asked for. Actions that aren't for notifications do nothing here.
+pub fn Notifications.act(mut n: Notifications, mut bus: dbus.Connection, action: bolts.Action, now: u64) -> bool {
+    let changed = match action {
+        .CloseNotification { id } => n.close(mut bus, id, .Dismissed)
+        .OpenNotification { id } => n.invoke(mut bus, id, DEFAULT)
+        .ChooseNotification { id, key } => n.invoke(mut bus, id, key)
+        _ => false
+    }
+    changed && n.tell(now)
+}
+
+/// When to call [[Notifications.wake]] next.
+pub fn Notifications.wake_at(n: Notifications) -> Option<u64> {
+    let at: Option<u64> = if n.untold && n.told is .Some(t) { .Some(t + PACE) } else { .None }
+    for h in n.held { if h.until is .Some(u) { at = .Some(std.num.min(at ?? u, u)) } }
+    at
+}
+
+/// Ends the time of toasts. Returns whether `fill` gives something else now.
+pub fn Notifications.wake(mut n: Notifications, mut bus: dbus.Connection, now: u64) -> bool {
+    let changed = n.untold && n.told is .Some(t) && now >= t + PACE
+    let gone: Vec<u32> = []
+    for h in mut n.held {
+        if h.until is .Some(u) && u <= now {
+            h.until = .None
+            h.note.toast = false
+            changed = true
+            if h.transient { gone.push(h.note.id) }
+        }
+    }
+    for id in gone { let _ = n.close(mut bus, id, .Expired) }
+    changed && n.tell(now)
+}
+
+/// Remembers that the host redraws now.
+priv fn Notifications.tell(mut n: Notifications, now: u64) -> bool {
+    n.told = .Some(now)
+    n.untold = false
+    true
+}
+
+/// Answers a call. The connection has checked its types.
+priv fn Notifications.serve(mut n: Notifications, mut bus: dbus.Connection, m: dbus.Message, now: u64) -> bool {
+    match m.member.clone() {
+        "Notify" => {
+            let id = n.notify(mut bus, m, now)
+            answer(mut bus, m, [.Uint32(id)])
+            true
+        }
+        "CloseNotification" => {
+            let closed = n.close(mut bus, m.body[0].u32() ?? 0, .ByCall)
+            // The specification wants an error if it is already gone. Other servers send none, and
+            // programs that close what the user just closed would fail.
+            answer(mut bus, m, [])
+            closed
+        }
+        "GetCapabilities" => { answer(mut bus, m, [dbus.strs(["actions", "body", "icon-static", "persistence"])]); false }
+        "GetServerInformation" => { answer(mut bus, m, [.Str("Bolts"), .Str("Bolts"), .Str("0.1"), .Str("1.2")]); false }
+        _ => false
+    }
+}
+
+/// Keeps what `Notify` brings, and returns its number.
+priv fn Notifications.notify(mut n: Notifications, mut bus: dbus.Connection, m: dbus.Message, now: u64) -> u32 {
+    let hints = m.body[6]
+    // Usually a byte, but some programs send other integers.
+    let urgency: bolts.Urgency = match hint(hints, "urgency") { .Some(0) => .Low, .Some(2) => .Critical, _ => .Normal }
+    let timeout = m.body[7].i64() ?? -1
+    let until: Option<u64> = if urgency == .Critical || timeout == 0 { .None }
+        else if timeout < 0 { .Some(now + TOAST_TIME) }
+        else { .Some(now + timeout.to_u64() * MS) }
+    let asked = m.body[1].u32() ?? 0
+    let place = if asked == 0 { Option<u64>.None } else { n.held.find_index({ h => h.note.id == asked }) }
+    let id = n.number(asked)
+    let (choices, clickable) = read_actions(m.body[5])
+    let new = Held {
+        note: bolts.Notification {
+            id, app: notification_line(m.body[0].str() ?? ""), title: notification_line(m.body[3].str() ?? "")
+            body: notification_body(m.body[4].str() ?? ""), urgency, choices, clickable, unix: 0, toast: true
+        }
+        sender: m.sender.clone(), picture: find_picture(m.body[2].str() ?? "", hints), until
+        transient: (hint(hints, "transient") ?? 0) != 0, resident: (hint(hints, "resident") ?? 0) != 0
+    }
+    if place is .Some(i) {
+        n.held[i] = new
+        return id
+    }
+    if n.held.len() >= MAX_NOTES {
+        let oldest = n.held[0].note.id
+        let _ = n.close(mut bus, oldest, .Expired)
+    }
+    n.held.push(new)
+    id
+}
+
+/// The number for a new notification, or the one that its sender asked for. Scripts choose their own,
+/// as in `notify-send --replace-id 9999`, and Electron makes them from a tag.
+priv fn Notifications.number(mut n: Notifications, asked: u32) -> u32 {
+    if asked != 0 {
+        // Ours go on after it, so that we don't give it to someone else. One that is far away stays
+        // out of reach, and must not use up all numbers.
+        if asked > n.last && asked - n.last < 0x10_0000 { n.last = asked }
+        return asked
+    }
+    loop {
+        n.last = if n.last == std.u32.MAX { 1 } else { n.last + 1 }
+        let id = n.last
+        if !n.held.any({ h => h.note.id == id }) { return id }
+    }
+}
+
+/// Removes a notification and tells its sender. Returns whether there was one.
+priv fn Notifications.close(mut n: Notifications, mut bus: dbus.Connection, id: u32, why: Closed) -> bool {
+    let i = n.held.find_index({ h => h.note.id == id }) ?? { return false }
+    let reason: u32 = match why { .Expired => 1, .Dismissed => 2, .ByCall => 3 }
+    emit(mut bus, n.held[i].sender, "NotificationClosed", [.Uint32(id), .Uint32(reason)])
+    n.held.retain { h => h.note.id != id }
+    true
+}
+
+/// Tells the sender that the user chose one of its actions. Returns whether that closed it.
+priv fn Notifications.invoke(mut n: Notifications, mut bus: dbus.Connection, id: u32, key: str) -> bool {
+    let i = n.held.find_index({ h => h.note.id == id }) ?? { return false }
+    let offered = if key == DEFAULT { n.held[i].note.clickable } else { n.held[i].note.choices.any({ c => c.key == key }) }
+    if !offered { return false }
+    // To raise its window, the program needs an ActivationToken before this, from xdg_activation_v1.
+    emit(mut bus, n.held[i].sender, "ActionInvoked", [.Uint32(id), .Str(key.clone())])
+    !n.held[i].resident && n.close(mut bus, id, .Dismissed)
+}
+
+/// Both only fail for values that D-Bus can't carry, and ours came from D-Bus or are constant.
+priv fn emit(mut bus: dbus.Connection, to: str, member: str, move body: Vec<dbus.Value>) {
+    bus.emit(dbus.Signal { path: SERVER_PATH.clone(), interface: SERVER.clone(), member: member.clone(), body, to: to.clone() }) ?? ()
+}
+priv fn answer(mut bus: dbus.Connection, m: dbus.Message, move body: Vec<dbus.Value>) {
+    bus.reply(m, body) ?? ()
+}
+
+/// A hint that is a number or a yes or no. notify-send sends either for `transient`.
+priv fn hint(hints: dbus.Value, name: str) -> Option<i64> {
+    let v = hints.get(name)?
+    if v.bool() is .Some(b) { return .Some(if b { 1 } else { 0 }) }
+    v.i64()
+}
+
+/// The buttons, and whether there is a default action. They come as key, label, key, label.
+priv fn read_actions(actions: dbus.Value) -> (Vec<bolts.Choice>, bool) {
+    let choices: Vec<bolts.Choice> = []
+    let clickable = false
+    let items = actions.items() ?? []
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        let key = (items[i].str() ?? "").to_owned()
+        let label = notification_line(items[i + 1].str() ?? "")
+        i += 2
+        if key == DEFAULT { clickable = true; continue }
+        // The sender wouldn't know half a key.
+        if choices.len() == MAX_CHOICES || key.len() > MAX_NOTE_TEXT || choices.any({ c => c.key == key }) { continue }
+        if label == "" { label = notification_line(key) }
+        choices.push(bolts.Choice { key, label })
+    }
+    (choices, clickable)
+}
+
+/// The first picture that can be used, in the order of the specification.
+priv fn find_picture(app_icon: str, hints: dbus.Value) -> Option<Source> {
+    for name in ["image-data", "image_data"] { if read_pixels(hints, name) is .Some(s) { return .Some(s) } }
+    for name in ["image-path", "image_path"] {
+        let path = if hints.get(name) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+        if named_picture(path, false) is .Some(p) { return .Some(p) }
+    }
+    if named_picture(app_icon, true) is .Some(p) { return .Some(p) }
+    read_pixels(hints, "icon_data")
+}
+
+/// Made small at once, so that no large picture stays in memory.
+priv fn read_pixels(hints: dbus.Value, name: str) -> Option<Source> {
+    let v = hints.get(name)?
+    if v.signature() != "(iiibiiay)" { return .None }
+    let image = bolts.pictures.ImageData {
+        width: v.at(0)?.i32()?, height: v.at(1)?.i32()?, rowstride: v.at(2)?.i32()?, has_alpha: v.at(3)?.bool()?
+        bits_per_sample: v.at(4)?.i32()?, channels: v.at(5)?.i32()?, data: v.at(6)?.bytes()?.to_vec()
+    }
+    let pixels = bolts.pictures.from_image_data(image, NOTE_PICTURE) ?? { return .None }
+    .Some(.Pixels { pixels })
+}
+
+/// A picture that is a path, a `file:` address or the name of an icon.
+priv fn named_picture(name: str, app: bool) -> Option<Source> {
+    let b: [u8] = name
+    if b.len() == 0 || b.len() > 4096 { return .None }
+    if std.text.starts_with(name, "file:") { return .Some(.File { path: file_path(name)? }) }
+    if b[0] == '/' { return .Some(.File { path: name.clone() }) }
+    // An icon's name becomes part of a file's name.
+    if b.len() > 255 || b.any({ c => c == '/' || c < 0x20 }) { return .None }
+    .Some(.Icon { name: name.clone(), app })
+}
+
+/// The path in `file:///a%20b`, `file://localhost/a` or `file:/a`. Other computers aren't asked.
+priv fn file_path(address: str) -> Option<str> {
+    let rest = address[5..].clone()
+    if std.text.starts_with(rest, "//") {
+        let host = rest[2..].clone()
+        rest = if std.text.starts_with(host, "localhost/") { host[9..].clone() } else { host }
+    }
+    if !std.text.starts_with(rest, "/") { return .None }
+    let path = ""
+    std.enc.push_percent_decode(mut path, rest) catch { std.Malformed { .. } => return .None }
+    if path.contains("\0") { .None } else { .Some(path) }
+}
+
+/// None yet. It belongs in pictures.blood: other packages can't write `Pictures {}`, because its
+/// fields are private.
+pub fn Pictures.new() -> Pictures { Pictures {} }

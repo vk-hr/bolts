@@ -1,0 +1,202 @@
+/// Against a real `dbus-daemon`, which every test starts for itself. Never the user's own bus.
+namespace bolts.services.notifications_bus_tests
+
+const SERVER: str = "org.freedesktop.Notifications"
+const SERVER_PATH: str = "/org/freedesktop/Notifications"
+
+struct Daemon { folder: std.r#test.TempDir, child: std.sys.ReadPipeChild, path: str }
+
+fn Daemon.start() -> Daemon needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let config = std.sys.Env.var("BOLTS_TEST_BUS") ?? { fail std.sys.io(.Invalid, "BOLTS_TEST_BUS isn't set. Run this in the Nix shell") }
+    // A socket's path must be short.
+    let folder = std.r#test.TempDir.new_in("/tmp", "notes")?
+    let path = "${folder.path()}/bus"
+    // If a test fails, nothing stops the daemon but `timeout`.
+    let words = ["timeout", "--foreground", "60", "dbus-daemon", "--config-file=$config", "--nofork", "--print-address", "--address=unix:path=$path"]
+    let argv: Vec<std.bytes.Bytes> = []
+    for w in words { let b = std.bytes.Bytes.new(); b.push_str(w); argv.push(b) }
+    let command = std.sys.RawCommand.new(move argv)
+    let child = std.sys.spawn_stdout_raw(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => { folder.close_quiet(); fail e } }
+    // It prints the address when it is ready.
+    let ready = std.bytes.Bytes.new()
+    let _ = child.read_some(mut ready) catch { std.sys.IoError { .. } => 0 }
+    Daemon { folder, child, path }
+}
+
+fn Daemon.stop(move d: Daemon) needs { std.sys.Fs, std.sys.Process } {
+    let Daemon { folder, child, .. } = move d
+    child.abort()
+    folder.close_quiet()
+}
+
+/// A program on the bus.
+struct Client { socket: std.os.Fd, bus: dbus.Connection, name: str }
+
+fn Daemon.join(d: Daemon) -> Client needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let c = Client { socket: std.sys.Unix.connect(d.path)?, bus: dbus.Connection.new(), name: "" }
+    let first = c.settle() catch { e => { c.leave(); fail e } }
+    if first.len() > 0 && first[0] is .Connected(name) { c.name = name.clone() }
+    c
+}
+
+fn Client.leave(move c: Client) needs { std.sys.Net, std.sys.Stdio } {
+    std.sys.Net.close(move c.socket) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not close the socket") }
+}
+
+/// As if the program ended.
+fn Client.crash(mut c: Client) needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.shutdown_write(c.socket)? }
+
+/// Everything that happened to it until now. The bus handles messages in order, so once it
+/// answers, it has handled and delivered everything before.
+fn Client.settle(mut c: Client) -> Vec<dbus.Event> needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let last = c.bus.call(dbus.Call { to: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus", member: "GetId" })?
+    let out: Vec<dbus.Event> = []
+    loop {
+        while c.bus.next()? is .Some(e) {
+            if e is .Reply { serial, .. } && serial == last { return out }
+            out.push(e)
+        }
+        if !c.bus.output().is_empty() {
+            let n = std.sys.Net.send_from(c.socket, c.bus.output(), 0)?
+            c.bus.sent(n)
+            continue
+        }
+        c.receive()?
+    }
+}
+
+/// Waits until something arrives.
+fn Client.receive(mut c: Client) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(c.socket, mut bytes, 65536)? == 0 { fail std.sys.io(.Invalid, "the bus closed the connection") }
+    c.bus.feed(bytes.view_of())
+}
+
+/// Lets the service handle what arrived, and sends its answers.
+fn Client.serve(mut c: Client, mut n: bolts.services.Notifications) needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    // The second time sends the answers. Something new can arrive then too.
+    for _ in 0..2 { for e in c.settle()? { let _ = n.handle(mut c.bus, e, 0) } }
+}
+
+fn Client.call(mut c: Client, member: str, move body: Vec<dbus.Value>) -> u32 needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let serial = c.bus.call(dbus.Call { to: SERVER.clone(), path: SERVER_PATH.clone(), interface: SERVER.clone(), member: member.clone(), body })?
+    let _ = c.settle()?
+    serial
+}
+
+fn Client.notify(mut c: Client, title: str) -> u32 needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    c.call("Notify", [.Str("test"), .Uint32(0), .Str(""), .Str(title.clone()), .Str(""), dbus.strs(["default", "Open", "yes", "Yes"]), dbus.dict([]), .Int32(-1)])?
+}
+
+/// What it heard, in short: `= [Uint32(1)]` for an answer, `NotificationClosed [..]` for a signal.
+fn Client.heard(mut c: Client) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let out: Vec<str> = []
+    for e in c.settle()? {
+        match e {
+            .Reply { result: .Ok(values), .. } => out.push("= ${numbers(values)}")
+            .Reply { result: .Err(f), .. } => out.push(f.name.clone())
+            .Signal { message } => out.push("${message.member} ${numbers(message.body)}")
+            _ => ()
+        }
+    }
+    out
+}
+
+fn numbers(values: [dbus.Value]) -> str {
+    std.text.join([if v.str() is .Some(s) { s.to_owned() } else if v.u32() is .Some(n) { "$n" } else { std.text.join(v.strs(), ",") } for v in values], " ")
+}
+
+fn titles(mut n: bolts.services.Notifications) -> Vec<str> {
+    let state = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    let pictures = bolts.services.Pictures.new()
+    n.fill(mut pictures, mut state)
+    [s.title.clone() for s in state.notifications]
+}
+
+test "notifications go over a bus, and only their senders hear about them" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let shell = d.join()?
+        defer shell.leave()
+        let a = d.join()?
+        defer a.leave()
+        let b = d.join()?
+        defer b.leave()
+        // It asked for all signals, but these are for someone else.
+        b.bus.add_match(dbus.Match { interface: SERVER.clone() })?
+        let n = bolts.services.Notifications.new(mut shell.bus)?
+        shell.serve(mut n)?
+        assert n.problem() is .None
+
+        let _ = a.call("GetServerInformation", [])?
+        let _ = a.call("GetCapabilities", [])?
+        let _ = a.notify("one")?
+        let _ = b.notify("two")?
+        shell.serve(mut n)?
+        assert a.heard()? == ["= Bolts Bolts 0.1 1.2", "= actions,body,icon-static,persistence", "= 1"]
+        assert b.heard()? == ["= 2"]
+        assert titles(mut n) == ["two", "one"]
+
+        assert n.act(mut shell.bus, .ChooseNotification { id: 1, key: "yes" }, 0)
+        let _ = shell.settle()?
+        assert a.heard()? == ["ActionInvoked 1 yes", "NotificationClosed 1 2"]
+        assert b.heard()? == []
+        let _ = b.call("CloseNotification", [.Uint32(2)])?
+        let _ = b.call("CloseNotification", [.Uint32(2)])?
+        let _ = b.call("Notify", [.Str("wrong")])?
+        shell.serve(mut n)?
+        // Wrong types are answered before the service sees the calls, so that comes first.
+        assert b.heard()? == ["org.freedesktop.DBus.Error.InvalidArgs", "NotificationClosed 2 3", "= ", "= "]
+        assert titles(mut n) == []
+
+        // The sender is gone, but the notification isn't.
+        let c = d.join()?
+        defer c.leave()
+        let _ = c.notify("three")?
+        c.crash()?
+        shell.serve(mut n)?
+        assert titles(mut n) == ["three"]
+        assert n.act(mut shell.bus, .OpenNotification { id: 3 }, 0)
+        shell.serve(mut n)?
+        assert titles(mut n) == []
+    }
+}
+
+test "the name is never taken from another program" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        // This one would even allow it.
+        let other = d.join()?
+        defer other.leave()
+        other.bus.request_name(SERVER, dbus.NameOptions { allow_replacement: true })?
+        let _ = other.settle()?
+        let shell = d.join()?
+        defer shell.leave()
+        let a = d.join()?
+        defer a.leave()
+        let n = bolts.services.Notifications.new(mut shell.bus)?
+        shell.serve(mut n)?
+        assert n.problem() == .Some("Another program shows the notifications. Bolts does once that one ends.")
+        let _ = a.notify("for the other one")?
+        shell.serve(mut n)?
+        assert titles(mut n) == []
+
+        other.crash()?
+        while n.problem() is .Some(_) { shell.receive()?; shell.serve(mut n)? }
+        assert n.problem() is .None
+        let _ = a.notify("for us")?
+        shell.serve(mut n)?
+        assert titles(mut n) == ["for us"]
+
+        // Nobody takes it from us either.
+        let thief = d.join()?
+        defer thief.leave()
+        thief.bus.request_name(SERVER, dbus.NameOptions { replace: true })?
+        let _ = thief.settle()?
+        let _ = a.notify("still for us")?
+        shell.serve(mut n)?
+        assert titles(mut n) == ["still for us", "for us"]
+    }
+}

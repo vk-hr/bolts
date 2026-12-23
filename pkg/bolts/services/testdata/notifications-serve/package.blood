@@ -1,0 +1,12 @@
+/// `notifications-serve`: the notification service without a shell, for the scripts beside it.
+Package {
+    name: "notifications_serve"
+    entry: "notifications_serve.main"
+    caps: [.Clock, .Env, .Net, .Stdio]
+    deps: [
+        Dep { name: "bolts", allow_ffi: true }
+        Dep { name: "bolts.services", allow_ffi: true }
+        Dep { name: "bolts.settings" }
+        Dep { name: "dbus" }
+    ]
+}

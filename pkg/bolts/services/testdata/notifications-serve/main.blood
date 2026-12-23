@@ -1,0 +1,116 @@
+/// Serves notifications on the session bus and prints the state whenever a shell would redraw, or
+/// sends very many. Only for a private bus: see `notifications-try.sh` and `notifications-flood.sh`.
+///
+///     notifications-serve
+///     notifications-serve flood COUNT PER_SECOND IMAGE_SIDE
+///
+/// The title of a notification says what the user does with it: `open`, `close` or `choose KEY`.
+namespace notifications_serve
+
+const MS: u64 = 1_000_000
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, dbus.Invalid, dbus.Ended } {
+    let args = std.os.args()
+    let numbers: Vec<u64> = [std.num.parse_u64(args[i]) ?? 0 for i in std.num.min(args.len(), 1)..args.len()]
+    let paths = dbus.socket_paths(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "")?
+    if paths.is_empty() || !(args.is_empty() || args[0] == "flood" && numbers.len() == 3) {
+        std.sys.Stdio.eprintln("usage: DBUS_SESSION_BUS_ADDRESS=... notifications-serve [flood COUNT PER_SECOND IMAGE_SIDE]")
+        return 2
+    }
+    let link = Link { socket: std.sys.Unix.connect(paths[0])?, bus: dbus.Connection.new(), poller: std.sys.Poll.open()? }
+    defer { std.sys.Net.close(move link.socket) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not close the socket") } }
+    std.sys.Poll.register_fd(mut link.poller, link.socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    if args.is_empty() { serve(mut link)? } else { flood(mut link, numbers[0], numbers[1], numbers[2])? }
+    0
+}
+
+struct Link { socket: std.os.Fd, bus: dbus.Connection, poller: std.sys.Poller, ready: Vec<std.sys.PollEvent> = [] }
+
+/// Sends everything, waits for something to arrive until `at`, and returns whether the bus is there.
+fn Link.wait(mut l: Link, at: Option<u64>) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    while !l.bus.output().is_empty() { l.bus.sent(std.sys.Net.send_from(l.socket, l.bus.output(), 0)?) }
+    let left: Option<u64> = if at is .Some(t) { .Some(t.saturating_sub(std.sys.Clock.now())) } else { .None }
+    if std.sys.Poll.wait(mut l.poller, mut l.ready, left)? == 0 { return true }
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(l.socket, mut bytes, 65536)? == 0 { return false }
+    l.bus.feed(bytes.view_of())
+    true
+}
+
+fn serve(mut l: Link) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, dbus.Invalid, dbus.Ended } {
+    let n = bolts.services.Notifications.new(mut l.bus)?
+    let state = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    let problem: Option<str> = .None
+    while l.wait(n.wake_at())? {
+        let now = std.sys.Clock.now()
+        let news = false
+        while l.bus.next()? is .Some(event) {
+            if n.handle(mut l.bus, event, now) { news = true }
+            if event is .NameAcquired { .. } { std.sys.Stdio.write_out("ready\n")? }
+        }
+        if n.wake_at() is .Some(at) && at <= now && n.wake(mut l.bus, now) { news = true }
+        if n.problem() != problem {
+            problem = n.problem()
+            if problem is .Some(text) { std.sys.Stdio.write_out("problem $text\n")? }
+        }
+        if !news { continue }
+        state.clock.unix = std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000)
+        show(mut n, mut state)?
+        for note in state.notifications.clone() {
+            let words = std.text.split(note.title, " ")
+            let action: bolts.Action = match words[0].clone() {
+                "open" => .OpenNotification { id: note.id }
+                "close" => .CloseNotification { id: note.id }
+                "choose" if words.len() == 2 => .ChooseNotification { id: note.id, key: words[1].clone() }
+                _ => continue
+            }
+            if n.act(mut l.bus, action, now) { show(mut n, mut state)? }
+        }
+    }
+}
+
+/// What a shell does for each redraw, but for drawing: it encodes the state for the config.
+fn show(mut n: bolts.services.Notifications, mut state: bolts.State) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let pictures = bolts.services.Pictures.new()
+    n.fill(mut pictures, mut state)
+    std.sys.Stdio.write_out("state ${std.json.encode(state.notifications)}\n")?
+}
+
+fn flood(mut l: Link, count: u64, per_second: u64, side: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, dbus.Invalid, dbus.Ended } {
+    let start = std.sys.Clock.now()
+    let sent: u64 = 0
+    let answered: u64 = 0
+    let closed: u64 = 0
+    let worst: u64 = 0
+    while answered < count {
+        let now = std.sys.Clock.now()
+        // The bus refuses more than 128 calls that wait for an answer.
+        while sent < count && sent - answered < 100 && start + sent * 1_000_000_000 / per_second <= now {
+            // Each image is different, so that nothing can be reused.
+            let data = Vec.zeroed_u8(side * side * 4)
+            if side > 0 { data[0] = (sent % 251).to_u8(); data[3] = 255 }
+            let image: dbus.Value = .Struct([.Int32(side.to_i32()), .Int32(side.to_i32()), .Int32((side * 4).to_i32()), .Bool(true), .Int32(8), .Int32(4), .Bytes(data)])
+            let hints: Vec<(str, dbus.Value)> = if side > 0 { [("image-data", image)] } else { [] }
+            let _ = l.bus.call(dbus.Call {
+                to: "org.freedesktop.Notifications", path: "/org/freedesktop/Notifications", interface: "org.freedesktop.Notifications", member: "Notify"
+                body: [.Str("flood"), .Uint32(0), .Str(""), .Str("number $sent"), .Str(std.text.repeat("<b>Some</b> text &amp; more\n", 20)), dbus.strs(["default", "", "a", "Answer"]), dbus.dict(move hints), .Int32(-1)]
+            })?
+            sent += 1
+        }
+        let due = start + sent * 1_000_000_000 / per_second
+        if !l.wait(.Some(if sent < count && sent - answered < 100 { due } else { now + 100 * MS }))? { return }
+        worst = std.num.max(worst, sent - answered)
+        while l.bus.next()? is .Some(event) {
+            match event {
+                .Reply { result, .. } => {
+                    if result is .Err(f) { std.sys.Stdio.eprintln("refused: ${f.message}"); return }
+                    answered += 1
+                }
+                .Signal { message } => { if message.member == "NotificationClosed" { closed += 1 } }
+                _ => ()
+            }
+        }
+    }
+    let ms = (std.sys.Clock.now() - start) / MS
+    std.sys.Stdio.write_out("sent $sent in $ms ms, $closed closed, at most $worst waiting for an answer\n")?
+}
