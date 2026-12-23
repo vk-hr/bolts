@@ -213,7 +213,8 @@ priv fn greeting(variables: [(str, str)]) -> (str, i32) needs { Native, std.os.L
 
 test "finds the compositor" {
     provide { Native, std.os.Libc, std.sys.Host } {
-        let folder = std.r#test.TempDir.new()?
+        // The path of a socket holds about 100 bytes, and `$TMPDIR` can be longer than that.
+        let folder = std.r#test.TempDir.new_in("/tmp", "fdio")?
         defer folder.close()?
         for name in ["wayland-0", "other"] {
             let listener = std.os.unix_listen(folder.join(name)?, 4)?
