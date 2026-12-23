@@ -1,0 +1,85 @@
+/// The connections to niri: one that events come from, and one for each request.
+namespace bolts.host
+
+priv struct Asked { fd: i32, answer: std.bytes.Bytes }
+
+struct Link {
+    /// Its socket. Without one there is no niri, and nothing here does anything.
+    path: Option<str>
+    service: bolts.services.Niri
+    /// Where events come from, or -1.
+    events: i32 = -1
+    /// When to connect again, on the clock of `std.sys.Clock.now`.
+    retry_at: u64 = 0
+    /// Requests without an answer yet.
+    asked: Vec<Asked> = []
+}
+
+fn Link.new(path: Option<str>) -> Link { Link { path: path.clone(), service: bolts.services.Niri.new() } }
+
+/// When it needs [[Link.connect]].
+fn Link.wake_at(l: Link) -> Option<u64> { if l.path is .Some(_) && l.events < 0 { .Some(l.retry_at) } else { .None } }
+
+/// Connects if it is time to. Returns whether the state changed.
+fn Link.connect(mut l: Link, now: u64, mut s: bolts.State) -> bool needs { Native, std.sys.Unix, std.sys.Stdio } {
+    if l.wake_at() is .Some(at) && at <= now {
+        l.events = l.open(niri.Request.EventStream.encode())
+        if l.events < 0 { return l.lose(now, mut s) }
+    }
+    false
+}
+
+/// A new connection with a request on it, or -1.
+priv fn Link.open(l: Link, request: str) -> i32 needs { Native, std.sys.Unix, std.sys.Stdio } {
+    let .Some(path) = l.path else { return -1 }
+    let socket = std.sys.Unix.connect(path) catch { std.sys.IoError { kind, .. } => {
+        std.sys.Stdio.eprintln("can't connect to niri: ${kind.message()}")
+        return -1
+    } }
+    let fd = std.os.into_raw(move socket)
+    if send_all(fd, request) { return fd }
+    let _ = Native.close(fd)
+    -1
+}
+
+priv fn Link.lose(mut l: Link, now: u64, mut s: bolts.State) -> bool needs { Native, std.sys.Stdio } {
+    if l.events >= 0 { let _ = Native.close(l.events) }
+    l.events = -1
+    let lost = l.service.lost(mut s)
+    std.sys.Stdio.eprintln("no connection to niri, trying again in ${lost.retry_after} s")
+    l.retry_at = now + lost.retry_after * 1_000_000_000
+    lost.changed
+}
+
+/// Reads events. Call it when `events` can be read. Returns whether the state changed.
+fn Link.hear(mut l: Link, now: u64, mut s: bolts.State) -> bool needs { Native, std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    if !receive(l.events, mut bytes) { return l.lose(now, mut s) }
+    let r = l.service.receive(bytes.view_of(), mut s)
+    for line in r.log { std.sys.Stdio.eprintln(line) }
+    if r.refused { l.lose(now, mut s) || r.changed } else { r.changed }
+}
+
+/// Sends a request.
+fn Link.ask(mut l: Link, request: str) needs { Native, std.sys.Unix, std.sys.Stdio } {
+    let fd = l.open(request)
+    if fd >= 0 { l.asked.push(Asked { fd, answer: std.bytes.Bytes.new() }) }
+}
+
+/// Reads the answers of the requests whose turn it is, in the order of `asked`.
+fn Link.hear_answers(mut l: Link, ready: [bool]) needs { Native, std.sys.Stdio } {
+    let waiting: Vec<Asked> = []
+    let i: u64 = 0
+    for a in mut l.asked {
+        let open = !ready[i] || receive(a.fd, mut a.answer)
+        i += 1
+        let bytes = a.answer.view_of()
+        if open && std.bytes.find_byte(bytes, 0, bytes.len(), '\n') == bytes.len() { waiting.push(Asked { fd: a.fd, answer: a.answer.clone() }); continue }
+        let _ = Native.close(a.fd)
+        match niri.Reply.decode(bytes) catch { b => .Refused { message: b.format() } } {
+            .Refused { message } => std.sys.Stdio.eprintln("niri refused a request: $message")
+            _ => ()
+        }
+    }
+    l.asked = move waiting
+}

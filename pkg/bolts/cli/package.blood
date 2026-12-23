@@ -1,0 +1,18 @@
+/// `bolts.cli`: the `bolts` program.
+Package {
+    name: "bolts.cli"
+    entry: "bolts.cli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "bolts.gfx", allow_ffi: true }
+        Dep { name: "bolts.glue" }
+        Dep { name: "bolts.host", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio] }
+        Dep { name: "bolts.library", allow_ffi: true }
+        Dep { name: "bolts.supervisor", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
+        Dep { name: "bolts.windows", allow_ffi: true }
+        Dep { name: "wayland" }
+        Dep { name: "wayland.libwayland", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["@indirect"] }
+}

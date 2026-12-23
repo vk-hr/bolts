@@ -96,7 +96,7 @@ test "the whole cycle: build, reload, break, crash early, crash later, give up o
         p.expect(mut s, "shell-5.so")?
         p.expect(mut s, "start")?
         p.expect(mut s, "shell-2.so")?
-        p.expect(mut s, "{\"Crashed\":{\"reason\":\"the shell ended with exit code 101\\ntrap: early\"}}")?
+        p.expect(mut s, "{\"Crashed\":{\"reason\":\"The shell ended with exit code 101.\\ntrap: early\"}}")?
         assert p.libraries()? == ["shell-2.so"]
 
         p.save("three")?
@@ -185,7 +185,7 @@ test "a shell that hangs up but stays is ended and replaced" {
         defer s.close()
         p.expect(mut s, "shell-1.so")?
         p.expect(mut s, "start")?
-        p.expect(mut s, "the shell ended with signal 9")?
+        p.expect(mut s, "The shell ended with signal 9")?
     }
 }
 

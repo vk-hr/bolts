@@ -1,0 +1,75 @@
+/// What is wrong, in few enough words for the screen. Pure code.
+namespace bolts.host
+
+/// Lines on screen for the config, and for the settings.
+const MAX_LINES: u64 = 6
+/// Bytes of a line. No monitor shows more.
+const MAX_LINE: u64 = 400
+
+/// The problems on screen. They go when they are fixed, or when the user clicks them.
+@derive(Eq, Show)
+struct Problems {
+    /// The last thing that went wrong with the config's code.
+    config: Vec<str> = []
+    settings: Vec<str> = []
+}
+
+fn Problems.lines(p: Problems) -> Vec<str> {
+    let out = p.config.clone()
+    for s in p.settings { out.push(s.clone()) }
+    out
+}
+
+/// The first lines of what the compiler said, which have the place and the source.
+fn first_lines(title: str, text: str) -> Vec<str> {
+    let all = readable(text)
+    let out = [title.clone()]
+    for i in 0..std.num.min(all.len(), MAX_LINES) { out.push(all[i].clone()) }
+    if all.len() > MAX_LINES { out.push("… and ${all.len() - MAX_LINES} more lines") }
+    out
+}
+
+/// How a shell ended, and the last lines that it wrote.
+fn last_lines(text: str) -> Vec<str> {
+    let all = readable(text)
+    if all.len() <= MAX_LINES { return all }
+    let out = [all[0].clone()]
+    for i in all.len() + 1 - MAX_LINES..all.len() { out.push(all[i].clone()) }
+    out
+}
+
+/// Settings can have many mistakes, too.
+fn some_of(problems: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..std.num.min(problems.len(), MAX_LINES) { for line in readable(problems[i]) { out.push(line.clone()) } }
+    if problems.len() > MAX_LINES { out.push("… and ${problems.len() - MAX_LINES} more") }
+    out
+}
+
+/// The lines that aren't empty, without control characters.
+priv fn readable(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if line.trim() == "" { continue }
+        let end = line.floor_char_boundary(MAX_LINE)
+        let bytes = std.bytes.Bytes.with_capacity(end)
+        for i in 0..end {
+            let b = line.byte(i)
+            bytes.push_byte(if b < 32 || b == 127 { ' ' } else { b })
+        }
+        out.push(bytes.to_str() ?? "")
+    }
+    out
+}
+
+/// How often a config may crash in [[CRASH_WINDOW]] before it isn't started again.
+const CRASH_LIMIT: u64 = 3
+/// In nanoseconds.
+const CRASH_WINDOW: u64 = 30_000_000_000
+
+/// Notes a crash, and says whether to start the config again.
+fn may_restart(mut crashes: Vec<u64>, now: u64) -> bool {
+    crashes.retain { at => now - at < CRASH_WINDOW }
+    crashes.push(now)
+    crashes.len() < CRASH_LIMIT
+}

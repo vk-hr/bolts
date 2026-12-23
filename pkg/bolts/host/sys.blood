@@ -1,0 +1,49 @@
+/// The C functions, and the few things built directly on them.
+namespace bolts.host
+
+/// Functions from libc. Provide it in `main`: `provide { bolts.host.Native } { ... }`.
+pub extern service Native {
+    priv fn poll(@ptr mut fds: [u32], n: u64, timeout_ms: i32) -> i32 = "poll"
+    priv fn recv(fd: i32, mut to: [u8], flags: i32) -> i64 = "recv"
+    priv fn send(fd: i32, from: [u8], flags: i32) -> i64 = "send"
+    priv fn close(fd: i32) -> i32 = "close"
+    priv fn prctl(option: i32, value: u64) -> i32 = "prctl"
+    priv fn actions_close_from(mut actions: std.sys.SpawnActions, first: i32) -> i32 = "posix_spawn_file_actions_addclosefrom_np"
+}
+
+/// Waits until one of the descriptors can be read or has ended, or, if it is `writable`, can be
+/// written to. Returns which can be read or have ended. Negative ones are skipped.
+fn wait_any(fds: [i32], writable: i32, timeout_ms: i32) -> Vec<bool> needs { Native } {
+    // struct pollfd { int fd; short events, revents; }, with POLLIN 1 and POLLOUT 4.
+    let polled: Vec<u32> = []
+    for fd in fds {
+        polled.push(fd.to_u32())
+        polled.push(if fd == writable { 5 } else { 1 })
+    }
+    if Native.poll(mut polled, fds.len(), timeout_ms) <= 0 { return [false for _ in fds] }
+    [polled[i * 2 + 1] >> 16 & ~4 != 0 for i in 0..fds.len()]
+}
+
+/// Adds what has arrived on a socket. Returns whether it is still connected.
+fn receive(fd: i32, mut into: std.bytes.Bytes) -> bool needs { Native } {
+    let chunk: Vec<u8> = [0 for _ in 0..16_384]
+    // MSG_DONTWAIT. Whatever is left makes the next wait return at once.
+    let n = Native.recv(fd, mut chunk, 0x40)
+    if n > 0 { into.push_bytes(chunk.view_of()[0..n.to_u64()]) }
+    n > 0
+}
+
+/// Sends everything, and returns whether that worked. Our messages are short and have room.
+fn send_all(fd: i32, bytes: [u8]) -> bool needs { Native } {
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        // MSG_NOSIGNAL: a closed socket is an error and not a signal.
+        let n = Native.send(fd, bytes[sent..bytes.len()], 0x4000)
+        if n <= 0 { return false }
+        sent += n.to_u64()
+    }
+    true
+}
+
+/// Without this a config that loops forever would outlive a supervisor that was killed.
+fn die_with_parent() needs { Native } { let _ = Native.prctl(1, std.sys.SIGKILL.to_u64()) }

@@ -1,0 +1,27 @@
+/// Reads the settings files.
+namespace bolts.host
+
+/// The theme, and what is wrong in the files, as `FILE:LINE: MESSAGE`. What is wrong stays as in
+/// `current`. The scheme's path starts at the config's folder.
+fn read_theme(config: str, current: bolts.settings.Theme) -> (bolts.settings.Theme, Vec<str>) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read(std.path.join(config, "settings.toml")) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return (bolts.settings.Theme.default(), []) }
+            return (current.clone(), ["settings.toml: ${kind.message()}"])
+        }
+    }
+    let r = bolts.settings.read(text, current)
+    let problems = listed("settings.toml", r.problems)
+    let .Some(name) = r.scheme else { return (r.theme.clone(), problems) }
+    let scheme = std.sys.Fs.read(std.path.join(config, name)) catch {
+        std.sys.IoError { kind, .. } => {
+            problems.push("settings.toml:${bolts.settings.line_of(text, "theme", "scheme")}: can't read $name: ${kind.message()}")
+            return (r.theme.clone(), problems)
+        }
+    }
+    let colors = bolts.settings.read_scheme(scheme, r.theme)
+    for p in listed(name, colors.problems) { problems.push(p.clone()) }
+    (colors.theme.clone(), problems)
+}
+
+priv fn listed(file: str, problems: Vec<bolts.settings.Problem>) -> Vec<str> { ["$file:${p.line}: ${p.message}" for p in problems] }

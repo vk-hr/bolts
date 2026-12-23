@@ -1,0 +1,35 @@
+/// The bar that shows problems. It uses no config, so it works when there is none.
+namespace bolts.host
+
+const PAD: f32 = 8.0
+
+/// Ids of bars from a config start with an output's name, so none is like this.
+const PANEL: str = "bolts.problems:"
+
+priv fn line_height(theme: bolts.settings.Theme) -> f32 { std.f32.ceil(theme.font_size.to_f32() * 1.5) }
+
+/// How high it is, in logical pixels.
+fn panel_size(lines: u64, theme: bolts.settings.Theme) -> u32 { (lines.to_f32() * line_height(theme) + PAD * 2.0).to_u32() }
+
+/// Draws the lines. What is too long ends at the edge.
+fn panel(lines: Vec<str>, theme: bolts.settings.Theme, size: bolts.gfx.Size) -> bolts.library.Frame {
+    let b = ui.engine.FrameBuffers.empty()
+    let width = size.width.to_f32()
+    fill(mut b, ui.Rect.new(0.0, 0.0, width, size.height.to_f32()), theme.colors[1])
+    fill(mut b, ui.Rect.new(0.0, 0.0, 4.0, size.height.to_f32()), theme.urgent())
+    let text = std.bytes.Bytes.new()
+    let face = if theme.font is .Some(_) { bolts.boundary.THEME_FACE } else { ui.FACE_REGULAR }
+    let height = line_height(theme)
+    for i in 0..lines.len() {
+        let at = text.len()
+        text.push_str(lines[i])
+        let c = if i == 0 { theme.urgent() } else { theme.fg() }
+        let place = ui.Rect.new(4.0 + PAD, PAD + i.to_f32() * height, std.f32.max(width - PAD * 2.0, 1.0), height)
+        b.runs.push(ui.engine.text_run(place, ui.Rect.zero(), at.to_u32(), lines[i].len().to_u32(), theme.font_size.to_f32(), face, 0, c.red, c.green, c.blue, 255))
+    }
+    bolts.library.Frame { buffers: move b, text: text.view_of().to_vec() }
+}
+
+priv fn fill(mut b: ui.engine.FrameBuffers, place: ui.Rect, c: bolts.settings.Color) {
+    b.quads.push(ui.engine.quad(place, ui.Rect.zero(), ui.engine.QUAD_RECT, 0, 0.0, 0.0, ui.Color.srgb(c.red, c.green, c.blue, 1.0), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0))
+}

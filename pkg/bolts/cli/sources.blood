@@ -1,0 +1,32 @@
+/// Puts together what the compiler gets.
+namespace bolts.cli
+
+/// Bolts' own sources. They are read once, so an update of Bolts can't change them under us.
+struct Sources { files: Vec<bolts.supervisor.SourceFile> }
+
+fn Sources.read(root: str) -> Sources needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<bolts.supervisor.SourceFile> = []
+    for c in bolts.glue.copies(root) { collect(c.from, c.to, mut files)? }
+    Sources { files }
+}
+
+priv fn collect(from: str, to: str, mut into: Vec<bolts.supervisor.SourceFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.stat(from)?.kind is .Dir) { into.push(bolts.supervisor.SourceFile { path: to.clone(), bytes: std.sys.Fs.read(from)? }); return }
+    for e in std.sys.Fs.list(from)? { collect(std.path.join(from, e.name), std.path.join(to, e.name), mut into)? }
+}
+
+impl bolts.supervisor.Packager for Sources {
+    fn package(s: Sources, files: [bolts.supervisor.SourceFile]) -> Vec<bolts.supervisor.SourceFile> fails { bolts.supervisor.Unusable } {
+        let code: Vec<bolts.glue.File> = []
+        let out = s.files.clone()
+        for f in files {
+            // Other files, such as images, are only copied.
+            if !f.path.ends_with(".blood") { out.push(bolts.supervisor.SourceFile { path: "shell/${f.path}", bytes: f.bytes.clone() }); continue }
+            let text = std.text.from_utf8(f.bytes) catch { std.Malformed { .. } => fail bolts.supervisor.Unusable { message: "shell/${f.path} is not text" } }
+            code.push(bolts.glue.File { path: f.path.clone(), text: text.clone() })
+        }
+        let made = bolts.glue.prepare(code) catch { bolts.glue.Error { message } => fail bolts.supervisor.Unusable { message } }
+        for f in made { out.push(bolts.supervisor.SourceFile { path: f.path.clone(), bytes: std.bytes.of_str(f.text)}) }
+        out
+    }
+}

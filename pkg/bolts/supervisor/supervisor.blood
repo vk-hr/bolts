@@ -32,6 +32,8 @@ priv struct RunningShell {
     /// What the socket had no room for.
     unsent: std.bytes.Bytes
     last_words: std.bytes.Bytes
+    /// We ended it, because it didn't answer.
+    hung: bool = false
 }
 
 /// End it with [[Supervisor.close]].
@@ -56,6 +58,22 @@ pub fn run<P: Packager>(move options: Options, move packager: P) needs { Native,
     let s = Supervisor.open(move options, move packager)?
     defer s.close()
     while std.sys.Signals.try_recv(signals)? is .None { s.step(fd, -1)? }
+}
+
+/// Builds the config once, and returns what is wrong with it, if anything. Nothing else may use the
+/// same `cache` meanwhile.
+pub fn check<P: Packager>(options: Options, packager: P) -> Option<str> needs { Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys } fails { std.sys.IoError } {
+    let cache = options.cache.clone()
+    std.sys.Fs.make_dir_all(cache)?
+    let lock = lock_cache(cache)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let watcher = Watcher.open(options.config)?
+    defer watcher.close()
+    let b = launch_build(options, packager, mut watcher, 0) catch { Unusable { message } => return .Some(message), e => fail e }
+    while !wait_any([b.process.ended, b.process.output], -1, -1)[0] { b.hear() }
+    let failed = b.end()
+    delete_builds(cache) { _ => true }?
+    failed
 }
 
 /// Starts the shell and the first build.
@@ -138,20 +156,25 @@ priv fn Supervisor.patience<P: Packager>(s: Supervisor<P>, most: i32) -> i32 nee
 
 priv fn Supervisor.hear_build<P: Packager>(mut s: Supervisor<P>, ended: bool) needs { Native, std.sys.ProcSys } {
     let .Some(b) = std.mem.replace(mut s.build, .None) else { return }
-    if !ended {
-        b.process.read_output(mut b.output)
-        // A compiler that says more than anyone can read must not fill our memory.
-        if b.output.len() > MAX_OUTPUT { b.output.truncate(MAX_OUTPUT) }
-        s.build = .Some(move b)
-        return
-    }
+    if !ended { b.hear(); s.build = .Some(move b); return }
+    let build = b.number
+    s.events.push_back(if b.end() is .Some(output) { .BuildFailed { build, output } } else { .Built { build } })
+}
+
+/// Reads what the compiler says. More than anyone can read must not fill our memory.
+priv fn RunningBuild.hear(mut b: RunningBuild) needs { Native } {
+    b.process.read_output(mut b.output)
+    if b.output.len() > MAX_OUTPUT { b.output.truncate(MAX_OUTPUT) }
+}
+
+/// Cleans up after a build that ended. Returns what went wrong, if anything.
+priv fn RunningBuild.end(mut b: RunningBuild) -> Option<str> needs { Native, std.sys.ProcSys } {
     b.process.read_rest(mut b.output)
     if b.output.len() > MAX_OUTPUT { b.output.truncate(MAX_OUTPUT) }
-    let build = b.number
     let exit = b.process.reap()
-    if exit is .Code { code: 0 } { s.events.push_back(.Built { build }); return }
+    if exit is .Code { code: 0 } { return .None }
     let output = std.text.from_utf8_lossy(b.output.view_of())
-    s.events.push_back(.BuildFailed { build, output: if output == "" { "the build ended with ${describe(exit)}" } else { output } })
+    .Some(if output == "" { "the build ended with ${describe(exit)}" } else { output })
 }
 
 priv fn Supervisor.hear_shell<P: Packager>(mut s: Supervisor<P>, ended: bool, spoke: bool, answered: bool) needs { Native, std.sys.ProcSys, std.sys.Stdio } {
@@ -172,7 +195,8 @@ priv fn Supervisor.hear_shell<P: Packager>(mut s: Supervisor<P>, ended: bool, sp
     if !ended { sh.flush(); s.shell = .Some(move sh); return }
     let _ = Native.close(sh.socket)
     let exit = sh.process.reap()
-    s.events.push_back(.ShellExited { reason: "the shell ended with ${describe(exit)}\n${std.text.from_utf8_lossy(sh.last_words.view_of())}".trim() })
+    let why = if sh.hung { "The config didn't answer for too long, so the shell was ended." } else { "The shell ended with ${describe(exit)}." }
+    s.events.push_back(.ShellExited { reason: "$why\n${std.text.from_utf8_lossy(sh.last_words.view_of())}".trim() })
 }
 
 priv fn describe(exit: std.sys.Exit) -> str {
@@ -224,7 +248,7 @@ priv fn Supervisor.carry_out<P: Packager>(mut s: Supervisor<P>, commands: Vec<Co
         match c {
             .Build { build } => {
                 std.sys.Stdio.eprintln("bolts: building $build")
-                s.start_build(build) catch {
+                try { s.build = .Some(launch_build(s.options, s.packager, mut s.watcher, build)?) } catch {
                     Unusable { message } => s.events.push_back(.BuildFailed { build, output: message })
                     std.sys.IoError { kind, path } => s.events.push_back(.BuildFailed { build, output: "$path: ${kind.message()}" })
                 }
@@ -235,9 +259,10 @@ priv fn Supervisor.carry_out<P: Packager>(mut s: Supervisor<P>, commands: Vec<Co
             }
             .Rescan => try { let _ = s.watcher.scan()? } catch { std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bolts: $path: ${kind.message()}") }
             .StartShell => s.start_shell()?
-            .StopShell => if s.shell is .Some(sh) {
-                std.sys.Stdio.eprintln("bolts: the shell hangs")
+            .StopShell => if std.mem.replace(mut s.shell, .None) is .Some(sh) {
                 sh.process.stop()
+                sh.hung = true
+                s.shell = .Some(move sh)
             }
             .Load { build } => s.tell(.Load { build, library: library(cache, build) })
             .Tell { message } => {
@@ -257,15 +282,15 @@ priv fn Supervisor.carry_out<P: Packager>(mut s: Supervisor<P>, commands: Vec<Co
     }
 }
 
-priv fn Supervisor.start_build<P: Packager>(mut s: Supervisor<P>, number: u64) needs { Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys } fails { std.sys.IoError, Unusable } {
-    let files = s.packager.package(read_sources(s.watcher.scan()?)?)?
-    let dir = std.path.join(s.options.cache, "build")
+priv fn launch_build<P: Packager>(options: Options, packager: P, mut watcher: Watcher, number: u64) -> RunningBuild needs { Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys } fails { std.sys.IoError, Unusable } {
+    let files = packager.package(read_sources(watcher.scan()?)?)?
+    let dir = std.path.join(options.cache, "build")
     write_sources(dir, files)?
-    let command = s.options.build.clone()
+    let command = options.build.clone()
     command.push("-o")
-    command.push(library(s.options.cache, number))
+    command.push(library(options.cache, number))
     let process = Launch { command, dir: .Some(dir), quiet: true }.start()?
-    s.build = .Some(RunningBuild { number, process, output: std.bytes.Bytes.new() })
+    RunningBuild { number, process, output: std.bytes.Bytes.new() }
 }
 
 priv fn Supervisor.start_shell<P: Packager>(mut s: Supervisor<P>) needs { Native, std.sys.Env, std.sys.ProcSys } fails { std.sys.IoError } {

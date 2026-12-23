@@ -1,0 +1,269 @@
+/// The shell process: one thread and one loop over the supervisor, the compositor, niri and the
+/// clock. The supervisor starts it. See docs/specs/reload.md.
+namespace bolts.host
+
+/// The supervisor's socket goes both ways.
+const SUPERVISOR: i32 = 0
+
+/// Everything except the windows and fonts, which have to be closed.
+priv struct Host {
+    config: str
+    state: bolts.State
+    /// The library doesn't know the newest state yet.
+    news: bool = true
+    library: bolts.library.Library
+    /// The library's file.
+    path: str = ""
+    /// Whether the library can be asked anything. After too many crashes its bars stay, but dead.
+    alive: bool = false
+    crashes: Vec<u64> = []
+    /// What the config wants open.
+    surfaces: Vec<bolts.boundary.Surface> = []
+    /// Ids to draw again.
+    redraw: Vec<str> = []
+    /// Asked for by the config, and not done yet.
+    actions: std.VecDeque<bolts.Action>
+    problems: Problems = Problems {}
+    link: Link
+    inbox: bolts.control.Reader
+}
+
+/// Runs until the supervisor closes standard input. `config` is the folder with `settings.toml`.
+pub fn run(config: str) needs {
+    Native, bolts.gfx.Native, bolts.library.Native, wayland.libwayland.Native
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
+} fails { wayland.Error, bolts.windows.Missing, bolts.gfx.Error } {
+    die_with_parent()
+    forget_children()
+    let fonts = bolts.gfx.Fonts.open()?
+    defer fonts.close()
+    let windows = bolts.windows.Windows.open("bolts")?
+    defer windows.close()
+    let path = std.sys.Env.var("NIRI_SOCKET")
+    if path is .None { std.sys.Stdio.eprintln("NIRI_SOCKET isn't set, so there are no workspaces") }
+    let h = Host {
+        config: config.clone(), library: bolts.library.Library.none(), actions: std.VecDeque.new(), link: Link.new(path), inbox: bolts.control.Reader.new()
+        state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    }
+    h.state.outputs = outputs(windows)
+    h.read_settings(mut fonts, mut windows)
+    while h.step(mut fonts, mut windows)? {}
+}
+
+priv fn outputs(windows: bolts.windows.Windows) -> Vec<bolts.Output> { [bolts.Output { name: o.name.clone(), width: o.width, height: o.height } for o in windows.outputs()] }
+
+/// Handles everything that has happened, draws, and waits for more. Returns whether to go on.
+priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) -> bool needs {
+    Native, bolts.gfx.Native, bolts.library.Native, wayland.libwayland.Native
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
+} fails { wayland.Error, bolts.gfx.Error } {
+    while windows.next() is .Some(event) {
+        match event {
+            .OutputsChanged => { h.state.outputs = outputs(windows); h.news = true }
+            .Pointer { inputs } => for i in inputs { h.point(i, fonts) }
+        }
+    }
+    let wall = std.sys.Clock.wall()
+    if bolts.services.set_clock(mut h.state, wall, std.sys.Clock.zone_offset(wall) ?? h.state.clock.offset) { h.news = true }
+    if h.link.connect(std.sys.Clock.now(), mut h.state) { h.news = true }
+    if h.news {
+        h.news = false
+        if h.alive { h.heard(try { h.library.set_state(h.state)? }, fonts) }
+    }
+    while h.actions.pop_front() is .Some(action) { h.act(action) }
+
+    windows.want(wanted(h.surfaces, h.problems.lines().len(), h.state))
+    for id in std.mem.take(mut h.redraw) { windows.redraw(id) }
+    for r in windows.ready() { h.draw(r, fonts, mut windows)? }
+
+    // Drawing can crash the config, after which other surfaces may be wanted.
+    let quiet = windows.prepare()? && !h.news && h.redraw.is_empty() && h.actions.is_empty()
+    let wayland_fd = windows.poll_fd()
+    let fds: Vec<i32> = [SUPERVISOR, wayland_fd, h.link.events]
+    for a in h.link.asked { fds.push(a.fd) }
+    let ready = wait_any(fds, if windows.wants_write() { wayland_fd } else { -1 }, if quiet { h.patience() } else { 0 })
+    windows.finish(ready[1])?
+    if ready[2] && h.link.hear(std.sys.Clock.now(), mut h.state) { h.news = true }
+    h.link.hear_answers(ready[3..ready.len()])
+    if ready[0] { return h.listen(mut fonts, mut windows) }
+    true
+}
+
+/// How long to wait, in milliseconds: until the next second, or until niri may be back.
+priv fn Host.patience(h: Host) -> i32 needs { std.sys.Clock } {
+    let left = bolts.services.until_tick(std.sys.Clock.wall()).ns.to_u64()
+    if h.link.wake_at() is .Some(at) { left = std.num.min(left, at.saturating_sub(std.sys.Clock.now())) }
+    // Rounded up, so that it is time when we wake.
+    ((left + 999_999) / 1_000_000).to_i32()
+}
+
+/// Every surface that should be open: those of the config, and one for problems on each monitor.
+fn wanted(surfaces: Vec<bolts.boundary.Surface>, problems: u64, s: bolts.State) -> Vec<bolts.windows.Surface> {
+    let out: Vec<bolts.windows.Surface> = []
+    for x in surfaces {
+        let edge: bolts.windows.Edge = match x.edge { .Top => .Top, .Bottom => .Bottom, .Left => .Left, .Right => .Right }
+        out.push(bolts.windows.Surface { id: x.id.clone(), output: x.output.clone(), edge, size: x.size })
+    }
+    if problems == 0 { return out }
+    for o in s.outputs {
+        // Over other windows, because moving them for every typo would be a nuisance.
+        out.push(bolts.windows.Surface { id: "$PANEL${o.name}", output: o.name.clone(), edge: .Top, size: panel_size(problems, s.theme), reserve: false })
+    }
+    out
+}
+
+// --- The config ---
+
+/// Takes in an answer of the library, or its crash.
+priv fn Host.heard(mut h: Host, answer: Result<bolts.boundary.Reply, bolts.library.Error>, fonts: bolts.gfx.Fonts) needs { bolts.library.Native, std.sys.Clock, std.sys.Stdio } {
+    match answer {
+        .Ok(reply) => {
+            for s in reply.surfaces { if s.redraw { h.redraw.push(s.id.clone()) } }
+            for a in reply.actions { h.actions.push_back(a.clone()) }
+            h.surfaces = reply.surfaces.clone()
+        }
+        .Err(e) => h.crashed(e, fonts)
+    }
+}
+
+/// Starts the config again, with its state from before the crash.
+priv fn Host.crashed(mut h: Host, e: bolts.library.Error, fonts: bolts.gfx.Fonts) needs { bolts.library.Native, std.sys.Clock, std.sys.Stdio } {
+    let message = e.text()
+    std.sys.Stdio.eprintln(message)
+    h.alive = false
+    if may_restart(mut h.crashes, std.sys.Clock.now()) {
+        let path = h.path.clone()
+        try { h.replace(path, fonts)? } catch { again => std.sys.Stdio.eprintln("it can't be started again: ${again.text()}") }
+    }
+    // Last, because a config that starts clears the problems.
+    h.report(first_lines(if h.alive { "The config was started again." } else { "The config stopped, and starts again when it changes." }, message))
+}
+
+/// Puts the library at `path` in the place of the one that runs. If that fails, nothing changes.
+priv fn Host.replace(mut h: Host, path: str, fonts: bolts.gfx.Fonts) needs { bolts.library.Native } fails { bolts.library.Error } {
+    let s = bolts.library.switch(mut h.library, path, fonts.handle(bolts.gfx.Scale {}), h.state)?
+    h.path = path.clone()
+    h.alive = true
+    h.surfaces = [d.surface.clone() for d in s.surfaces]
+    for d in s.surfaces { h.redraw.push(d.surface.id.clone()) }
+    for a in s.actions { h.actions.push_back(a.clone()) }
+    h.report(if s.from_defaults { ["The config crashed with what it remembered, so it forgot that."] }
+        else if s.reset.is_empty() { [] }
+        else { ["These fields of `State` have another type now and were reset: ${std.text.join(s.reset, ", ")}"] })
+}
+
+priv fn Host.report(mut h: Host, lines: Vec<str>) {
+    if h.problems.config == lines { return }
+    h.problems.config = lines.clone()
+    h.redraw_panels()
+}
+
+priv fn Host.redraw_panels(mut h: Host) { for o in h.state.outputs { h.redraw.push("$PANEL${o.name}") } }
+
+priv fn Host.point(mut h: Host, i: bolts.windows.Input, fonts: bolts.gfx.Fonts) needs { bolts.library.Native, std.sys.Clock, std.sys.Stdio } {
+    if i.surface.starts_with(PANEL) {
+        if i.action is .Press { .. } { h.problems = Problems {} }
+        return
+    }
+    if h.alive { h.heard(try { h.library.input(i.surface, translate(i))? }, fonts) }
+}
+
+fn translate(i: bolts.windows.Input) -> bolts.boundary.Input {
+    let (x, y) = (i.x.to_f32(), i.y.to_f32())
+    match i.action {
+        .Enter => .Enter { x, y }
+        .Motion => .Motion { x, y }
+        .Leave => .Leave
+        .Press { button } => .Press { button: same_button(button) }
+        .Release { button } => .Release { button: same_button(button) }
+        .Scroll { right, down } => .Scroll { dx: right.to_f32(), dy: down.to_f32() }
+    }
+}
+
+priv fn same_button(b: bolts.windows.Button) -> bolts.boundary.MouseButton { match b { .Left => .Left, .Middle => .Middle, .Right => .Right } }
+
+priv fn Host.act(mut h: Host, action: bolts.Action) needs { Native, std.sys.Env, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix } {
+    if bolts.services.niri_request(action) is .Some(request) { h.link.ask(request) }
+    if action is .Spawn { command } {
+        start(command) catch { std.sys.IoError { kind, path } => {
+            let message = "Can't start $path: ${kind.message()}"
+            std.sys.Stdio.eprintln(message)
+            h.report([message])
+        } }
+    }
+}
+
+priv fn Host.draw(mut h: Host, r: bolts.windows.Ready, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs {
+    bolts.gfx.Native, bolts.library.Native, wayland.libwayland.Native, std.sys.Clock, std.sys.Stdio
+} fails { wayland.Error, bolts.gfx.Error } {
+    if r.id.starts_with(PANEL) {
+        let f = panel(h.problems.lines(), h.state.theme, r.size)
+        return windows.draw(r.id, f.buffers, f.text)?
+    }
+    if !h.alive { return }
+    let frame = try {
+        let size = bolts.boundary.Input.Resize { width: r.size.width, height: r.size.height, fonts: fonts.handle(r.scale) }
+        for a in h.library.input(r.id, size)?.actions { h.actions.push_back(a.clone()) }
+        h.library.draw(r.id)?
+    } catch { e => return h.crashed(e, fonts) }
+    windows.draw(r.id, frame.buffers, frame.text)?
+}
+
+// --- The supervisor and the settings ---
+
+/// Reads what the supervisor says. Returns whether it is still there.
+priv fn Host.listen(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) -> bool needs { Native, bolts.gfx.Native, bolts.library.Native, std.sys.Fs, std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    if !receive(SUPERVISOR, mut bytes) { return false }
+    h.inbox.feed(bytes.view_of())
+    while h.inbox.next<bolts.control.ToShell>() is .Some(m) {
+        match m {
+            .Ok(.Load { build, library }) => h.load(build, library, fonts)
+            .Ok(.BuildFailed { output }) => h.report(first_lines("The config can't be built. The last one that worked stays.", output))
+            .Ok(.Crashed { reason }) => h.report(last_lines(reason))
+            .Ok(.SettingsChanged) => h.read_settings(mut fonts, mut windows)
+            .Err(bad) => std.sys.Stdio.eprintln("the supervisor sent something odd: ${bad.reason}")
+        }
+    }
+    true
+}
+
+priv fn Host.load(mut h: Host, build: u64, library: str, fonts: bolts.gfx.Fonts) needs { Native, bolts.library.Native, std.sys.Stdio } {
+    try { h.replace(library, fonts)? } catch {
+        e => {
+            let message = e.text()
+            std.sys.Stdio.eprintln(message)
+            h.report(first_lines("The new config can't be used. The last one that worked stays.", message))
+            tell(.Failed { build, message })
+            return
+        }
+    }
+    h.crashes.clear()
+    tell(.Loaded { build })
+    // `switch` has made every frame.
+    tell(.Ready { build })
+}
+
+/// If the supervisor is gone, the next wait says so.
+priv fn tell(m: bolts.control.FromShell) needs { Native } { let _ = send_all(SUPERVISOR, m.encode()) }
+
+priv fn Host.read_settings(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs { bolts.gfx.Native, std.sys.Fs, std.sys.Stdio } {
+    let old = h.state.theme.clone()
+    let (theme, problems) = read_theme(h.config, old)
+    if theme.font != old.font && theme.font is .Some(name) && !use_font(name, mut fonts, mut windows) {
+        let text = std.sys.Fs.read(std.path.join(h.config, "settings.toml")) ?? []
+        problems.push("settings.toml:${bolts.settings.line_of(text, "theme", "font")}: there is no font called $name")
+        theme.font = old.font.clone()
+        if old.font is .Some(before) { let _ = use_font(before, mut fonts, mut windows) }
+    }
+    for p in problems { std.sys.Stdio.eprintln(p) }
+    h.state.theme = theme
+    h.problems.settings = some_of(problems)
+    h.news = true
+    h.redraw_panels()
+}
+
+priv fn use_font(name: str, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) -> bool needs { bolts.gfx.Native } {
+    windows.use_font(bolts.boundary.THEME_FACE, name, ui.FACE_REGULAR)
+    fonts.use_font(bolts.boundary.THEME_FACE, name, ui.FACE_REGULAR)
+}

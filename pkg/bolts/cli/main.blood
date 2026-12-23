@@ -1,0 +1,147 @@
+/// The `bolts` program: runs, checks and creates configs.
+///
+/// It needs Bolts' own sources and the Blood compiler to build a config. They are in
+/// `../share/bolts` beside the program, or in the folder that `$BOLTS_ROOT` names. If that folder has
+/// no compiler, `blood` from `$PATH` is used.
+namespace bolts.cli
+
+const USAGE: str = "usage: bolts COMMAND [--config DIR]
+
+  run     shows the desktop that the config describes, and follows its changes
+  check   builds the config once and prints what is wrong with it
+  init    writes an example config, unless there is one
+
+The config is in $$XDG_CONFIG_HOME/bolts unless you name another folder."
+
+/// What the arguments ask for.
+@derive(Eq, Show)
+struct Args { command: str, config: Option<str> = .None }
+
+fn parse(args: [str]) -> Option<Args> {
+    if args.len() == 0 { return .None }
+    let out = Args { command: args[0].clone() }
+    if args.len() == 3 && args[1] == "--config" { out.config = .Some(args[2].clone()) } else if args.len() != 1 { return .None }
+    .Some(out)
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Unix
+} {
+    // Libraries are called by address.
+    provide { std.Unsafe } { provide { bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.gfx.Native, wayland.libwayland.Native } { start() } }
+}
+
+priv fn start() -> u8 needs {
+    bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.gfx.Native, wayland.libwayland.Native
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Unix
+} {
+    let args = std.os.args()
+    if args == ["--help"] || args == ["help"] { std.sys.Stdio.eprintln(USAGE); return 0 }
+    let .Some(asked) = parse(args) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+    try {
+        let config = folder(asked.config ?? std.path.join(home("XDG_CONFIG_HOME", ".config")?, "bolts"))?
+        match asked.command {
+            "run" => run(config)?
+            "check" => return check(config)?
+            "init" => return init(config)?
+            // What `run` starts. It only works with the supervisor on standard input.
+            "shell" => shell(config)?
+            _ => { std.sys.Stdio.eprintln(USAGE); return 2 }
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => failed("$path: ${kind.message()}")
+        bolts.supervisor.GaveUp { reason } => failed("the shell keeps ending: $reason")
+        bolts.windows.Missing { interface } => failed("this compositor has no $interface, which Bolts needs")
+        wayland.Error.Closed { reason } => failed("lost the compositor: $reason")
+        bolts.gfx.Error.NoDriver => failed("no GPU or software driver can draw here")
+        bolts.gfx.Error.NoFonts => failed("the system has no fonts")
+        bolts.gfx.Error.NotDrawn => failed("the GPU doesn't draw any more")
+        wayland.Error.Protocol { interface, code, message } => failed("the compositor refused something: $interface error $code $message")
+        _ => failed("Bolts made a mistake in what it told the compositor or the GPU")
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bolts: $why"); 1 }
+
+/// A folder that the XDG base directory specification names.
+priv fn home(variable: str, fallback: str) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    // It says to ignore relative ones.
+    if std.sys.Env.var(variable) is .Some(dir) && dir.starts_with("/") { return dir.clone() }
+    let .Some(dir) = std.sys.Env.var("HOME") else { fail std.sys.io(.NotFound, "$$HOME") }
+    std.path.join(dir, fallback)
+}
+
+/// As an absolute path. Links stay, because where they lead may change.
+priv fn folder(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.starts_with("/") { path.clone() } else { std.path.join(std.sys.Fs.resolve(".")?, path) }
+}
+
+/// The folder with Bolts' sources.
+priv fn root() -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    if std.sys.Env.var("BOLTS_ROOT") is .Some(dir) { return dir.clone() }
+    let bin = std.path.parent(std.sys.Process.self_path()?) ?? "/"
+    std.path.join(std.path.parent(bin) ?? "/", "share/bolts")
+}
+
+priv fn options(config: str, cache: str, root: str) -> bolts.supervisor.Options needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let own = std.path.join(root, "blood")
+    let compiler = if std.sys.Fs.exists(own)? { own } else { "blood" }
+    bolts.supervisor.Options {
+        config: config.clone(), cache: cache.clone()
+        build: [compiler, "build", "--dev", "--emit", "cdylib", bolts.glue.ENTRY.clone()]
+        shell: [std.sys.Process.self_path()?, "shell", "--config", config.clone()]
+    }
+}
+
+priv fn cache() -> str needs { std.sys.Env } fails { std.sys.IoError } { std.path.join(home("XDG_CACHE_HOME", ".cache")?, "bolts") }
+
+priv fn run(config: str) needs {
+    bolts.supervisor.Native
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio
+} fails { std.sys.IoError, bolts.supervisor.GaveUp } {
+    let from = root()?
+    bolts.supervisor.run(options(config, cache()?, from)?, Sources.read(from)?)?
+}
+
+priv fn check(config: str) -> u8 needs {
+    bolts.supervisor.Native
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let from = root()?
+    // A folder of its own, because `run` may be using the other one.
+    let options = options(config, std.path.join(cache()?, "check"), from)?
+    match bolts.supervisor.check(options, Sources.read(from)?)? {
+        .Some(output) => { std.sys.Stdio.eprintln(output); 1 }
+        .None => { std.sys.Stdio.eprintln("The config is fine."); 0 }
+    }
+}
+
+priv const SETTINGS: str = "# See docs/config.md in Bolts' sources.
+
+[theme]
+# scheme = \"colors.toml\"    # any Base16 scheme, with a path that starts at this folder
+# font = \"DejaVu Sans\"
+font_size = 14
+"
+
+/// Writes an example. It never changes what is there.
+priv fn init(config: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let code = std.path.join(config, "shell")
+    if std.sys.Fs.exists(code)? { return failed("$code is already there") }
+    let example = std.path.join(root()?, "examples/shell")
+    let files = [(name.clone(), std.sys.Fs.read(std.path.join(example, name))?) for name in ["package.blood", "shell.blood"]]
+    std.sys.Fs.make_dir_all(code)?
+    for (name, bytes) in files { std.sys.Fs.write(std.path.join(code, name), bytes.clone())? }
+    let settings = std.path.join(config, "settings.toml")
+    if !std.sys.Fs.exists(settings)? { std.sys.Fs.write(settings, std.bytes.of_str(SETTINGS))? }
+    std.sys.Stdio.eprintln("Wrote an example to $config. `bolts run` shows it.")
+    0
+}
+
+priv fn shell(config: str) needs {
+    bolts.host.Native, bolts.library.Native, bolts.gfx.Native, wayland.libwayland.Native
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
+} fails { wayland.Error, bolts.windows.Missing, bolts.gfx.Error } {
+    bolts.host.run(config)?
+}

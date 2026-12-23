@@ -1,0 +1,20 @@
+/// `bolts.host`: the shell process, which owns the windows and runs the config.
+Package {
+    name: "bolts.host"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
+    deps: [
+        Dep { name: "bolts", allow_ffi: true }
+        Dep { name: "bolts.control" }
+        Dep { name: "bolts.gfx", allow_ffi: true }
+        Dep { name: "bolts.library", allow_ffi: true }
+        Dep { name: "bolts.services", allow_ffi: true }
+        Dep { name: "bolts.settings" }
+        Dep { name: "bolts.windows", allow_ffi: true }
+        Dep { name: "niri" }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "wayland" }
+        Dep { name: "wayland.libwayland", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["poll", "recv", "send", "close", "prctl", "posix_spawn_file_actions_addclosefrom_np"] }
+}

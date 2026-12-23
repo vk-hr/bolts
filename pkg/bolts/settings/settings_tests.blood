@@ -174,3 +174,10 @@ test "a scheme that isn't TOML changes nothing" {
         assert r.theme == current()
     }
 }
+
+test "a line can be looked up" {
+    let text = "[theme]\n# colors\nscheme = \"x.toml\"\n"
+    assert bolts.settings.line_of(text, "theme", "scheme") == 3
+    assert bolts.settings.line_of(text, "theme", "font") == 1
+    assert bolts.settings.line_of("= broken", "theme", "font") == 1
+}

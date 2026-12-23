@@ -1,0 +1,35 @@
+/// Starting programs for the user. They have nothing to do with the shell from then on.
+namespace bolts.host
+
+const SIGCHLD: i32 = 17
+
+/// Has the kernel forget children when they end, since nobody waits for them. Call it once.
+fn forget_children() needs { std.sys.ProcSys } { let _ = std.sys.ProcSys.signal(SIGCHLD, std.sys.SIG_IGN) }
+
+/// Starts a program: its name, looked up in `$PATH`, and its arguments. It gets a session of its own
+/// and none of our descriptors, so it outlives us. With our stderr it would end when it writes there
+/// after we are gone.
+fn start(command: Vec<str>) needs { Native, std.sys.Env, std.sys.ProcSys } fails { std.sys.IoError } {
+    let program = command.get(0) catch { std.NotFound { .. } => fail std.sys.io(.Invalid, "an empty command") }
+    let environment: Vec<str> = ["${v.0}=${v.1}" for v in std.sys.Env.vars()]
+    let pid = std.sys.SpawnPid { value: 0 }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attributes = std.sys.SpawnAttrs { words: [0; 48] }
+    let blocked = std.sys.SigSet { words: [0; 16] }
+    let defaults = std.sys.SigSet { words: [0; 16] }
+    // SIGCHLD and SIGPIPE. An ignored signal stays ignored in the program, which may want to wait for its own children.
+    defaults.words[0] = 1 << 16 | 1 << 12
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let _ = std.sys.ProcSys.attrs_init(mut attributes)
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attributes) }
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attributes, mut blocked)
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attributes, mut defaults)
+    let _ = std.sys.ProcSys.attrs_flags(mut attributes, std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSID)
+    let code: i32 = 0
+    // Reading for standard input, and writing for the others.
+    for fd: i32 in 0..3 { if code == 0 { code = std.sys.ProcSys.actions_open(mut actions, fd, "/dev/null", if fd == 0 { 0 } else { 1 }, 0) } }
+    if code == 0 { code = Native.actions_close_from(mut actions, 3) }
+    if code == 0 { code = std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attributes), command, environment) catch { std.os.Errno { code: e } => e } }
+    if code != 0 { fail std.sys.io_of(code, program) }
+}

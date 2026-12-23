@@ -74,6 +74,15 @@ pub fn read(text: [u8], current: Theme) -> Reading {
     Reading { theme, scheme, problems: found.finish(text) }
 }
 
+/// The line that sets `key` in the table `section` of `settings.toml`, or 1 without one. For problems
+/// that only show when a value is used, such as a file that isn't there.
+pub fn line_of(text: [u8], section: str, key: str) -> u64 {
+    let (_, found) = try { open(text)? } catch { Problem { .. } => return 1 }
+    found.report([section.clone(), key.clone()], "")
+    let problems = found.finish(text)
+    problems[0].line
+}
+
 /// Reads a Base16 scheme: `base00` to `base0F` at the top of the file, or in a table called
 /// `palette` or `colors`. A color that is wrong or missing stays as in `current`. Other keys are
 /// fine, because schemes also carry a name, an author and more colors.
