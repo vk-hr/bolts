@@ -1,0 +1,6 @@
+/// `fdio`: Unix sockets that carry file descriptors, until `std` has them.
+/// See https://github.com/anomalyco/blood/issues/796.
+Package {
+    name: "fdio"
+    caps: []
+}

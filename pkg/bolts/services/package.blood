@@ -1,0 +1,8 @@
+/// `bolts.services`: turns what other programs say into `bolts.State`, and `bolts.Action` into
+/// requests to them. It does no I/O.
+Package {
+    name: "bolts.services"
+    caps: []
+    deps: [Dep { name: "bolts", allow_ffi: true }, Dep { name: "bolts.settings" }, Dep { name: "niri" }]
+    ffi: Ffi {}
+}

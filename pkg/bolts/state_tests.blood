@@ -1,0 +1,15 @@
+namespace bolts
+
+test "state and actions survive JSON" {
+    let color = bolts.settings.Color { red: 1, green: 2, blue: 255 }
+    let s = State {
+        outputs: [Output { name: "eDP-1", width: 1920, height: 1200 }]
+        workspaces: [Workspace { id: 7, index: 1, output: .Some("eDP-1"), focused: true }]
+        window: .Some(Window { title: "a \"title\"\n", app: "foot" })
+        clock: Clock { unix: 1, offset: -3600 }
+        theme: bolts.settings.Theme { colors: [color for _ in 0..16u64] }
+    }
+    assert std.json.decode<State>(std.json.encode(s))? == s
+    let a = Action.Spawn { command: ["foot", "-e", "htop"] }
+    assert std.json.decode<Action>(std.json.encode(a))? == a
+}

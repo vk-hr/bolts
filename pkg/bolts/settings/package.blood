@@ -1,0 +1,6 @@
+/// `bolts.settings`: reads `settings.toml`. It does no I/O.
+Package {
+    name: "bolts.settings"
+    caps: []
+    deps: [Dep { name: "toml", source: .Blood }]
+}

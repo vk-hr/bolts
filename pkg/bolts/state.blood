@@ -1,0 +1,55 @@
+/// What a config can show, and what it can ask for. Services fill in the state, the shell keeps
+/// it, and the config library gets a copy, encoded as JSON.
+namespace bolts
+
+@derive(Eq, Show, std.Json)
+pub struct State {
+    /// The connected monitors, by name.
+    pub outputs: Vec<Output> = []
+    /// Ordered by output, then by place on it.
+    pub workspaces: Vec<Workspace> = []
+    /// The window with keyboard focus.
+    pub window: Option<Window> = .None
+    pub clock: Clock
+    pub theme: bolts.settings.Theme
+}
+
+/// A monitor. `name` is its connector, such as `eDP-1`, and identifies it.
+@derive(Eq, Show, std.Json)
+pub struct Output { pub name: str, pub width: u32, pub height: u32 }
+
+@derive(Eq, Show, std.Json)
+pub struct Workspace {
+    /// Identifies it. `index` is only its place on its output, from 1.
+    pub id: u64
+    pub index: u64
+    pub name: Option<str> = .None
+    pub output: Option<str> = .None
+    /// Shown on its output.
+    pub active: bool = false
+    /// Has keyboard focus.
+    pub focused: bool = false
+    pub urgent: bool = false
+}
+
+/// The text comes from the program, so it can be anything.
+@derive(Eq, Show, std.Json)
+pub struct Window { pub title: str, pub app: str }
+
+/// The time on the wall, to the second.
+@derive(Eq, Show, Copy, std.Json)
+pub struct Clock {
+    /// Seconds since 1970, in UTC.
+    pub unix: i64
+    /// What to add for local time, in seconds.
+    pub offset: i64
+}
+
+/// What Bolts can do when asked. `bolts ctl` uses the same list.
+@derive(Eq, Show, std.Json)
+pub enum Action {
+    /// By [[Workspace.id]].
+    FocusWorkspace { id: u64 }
+    /// Starts a program: its name, then its arguments.
+    Spawn { command: Vec<str> }
+}

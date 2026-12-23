@@ -1,0 +1,13 @@
+/// `bolts.windows`: layer-shell windows on Wayland, drawn by `bolts.gfx`.
+Package {
+    name: "bolts.windows"
+    caps: []
+    deps: [
+        Dep { name: "bolts.gfx", allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "wayland" }
+        Dep { name: "wayland.protocols" }
+        Dep { name: "wayland.libwayland", allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

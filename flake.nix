@@ -177,7 +177,7 @@
               pkgs.cacert
             ];
             outputHashMode = "recursive";
-            outputHash = "sha256-21/4fmtz7PGnNiGKsfNv9ilvMXm2V9yd+fqyO6hoDMU=";
+            outputHash = "sha256-KOT3fSmFZ9l9cXLanPK1kuKls8e46yd7OQj9iHfeo7I=";
           }
           ''
             export HOME=$TMPDIR/home BLOOD_PKG_CACHE=$out

@@ -1,0 +1,16 @@
+/// What `settings.toml` holds. See docs/config.md.
+namespace bolts.settings
+
+@derive(Eq, Show, Copy, std.Json)
+pub struct Color { pub red: u8, pub green: u8, pub blue: u8 }
+
+/// A Base16 scheme and a font. The defaults are a plain dark theme.
+@derive(Eq, Show, std.Json)
+pub struct Theme {
+    /// `base00` to `base0F`. Always 16.
+    pub colors: Vec<Color>
+    /// A font family, or the system's sans-serif font.
+    pub font: Option<str> = .None
+    /// In logical pixels.
+    pub font_size: u32 = 14
+}

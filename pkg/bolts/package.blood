@@ -1,0 +1,7 @@
+/// `bolts`: what a config uses. No I/O.
+Package {
+    name: "bolts"
+    caps: []
+    deps: [Dep { name: "ui", allow_ffi: true }, Dep { name: "bolts.settings" }]
+    ffi: Ffi {}
+}
