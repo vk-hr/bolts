@@ -67,6 +67,8 @@ test "the panel draws every line, inside its height" {
     assert last[1] + last[3] <= size.height.to_f32()
 }
 
+const ON: bolts.settings.Services = bolts.settings.Services { notifications: true, tray_watcher: true }
+
 test "settings are read with their scheme, and problems name the file and line" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bolts")?
@@ -75,16 +77,16 @@ test "settings are read with their scheme, and problems name the file and line" 
         let plain = bolts.settings.Theme.default()
         let old = bolts.settings.Theme { font_size: 20, ..plain.clone() }
         // Without the file everything has its default.
-        assert read_theme(dir, old) == (plain.clone(), [])
+        assert read_settings(dir, old, ON) == Settings { theme: plain.clone() }
 
         std.sys.write_text("$dir/settings.toml", "[theme]\nfont_size = 0\nscheme = \"colors.toml\"\n")?
-        let (theme, problems) = read_theme(dir, old)
-        assert theme.font_size == 20
+        let Settings { theme, services, problems } = read_settings(dir, old, ON)
+        assert theme.font_size == 20 && services == bolts.settings.Services {}
         assert problems.len() == 2 && problems[0].starts_with("settings.toml:2: theme.font_size: must be") && problems[1].starts_with("settings.toml:3: can't read colors.toml: ")
 
         let good = ["base0$d = \"#010203\"\n" for d in std.text.split("0 1 2 3 4 5 6 7 8 9 A B C D E", " ")]
         std.sys.write_text("$dir/colors.toml", "${std.text.join(good, "")}base0F = \"red\"\n")?
-        let (colored, wrong) = read_theme(dir, old)
+        let Settings { theme: colored, problems: wrong, .. } = read_settings(dir, old, ON)
         assert colored.bg() == bolts.settings.Color { red: 1, green: 2, blue: 3 } && colored.colors[15] == plain.colors[15]
         assert wrong.len() == 2 && wrong[1].starts_with("colors.toml:16: base0F: must be a color")
     }

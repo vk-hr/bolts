@@ -1,0 +1,65 @@
+/// Finds and decodes the pictures that services ask for. All of them may come from programs that
+/// mean harm, so everything here has a limit, and the loop goes on between two of them.
+namespace bolts.host
+
+/// How long to load pictures before the rest of the shell gets its turn, in nanoseconds.
+const TURN: u64 = 15_000_000
+/// How many times as long as it loaded pictures the shell does something else.
+const REST: u64 = 4
+/// The least time between two looks for new icons on disk, in nanoseconds.
+const LOOK: u64 = 5_000_000_000
+/// The largest SVG from a folder that a program named. How long one takes to draw depends on its size,
+/// and those in themes can have more.
+const MAX_THEIR_SVG: u64 = 32_768
+/// The icon theme without a setting. Most programs count on its names.
+const ICON_THEME: str = "Adwaita"
+
+struct Loader {
+    icons: xdg.Icons
+    looked: u64 = 0
+    /// When the next picture may be loaded.
+    ready_at: u64 = 0
+}
+
+fn Loader.new() -> Loader needs { std.sys.Env } { Loader { icons: xdg.Icons.new(xdg.icon_folders()) } }
+
+/// Whether icons on disk changed since they were found. It only looks now and then, and only when
+/// there is something to load.
+fn Loader.stale(mut l: Loader, now: u64) -> bool needs { std.sys.Fs } {
+    if l.looked != 0 && now - l.looked < LOOK { return false }
+    l.looked = now
+    l.icons.refresh()
+}
+
+/// The pixels for a picture, or `None` if it can't be shown.
+fn Loader.load(mut l: Loader, load: bolts.services.Load, theme: bolts.settings.Theme, scale: bolts.gfx.Scale) -> Option<bolts.pictures.Pixels> needs { std.sys.Fs } {
+    let side = std.num.clamp(scale.pixels(load.size), 1, bolts.pictures.MAX_SIDE)
+    match load.source {
+        .Pixels { pixels } => .Some(pixels.clone())
+        .File { path } => file(path, side)
+        // Some programs give the path of a file as the name of an icon.
+        .Icon { name, .. } if name.starts_with("/") => file(name, side)
+        .Icon { name, folders, app } => {
+            let search = xdg.Search {
+                name: name.clone(), size: load.size, scale: (scale.in_120ths + 119) / 120, theme: theme.icons.clone() ?? ICON_THEME.clone(), first: folders.clone(), shorten: !app
+            }
+            let path = l.icons.find(search)?
+            let theirs = folders.any({ f => path.starts_with(f) })
+            let pixels = decoded(path, if theirs && path.ends_with(".svg") { MAX_THEIR_SVG } else { bolts.pictures.MAX_BYTES }, side, true)?
+            // These have one color, which is meant to be that of the text.
+            if path.ends_with("-symbolic.svg") { let c = theme.fg(); pixels.recolor(c.red, c.green, c.blue) }
+            .Some(pixels)
+        }
+    }
+}
+
+/// A file that a program named. It can be anything, such as a pipe that never ends.
+priv fn file(path: str, side: u32) -> Option<bolts.pictures.Pixels> needs { std.sys.Fs } { decoded(path, bolts.pictures.MAX_BYTES, side, false) }
+
+priv fn decoded(path: str, most: u64, side: u32, svg: bool) -> Option<bolts.pictures.Pixels> needs { std.sys.Fs } {
+    let read = std.sys.Fs.read_regular_bounded(path, most) catch { std.sys.IoError { .. } => return .None }
+    let bytes = read.view_of()
+    if !svg && !bytes.starts_with(b"\x89PNG") && !bytes.starts_with(b"\xff\xd8") { return .None }
+    let pixels = bolts.pictures.decode(bytes, side) catch { _ => return .None }
+    .Some(pixels)
+}

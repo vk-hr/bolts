@@ -1,5 +1,5 @@
-/// The shell process: one thread and one loop over the supervisor, the compositor, niri and the
-/// clock. The supervisor starts it. See docs/specs/reload.md.
+/// The shell process: one thread and one loop over the supervisor, the compositor, niri, two message
+/// buses and the clock. The supervisor starts it. See docs/specs/reload.md.
 namespace bolts.host
 
 /// The supervisor's socket goes both ways.
@@ -26,14 +26,17 @@ priv struct Host {
     redraw: Vec<str> = []
     /// Asked for by the config, and not done yet.
     actions: std.VecDeque<bolts.Action>
+    /// The tray items whose menus the config shows.
+    menus: Vec<str> = []
     problems: Problems = Problems {}
     link: Link
+    services: Services
     inbox: bolts.control.Reader
 }
 
 /// Runs until the supervisor closes standard input. `config` is the folder with `settings.toml`.
 pub fn run(config: str) needs {
-    Native, bolts.gfx.Native, bolts.library.Native, wayland.libwayland.Native
+    Native, bolts.gfx.Native, bolts.library.Native, wayland.libwayland.Native, std.os.Libc
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
 } fails { wayland.Error, bolts.windows.Missing, bolts.gfx.Error } {
     die_with_parent()
@@ -45,7 +48,7 @@ pub fn run(config: str) needs {
     let path = std.sys.Env.var("NIRI_SOCKET")
     if path is .None { std.sys.Stdio.eprintln("NIRI_SOCKET isn't set, so there are no workspaces") }
     let h = Host {
-        config: config.clone(), library: bolts.library.Library.none(), actions: std.VecDeque.new(), link: Link.new(path), inbox: bolts.control.Reader.new()
+        config: config.clone(), library: bolts.library.Library.none(), actions: std.VecDeque.new(), link: Link.new(path), services: Services.new(), inbox: bolts.control.Reader.new()
         state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
     }
     h.state.outputs = outputs(windows)
@@ -57,7 +60,7 @@ priv fn outputs(windows: bolts.windows.Windows) -> Vec<bolts.Output> { [bolts.Ou
 
 /// Handles everything that has happened, draws, and waits for more. Returns whether to go on.
 priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) -> bool needs {
-    Native, bolts.gfx.Native, bolts.library.Native, wayland.libwayland.Native
+    Native, bolts.gfx.Native, bolts.library.Native, wayland.libwayland.Native, std.os.Libc
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
 } fails { wayland.Error, bolts.gfx.Error } {
     while windows.next() is .Some(event) {
@@ -73,7 +76,15 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     }
     let wall = std.sys.Clock.wall()
     if bolts.services.set_clock(mut h.state, wall, std.sys.Clock.zone_offset(wall) ?? h.state.clock.offset) { h.news = true }
-    if h.link.connect(std.sys.Clock.now(), mut h.state) { h.changed() }
+    let now = std.sys.Clock.now()
+    if h.link.connect(now, mut h.state) { h.changed() }
+    h.services.wake(now)
+    h.services.look(windows.scale(), h.state.theme, h.state.theme)
+    if h.services.fill(now, mut h.state, mut windows) { h.changed() }
+    if h.services.news() is .Some(problem) {
+        h.problems.services = if problem is .Some(text) { [text] } else { [] }
+        h.redraw_panels()
+    }
     if h.news {
         h.news = false
         if h.alive { h.heard(try { h.library.set_state(h.state)? }, fonts) }
@@ -89,13 +100,20 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     // Drawing can change where popups go. It can also crash the config, which may want others then.
     windows.want(wanted(h.surfaces, h.problems.lines().len(), h.state))
     let quiet = windows.prepare()? && !h.news && h.redraw.is_empty() && h.actions.is_empty()
-    let wayland_fd = windows.poll_fd()
-    let fds: Vec<i32> = [SUPERVISOR, wayland_fd, h.link.events]
-    for a in h.link.asked { fds.push(a.fd) }
-    let ready = wait_any(fds, if windows.wants_write() { wayland_fd } else { -1 }, if quiet { h.patience() } else { 0 })
+    h.services.system.send()
+    h.services.session.send()
+    let fds: Vec<Wait> = [
+        Wait { fd: SUPERVISOR }, Wait { fd: windows.poll_fd(), write: windows.wants_write() }, Wait { fd: h.link.events }
+        Wait { fd: h.services.system.fd, write: h.services.system.wants_write() }, Wait { fd: h.services.session.fd, write: h.services.session.wants_write() }
+    ]
+    for a in h.link.asked { fds.push(Wait { fd: a.fd }) }
+    let ready = wait_any(fds, if quiet { h.patience() } else { 0 })
     windows.finish(ready[1])?
-    if ready[2] && h.link.hear(std.sys.Clock.now(), mut h.state) { h.changed() }
-    h.link.hear_answers(ready[3..ready.len()])
+    let now = std.sys.Clock.now()
+    if ready[2] && h.link.hear(now, mut h.state) { h.changed() }
+    if ready[3] { h.services.hear_system(now) }
+    if ready[4] { h.services.hear_session(now) }
+    h.link.hear_answers(ready[5..ready.len()])
     if ready[0] { return h.listen(mut fonts, mut windows) }
     true
 }
@@ -106,10 +124,10 @@ priv fn Host.changed(mut h: Host) {
     h.retry.soon()
 }
 
-/// How long to wait, in milliseconds: until the next second, or until niri may be back.
+/// How long to wait, in milliseconds: until the next second, or until something is due before that.
 priv fn Host.patience(h: Host) -> i32 needs { std.sys.Clock } {
     let left = bolts.services.until_tick(std.sys.Clock.wall()).ns.to_u64()
-    if h.link.wake_at() is .Some(at) { left = std.num.min(left, at.saturating_sub(std.sys.Clock.now())) }
+    for due in [h.link.wake_at(), h.services.wake_at()] { if due is .Some(at) { left = std.num.min(left, at.saturating_sub(std.sys.Clock.now())) } }
     // Rounded up, so that it is time when we wake.
     ((left + 999_999) / 1_000_000).to_i32()
 }
@@ -156,11 +174,23 @@ priv fn Host.heard(mut h: Host, answer: Result<bolts.boundary.Reply, bolts.libra
     match answer {
         .Ok(reply) => {
             for s in reply.surfaces { if s.redraw { h.redraw.push(s.id.clone()) } }
-            for a in reply.actions { h.actions.push_back(a.clone()) }
-            h.surfaces = reply.surfaces.clone()
+            h.take(reply)
         }
         .Err(e) => h.crashed(e, fonts)
     }
+}
+
+/// Takes in what an answer has besides what to draw.
+priv fn Host.take(mut h: Host, reply: bolts.boundary.Reply) {
+    for a in reply.actions { h.actions.push_back(a.clone()) }
+    h.surfaces = reply.surfaces.clone()
+    h.show_menus(reply.menus)
+}
+
+/// These menus are on screen now. The programs of others hear that they aren't any more.
+priv fn Host.show_menus(mut h: Host, menus: Vec<str>) {
+    for old in h.menus { if !menus.contains(old) { h.actions.push_back(.CloseMenu { item: old.clone() }) } }
+    h.menus = menus.clone()
 }
 
 /// Starts the config again, unless it crashed too often lately. Then it has to wait for its next try.
@@ -168,6 +198,7 @@ priv fn Host.crashed(mut h: Host, e: bolts.library.Error, fonts: bolts.gfx.Fonts
     h.alive = false
     // Nothing could close them. If the crash was in one, the next try would crash in it again.
     h.surfaces.retain { s => !(s.place is .Popup { .. }) }
+    h.show_menus([])
     h.crash = e.text()
     std.sys.Stdio.eprintln(h.crash)
     let now = std.sys.Clock.now()
@@ -201,6 +232,7 @@ priv fn Host.replace(mut h: Host, path: str, fonts: bolts.gfx.Fonts) needs { bol
     h.surfaces = [d.surface.clone() for d in s.surfaces]
     for d in s.surfaces { h.redraw.push(d.surface.id.clone()) }
     for a in s.actions { h.actions.push_back(a.clone()) }
+    h.show_menus(s.menus)
     h.report(if s.from_defaults { ["The config crashed with what it remembered, so it forgot that."] }
         else if s.reset.is_empty() { [] }
         else { ["These fields of `State` have another type now and were reset: ${std.text.join(s.reset, ", ")}"] })
@@ -236,8 +268,9 @@ fn translate(i: bolts.windows.Input) -> bolts.boundary.Input {
 
 priv fn same_button(b: bolts.windows.Button) -> bolts.boundary.MouseButton { match b { .Left => .Left, .Middle => .Middle, .Right => .Right } }
 
-priv fn Host.act(mut h: Host, action: bolts.Action) needs { Native, std.sys.Env, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix } {
+priv fn Host.act(mut h: Host, action: bolts.Action) needs { Native, std.sys.Clock, std.sys.Env, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix } {
     if bolts.services.niri_request(action) is .Some(request) { h.link.ask(request) }
+    h.services.act(action, std.sys.Clock.now())
     if action is .Spawn { command } {
         start(command) catch { std.sys.IoError { kind, path } => {
             let message = "Can't start $path: ${kind.message()}"
@@ -258,10 +291,9 @@ priv fn Host.draw(mut h: Host, r: bolts.windows.Ready, fonts: bolts.gfx.Fonts, m
     let frame = try {
         let size = bolts.boundary.Input.Resize { width: r.size.width, height: r.size.height, fonts: fonts.handle(r.scale) }
         let reply = h.library.input(r.id, size)?
-        for a in reply.actions { h.actions.push_back(a.clone()) }
         // With another size its buttons moved, and popups with them.
         for s in reply.surfaces { if s.redraw && s.id != r.id { h.redraw.push(s.id.clone()) } }
-        h.surfaces = reply.surfaces.clone()
+        h.take(reply)
         h.library.draw(r.id)?
     } catch { e => return h.crashed(e, fonts) }
     windows.draw(r.id, frame.buffers, frame.text)?
@@ -270,7 +302,7 @@ priv fn Host.draw(mut h: Host, r: bolts.windows.Ready, fonts: bolts.gfx.Fonts, m
 // --- The supervisor and the settings ---
 
 /// Reads what the supervisor says. Returns whether it is still there.
-priv fn Host.listen(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) -> bool needs { Native, bolts.gfx.Native, bolts.library.Native, std.sys.Fs, std.sys.Stdio } {
+priv fn Host.listen(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) -> bool needs { Native, bolts.gfx.Native, bolts.library.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let bytes = std.bytes.Bytes.new()
     if !receive(SUPERVISOR, mut bytes) { return false }
     h.inbox.feed(bytes.view_of())
@@ -306,9 +338,11 @@ priv fn Host.load(mut h: Host, build: u64, library: str, fonts: bolts.gfx.Fonts)
 /// If the supervisor is gone, the next wait says so.
 priv fn tell(m: bolts.control.FromShell) needs { Native } { let _ = send_all(SUPERVISOR, m.encode()) }
 
-priv fn Host.read_settings(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs { bolts.gfx.Native, std.sys.Fs, std.sys.Stdio } {
+priv fn Host.read_settings(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs { bolts.gfx.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let old = h.state.theme.clone()
-    let (theme, problems) = read_theme(h.config, old)
+    let read = read_settings(h.config, old, h.services.enabled)
+    read.check_icons(h.config)
+    let Settings { theme, services, problems } = move read
     if theme.font != old.font && theme.font is .Some(name) && !use_font(name, mut fonts, mut windows) {
         let text = std.sys.Fs.read(std.path.join(h.config, "settings.toml")) ?? []
         problems.push("settings.toml:${bolts.settings.line_of(text, "theme", "font")}: there is no font called $name")
@@ -316,6 +350,8 @@ priv fn Host.read_settings(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows:
         if old.font is .Some(before) { let _ = use_font(before, mut fonts, mut windows) }
     }
     for p in problems { std.sys.Stdio.eprintln(p) }
+    h.services.look(windows.scale(), old, theme)
+    h.services.use(services)
     h.state.theme = theme
     h.problems.settings = some_of(problems)
     h.changed()

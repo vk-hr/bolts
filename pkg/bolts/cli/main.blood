@@ -28,11 +28,11 @@ pub fn main() -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Unix
 } {
     // Libraries are called by address.
-    provide { std.Unsafe } { provide { bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.gfx.Native, wayland.libwayland.Native } { start() } }
+    provide { std.Unsafe } { provide { bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.gfx.Native, wayland.libwayland.Native, std.os.Libc } { start() } }
 }
 
 priv fn start() -> u8 needs {
-    bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.gfx.Native, wayland.libwayland.Native
+    bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.gfx.Native, wayland.libwayland.Native, std.os.Libc
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Unix
 } {
     let args = std.os.args()
@@ -126,6 +126,13 @@ priv const SETTINGS: str = "# See docs/config.md in Bolts' sources.
 # scheme = \"colors.toml\"    # any Base16 scheme, with a path that starts at this folder
 # font = \"DejaVu Sans\"
 font_size = 14
+# icons = \"Papirus-Dark\"    # the icon theme
+
+[services]
+# Bolts shows notifications, in place of a program such as mako, dunst or swaync. Stop that one first.
+# notifications = true
+# Bolts shows the tray, in place of the one in a bar such as Waybar.
+# tray_watcher = true
 "
 
 /// Writes an example. It never changes what is there.
@@ -143,7 +150,7 @@ priv fn init(config: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
 }
 
 priv fn shell(config: str) needs {
-    bolts.host.Native, bolts.library.Native, bolts.gfx.Native, wayland.libwayland.Native
+    bolts.host.Native, bolts.library.Native, bolts.gfx.Native, wayland.libwayland.Native, std.os.Libc
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
 } fails { wayland.Error, bolts.windows.Missing, bolts.gfx.Error } {
     bolts.host.run(config)?

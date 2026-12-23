@@ -1,33 +1,46 @@
 /// Reads the settings files.
 namespace bolts.host
 
-/// The theme, and what is wrong in the files, as `FILE:LINE: MESSAGE`. What is wrong stays as in
-/// `current`. The scheme's path starts at the config's folder.
-fn read_theme(config: str, current: bolts.settings.Theme) -> (bolts.settings.Theme, Vec<str>) needs { std.sys.Fs } {
+/// What the files say. `problems` is what is wrong in them, as `FILE:LINE: MESSAGE`.
+@derive(Eq, Show)
+struct Settings { theme: bolts.settings.Theme, services: bolts.settings.Services = bolts.settings.Services {}, problems: Vec<str> = [] }
+
+/// Reads the files. What is wrong stays as in `theme` and `services`. The scheme's path starts at the
+/// config's folder.
+fn read_settings(config: str, theme: bolts.settings.Theme, services: bolts.settings.Services) -> Settings needs { std.sys.Fs } {
     let text = std.sys.Fs.read(std.path.join(config, "settings.toml")) catch {
         std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { return (bolts.settings.Theme.default(), []) }
-            return (current.clone(), ["settings.toml: ${kind.message()}"])
+            if kind is .NotFound { return Settings { theme: bolts.settings.Theme.default() } }
+            return Settings { theme: theme.clone(), services, problems: ["settings.toml: ${kind.message()}"] }
         }
     }
-    let r = bolts.settings.read(text, current)
+    let r = bolts.settings.read(text, theme, services)
     let problems = listed("settings.toml", r.problems)
-    let .Some(name) = r.scheme else { return (r.theme.clone(), problems) }
+    let .Some(name) = r.scheme else { return Settings { theme: r.theme.clone(), services: r.services, problems } }
     let scheme = std.sys.Fs.read(std.path.join(config, name)) catch {
         std.sys.IoError { kind, .. } => {
             problems.push("settings.toml:${bolts.settings.line_of(text, "theme", "scheme")}: can't read $name: ${kind.message()}")
-            return (r.theme.clone(), problems)
+            return Settings { theme: r.theme.clone(), services: r.services, problems }
         }
     }
     let colors = bolts.settings.read_scheme(scheme, r.theme)
     for p in listed(name, colors.problems) { problems.push(p.clone()) }
-    (colors.theme.clone(), problems)
+    Settings { theme: colors.theme.clone(), services: r.services, problems }
 }
 
 priv fn listed(file: str, problems: Vec<bolts.settings.Problem>) -> Vec<str> { ["$file:${p.line}: ${p.message}" for p in problems] }
 
+/// Adds a problem if there is no such icon theme.
+fn Settings.check_icons(mut s: Settings, config: str) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(name) = s.theme.icons else { return }
+    for folder in xdg.icon_folders() { if std.sys.Fs.exists("$folder/$name") ?? false { return } }
+    let text = std.sys.Fs.read(std.path.join(config, "settings.toml")) ?? []
+    s.problems.push("settings.toml:${bolts.settings.line_of(text, "theme", "icons")}: there is no icon theme called $name")
+}
+
 /// What is wrong in the settings files of a config, as `FILE:LINE: MESSAGE`. It doesn't look for the font.
-pub fn check_settings(config: str) -> Vec<str> needs { std.sys.Fs } {
-    let (_, problems) = read_theme(config, bolts.settings.Theme.default())
-    problems
+pub fn check_settings(config: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let s = read_settings(config, bolts.settings.Theme.default(), bolts.settings.Services {})
+    s.check_icons(config)
+    s.problems.clone()
 }

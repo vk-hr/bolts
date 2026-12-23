@@ -12,11 +12,14 @@ struct Problems {
     /// The last thing that went wrong with the config's code.
     config: Vec<str> = []
     settings: Vec<str> = []
+    /// Why something doesn't work that the settings switch on.
+    services: Vec<str> = []
 }
 
 fn Problems.lines(p: Problems) -> Vec<str> {
     let out = p.config.clone()
     for s in p.settings { out.push(s.clone()) }
+    for s in p.services { out.push(s.clone()) }
     out
 }
 

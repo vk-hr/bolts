@@ -235,6 +235,13 @@ fn Plan.rescale(mut p: Plan, key: u64, scale: bolts.gfx.Scale) {
     p.shown[i].changed = true
 }
 
+/// The largest scale in use. Surfaces learn theirs right after they open.
+fn Plan.scale(p: Plan) -> bolts.gfx.Scale {
+    let most: u32 = 120
+    for s in p.shown { if !s.closed { most = std.num.max(most, s.scale.in_120ths) } }
+    bolts.gfx.Scale { in_120ths: most }
+}
+
 /// A frame is on its way to the screen.
 fn Plan.drew(mut p: Plan, key: u64) {
     let .Some(i) = p.find(key) else { return }

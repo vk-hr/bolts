@@ -8,13 +8,16 @@ Package {
         Dep { name: "bolts.control" }
         Dep { name: "bolts.gfx", allow_ffi: true }
         Dep { name: "bolts.library", allow_ffi: true }
+        Dep { name: "bolts.pictures" }
         Dep { name: "bolts.services", allow_ffi: true }
         Dep { name: "bolts.settings" }
         Dep { name: "bolts.windows", allow_ffi: true }
+        Dep { name: "dbus" }
         Dep { name: "niri" }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "wayland" }
         Dep { name: "wayland.libwayland", allow_ffi: true }
+        Dep { name: "xdg", caps: [.Env, .Fs] }
     ]
     ffi: Ffi { symbols: ["poll", "recv", "send", "close", "prctl", "posix_spawn_file_actions_addclosefrom_np"] }
 }

@@ -11,14 +11,18 @@ pub extern service Native {
     priv fn actions_close_from(mut actions: std.sys.SpawnActions, first: i32) -> i32 = "posix_spawn_file_actions_addclosefrom_np"
 }
 
-/// Waits until one of the descriptors can be read or has ended, or, if it is `writable`, can be
-/// written to. Returns which can be read or have ended. Negative ones are skipped.
-fn wait_any(fds: [i32], writable: i32, timeout_ms: i32) -> Vec<bool> needs { Native } {
+/// A descriptor to wait for. If `write`, also until it can be written to.
+@derive(Copy)
+struct Wait { fd: i32, write: bool = false }
+
+/// Waits until one of them can be read or written to or has ended. Returns which can be read or have
+/// ended. Negative ones are skipped.
+fn wait_any(fds: [Wait], timeout_ms: i32) -> Vec<bool> needs { Native } {
     // struct pollfd { int fd; short events, revents; }, with POLLIN 1 and POLLOUT 4.
     let polled: Vec<u32> = []
-    for fd in fds {
-        polled.push(fd.to_u32())
-        polled.push(if fd == writable { 5 } else { 1 })
+    for w in fds {
+        polled.push(w.fd.to_u32())
+        polled.push(if w.write { 5 } else { 1 })
     }
     if Native.poll(mut polled, fds.len(), timeout_ms) <= 0 { return [false for _ in fds] }
     [polled[i * 2 + 1] >> 16 & ~4 != 0 for i in 0..fds.len()]
@@ -26,12 +30,15 @@ fn wait_any(fds: [i32], writable: i32, timeout_ms: i32) -> Vec<bool> needs { Nat
 
 /// Adds what has arrived on a socket. Returns whether it is still connected.
 fn receive(fd: i32, mut into: std.bytes.Bytes) -> bool needs { Native } {
-    let chunk: Vec<u8> = [0 for _ in 0..16_384]
+    let chunk: Vec<u8> = [0 for _ in 0..65_536]
     // MSG_DONTWAIT. Whatever is left makes the next wait return at once.
     let n = Native.recv(fd, mut chunk, 0x40)
     if n > 0 { into.push_bytes(chunk.view_of()[0..n.to_u64()]) }
     n > 0
 }
+
+/// Connects to a socket. It fails instead of waiting for a program that doesn't accept.
+fn connect_socket(path: str) -> i32 needs { std.os.Libc } fails { std.os.Errno } { std.os.into_raw(std.os.unix_connect_nonblocking(path)?) }
 
 /// Sends everything, and returns whether that worked. Our messages are short and have room.
 fn send_all(fd: i32, bytes: [u8]) -> bool needs { Native } {

@@ -190,6 +190,9 @@ priv fn Drawing.close(move d: Drawing) needs { bolts.gfx.Native } {
 /// The connected monitors.
 pub fn Windows.outputs(w: Windows) -> Vec<Output> { [m.output.clone() for m in w.plan.monitors] }
 
+/// The largest scale of a surface that is open, or 1.
+pub fn Windows.scale(w: Windows) -> bolts.gfx.Scale { w.plan.scale() }
+
 /// Says which surfaces should exist, in place of the last time. Those with an id that is already
 /// open stay open and change where they differ, unless they move to another output. Those whose
 /// output isn't connected open when it comes. Of surfaces with the same id, only the first counts.

@@ -18,7 +18,7 @@ else
   blood build bolts.cli.main --dev -o "$bolts" || exit 1
   export BOLTS_ROOT=$PWD
 fi
-unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY NIRI_SOCKET SWAYSOCK DBUS_SESSION_BUS_ADDRESS
+unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY NIRI_SOCKET SWAYSOCK
 export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1
 
 fail() { echo "FAIL  $1"; echo "bolts said:"; grep -vE '^\[ *[0-9]+\.[0-9]+\]' "$here/log" | tail -n 40; exit 1; }
@@ -298,9 +298,9 @@ pub fn update(mut _my: State, move _msg: Msg, mut _cmds: bolts.Cmds<Msg>) { asse
 pub fn shell(s: bolts.State, _my: State, mut v: bolts.Shell<Msg>) {
     v.bar(s.primary(), .Top, 32) { mut b =>
         b.spacer()
-        b.popup("Trouble") { mut p =>
+        b.popup("trouble", "Trouble") { mut p =>
             p.send("Crash, and some more words", .Crash)
-            p.popup("Below") { mut q => q.text("Deep") }
+            p.popup("below", "Below") { mut q => q.text("Deep") }
         }
     }
     v.panel("note", s.primary(), .BottomLeft, 200) { mut p => p.text("A panel") }
@@ -420,7 +420,10 @@ parts=("$@")
 pids=()
 for part in "${parts[@]}"; do
   mkdir -m 700 "$work/$part"
-  (here=$work/$part; export XDG_RUNTIME_DIR=$here; : > "$here/log"; "$part") > "$work/$part.out" 2>&1 &
+  (here=$work/$part; export XDG_RUNTIME_DIR=$here
+  # Never the user's own buses. Only `services` starts some, and elsewhere there are none.
+  export DBUS_SESSION_BUS_ADDRESS=unix:path=$here/session DBUS_SYSTEM_BUS_ADDRESS=unix:path=$here/system
+  : > "$here/log"; "$part") > "$work/$part.out" 2>&1 &
   pids+=($!)
 done
 status=0
