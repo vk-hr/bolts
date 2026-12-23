@@ -61,6 +61,8 @@ priv fn decoded(path: str, most: u64, side: u32, svg: bool) -> Option<bolts.pict
     let read = std.sys.Fs.read_regular_bounded(path, most) catch { std.sys.IoError { .. } => return .None }
     let bytes = read.view_of()
     if !svg && !bytes.starts_with(b"\x89PNG") && !bytes.starts_with(b"\xff\xd8") { return .None }
-    let pixels = bolts.pictures.decode(bytes, side) catch { _ => return .None }
+    let pixels = bolts.pictures.decode(bytes, side) catch {
+        bolts.pictures.Error.Unsupported | bolts.pictures.Error.Damaged | bolts.pictures.Error.TooLarge => return .None
+    }
     .Some(pixels)
 }

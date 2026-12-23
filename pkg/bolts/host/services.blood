@@ -142,7 +142,7 @@ fn Services.look(mut s: Services, scale: bolts.gfx.Scale, old: bolts.settings.Th
 
 /// Brings the state up to date and loads pictures, as far as it is time for that. Returns whether the
 /// state changed.
-fn Services.fill(mut s: Services, now: u64, mut state: bolts.State, mut windows: bolts.windows.Windows) -> bool needs { bolts.gfx.Native, std.sys.Clock, std.sys.Fs } {
+fn Services.fill(mut s: Services, now: u64, mut state: bolts.State, mut windows: bolts.windows.Windows) -> bool needs { bolts.gfx.Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let changed = false
     if s.stale && now >= s.filled + PACE { s.round(now, mut state, mut windows); changed = true }
     if s.pictures.next() is .None || now < s.loader.ready_at { return changed }
@@ -150,7 +150,10 @@ fn Services.fill(mut s: Services, now: u64, mut state: bolts.State, mut windows:
     let spent: u64 = 0
     while spent < TURN && s.pictures.next() is .Some(l) {
         let pixels = s.loader.load(l, state.theme, s.scale)
-        let shown = if pixels is .Some(p) { try { windows.put_picture(l.id, bolts.gfx.Size { width: p.width, height: p.height }, p.rgba)?; true } catch { _ => false } } else { false }
+        let shown = if pixels is .Some(p) {
+            try { windows.put_picture(l.id, bolts.gfx.Size { width: p.width, height: p.height }, p.rgba)?; true }
+            catch { e => { std.sys.Stdio.eprintln("a picture can't be shown: $e"); false } }
+        } else { false }
         s.pictures.done(l.id, shown)
         spent = std.sys.Clock.now() - now
     }

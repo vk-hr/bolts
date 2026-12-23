@@ -51,8 +51,8 @@ pub fn Shell.panel<Msg>(mut v: Shell<Msg>, id: str, output: Output, corner: Corn
     let own = v.free_id("${output.name}:panel:$id")
     let panel = Panel<Msg> { sheet: Sheet.new<Msg>(std.mem.take(mut v.known), own, output.name, .Right) }
     body(mut panel)
-    let width = panel.sheet.width ?? width
-    v.add(move panel.sheet, .Panel { corner, width })
+    let own_width = panel.sheet.width ?? width
+    v.add(move panel.sheet, .Panel { corner, width: own_width })
 }
 
 /// Toasts to show at once. The others follow when these go.
