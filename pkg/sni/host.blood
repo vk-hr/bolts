@@ -1,0 +1,484 @@
+/// The items in the tray, and what the user does with them.
+namespace sni
+
+/// How long a program may take to answer, in nanoseconds.
+const PATIENCE: u64 = 5_000_000_000
+/// Empty submenus to ask for in one menu, so that a program can't keep us busy.
+const MAX_LATE: u64 = 32
+/// Sizes of one icon to keep.
+const MAX_PIXMAPS: u64 = 16
+
+/// Follows the tray items that are registered with the watcher, whichever program that is. If
+/// there is none yet, or another one takes over, it follows that too.
+///
+/// Pass every event of the connection to [[Host.handle]], and call [[Host.wake]] at the time
+/// [[Host.wake_at]]. The time is any clock that only goes up, in nanoseconds, such as
+/// `std.sys.Clock.now()`. When the connection ends, make a new one on the next connection.
+pub struct Host {
+    priv name: str
+    priv watcher: dbus.Remote
+    /// The unique name of the watcher that we told that we are here, or empty.
+    priv registered: str = ""
+    priv items: Vec<Tracked> = []
+    priv open: Vec<Open> = []
+    priv waiting: Vec<Waiting> = []
+}
+
+/// What happened to an item. For more, ask [[Host.item]] and [[Host.menu]].
+@derive(Eq, Show)
+pub enum Change {
+    /// It came, changed or went.
+    Item { id: str }
+    /// What is in its menu.
+    Menu { id: str }
+}
+
+/// `Passive` is for items that have nothing to say. Most trays hide them.
+@derive(Eq, Show, Copy)
+pub enum Status { Passive, Active, NeedsAttention }
+
+/// A tray item. All text comes from its program, and can be anything.
+@derive(Eq, Show)
+pub struct Item {
+    /// Identifies it: the program's name on the bus and the path of the object.
+    pub id: str
+    /// What the program calls it, always the same. Not always unique: many Electron programs have
+    /// `chrome_status_icon_1`.
+    pub name: str = ""
+    /// Can be empty. See [[Item.label]].
+    pub title: str = ""
+    pub status: Status = .Active
+    pub icon: Icon = Icon {}
+    /// For `NeedsAttention`, instead of `icon`. Often empty.
+    pub attention: Icon = Icon {}
+    /// To draw in a corner of the icon. Often empty.
+    pub overlay: Icon = Icon {}
+    /// Where to look first for the icons it names. Can be empty.
+    pub icon_folder: str = ""
+    pub tooltip: str = ""
+    /// More about it, below the tooltip. Can have simple HTML in it.
+    pub tooltip_body: str = ""
+    /// A click should open the menu, because the program does nothing else with one. We may only
+    /// find out from the first [[Host.activate]].
+    pub only_menu: bool = false
+    /// Whether [[Host.open_menu]] gets a menu that you show. If not, it asks the program to.
+    pub has_menu: bool = false
+}
+
+/// An icon, by name, in several sizes, both or neither.
+@derive(Eq, Show)
+pub struct Icon {
+    /// Of an icon in a theme, or the path of a file.
+    pub name: str = ""
+    pub pixmaps: Vec<Pixmap> = []
+}
+
+/// The bytes may not fit the size.
+@derive(Eq, Show)
+pub struct Pixmap {
+    pub width: i32
+    pub height: i32
+    /// From the top left, 4 bytes each: alpha, red, green and blue.
+    pub argb: Vec<u8>
+}
+
+priv struct Tracked {
+    id: str
+    remote: dbus.Remote
+    /// Its owner, to notice another one.
+    owner: str = ""
+    /// It has no `Activate`.
+    no_activate: bool = false
+    /// Stays after closing, so that it can be shown at once the next time.
+    menu: Option<Menu> = .None
+}
+
+/// A menu that is open.
+priv struct Open {
+    id: str
+    remote: dbus.Remote
+    /// The program and the object that it is from.
+    from: Address
+    /// The submenus that we asked to be filled.
+    late: Vec<i32> = []
+    loading: bool = false
+    /// It changed while it was loading, so load once more.
+    again: bool = false
+}
+
+/// A call whose answer matters.
+priv struct Waiting { serial: u32, id: str, about: About, until: u64 }
+@derive(Eq, Copy)
+priv enum About { Activate { x: i32, y: i32 }, Show, Layout }
+
+/// Starts following. `pid` is the number of this process, for [[host_name]].
+pub fn Host.new(mut bus: dbus.Connection, pid: u32) -> Host fails { dbus.Invalid } {
+    let name = host_name(pid)
+    bus.request_name(name, dbus.NameOptions {})?
+    Host { name, watcher: dbus.Remote.new(mut bus, WATCHER, WATCHER_PATH, WATCHER)? }
+}
+
+/// The ids of all items whose programs are there and answered, the oldest first.
+pub fn Host.ids(h: Host) -> Vec<str> { [t.id.clone() for t in h.items if t.is_there()] }
+
+/// What an item says about itself now. It copies the icons, so ask only when it changed.
+pub fn Host.item(h: Host, id: str) -> Option<Item> {
+    let i = h.find(id)?
+    .Some(h.items[i].describe())
+}
+
+/// What is in an item's menu, once it was opened with [[Host.open_menu]] and the program answered.
+/// If the program can't say, it is empty. After closing it stays as it was.
+pub fn Host.menu(h: Host, id: str) -> Option<view Menu> {
+    let i = h.find(id)?
+    if h.items[i].menu is .Some(m) { .Some(m) } else { .None }
+}
+
+/// Takes in an event, and returns what changed. Events that aren't for it do nothing.
+pub fn Host.handle(mut h: Host, mut bus: dbus.Connection, event: dbus.Event, now: u64) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    h.follow_watcher(mut bus, event, mut changes)
+    for t in mut h.items {
+        let changed = t.remote.handle(mut bus, event)
+        // An answer to `GetAll` that says no isn't an item.
+        if changed { note(mut changes, .Item(t.id.clone())) }
+        let owner = if t.remote.owner() is .Some(o) { o.to_owned() } else { "" }
+        if owner != t.owner {
+            t.owner = owner
+            t.no_activate = false
+            t.menu = .None
+        }
+        // All its signals are about something new. They don't say what, or only partly.
+        if event is .Signal { message } && t.remote.sent(message) && message.interface == ITEM { t.remote.refresh(mut bus) }
+    }
+    h.check_menus(mut bus, now, mut changes)
+    for k in 0..h.open.len() { h.menu_event(mut bus, k, event, now, mut changes) }
+    if event is .Reply { serial, result } { h.answer(mut bus, serial, result, now, mut changes) }
+    changes
+}
+
+/// When to call [[Host.wake]], if nothing arrives before.
+pub fn Host.wake_at(h: Host) -> Option<u64> {
+    let first: Option<u64> = .None
+    for w in h.waiting { if first is .Some(t) && t <= w.until { continue } else { first = .Some(w.until) } }
+    first
+}
+
+/// Gives up on programs that didn't answer. Returns what changed.
+pub fn Host.wake(mut h: Host, mut bus: dbus.Connection, now: u64) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    while h.waiting.find_index({ w => w.until <= now }) is .Some(i) {
+        let .Some(w) = h.waiting.try_remove(i) else { break }
+        bus.forget(w.serial)
+        if w.about == .Layout { h.loaded(mut bus, w.id, .None, now, mut changes) }
+    }
+    changes
+}
+
+// --- What the user does ---
+
+/// A click on the item. `x` and `y` are where, for the program to open something there. Nobody
+/// knows that on Wayland, so 0 is usual.
+///
+/// If the program has no such method, [[Item.only_menu]] becomes true, and the next click should
+/// open the menu. If there is no menu to open either, the program is asked to show its own.
+pub fn Host.activate(mut h: Host, mut bus: dbus.Connection, id: str, x: i32, y: i32, now: u64) {
+    let i = h.find(id) ?? { return }
+    let item = h.items[i].describe()
+    if item.only_menu && !item.has_menu { h.context_menu(mut bus, id, x, y); return }
+    let serial = h.items[i].remote.call(mut bus, "Activate", [.Int32(x), .Int32(y)]) catch { dbus.Invalid { .. } => return }
+    h.waiting.push(Waiting { serial, id: id.clone(), about: .Activate { x, y }, until: later(now) })
+}
+
+/// A click with the middle button.
+pub fn Host.secondary_activate(h: Host, mut bus: dbus.Connection, id: str, x: i32, y: i32) {
+    h.tell(mut bus, id, "SecondaryActivate", [.Int32(x), .Int32(y)])
+}
+
+/// Asks the program to show its own menu, for items without [[Item.has_menu]].
+pub fn Host.context_menu(h: Host, mut bus: dbus.Connection, id: str, x: i32, y: i32) {
+    h.tell(mut bus, id, "ContextMenu", [.Int32(x), .Int32(y)])
+}
+
+/// The wheel turned over the item. Down and right are positive.
+pub fn Host.scroll(h: Host, mut bus: dbus.Connection, id: str, delta: i32, horizontal: bool) {
+    h.tell(mut bus, id, "Scroll", [.Int32(delta), .Str(if horizontal { "horizontal" } else { "vertical" })])
+}
+
+/// Loads the menu and follows it until [[Host.close_menu]]. [[Change.Menu]] says when it is there.
+/// Call it each time that the menu opens. For an item without a menu this is
+/// [[Host.context_menu]].
+pub fn Host.open_menu(mut h: Host, mut bus: dbus.Connection, id: str, now: u64) {
+    let i = h.find(id) ?? { return }
+    let from = h.items[i].menu_address() ?? { h.context_menu(mut bus, id, 0, 0); return }
+    let k = h.open.find_index({ o => o.id == id }) ?? {
+        let remote = dbus.Remote.new(mut bus, from.name, from.path, MENU) catch { dbus.Invalid { .. } => return }
+        h.open.push(Open { id: id.clone(), remote, from })
+        h.open.len() - 1
+    }
+    h.open[k].late.clear()
+    h.show(mut bus, k, 0, now)
+    h.load(mut bus, k, now)
+}
+
+/// The menu isn't on screen any more.
+pub fn Host.close_menu(mut h: Host, mut bus: dbus.Connection, id: str) {
+    let k = h.open.find_index({ o => o.id == id }) ?? { return }
+    for entry in h.open[k].late { send_event(h.open[k].remote, mut bus, entry, "closed") }
+    send_event(h.open[k].remote, mut bus, 0, "closed")
+    h.stop(mut bus, k)
+}
+
+/// The user chose an entry of a menu that was opened. Returns whether that is possible: not for
+/// one that is disabled, hidden, a separator, a submenu or gone. Then close the menu, if you do that.
+pub fn Host.choose(h: Host, mut bus: dbus.Connection, id: str, entry: i32) -> bool {
+    let i = h.find(id) ?? { return false }
+    let .Some(menu) = h.items[i].menu else { return false }
+    if !can_choose(menu.entries, entry) { return false }
+    let .Some(from) = h.items[i].menu_address() else { return false }
+    let call = dbus.Call { to: from.name.clone(), path: from.path.clone(), interface: MENU.clone(), member: "Event", body: event_body(entry, "clicked") }
+    let serial = bus.call(call) catch { dbus.Invalid { .. } => return false }
+    bus.forget(serial)
+    true
+}
+
+// --- Items ---
+
+priv fn Host.find(h: Host, id: str) -> Option<u64> { h.items.find_index({ t => t.id == id && t.is_there() }) }
+
+/// Calls a method of an item without waiting for the answer. Many programs have only some of them.
+priv fn Host.tell(h: Host, mut bus: dbus.Connection, id: str, member: str, move body: Vec<dbus.Value>) {
+    let i = h.find(id) ?? { return }
+    let serial = h.items[i].remote.call(mut bus, member, body) catch { dbus.Invalid { .. } => return }
+    bus.forget(serial)
+}
+
+priv fn Host.follow_watcher(mut h: Host, mut bus: dbus.Connection, event: dbus.Event, mut changes: Vec<Change>) {
+    let changed = h.watcher.handle(mut bus, event)
+    let owner = if h.watcher.owner() is .Some(o) { o.to_owned() } else { "" }
+    if owner != h.registered {
+        h.registered = owner
+        if h.registered != "" {
+            let serial = h.watcher.call(mut bus, "RegisterStatusNotifierHost", [.Str(h.name.clone())]) catch { dbus.Invalid { .. } => 0 }
+            bus.forget(serial)
+        }
+    }
+    if event is .Signal { message } && h.watcher.sent(message) && message.interface == WATCHER {
+        // Not every watcher announces its list as a changed property.
+        h.watcher.refresh(mut bus)
+        // An item that is announced again may have been too early the first time.
+        if message.member == "StatusNotifierItemRegistered" && message.arg(0) is .Some(v) && v.str() is .Some(text) {
+            if Address.parse(text.to_owned(), "", ITEM_PATH) is .Some(at) {
+                let id = at.id()
+                for t in mut h.items { if t.id == id { t.remote.refresh(mut bus) } }
+            }
+        }
+    }
+    if changed { h.sync(mut bus, mut changes) }
+}
+
+/// Follows what the watcher lists, and nothing else.
+priv fn Host.sync(mut h: Host, mut bus: dbus.Connection, mut changes: Vec<Change>) {
+    let listed: Vec<Address> = []
+    if h.watcher.get("RegisteredStatusNotifierItems") is .Some(v) {
+        for v in v.items() ?? [] {
+            if listed.len() == MAX_ITEMS { break }
+            if Address.parse((v.str() ?? "").to_owned(), "", ITEM_PATH) is .Some(at) && !listed.contains(at) { listed.push(at.clone()) }
+        }
+    }
+    while h.items.find_index({ t => !listed.any({ at => at.id() == t.id }) }) is .Some(i) {
+        let .Some(t) = h.items.try_remove(i) else { break }
+        if t.is_there() { note(mut changes, .Item(t.id.clone())) }
+        let Tracked { remote, .. } = move t
+        remote.close(mut bus)
+    }
+    for at in listed {
+        let id = at.id()
+        if h.items.any({ t => t.id == id }) { continue }
+        let remote = dbus.Remote.new(mut bus, at.name, at.path, ITEM) catch { dbus.Invalid { .. } => continue }
+        h.items.push(Tracked { id, remote })
+    }
+}
+
+/// Whether its program runs and said something. Otherwise there is nothing to show.
+priv fn Tracked.is_there(t: Tracked) -> bool { t.remote.is_ready() && t.remote.failure() is .None }
+
+priv fn Tracked.text(t: Tracked, property: str) -> str { if t.remote.get(property) is .Some(v) { (v.str() ?? "").to_owned() } else { "" } }
+
+priv fn Tracked.icon(t: Tracked, name: str, pixmap: str) -> Icon {
+    let pixmaps: Vec<Pixmap> = []
+    if t.remote.get(pixmap) is .Some(v) {
+        for p in v.items() ?? [] {
+            if pixmaps.len() == MAX_PIXMAPS { break }
+            if p.at(0) is .Some(w) && w.i32() is .Some(width) && p.at(1) is .Some(h) && h.i32() is .Some(height) && p.at(2) is .Some(b) && b.bytes() is .Some(argb) {
+                if !argb.is_empty() { pixmaps.push(Pixmap { width, height, argb: argb.to_vec() }) }
+            }
+        }
+    }
+    Icon { name: t.text(name), pixmaps }
+}
+
+priv fn Tracked.describe(t: Tracked) -> Item {
+    let tip = t.remote.get("ToolTip")
+    let is_menu = if t.remote.get("ItemIsMenu") is .Some(v) { v.bool() ?? false } else { false }
+    Item {
+        id: t.id.clone()
+        name: t.text("Id")
+        title: t.text("Title")
+        status: match t.text("Status") { "Passive" => .Passive, "NeedsAttention" => .NeedsAttention, _ => .Active }
+        icon: t.icon("IconName", "IconPixmap")
+        attention: t.icon("AttentionIconName", "AttentionIconPixmap")
+        overlay: t.icon("OverlayIconName", "OverlayIconPixmap")
+        icon_folder: t.text("IconThemePath")
+        tooltip: part(tip, 2)
+        tooltip_body: part(tip, 3)
+        only_menu: is_menu || t.no_activate
+        has_menu: t.menu_address() is .Some(_)
+    }
+}
+
+/// A text in a tooltip, `(sa(iiay)ss)`.
+priv fn part(tip: Option<view dbus.Value>, i: u64) -> str {
+    if tip is .Some(v) && v.at(i) is .Some(text) { (text.str() ?? "").to_owned() } else { "" }
+}
+
+/// The best short text for an item: its title, its tooltip or its name. Discord and others only
+/// have a tooltip.
+pub fn Item.label(i: Item) -> view str { if i.title != "" { i.title } else if i.tooltip != "" { i.tooltip } else { i.name } }
+
+/// Where its menu is, if it has one. Qt and KDE say `/NO_DBUSMENU` for none.
+priv fn Tracked.menu_address(t: Tracked) -> Option<Address> {
+    let path = t.text("Menu")
+    if path == "/" || path == "/NO_DBUSMENU" || !dbus.is_path(path) { return .None }
+    let owner = t.remote.owner()?
+    .Some(Address { name: owner.to_owned(), path })
+}
+
+// --- Menus ---
+
+/// Tells the program that a menu opens. Some fill it on this call, and some on the event.
+priv fn Host.show(mut h: Host, mut bus: dbus.Connection, k: u64, entry: i32, now: u64) {
+    h.ask(mut bus, k, "AboutToShow", [.Int32(entry)], .Show, now)
+    send_event(h.open[k].remote, mut bus, entry, "opened")
+}
+
+/// Asks for the whole menu. This doesn't wait for the answer to `AboutToShow`, because a program
+/// takes one call after the other, and says so if it fills the menu later.
+priv fn Host.load(mut h: Host, mut bus: dbus.Connection, k: u64, now: u64) {
+    if h.open[k].loading { h.open[k].again = true; return }
+    h.open[k].loading = true
+    h.ask(mut bus, k, "GetLayout", [.Int32(0), .Int32(MAX_LEVELS.to_i32()), dbus.strs([])], .Layout, now)
+}
+
+priv fn Host.ask(mut h: Host, mut bus: dbus.Connection, k: u64, member: str, move body: Vec<dbus.Value>, about: About, now: u64) {
+    let serial = h.open[k].remote.call(mut bus, member, body) catch { dbus.Invalid { .. } => return }
+    h.waiting.push(Waiting { serial, id: h.open[k].id.clone(), about, until: later(now) })
+}
+
+priv fn send_event(menu: dbus.Remote, mut bus: dbus.Connection, entry: i32, what: str) {
+    let serial = menu.call(mut bus, "Event", event_body(entry, what)) catch { dbus.Invalid { .. } => return }
+    bus.forget(serial)
+}
+
+/// With no data and no time.
+priv fn event_body(entry: i32, what: str) -> Vec<dbus.Value> { [.Int32(entry), .Str(what.clone()), dbus.variant(.Int32(0)), .Uint32(0)] }
+
+/// Stops following menus whose program or object went, and starts again if there is a new one.
+priv fn Host.check_menus(mut h: Host, mut bus: dbus.Connection, now: u64, mut changes: Vec<Change>) {
+    let k: u64 = 0
+    while k < h.open.len() {
+        let i = h.find(h.open[k].id)
+        let address = if i is .Some(i) { h.items[i].menu_address() } else { Option<Address>.None }
+        if address is .Some(a) && a == h.open[k].from { k += 1; continue }
+        let id = h.open[k].id.clone()
+        h.stop(mut bus, k)
+        if i is .Some(i) {
+            h.items[i].menu = .None
+            note(mut changes, .Menu(id.clone()))
+            if address is .Some(_) { h.open_menu(mut bus, id, now) }
+        }
+    }
+}
+
+priv fn Host.stop(mut h: Host, mut bus: dbus.Connection, k: u64) {
+    let .Some(o) = h.open.try_remove(k) else { return }
+    let Open { id, remote, .. } = move o
+    for w in h.waiting { if w.id == id && !(w.about is .Activate { .. }) { bus.forget(w.serial) } }
+    h.waiting.retain { w => w.id != id || w.about is .Activate { .. } }
+    remote.close(mut bus)
+}
+
+priv fn Host.menu_event(mut h: Host, mut bus: dbus.Connection, k: u64, event: dbus.Event, now: u64, mut changes: Vec<Change>) {
+    let i = h.find(h.open[k].id) ?? { return }
+    if h.open[k].remote.handle(mut bus, event) {
+        let folders = h.folders(k)
+        if h.items[i].menu is .Some(m) && m.icon_folders != folders {
+            h.items[i].menu = .Some(Menu { entries: m.entries.clone(), icon_folders: folders })
+            note(mut changes, .Menu(h.open[k].id.clone()))
+        }
+    }
+    let .Signal { message } = event else { return }
+    if !h.open[k].remote.sent(message) { return }
+    if message.named(MENU, "LayoutUpdated") { h.load(mut bus, k, now) }
+    if message.named(MENU, "ItemsPropertiesUpdated") {
+        let .Some(m) = std.mem.take(mut h.items[i].menu) else { return }
+        if update(mut m.entries, message) { note(mut changes, .Menu(h.open[k].id.clone())) }
+        h.items[i].menu = .Some(m)
+    }
+}
+
+priv fn Host.folders(h: Host, k: u64) -> Vec<str> { if h.open[k].remote.get("IconThemePath") is .Some(v) { v.strs() } else { [] } }
+
+priv fn Host.answer(mut h: Host, mut bus: dbus.Connection, serial: u32, result: Result<Vec<dbus.Value>, dbus.Failure>, now: u64, mut changes: Vec<Change>) {
+    let at = h.waiting.find_index({ w => w.serial == serial }) ?? { return }
+    let .Some(w) = h.waiting.try_remove(at) else { return }
+    match w.about {
+        .Activate { x, y } => {
+            let .Err(e) = result else { return }
+            if e.name != "org.freedesktop.DBus.Error.UnknownMethod" && e.name != "org.freedesktop.DBus.Error.UnknownInterface" && e.name != "org.freedesktop.DBus.Error.NotSupported" { return }
+            let i = h.find(w.id) ?? { return }
+            h.items[i].no_activate = true
+            note(mut changes, .Item(w.id.clone()))
+            if h.items[i].menu_address() is .None { h.context_menu(mut bus, w.id, x, y) }
+        }
+        .Show => {
+            let k = h.open.find_index({ o => o.id == w.id }) ?? { return }
+            if result is .Ok(body) && body.len() == 1 && body[0].bool() == .Some(true) { h.load(mut bus, k, now) }
+        }
+        .Layout => {
+            let entries = match result { .Ok(body) if body.len() == 2 => Option<Vec<Entry>>.Some(read_layout(body[1])), _ => Option<Vec<Entry>>.None }
+            h.loaded(mut bus, w.id, move entries, now, mut changes)
+        }
+    }
+}
+
+/// A menu arrived, or won't.
+priv fn Host.loaded(mut h: Host, mut bus: dbus.Connection, id: str, move entries: Option<Vec<Entry>>, now: u64, mut changes: Vec<Change>) {
+    let k = h.open.find_index({ o => o.id == id }) ?? { return }
+    let i = h.find(id) ?? { return }
+    h.open[k].loading = false
+    let again = std.mem.take(mut h.open[k].again)
+    let arrived = entries is .Some(_)
+    // What was there before is better than nothing.
+    if !arrived && h.items[i].menu is .Some(_) { return }
+    let menu = Menu { entries: move entries ?? [], icon_folders: h.folders(k) }
+    let empty: Vec<i32> = []
+    push_empty(menu.entries, mut empty)
+    if h.items[i].menu != .Some(menu.clone()) {
+        h.items[i].menu = .Some(menu)
+        note(mut changes, .Menu(id.clone()))
+    }
+    if !arrived { return }
+    for entry in empty {
+        if h.open[k].late.len() == MAX_LATE { break }
+        if h.open[k].late.contains(entry) { continue }
+        h.open[k].late.push(entry)
+        h.show(mut bus, k, entry, now)
+        again = true
+    }
+    if again { h.load(mut bus, k, now) }
+}
+
+priv fn note(mut changes: Vec<Change>, move c: Change) { if !changes.contains(c) { changes.push(c) } }
+
+priv fn later(now: u64) -> u64 { now.saturating_add(PATIENCE) }

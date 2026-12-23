@@ -1,0 +1,523 @@
+/// Against a real `dbus-daemon`, which every test starts for itself. Never the user's own bus.
+namespace sni.bus_tests
+
+const BUS: str = "org.freedesktop.DBus"
+const WATCHER: str = "org.kde.StatusNotifierWatcher"
+const ITEM: str = "org.kde.StatusNotifierItem"
+const MENU: str = "com.canonical.dbusmenu"
+const SECOND: u64 = 1_000_000_000
+
+struct Daemon { folder: std.r#test.TempDir, child: std.sys.ReadPipeChild, path: str }
+
+fn Daemon.start() -> Daemon needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let config = std.sys.Env.var("BOLTS_TEST_BUS") ?? { fail std.sys.io(.Invalid, "BOLTS_TEST_BUS isn't set. Run this in the Nix shell") }
+    // A socket's path must be short.
+    let folder = std.r#test.TempDir.new_in("/tmp", "sni")?
+    let path = "${folder.path()}/bus"
+    // If a test fails, nothing stops the daemon but `timeout`.
+    let words = ["timeout", "--foreground", "60", "dbus-daemon", "--config-file=$config", "--nofork", "--print-address", "--address=unix:path=$path"]
+    let argv: Vec<std.bytes.Bytes> = []
+    for w in words { let b = std.bytes.Bytes.new(); b.push_str(w); argv.push(b) }
+    let command = std.sys.RawCommand.new(move argv)
+    let child = std.sys.spawn_stdout_raw(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => { folder.close_quiet(); fail e } }
+    // It prints the address when it is ready.
+    let ready = std.bytes.Bytes.new()
+    let _ = child.read_some(mut ready) catch { std.sys.IoError { .. } => 0 }
+    Daemon { folder, child, path }
+}
+
+fn Daemon.stop(move d: Daemon) needs { std.sys.Fs, std.sys.Process } {
+    let Daemon { folder, child, .. } = move d
+    child.abort()
+    folder.close_quiet()
+}
+
+/// A program on the bus.
+struct Client { socket: std.os.Fd, bus: dbus.Connection, name: str }
+
+fn Daemon.join(d: Daemon) -> Client needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let c = Client { socket: std.sys.Unix.connect(d.path)?, bus: dbus.Connection.new(), name: "" }
+    let first = c.settle() catch { e => { c.leave(); fail e } }
+    if first.len() > 0 && first[0] is .Connected(name) { c.name = name.clone() }
+    c
+}
+
+fn Client.leave(move c: Client) needs { std.sys.Net, std.sys.Stdio } {
+    std.sys.Net.close(move c.socket) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not close the socket") }
+}
+
+/// As if the program ended.
+fn Client.crash(mut c: Client) needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.shutdown_write(c.socket)? }
+
+/// Everything that happened to it until now. The bus handles messages in order, so once it
+/// answers, it has handled and delivered everything before.
+fn Client.settle(mut c: Client) -> Vec<dbus.Event> needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let last = c.bus.call(dbus.Call { to: BUS.clone(), path: "/org/freedesktop/DBus", interface: BUS.clone(), member: "GetId" })?
+    let out: Vec<dbus.Event> = []
+    loop {
+        while c.bus.next()? is .Some(e) {
+            if e is .Reply { serial, .. } && serial == last { return out }
+            out.push(e)
+        }
+        if !c.bus.output().is_empty() {
+            let n = std.sys.Net.send_from(c.socket, c.bus.output(), 0)?
+            c.bus.sent(n)
+            continue
+        }
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(c.socket, mut bytes, 65536)? == 0 { fail std.sys.io(.Invalid, "the bus closed the connection") }
+        c.bus.feed(bytes.view_of())
+    }
+}
+
+/// A program that shows a tray, and can be the watcher.
+struct Tray { c: Client, watcher: Option<sni.Watcher>, host: sni.Host, now: u64 = 0, changes: Vec<sni.Change> = [] }
+
+fn Tray.start(d: Daemon, pid: u32, watch: bool) -> Tray needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let bus = dbus.Connection.new()
+    let watcher = if watch { Option<sni.Watcher>.Some(sni.Watcher.new(mut bus, sni.host_name(pid))?) } else { Option<sni.Watcher>.None }
+    let host = sni.Host.new(mut bus, pid)?
+    let t = Tray { c: Client { socket: std.sys.Unix.connect(d.path)?, bus, name: "" }, watcher, host }
+    errdefer t.c.leave()
+    t.run()?
+    t
+}
+
+/// Handles everything until now, and what follows from talking to itself.
+fn Tray.run(mut t: Tray) needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    for _ in 0..4 {
+        for e in t.c.settle()? {
+            if std.mem.take(mut t.watcher) is .Some(w) { w.handle(mut t.c.bus, e); t.watcher = .Some(w) }
+            for x in t.host.handle(mut t.c.bus, e, t.now) { t.changes.push(x.clone()) }
+        }
+    }
+}
+
+/// `label` of every item, with `!` if it wants attention and in brackets if it is passive.
+fn Tray.labels(t: Tray) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in t.host.ids() {
+        if t.host.item(id) is .Some(i) { out.push(match i.status { .Passive => "(${i.label()})", .Active => i.label().to_owned(), .NeedsAttention => "${i.label()}!" }) }
+    }
+    out
+}
+
+/// The labels of a menu, with those of submenus in brackets.
+fn Tray.menu(t: Tray, id: str) -> str { if t.host.menu(id) is .Some(m) { line(m.entries) } else { "none" } }
+
+fn line(entries: [sni.Entry]) -> str {
+    std.text.join([if e.submenu { "${e.label}(${line(e.children)})" } else { e.label.clone() } for e in entries], " ")
+}
+
+/// A program with a tray item.
+struct App {
+    c: Client
+    /// What `GetLayout` returns.
+    layout: dbus.Value
+    /// Calls that arrived.
+    heard: Vec<str> = []
+    /// It takes calls, and never answers.
+    hangs: bool = false
+    /// What `AboutToShow` returns.
+    needs_update: bool = false
+    /// Its submenu 7 is empty until it is about to show.
+    late: bool = false
+}
+
+fn App.start(d: Daemon, title: str, path: str, activates: bool) -> App needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let c = d.join()?
+    errdefer c.leave()
+    let click = [("x", "i"), ("y", "i")]
+    let methods: Vec<dbus.Method> = [dbus.Method { name: "ContextMenu", takes: click.to_vec() }, dbus.Method { name: "Scroll", takes: [("delta", "i"), ("orientation", "s")] }, dbus.Method { name: "SecondaryActivate", takes: click.to_vec() }]
+    if activates { methods.push(dbus.Method { name: "Activate", takes: click.to_vec() }) }
+    let pixmap = dbus.Value.Array { of: "(iiay)", items: [.Struct([.Int32(1), .Int32(1), .Bytes([255, 1, 2, 3])])] }
+    c.bus.export(path, dbus.Interface { name: ITEM.clone(), methods, properties: [
+        dbus.Property { name: "Id", value: .Str("app") }, dbus.Property { name: "Title", value: .Str(title.clone()) }
+        dbus.Property { name: "Status", value: .Str("Active") }, dbus.Property { name: "Menu", value: .Path("/Menu") }
+        dbus.Property { name: "IconName", value: .Str("mail") }, dbus.Property { name: "IconPixmap", value: pixmap }
+        dbus.Property { name: "IconThemePath", value: .Str("/icons") }
+        dbus.Property { name: "ToolTip", value: .Struct([.Str(""), .Array { of: "(iiay)", items: [] }, .Str("Tip"), .Str("More")]) }
+    ] })?
+    c.bus.export("/Menu", dbus.Interface { name: MENU.clone(), methods: [
+        dbus.Method { name: "GetLayout", takes: [("", "i"), ("", "i"), ("", "as")], returns: [("", "u"), ("", "(ia{sv}av)")] }
+        dbus.Method { name: "AboutToShow", takes: [("", "i")], returns: [("", "b")] }
+        dbus.Method { name: "Event", takes: [("", "i"), ("", "s"), ("", "v"), ("", "u")] }
+    ], properties: [dbus.Property { name: "IconThemePath", value: dbus.strs(["/menu-icons"]) }] })?
+    App { c, layout: node(0, "", []) }
+}
+
+fn App.register(mut a: App, service: str) needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let _ = a.c.bus.call(dbus.Call { to: WATCHER.clone(), path: "/StatusNotifierWatcher", interface: WATCHER.clone(), member: "RegisterStatusNotifierItem", body: [.Str(service.clone())] })?
+    a.run()?
+}
+
+fn App.set(mut a: App, path: str, name: str, move value: dbus.Value, signal: str) fails { dbus.Invalid } {
+    a.c.bus.set_property(path, ITEM, name, move value)?
+    a.c.bus.emit(dbus.Signal { path: path.clone(), interface: ITEM.clone(), member: signal.clone() })?
+}
+
+fn App.tell_layout(mut a: App) fails { dbus.Invalid } {
+    a.c.bus.emit(dbus.Signal { path: "/Menu", interface: MENU.clone(), member: "LayoutUpdated", body: [.Uint32(2), .Int32(0)] })?
+}
+
+fn App.run(mut a: App) needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    for e in a.c.settle()? {
+        let .Call(m) = e else { continue }
+        let args: Vec<str> = []
+        for v in m.body { if v.i32() is .Some(n) { args.push("$n") } else if v.str() is .Some(s) { args.push("$s") } }
+        a.heard.push("${m.member} ${std.text.join(args, " ")}")
+        if a.hangs { continue }
+        if m.member == "AboutToShow" && a.late && m.body[0].i32() == .Some(7) { a.layout = node(0, "", [node(7, "Late", [node(8, "Here", [])])]) }
+        a.c.bus.reply(m, match m.member { "GetLayout" => [dbus.Value.Uint32(1), a.layout.clone()], "AboutToShow" => [.Bool(a.needs_update)], _ => [] })?
+    }
+    let _ = a.c.settle()?
+}
+
+fn App.take(mut a: App) -> Vec<str> { std.mem.take(mut a.heard) }
+
+/// An entry, which opens a submenu if it has a capital letter as in `Late` or children.
+fn node(id: i32, label: str, move children: Vec<dbus.Value>) -> dbus.Value {
+    let properties: Vec<(str, dbus.Value)> = [("label", .Str(label.clone()))]
+    if id == 7 || !children.is_empty() { properties.push(("children-display", .Str("submenu"))) }
+    .Struct([.Int32(id), dbus.dict(move properties), .Array { of: "v", items: [dbus.variant(c.clone()) for c in children] }])
+}
+
+/// Lets both talk until nothing is left to say.
+fn talk(mut t: Tray, mut a: App) needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    for _ in 0..4 { t.run()?; a.run()? }
+    t.run()?
+}
+
+
+test "items come, change and go" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let t = Tray.start(d, 1, true)?
+        defer t.c.leave()
+        if t.watcher is .Some(w) { assert w.is_active() }
+        // By path as libayatana-appindicator does, by its unique name as Qt does, and by another name.
+        let a = App.start(d, "path", "/org/ayatana/NotificationItem/app", true)?
+        defer a.c.leave()
+        a.register("/org/ayatana/NotificationItem/app")?
+        let b = App.start(d, "unique", "/StatusNotifierItem", true)?
+        defer b.c.leave()
+        b.register(b.c.name.clone())?
+        let c = App.start(d, "named", "/StatusNotifierItem", true)?
+        defer c.c.leave()
+        c.c.bus.request_name("org.kde.StatusNotifierItem-5-1", dbus.NameOptions {})?
+        c.register("org.kde.StatusNotifierItem-5-1")?
+        talk(mut t, mut a)?
+        talk(mut t, mut b)?
+        talk(mut t, mut c)?
+        assert t.labels() == ["path", "unique", "named"]
+        assert t.host.ids() == ["${a.c.name}/org/ayatana/NotificationItem/app", "${b.c.name}/StatusNotifierItem", "org.kde.StatusNotifierItem-5-1/StatusNotifierItem"]
+        let id = t.host.ids()[1].clone()
+        assert t.host.item(id) == .Some(sni.Item {
+            id: id.clone(), name: "app", title: "unique", icon: sni.Icon { name: "mail", pixmaps: [sni.Pixmap { width: 1, height: 1, argb: [255, 1, 2, 3] }] }
+            icon_folder: "/icons", tooltip: "Tip", tooltip_body: "More", has_menu: true
+        })
+
+        // Registering twice changes nothing.
+        t.changes.clear()
+        b.register("/StatusNotifierItem")?
+        talk(mut t, mut b)?
+        assert t.changes == [] && t.labels() == ["path", "unique", "named"]
+
+        b.set("/StatusNotifierItem", "Title", .Str("new"), "NewTitle")?
+        b.set("/StatusNotifierItem", "Status", .Str("NeedsAttention"), "NewStatus")?
+        talk(mut t, mut b)?
+        assert t.labels() == ["path", "new!", "named"] && t.changes.all { x => x == .Item(id.clone()) }
+        b.set("/StatusNotifierItem", "Status", .Str("Passive"), "NewStatus")?
+        b.set("/StatusNotifierItem", "Title", .Str(""), "NewTitle")?
+        talk(mut t, mut b)?
+        assert t.labels() == ["path", "(Tip)", "named"]
+
+        t.changes.clear()
+        b.c.crash()?
+        c.c.crash()?
+        while t.host.ids().len() > 1 { t.run()? }
+        assert t.labels() == ["path"] && t.changes.contains(.Item(id.clone()))
+    }
+}
+
+test "a watcher that others can use" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let t = Tray.start(d, 1, true)?
+        defer t.c.leave()
+        // A program that only watches the watcher, as older hosts and items do.
+        let c = d.join()?
+        defer c.leave()
+        let r = dbus.Remote.new(mut c.bus, WATCHER, "/StatusNotifierWatcher", WATCHER)?
+        let heard: Vec<str> = []
+        for _ in 0..3 { for e in c.settle()? { let _ = r.handle(mut c.bus, e) }; t.run()? }
+        assert r.get("IsStatusNotifierHostRegistered") is .Some(v) && v.bool() == .Some(true)
+        assert r.get("ProtocolVersion") is .Some(v) && v.i32() == .Some(0)
+        let a = App.start(d, "a", "/StatusNotifierItem", true)?
+        defer a.c.leave()
+        // Someone else can register it, and wrong ones are refused.
+        for service in [a.c.name.clone(), "no name", "/a//b", ":9.9", "org.example.Nobody"] {
+            let _ = r.call(mut c.bus, "RegisterStatusNotifierItem", [.Str(service.clone())])?
+        }
+        for _ in 0..4 {
+            for e in c.settle()? {
+                let _ = r.handle(mut c.bus, e)
+                match e {
+                    .Signal { message } if message.interface == WATCHER => heard.push("${message.member} ${if message.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }}")
+                    .Reply { result: .Err(f), .. } => heard.push(f.name.clone())
+                    _ => ()
+                }
+            }
+            t.run()?
+        }
+        let id = "${a.c.name}/StatusNotifierItem"
+        assert heard == ["org.freedesktop.DBus.Error.InvalidArgs", "org.freedesktop.DBus.Error.InvalidArgs", "StatusNotifierItemRegistered $id"]
+        assert r.get("RegisteredStatusNotifierItems") is .Some(v) && v.strs() == [id.clone()]
+        a.c.crash()?
+        heard.clear()
+        while heard.is_empty() {
+            t.run()?
+            for e in c.settle()? { let _ = r.handle(mut c.bus, e); if e is .Signal { message } && message.interface == WATCHER { heard.push(message.member.clone()) } }
+        }
+        assert std.text.join(heard, ",") == "StatusNotifierItemUnregistered"
+        assert r.get("RegisteredStatusNotifierItems") is .Some(v) && v.strs() == []
+    }
+}
+
+test "another program is the watcher, and then we are" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let first = Tray.start(d, 1, true)?
+        defer first.c.leave()
+        let t = Tray.start(d, 2, true)?
+        defer t.c.leave()
+        if t.watcher is .Some(w) { assert !w.is_active() }
+        let a = App.start(d, "a", "/StatusNotifierItem", true)?
+        defer a.c.leave()
+        a.register("/StatusNotifierItem")?
+        for _ in 0..3 { first.run()?; talk(mut t, mut a)? }
+        assert t.labels() == ["a"] && first.labels() == ["a"]
+        // It leaves, so we become the watcher. Programs notice, and register again.
+        a.c.bus.add_match(dbus.Match { sender: BUS.clone(), member: "NameOwnerChanged", arg0: WATCHER.clone() })?
+        let _ = a.c.settle()?
+        first.c.crash()?
+        while t.watcher is .Some(w) && !w.is_active() { t.run()? }
+        // Qt only registers again if there was no watcher in between.
+        let without = false
+        for e in a.c.settle()? { if e is .Signal { message } && message.body[2].str() == .Some("") { without = true } }
+        assert without
+        t.run()?
+        assert t.labels() == []
+        a.register("/StatusNotifierItem")?
+        talk(mut t, mut a)?
+        assert t.labels() == ["a"]
+    }
+}
+
+test "a host without a watcher, until there is one" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let t = Tray.start(d, 1, false)?
+        defer t.c.leave()
+        assert t.labels() == []
+        let w = Tray.start(d, 2, true)?
+        defer w.c.leave()
+        let a = App.start(d, "a", "/StatusNotifierItem", true)?
+        defer a.c.leave()
+        a.register("/StatusNotifierItem")?
+        for _ in 0..3 { w.run()?; talk(mut t, mut a)? }
+        assert t.labels() == ["a"]
+    }
+}
+
+test "clicks" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let t = Tray.start(d, 1, true)?
+        defer t.c.leave()
+        let a = App.start(d, "a", "/StatusNotifierItem", true)?
+        defer a.c.leave()
+        a.register("/StatusNotifierItem")?
+        talk(mut t, mut a)?
+        let id = t.host.ids()[0].clone()
+        t.host.activate(mut t.c.bus, id, 3, 4, 0)
+        t.host.secondary_activate(mut t.c.bus, id, 0, 0)
+        t.host.scroll(mut t.c.bus, id, -120, false)
+        t.host.activate(mut t.c.bus, "nobody", 0, 0, 0)
+        talk(mut t, mut a)?
+        assert a.take() == ["Activate 3 4", "SecondaryActivate 0 0", "Scroll -120 vertical"]
+        assert t.host.item(id) is .Some(i) && !i.only_menu && t.host.wake_at() is .None
+
+        // This one can't be activated, which shows on the first try.
+        let b = App.start(d, "b", "/StatusNotifierItem", false)?
+        defer b.c.leave()
+        b.register("/StatusNotifierItem")?
+        talk(mut t, mut b)?
+        let id = t.host.ids()[1].clone()
+        t.changes.clear()
+        t.host.activate(mut t.c.bus, id, 0, 0, 0)
+        talk(mut t, mut b)?
+        assert t.changes == [.Item(id.clone())] && b.take() == []
+        assert t.host.item(id) is .Some(i) && i.only_menu
+        // Without a menu that we could show, it shows its own.
+        b.set("/StatusNotifierItem", "Menu", .Path("/NO_DBUSMENU"), "NewMenu")?
+        talk(mut t, mut b)?
+        t.host.activate(mut t.c.bus, id, 0, 0, 0)
+        t.host.open_menu(mut t.c.bus, id, 0)
+        talk(mut t, mut b)?
+        assert b.take() == ["ContextMenu 0 0", "ContextMenu 0 0"]
+    }
+}
+
+test "a menu, from opening to choosing" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let t = Tray.start(d, 1, true)?
+        defer t.c.leave()
+        let a = App.start(d, "a", "/StatusNotifierItem", true)?
+        defer a.c.leave()
+        a.register("/StatusNotifierItem")?
+        a.layout = node(0, "", [node(1, "One", []), node(2, "More", [node(3, "Two", [])])])
+        talk(mut t, mut a)?
+        let id = t.host.ids()[0].clone()
+        assert t.menu(id) == "none" && !t.host.choose(mut t.c.bus, id, 1)
+        t.changes.clear()
+        t.host.open_menu(mut t.c.bus, id, 0)
+        talk(mut t, mut a)?
+        assert t.menu(id) == "One More(Two)" && t.changes == [.Menu(id.clone())]
+        assert t.host.menu(id) is .Some(m) && m.icon_folders == ["/menu-icons"]
+        assert a.take() == ["AboutToShow 0", "Event 0 opened 0 0", "GetLayout 0 8"]
+
+        // It changes while it is open.
+        a.layout = node(0, "", [node(1, "One", []), node(4, "Three", [])])
+        a.tell_layout()?
+        talk(mut t, mut a)?
+        assert t.menu(id) == "One Three"
+        a.c.bus.emit(dbus.Signal { path: "/Menu", interface: MENU.clone(), member: "ItemsPropertiesUpdated", body: [
+            .Array { of: "(ia{sv})", items: [.Struct([.Int32(4), dbus.dict([("label", .Str("Four"))])])] }, .Array { of: "(ias)", items: [] }
+        ] })?
+        talk(mut t, mut a)?
+        assert t.menu(id) == "One Four" && a.take() == ["GetLayout 0 8"]
+
+        assert !t.host.choose(mut t.c.bus, id, 3) && t.host.choose(mut t.c.bus, id, 4)
+        t.host.close_menu(mut t.c.bus, id)
+        a.tell_layout()?
+        talk(mut t, mut a)?
+        assert a.take() == ["Event 4 clicked 0 0", "Event 0 closed 0 0"]
+        assert t.menu(id) == "One Four" && t.host.wake_at() is .None
+
+        // It says that opening changes something, and is asked again.
+        a.needs_update = true
+        t.host.open_menu(mut t.c.bus, id, 0)
+        talk(mut t, mut a)?
+        assert a.take().count({ x => x == "GetLayout 0 8" }) == 2 && t.menu(id) == "One Three"
+
+        // Another object has the menu now.
+        a.set("/StatusNotifierItem", "Menu", .Path("/NO_DBUSMENU"), "NewMenu")?
+        talk(mut t, mut a)?
+        assert t.menu(id) == "none"
+        t.changes.clear()
+        a.c.crash()?
+        while !t.host.ids().is_empty() { t.run()? }
+        assert t.changes == [.Item(id.clone())]
+    }
+}
+
+test "a submenu that is filled when it opens" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let t = Tray.start(d, 1, true)?
+        defer t.c.leave()
+        let a = App.start(d, "a", "/StatusNotifierItem", true)?
+        defer a.c.leave()
+        a.register("/StatusNotifierItem")?
+        a.layout = node(0, "", [node(7, "Late", [])])
+        a.late = true
+        talk(mut t, mut a)?
+        let id = t.host.ids()[0].clone()
+        t.host.open_menu(mut t.c.bus, id, 0)
+        talk(mut t, mut a)?
+        assert t.menu(id) == "Late(Here)"
+        // One that stays empty is asked once.
+        a.late = false
+        a.layout = node(0, "", [node(7, "Late", [])])
+        a.tell_layout()?
+        let _ = a.take()
+        talk(mut t, mut a)?
+        a.tell_layout()?
+        talk(mut t, mut a)?
+        assert t.menu(id) == "Late()"
+        assert std.text.join(a.take(), ",") == "GetLayout 0 8,GetLayout 0 8"
+        t.host.close_menu(mut t.c.bus, id)
+        talk(mut t, mut a)?
+        assert a.take() == ["Event 7 closed 0 0", "Event 0 closed 0 0"]
+    }
+}
+
+test "a program that never answers holds up nobody" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let t = Tray.start(d, 1, true)?
+        defer t.c.leave()
+        // This one doesn't even say its properties.
+        let dead = App.start(d, "dead", "/StatusNotifierItem", true)?
+        defer dead.c.leave()
+        dead.register("/StatusNotifierItem")?
+        let slow = App.start(d, "slow", "/StatusNotifierItem", true)?
+        defer slow.c.leave()
+        slow.register("/StatusNotifierItem")?
+        slow.hangs = true
+        let a = App.start(d, "a", "/StatusNotifierItem", true)?
+        defer a.c.leave()
+        a.register("/StatusNotifierItem")?
+        a.layout = node(0, "", [node(1, "One", [])])
+        talk(mut t, mut slow)?
+        talk(mut t, mut a)?
+        assert t.labels() == ["slow", "a"]
+        let ids = t.host.ids()
+        t.host.open_menu(mut t.c.bus, ids[0], SECOND)
+        t.host.activate(mut t.c.bus, ids[0], 0, 0, 2 * SECOND)
+        t.host.open_menu(mut t.c.bus, ids[1], SECOND)
+        talk(mut t, mut slow)?
+        talk(mut t, mut a)?
+        assert t.menu(ids[1]) == "One" && t.menu(ids[0]) == "none"
+        assert t.host.wake_at() == .Some(6 * SECOND) && t.host.wake(mut t.c.bus, 6 * SECOND - 1) == []
+        // After 5 seconds its menu is empty.
+        assert t.host.wake(mut t.c.bus, 6 * SECOND) == [.Menu(ids[0].clone())]
+        assert t.menu(ids[0]) == "" && t.host.wake_at() == .Some(7 * SECOND)
+        assert t.host.wake(mut t.c.bus, 7 * SECOND) == [] && t.host.wake_at() is .None
+        // It works again, and says so.
+        slow.hangs = false
+        slow.layout = node(0, "", [node(1, "Back", [])])
+        slow.tell_layout()?
+        talk(mut t, mut slow)?
+        assert t.menu(ids[0]) == "Back"
+    }
+}
+
+test "an item that is registered before it is there" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let t = Tray.start(d, 1, true)?
+        defer t.c.leave()
+        let a = App.start(d, "a", "/Other", true)?
+        defer a.c.leave()
+        a.register("/Early")?
+        talk(mut t, mut a)?
+        assert t.labels() == []
+        a.c.bus.export("/Early", dbus.Interface { name: ITEM.clone(), properties: [dbus.Property { name: "Id", value: .Str("early") }, dbus.Property { name: "Menu", value: .Str("not a path") }] })?
+        a.register("/Early")?
+        talk(mut t, mut a)?
+        assert t.labels() == ["early"]
+        assert t.host.item(t.host.ids()[0]) is .Some(i) && !i.has_menu && i.icon == sni.Icon {}
+    }
+}

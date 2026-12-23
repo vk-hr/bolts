@@ -1,0 +1,78 @@
+namespace sni
+
+/// A `(ia{sv}av)`.
+priv fn node(id: i32, move properties: Vec<(str, dbus.Value)>, move children: Vec<dbus.Value>) -> dbus.Value {
+    .Struct([.Int32(id), dbus.dict(move properties), .Array { of: "v", items: [dbus.variant(c.clone()) for c in children] }])
+}
+
+priv fn entry(move properties: Vec<(str, dbus.Value)>) -> Entry { read_layout(node(0, [], [node(1, move properties, [])]))[0].clone() }
+
+test "an entry has the defaults of dbusmenu, and what the program says" {
+    assert entry([]) == Entry { id: 1 }
+    assert entry([("label", .Str("_Quit")), ("enabled", .Bool(false)), ("visible", .Bool(false)), ("icon-name", .Str("exit")), ("icon-data", .Bytes([1, 2]))])
+        == Entry { id: 1, label: "Quit", enabled: false, visible: false, icon: "exit", png: [1, 2] }
+    assert entry([("type", .Str("separator"))]).separator
+    assert entry([("children-display", .Str("submenu"))]).submenu
+    let states: Vec<Option<bool>> = []
+    for state in [0i32, 1, 2, -1] {
+        let e = entry([("toggle-state", .Int32(state)), ("toggle-type", .Str("radio"))])
+        assert e.toggle == .Radio
+        states.push(e.checked)
+    }
+    assert states == [.Some(false), .Some(true), .None, .None]
+    // Values of other types count as not sent.
+    assert entry([("label", .Int32(1)), ("enabled", .Str("no")), ("toggle-state", .Str("1")), ("icon-data", .Str("x")), ("type", .Bool(true)), ("x-other", .Byte(1))]) == Entry { id: 1 }
+}
+
+test "underscores in labels" {
+    let shown = [entry([("label", .Str(label.clone()))]).label.clone() for label in ["_File", "Save _as", "a__b", "___x", "snake_case_name", "_", "____"]]
+    assert shown == ["File", "Save as", "a_b", "_x", "snakecasename", "", "__"]
+}
+
+test "a menu ends at 8 levels and 1000 entries" {
+    let deep = node(20, [], [])
+    for id in 1..20i32 { deep = node(20 - id, [], [deep]) }
+    let levels: u64 = 0
+    let at = read_layout(node(0, [], [deep]))
+    while !at.is_empty() { levels += 1; at = at[0].children.clone() }
+    assert levels == 8
+    let wide = [node(id, [], [node(id + 10000, [], [])]) for id in 1..900i32]
+    let entries = read_layout(node(0, [], wide))
+    assert entries.len() == 500 && entries.all { e => e.children.len() == 1 }
+}
+
+test "a layout that isn't one" {
+    for v in [dbus.Value.Byte(1), dbus.strs(["a", "b", "c"]), .Struct([.Int32(0)]), .Struct([.Int32(0), .Byte(1), .Array { of: "v", items: [dbus.variant(.Byte(1)), dbus.variant(.Struct([.Str("x"), .Byte(1), .Byte(1)]))] }])] {
+        assert read_layout(v) == []
+    }
+    assert read_layout(.Struct([.Int32(0), .Byte(1), .Array { of: "v", items: [.Struct([.Int32(7), .Byte(1), .Byte(1)])] }])) == [Entry { id: 7 }]
+}
+
+priv fn updated(move new: Vec<dbus.Value>, move gone: Vec<dbus.Value>) -> dbus.Message {
+    dbus.Message { kind: .Signal, serial: 1, body: [.Array { of: "(ia{sv})", items: new }, .Array { of: "(ias)", items: gone }] }
+}
+
+test "changed properties" {
+    let entries = read_layout(node(0, [], [node(1, [("label", .Str("a"))], [node(2, [("label", .Str("b")), ("enabled", .Bool(false))], [])])]))
+    let to = updated([.Struct([.Int32(2), dbus.dict([("label", .Str("c"))])]), .Struct([.Int32(9), dbus.dict([("label", .Str("c"))])])], [.Struct([.Int32(2), dbus.strs(["enabled"])])])
+    assert update(mut entries, to)
+    assert entries[0].children == [Entry { id: 2, label: "c" }] && entries[0].label == "a"
+    assert !update(mut entries, to)
+    assert !update(mut entries, dbus.Message { kind: .Signal, serial: 1, body: [.Byte(1)] })
+}
+
+test "what can be chosen" {
+    let entries = [
+        Entry { id: 1 }, Entry { id: 2, enabled: false }, Entry { id: 3, visible: false }, Entry { id: 4, separator: true }
+        Entry { id: 5, submenu: true, children: [Entry { id: 6 }] }, Entry { id: 7, submenu: true, enabled: false, children: [Entry { id: 8 }] }
+    ]
+    assert [id for id in 0..10i32 if can_choose(entries, id)] == [1, 6]
+}
+
+test "addresses of items" {
+    let shown: Vec<str> = []
+    for text in ["/org/a/Item", "org.a.B", ":1.5", ":1.5/Other", "org.a.B/Other/Path", "", "/", "nodots", "/a//b", "org.a.B/", "x".repeat(2000)] {
+        shown.push(if Address.parse(text, ":1.9", ITEM_PATH) is .Some(a) { a.id() } else { "-" })
+    }
+    assert shown == [":1.9/org/a/Item", "org.a.B/StatusNotifierItem", ":1.5/StatusNotifierItem", ":1.5/Other", "org.a.B/Other/Path", "-", ":1.9/", "-", "-", "org.a.B/", "-"]
+}
