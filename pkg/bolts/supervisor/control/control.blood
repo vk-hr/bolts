@@ -1,0 +1,77 @@
+/// The messages between the supervisor and the shell. Each is one line of JSON.
+///
+/// The shell's end of the connection is its standard input, which goes both ways. When it closes,
+/// the supervisor is gone and the shell has to exit.
+namespace bolts.control
+
+/// What the supervisor tells the shell.
+///
+/// A shell without a library shows only problems. A problem stays on screen until the next `Load`.
+@derive(Eq, Show, std.Json)
+pub enum ToShell {
+    /// Switch to this library. Answered with `Failed`, or with `Loaded` and later `Ready`. The next
+    /// one is sent after `Failed` or `Ready`.
+    Load { build: u64, library: str }
+    /// The config doesn't compile. `output` is what the compiler said.
+    BuildFailed { output: str }
+    /// The shell before this one ended. `reason` says how, with the last it wrote to stderr.
+    Crashed { reason: str }
+    /// A file beside the config's code changed, such as `settings.toml`.
+    SettingsChanged
+}
+
+/// What the shell answers. `build` is the number from the `Load` it is about.
+@derive(Eq, Show, std.Json)
+pub enum FromShell {
+    /// The library is open and has its state.
+    Loaded { build: u64 }
+    /// The library can't be used. The shell shows `message` and keeps what it had.
+    Failed { build: u64, message: str }
+    /// Every surface was drawn once with the library, or there are none.
+    Ready { build: u64 }
+}
+
+/// The message as a line, with its newline.
+pub fn ToShell.encode(m: ToShell) -> str { "${std.json.encode(m)}\n" }
+
+/// The message as a line, with its newline.
+pub fn FromShell.encode(m: FromShell) -> str { "${std.json.encode(m)}\n" }
+
+/// A line that isn't a message. The lines after it can still be read.
+@derive(Eq, Show)
+pub struct Invalid { pub line: str, pub reason: str }
+
+/// Splits the bytes from a socket into messages. Make a new one for each connection.
+pub struct Reader {
+    priv buffer: std.bytes.Bytes
+    /// Where in `buffer` the unread part starts.
+    priv at: u64
+    /// Everything before this has been searched for a newline.
+    priv searched: u64
+}
+
+pub fn Reader.new() -> Reader { Reader { buffer: std.bytes.Bytes.new(), at: 0, searched: 0 } }
+
+/// Adds bytes from the socket. Then call [[Reader.next]] until it returns `.None`.
+pub fn Reader.feed(mut r: Reader, bytes: [u8]) {
+    if r.at > 0 {
+        r.buffer.consume(r.at)
+        r.searched -= r.at
+        r.at = 0
+    }
+    r.buffer.push_bytes(bytes)
+}
+
+/// The next message, or `.None` until more bytes arrive. `M` is [[ToShell]] or [[FromShell]].
+pub fn Reader.next<M: std.Json>(mut r: Reader) -> Option<Result<M, Invalid>> {
+    let bytes = r.buffer.view_of()
+    let end = std.bytes.find_byte(bytes, r.searched, bytes.len(), '\n')
+    if end == bytes.len() { r.searched = end; return .None }
+    let line = bytes[r.at..end]
+    let message: Result<M, Invalid> = try { .Ok(std.json.decode_bytes<M>(line)?) } catch {
+        b => .Err(Invalid { line: std.text.from_utf8_lossy(line), reason: b.format() })
+    }
+    r.at = end + 1
+    r.searched = r.at
+    .Some(move message)
+}

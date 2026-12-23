@@ -1,6 +1,7 @@
 /// `bolts.supervisor`: watches a config, builds it, and keeps the shell running.
 Package {
     name: "bolts.supervisor"
-    caps: [.Clock, .Env, .Fs, .Process]
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [Dep { name: "bolts.control" }]
     ffi: Ffi {}
 }
