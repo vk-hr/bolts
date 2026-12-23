@@ -1,0 +1,37 @@
+/// Tray items and their menus, over D-Bus. [[Host]] shows them, and [[Watcher]] is where programs
+/// register them. Nothing here does I/O.
+namespace sni
+
+pub const WATCHER: str = "org.kde.StatusNotifierWatcher"
+const WATCHER_PATH: str = "/StatusNotifierWatcher"
+const ITEM: str = "org.kde.StatusNotifierItem"
+const ITEM_PATH: str = "/StatusNotifierItem"
+const MENU: str = "com.canonical.dbusmenu"
+const BUS: str = "org.freedesktop.DBus"
+const BUS_PATH: str = "/org/freedesktop/DBus"
+
+/// Of items and hosts together. Those past this are ignored.
+const MAX_ITEMS: u64 = 256
+/// The longest name with a path that is accepted, in bytes.
+const MAX_ADDRESS: u64 = 1024
+
+/// An object of a program on the bus.
+@derive(Eq)
+struct Address { name: str, path: str }
+
+/// Reads what programs register and what watchers list. That is a path, for which the name is
+/// `sender`, or a name, or both joined, as in `:1.42/StatusNotifierItem`.
+fn Address.parse(text: str, sender: str, default_path: str) -> Option<Address> {
+    if text == "" || text.len() > MAX_ADDRESS { return .None }
+    let slash = std.bytes.find_byte(text, 0, text.len(), '/')
+    let a = Address {
+        name: if slash == 0 { sender.clone() } else { text[0..slash].clone() }
+        path: if slash == text.len() { default_path.clone() } else { text[slash..text.len()].clone() }
+    }
+    if dbus.is_bus_name(a.name) && dbus.is_path(a.path) { .Some(a) } else { .None }
+}
+
+fn Address.id(a: Address) -> str { "${a.name}${a.path}" }
+
+/// The name that a program registers as a host with, from its process's number.
+pub fn host_name(pid: u32) -> str { "org.kde.StatusNotifierHost-$pid" }

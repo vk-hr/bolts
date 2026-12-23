@@ -1,0 +1,172 @@
+/// Prints the tray items on a session bus with their menus, again whenever something changes, or
+/// clicks on one.
+///
+///     tray-list [--watcher]
+///     tray-list [--watcher] activate ITEM
+///     tray-list [--watcher] choose ITEM ENTRY
+///
+/// ITEM and ENTRY are what the first form prints. With `--watcher` it is also where programs
+/// register their items, unless another program is that already.
+namespace tray_list
+
+/// How long to look for an item or an entry.
+const PATIENCE: u64 = 5_000_000_000
+
+struct Wish { action: str, item: str, entry: str }
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, dbus.Invalid } {
+    let args = std.os.args()
+    let watch = args.len() > 0 && args[0] == "--watcher"
+    if watch { args = args[1..].to_vec() }
+    let wish: Option<Wish> = .None
+    if args.len() == 2 && args[0] == "activate" { wish = .Some(Wish { action: "activate", item: args[1].clone(), entry: "" }) }
+    else if args.len() == 3 && args[0] == "choose" { wish = .Some(Wish { action: "choose", item: args[1].clone(), entry: args[2].clone() }) }
+    else if !args.is_empty() {
+        std.sys.Stdio.eprintln("usage: tray-list [--watcher]\n       tray-list [--watcher] activate ITEM\n       tray-list [--watcher] choose ITEM ENTRY")
+        return 2
+    }
+    let address = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
+    let paths = dbus.socket_paths(address)?
+    if paths.is_empty() { std.sys.Stdio.eprintln("no bus to connect to in \"$address\""); return 1 }
+    let socket = std.sys.Unix.connect(paths[0])?
+    defer { std.sys.Net.close(move socket) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not close the socket") } }
+    try { run(socket, watch, wish)? } catch {
+        dbus.Ended { reason } => { std.sys.Stdio.eprintln(reason); 1 }
+        e => fail e
+    }
+}
+
+fn run(socket: std.os.Fd, watch: bool, wish: Option<Wish>) -> u8 needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, dbus.Invalid, dbus.Ended } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not close the poller") } }
+    std.sys.Poll.register(mut poller, socket.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+
+    let pid = std.os.current_pid()
+    let bus = dbus.Connection.new()
+    let watcher: Option<sni.Watcher> = .None
+    if watch { watcher = .Some(sni.Watcher.new(mut bus, sni.host_name(pid))?) }
+    let host = sni.Host.new(mut bus, pid)?
+    let give_up = if wish is .Some(_) { Option<u64>.Some(std.sys.Clock.now() + PATIENCE) } else { Option<u64>.None }
+    let printed = ""
+    let opened: Vec<str> = []
+    loop {
+        // Everything above and below only adds to the output.
+        while !bus.output().is_empty() { bus.sent(std.sys.Net.send_from(socket, bus.output(), 0)?) }
+        let ready: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut ready, wait_for(earlier(host.wake_at(), give_up), std.sys.Clock.now()))?
+        let now = std.sys.Clock.now()
+        if !ready.is_empty() {
+            let bytes = std.bytes.Bytes.new()
+            if std.sys.Net.recv_upto(socket, mut bytes, 65536)? == 0 { std.sys.Stdio.eprintln("the bus is gone"); return 1 }
+            bus.feed(bytes.view_of())
+        }
+        let changes = host.wake(mut bus, now)
+        while bus.next()? is .Some(event) {
+            if std.mem.take(mut watcher) is .Some(w) { w.handle(mut bus, event); watcher = .Some(w) }
+            changes.append_move(host.handle(mut bus, event, now))
+        }
+        if wish is .Some(w) {
+            if do_it(mut host, mut bus, mut opened, w, now) {
+                while !bus.output().is_empty() { bus.sent(std.sys.Net.send_from(socket, bus.output(), 0)?) }
+                return 0
+            }
+            if give_up is .Some(t) && now >= t { std.sys.Stdio.eprintln("no such item or entry"); return 1 }
+            continue
+        }
+        // Keep all menus open, to print them.
+        opened.retain { id => host.ids().contains(id) }
+        for id in host.ids() { open(mut host, mut bus, mut opened, id, now) }
+        if changes.is_empty() { continue }
+        let text = describe(host)
+        if text != printed { std.sys.Stdio.write_out("$text--\n")?; printed = text }
+    }
+}
+
+/// Opens the menu of an item that has one, once.
+fn open(mut host: sni.Host, mut bus: dbus.Connection, mut opened: Vec<str>, id: str, now: u64) {
+    if opened.contains(id) { return }
+    if host.item(id) is .Some(i) && i.has_menu {
+        opened.push(id.clone())
+        host.open_menu(mut bus, id, now)
+    }
+}
+
+/// Returns whether the click was sent.
+fn do_it(mut host: sni.Host, mut bus: dbus.Connection, mut opened: Vec<str>, w: Wish, now: u64) -> bool {
+    for id in host.ids() {
+        let .Some(item) = host.item(id) else { continue }
+        if plain(item.label()) != w.item { continue }
+        if w.action == "activate" { host.activate(mut bus, id, 0, 0, now); return true }
+        open(mut host, mut bus, mut opened, id, now)
+        let entry = if host.menu(id) is .Some(m) { find(m.entries, w.entry) } else { Option<i32>.None }
+        if entry is .Some(e) && host.choose(mut bus, id, e) { host.close_menu(mut bus, id); return true }
+    }
+    false
+}
+
+fn find(entries: [sni.Entry], label: str) -> Option<i32> {
+    for e in entries {
+        if plain(e.label) == label { return .Some(e.id) }
+        if find(e.children, label) is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+fn describe(host: sni.Host) -> str {
+    let out = ""
+    for id in host.ids() {
+        let .Some(i) = host.item(id) else { continue }
+        out.push("${plain(i.label())} (${status(i.status)}, icon ${icon(i.icon)})")
+        if i.only_menu { out.push(", only a menu") }
+        out.push("\n")
+        if host.menu(id) is .Some(m) { push_entries(mut out, m.entries, "  ") }
+    }
+    out
+}
+
+fn status(s: sni.Status) -> str { match s { .Passive => "passive", .Active => "active", .NeedsAttention => "wants attention" } }
+
+fn icon(i: sni.Icon) -> str {
+    let sizes = ["${p.width}x${p.height}" for p in i.pixmaps]
+    "${if i.name == "" { "-" } else { plain(i.name) }} ${std.text.join(sizes, " ")}".trim()
+}
+
+fn push_entries(mut out: str, entries: [sni.Entry], indent: str) {
+    for e in entries {
+        if !e.visible { continue }
+        if e.separator { out.push("$indent----\n"); continue }
+        let box = match e.toggle {
+            .Plain => ""
+            .Check => if e.checked == .Some(true) { "[x] " } else { "[ ] " }
+            .Radio => if e.checked == .Some(true) { "(o) " } else { "( ) " }
+        }
+        out.push("$indent$box${plain(e.label)}")
+        if !e.enabled { out.push(" (off)") }
+        if e.icon != "" { out.push(" <${plain(e.icon)}>") }
+        if !e.png.is_empty() { out.push(" <png ${e.png.len()} bytes>") }
+        if e.submenu { out.push(" >") }
+        out.push("\n")
+        push_entries(mut out, e.children, "$indent  ")
+    }
+}
+
+/// Programs choose their texts, so take out what could control a terminal.
+fn plain(text: str) -> str {
+    let bytes: Vec<u8> = []
+    let from: [u8] = text
+    for i in 0..from.len() {
+        let b = from[i]
+        // Terminals also obey U+0080 to U+009F, which UTF-8 starts with 0xc2. That becomes U+00A0, a space.
+        let high = b >= 0x80 && b < 0xa0 && i > 0 && from[i - 1] == 0xc2
+        bytes.push(if b < 32 || b == 127 { 32 } else if high { 0xa0 } else { b })
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.min(x, y))
+}
+
+fn wait_for(at: Option<u64>, now: u64) -> Option<u64> { if at is .Some(t) { .Some(t.saturating_sub(now)) } else { .None } }

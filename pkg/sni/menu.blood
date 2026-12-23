@@ -1,0 +1,158 @@
+/// Menus, as `com.canonical.dbusmenu` describes them.
+namespace sni
+
+/// How deep menus go. Entries below that are left out.
+pub const MAX_LEVELS: u64 = 8
+/// Entries in one menu, with its submenus. Those past this are left out.
+pub const MAX_ENTRIES: u64 = 1000
+
+/// The menu of a tray item.
+@derive(Eq, Show)
+pub struct Menu {
+    pub entries: Vec<Entry> = []
+    /// Where to look first for icons that entries name. The folder of the item counts too.
+    pub icon_folders: Vec<str> = []
+}
+
+/// Whether an entry can be on or off. Of radios, one in a group is on. The program sees to that.
+@derive(Eq, Show, Copy)
+pub enum Toggle { Plain, Check, Radio }
+
+/// A line in a menu.
+@derive(Eq, Show)
+pub struct Entry {
+    /// Identifies it in this menu, until the program changes the menu.
+    pub id: i32
+    /// Without the underscores that mark a key.
+    pub label: str = ""
+    pub enabled: bool = true
+    /// If not, don't show it. The program can change its mind while the menu is open.
+    pub visible: bool = true
+    pub separator: bool = false
+    pub toggle: Toggle = .Plain
+    /// Whether it is on. `None` if that is unknown or something in between.
+    pub checked: Option<bool> = .None
+    /// The name of an icon, or the path of a file. Can be empty.
+    pub icon: str = ""
+    /// An icon as a PNG file. Can be empty, or anything else.
+    pub png: Vec<u8> = []
+    /// It opens a submenu, which can be empty.
+    pub submenu: bool = false
+    pub children: Vec<Entry> = []
+}
+
+/// Reads the layout in an answer to `GetLayout`, a `(ia{sv}av)`.
+fn read_layout(root: dbus.Value) -> Vec<Entry> {
+    let left = MAX_ENTRIES
+    read_children(root, mut left, 1)
+}
+
+/// `left` is how many entries may still come.
+priv fn read_children(parent: dbus.Value, mut left: u64, level: u64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    if level > MAX_LEVELS { return out }
+    let .Some(list) = parent.at(2) else { return out }
+    for node in list.items() ?? [] {
+        if left == 0 { break }
+        let id = if node.at(0) is .Some(v) { v.i32() } else { Option<i32>.None }
+        let .Some(id) = id else { continue }
+        left -= 1
+        let e = Entry { id }
+        if node.at(1) is .Some(properties) { let _ = e.change(properties) }
+        e.children = read_children(node, mut left, level + 1)
+        out.push(e)
+    }
+    out
+}
+
+/// Takes in new properties, an `a{sv}`. Returns whether something is different.
+priv fn Entry.change(mut e: Entry, properties: dbus.Value) -> bool {
+    let changed = false
+    for p in properties.entries() ?? [] { if e.set(p.key.str() ?? "", .Some(p.value)) { changed = true } }
+    changed
+}
+
+/// Sets one property, or its default if there is no value or one of another type.
+priv fn Entry.set(mut e: Entry, key: str, value: Option<view dbus.Value>) -> bool {
+    let text = if value is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    let yes = if value is .Some(v) { v.bool() ?? true } else { true }
+    match key {
+        "type" => return put(mut e.separator, text == "separator")
+        "label" => return put(mut e.label, without_marks(text))
+        "enabled" => return put(mut e.enabled, yes)
+        "visible" => return put(mut e.visible, yes)
+        "toggle-type" => return put(mut e.toggle, match text { "checkmark" => Toggle.Check, "radio" => Toggle.Radio, _ => Toggle.Plain })
+        "toggle-state" => {
+            let state = if value is .Some(v) { v.i32() ?? -1 } else { -1 }
+            return put(mut e.checked, match state { 0 => Option<bool>.Some(false), 1 => .Some(true), _ => .None })
+        }
+        "icon-name" => return put(mut e.icon, text)
+        "icon-data" => {
+            let png: Vec<u8> = if value is .Some(v) { (v.bytes() ?? []).to_vec() } else { [] }
+            return put(mut e.png, png)
+        }
+        "children-display" => return put(mut e.submenu, text == "submenu")
+        _ => return false
+    }
+}
+
+priv fn put<T: std.Eq>(mut place: T, move value: T) -> bool {
+    if place == value { return false }
+    place = move value
+    true
+}
+
+/// A label without the underscores before keys. Two of them stand for one that is shown.
+priv fn without_marks(label: str) -> str {
+    let parts = std.text.split(label, "__")
+    std.text.join([p.replace("_", "") for p in parts], "_")
+}
+
+/// Takes in the signal `ItemsPropertiesUpdated`, `a(ia{sv})a(ias)`. Returns whether something is
+/// different.
+fn update(mut entries: Vec<Entry>, m: dbus.Message) -> bool {
+    if m.signature() != "a(ia{sv})a(ias)" { return false }
+    let changed = false
+    // Each one searches the whole menu, so there is a limit.
+    for (part, body) in [(0u64, m.arg(0)), (1, m.arg(1))] {
+        let .Some(list) = body else { continue }
+        let nodes = list.items() ?? []
+        for node in nodes[0..std.num.min(nodes.len(), MAX_ENTRIES)] {
+            let .Some(what) = node.at(1) else { continue }
+            let id = if node.at(0) is .Some(v) { v.i32() ?? 0 } else { 0 }
+            if update_one(mut entries, id, what, part == 1) { changed = true }
+        }
+    }
+    changed
+}
+
+priv fn update_one(mut entries: Vec<Entry>, id: i32, what: dbus.Value, removed: bool) -> bool {
+    for e in mut entries {
+        if e.id == id {
+            if !removed { return e.change(what) }
+            let changed = false
+            for key in what.strs() { if e.set(key, .None) { changed = true } }
+            return changed
+        }
+        if update_one(mut e.children, id, what, removed) { return true }
+    }
+    false
+}
+
+/// Whether the user can choose the entry with this number.
+fn can_choose(entries: [Entry], id: i32) -> bool {
+    for e in entries {
+        if !e.visible || !e.enabled { continue }
+        if e.id == id { return !e.separator && !e.submenu }
+        if can_choose(e.children, id) { return true }
+    }
+    false
+}
+
+/// The submenus that have nothing in them. Some programs only fill them when they open.
+fn push_empty(entries: [Entry], mut out: Vec<i32>) {
+    for e in entries {
+        if e.submenu && e.children.is_empty() { out.push(e.id) }
+        push_empty(e.children, mut out)
+    }
+}

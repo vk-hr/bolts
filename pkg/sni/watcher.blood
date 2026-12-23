@@ -1,0 +1,162 @@
+/// The place where programs register their tray items.
+namespace sni
+
+/// Is `org.kde.StatusNotifierWatcher`, once no other program is. It never takes the name from
+/// another program, and asks for it once it is free. It doesn't wait in the bus's queue: the name would
+/// then go straight from one program to the next, and programs that use Qt don't register again if it
+/// never was without an owner.
+///
+/// Programs with a tray item look for it, so only make one if the user wants your tray: another
+/// desktop may start later and expect the name to be free. It doesn't show anything. That is what
+/// [[Host]] does, also with the watcher of another program.
+///
+/// Pass every event of the connection to [[Watcher.handle]], before the host. When the connection
+/// ends, make a new one on the next connection.
+pub struct Watcher {
+    priv own_host: str
+    priv known: Vec<Known> = []
+    priv active: bool = false
+}
+
+/// An item or a host that registered.
+priv struct Known {
+    at: Address
+    host: bool
+    /// The call that asks whether its program is on the bus, or 0.
+    finding: u32
+}
+
+/// `own_host` is the [[host_name]] of this program, or empty if it shows no items itself. Items
+/// that start early then know from the beginning that someone shows them.
+pub fn Watcher.new(mut bus: dbus.Connection, own_host: str) -> Watcher fails { dbus.Invalid } {
+    bus.export(WATCHER_PATH, dbus.Interface {
+        name: WATCHER.clone()
+        methods: [
+            dbus.Method { name: "RegisterStatusNotifierItem", takes: [("service", "s")] }
+            dbus.Method { name: "RegisterStatusNotifierHost", takes: [("service", "s")] }
+        ]
+        signals: [
+            dbus.SignalSpec { name: "StatusNotifierItemRegistered", args: [("service", "s")] }
+            dbus.SignalSpec { name: "StatusNotifierItemUnregistered", args: [("service", "s")] }
+            dbus.SignalSpec { name: "StatusNotifierHostRegistered" }
+            dbus.SignalSpec { name: "StatusNotifierHostUnregistered" }
+        ]
+        properties: [
+            dbus.Property { name: "RegisteredStatusNotifierItems", value: dbus.strs([]) }
+            dbus.Property { name: "IsStatusNotifierHostRegistered", value: .Bool(own_host != "") }
+            dbus.Property { name: "ProtocolVersion", value: .Int32(0) }
+        ]
+    })?
+    // First the rule, so that it can't become free without us hearing it.
+    bus.add_match(leaving(WATCHER))?
+    ask_name(mut bus)
+    Watcher { own_host: own_host.clone() }
+}
+
+/// Whether we are the watcher now, and not another program.
+pub fn Watcher.is_active(w: Watcher) -> bool { w.active }
+
+/// Takes in an event, and answers calls to the watcher. Events that aren't for it do nothing.
+pub fn Watcher.handle(mut w: Watcher, mut bus: dbus.Connection, event: dbus.Event) {
+    match event {
+        .NameAcquired { name } if name == WATCHER => {
+            w.active = true
+            if w.has_host() { say(mut bus, "StatusNotifierHostRegistered", []) }
+        }
+        .NameLost { name } if name == WATCHER => {
+            w.active = false
+            // Everyone registers again with the next one.
+            for k in std.mem.take(mut w.known) { forget(mut bus, k) }
+            w.tell(mut bus)
+        }
+        .Call { message } if message.path == WATCHER_PATH && (message.interface == "" || message.interface == WATCHER) => w.register(mut bus, message)
+        .Reply { serial, result } => {
+            let i = w.known.find_index({ k => k.finding == serial }) ?? { return }
+            if result is .Ok(_) { w.known[i].finding = 0; w.announce(mut bus, i) } else { w.drop_at(mut bus, i) }
+        }
+        .Signal { message } if message.sender == BUS && message.named(BUS, "NameOwnerChanged") && message.signature() == "sss" => {
+            if message.body[2].str() != .Some("") { return }
+            let name = message.body[0].str() ?? ""
+            if name == WATCHER && !w.active { ask_name(mut bus) }
+            while w.known.find_index({ k => k.at.name == name }) is .Some(i) { w.drop_at(mut bus, i) }
+        }
+        _ => ()
+    }
+}
+
+priv fn Watcher.register(mut w: Watcher, mut bus: dbus.Connection, m: dbus.Message) {
+    let host = m.member == "RegisterStatusNotifierHost"
+    let text = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    let .Some(at) = Address.parse(text, m.sender, if host { "/StatusNotifierHost" } else { ITEM_PATH }) else {
+        refuse(mut bus, m, "InvalidArgs", "this is neither a path nor a name")
+        return
+    }
+    if !w.active { refuse(mut bus, m, "Failed", "another program is $WATCHER"); return }
+    if !(host && at.name == w.own_host) {
+        if w.known.find_index({ k => k.host == host && k.at == at }) is .Some(i) {
+            // Say it again, for a host that asked for the item before it was there.
+            if !host && w.known[i].finding == 0 { say(mut bus, "StatusNotifierItemRegistered", [.Str(at.id())]) }
+        } else {
+            if w.known.len() == MAX_ITEMS { refuse(mut bus, m, "LimitsExceeded", "there are too many items"); return }
+            // It can be another name than the sender's, and one that nobody has. The rule comes
+            // first, so that no change in between gets lost.
+            let finding = try {
+                bus.add_match(leaving(at.name))?
+                bus.call(dbus.Call { to: BUS.clone(), path: BUS_PATH.clone(), interface: BUS.clone(), member: "GetNameOwner", body: [.Str(at.name.clone())] })?
+            } catch { dbus.Invalid { reason } => { refuse(mut bus, m, "InvalidArgs", reason); return } }
+            w.known.push(Known { at, host, finding })
+        }
+    }
+    bus.reply(m, []) catch { dbus.Invalid { .. } => return }
+}
+
+/// The program of this one is there.
+priv fn Watcher.announce(mut w: Watcher, mut bus: dbus.Connection, i: u64) {
+    let first_host = w.known[i].host && w.own_host == "" && w.known.count({ k => k.host && k.finding == 0 }) == 1
+    w.tell(mut bus)
+    if first_host { say(mut bus, "StatusNotifierHostRegistered", []) }
+    if !w.known[i].host { say(mut bus, "StatusNotifierItemRegistered", [.Str(w.known[i].at.id())]) }
+}
+
+priv fn Watcher.drop_at(mut w: Watcher, mut bus: dbus.Connection, i: u64) {
+    let .Some(k) = w.known.try_remove(i) else { return }
+    forget(mut bus, k)
+    if k.finding != 0 { return }
+    w.tell(mut bus)
+    if !k.host { say(mut bus, "StatusNotifierItemUnregistered", [.Str(k.at.id())]) }
+    else if !w.has_host() { say(mut bus, "StatusNotifierHostUnregistered", []) }
+}
+
+priv fn Watcher.has_host(w: Watcher) -> bool { w.own_host != "" || w.known.any { k => k.host && k.finding == 0 } }
+
+/// Brings the properties up to date.
+priv fn Watcher.tell(w: Watcher, mut bus: dbus.Connection) {
+    let items = [k.at.id() for k in w.known if !k.host && k.finding == 0]
+    try {
+        bus.set_property(WATCHER_PATH, WATCHER, "RegisteredStatusNotifierItems", dbus.strs(items))?
+        bus.set_property(WATCHER_PATH, WATCHER, "IsStatusNotifierHostRegistered", .Bool(w.has_host()))?
+    } catch { dbus.Invalid { .. } => return }
+}
+
+priv fn ask_name(mut bus: dbus.Connection) {
+    bus.request_name(WATCHER, dbus.NameOptions { queue: false }) catch { dbus.Invalid { .. } => return }
+}
+
+/// Asks to hear when this name loses its owner. The bus counts the same rule twice.
+priv fn leaving(name: str) -> dbus.Match {
+    dbus.Match { sender: BUS.clone(), path: BUS_PATH.clone(), interface: BUS.clone(), member: "NameOwnerChanged", arg0: name.clone() }
+}
+
+priv fn forget(mut bus: dbus.Connection, k: Known) {
+    bus.forget(k.finding)
+    bus.remove_match(leaving(k.at.name)) catch { dbus.Invalid { .. } => return }
+}
+
+priv fn say(mut bus: dbus.Connection, member: str, move body: Vec<dbus.Value>) {
+    // The names in it were checked when they arrived.
+    bus.emit(dbus.Signal { path: WATCHER_PATH.clone(), interface: WATCHER.clone(), member: member.clone(), body }) catch { dbus.Invalid { .. } => return }
+}
+
+priv fn refuse(mut bus: dbus.Connection, m: dbus.Message, error: str, text: str) {
+    bus.reply_error(m, "org.freedesktop.DBus.Error.$error", text) catch { dbus.Invalid { .. } => return }
+}
