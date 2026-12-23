@@ -21,7 +21,9 @@ fn shown(m: bolts.services.Media) -> (Vec<bolts.Player>, Vec<bolts.services.Load
     let pictures = bolts.services.Pictures.new()
     pictures.begin()
     m.fill(mut pictures, mut s)
-    (s.players.clone(), pictures.end().load)
+    let load = pictures.load_all()
+    m.fill(mut pictures, mut s)
+    (s.players.clone(), load)
 }
 
 fn ids(m: bolts.services.Media) -> Vec<str> { [p.id.clone() for p in shown(m).0] }
@@ -64,7 +66,7 @@ test "a player as the specification wants it" {
         id: "mpv", name: "mpv", playback: .Playing, title: "Rock <b>&amp;</b> Roll", artist: "One, Two", album: "Album"
         cover: bolts.Picture { id: 1 }, can_play: true, can_next: true, can_previous: true
     }
-    assert load == [bolts.services.Load { id: 1, source: .File { path: "/music/a b.png" }, size: 256 }]
+    assert load == [bolts.services.Load { id: 1, source: .File { path: "/music/a b.png" }, size: 128 }]
 }
 
 test "metadata with other types, or none" {

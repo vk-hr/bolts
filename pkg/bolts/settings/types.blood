@@ -13,4 +13,10 @@ pub struct Theme {
     pub font: Option<str> = .None
     /// In logical pixels.
     pub font_size: u32 = 14
+    /// The icon theme. Without one it is Adwaita, if that is there.
+    pub icons: Option<str> = .None
 }
+
+/// The services that take the place of another program, so each has to be switched on.
+@derive(Eq, Show, Copy)
+pub struct Services { pub notifications: bool = false, pub tray_watcher: bool = false }

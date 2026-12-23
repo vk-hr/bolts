@@ -2,44 +2,87 @@ namespace bolts.services
 
 priv fn icon(name: str) -> Source { .Icon { name: name.clone() } }
 
-test "a picture keeps its number while someone shows it, and is loaded once" {
+/// Says that everything that waits was loaded, and returns it. For the tests of the services.
+fn Pictures.load_all(mut p: Pictures) -> Vec<Load> {
+    let out: Vec<Load> = []
+    while p.next() is .Some(l) { p.done(l.id, true); out.push(l) }
+    out
+}
+
+/// Runs a round for these icons, and returns their pictures.
+priv fn Pictures.show(mut p: Pictures, names: Vec<str>) -> (Vec<u32>, Vec<u32>) {
+    p.begin()
+    let ids = [p.number(icon(n), 24).id for n in names]
+    (ids, p.end())
+}
+
+/// Loads everything that waits, and returns the names.
+priv fn Pictures.load(mut p: Pictures, works: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    while p.next() is .Some(l) {
+        if l.source is .Icon { name, .. } { out.push(name.clone()) }
+        p.done(l.id, works)
+    }
+    out
+}
+
+test "a picture is loaded once, shows then, and keeps its number while someone shows it" {
     let p = Pictures {}
+    assert p.show(["a", "a", "b"]) == ([0, 0, 0], [])
+    assert p.load(true) == ["a", "b"]
+    assert p.show(["a", "a", "b"]) == ([1, 1, 2], [])
+    assert p.show(["a"]) == ([1], [2]) && p.next() is .None
+    // Another size is another picture.
     p.begin()
-    let a = p.number(icon("a"), 24)
-    assert a.id == 1 && p.number(icon("a"), 24) == a && p.number(icon("a"), 48).id == 2
-    let round = p.end()
-    assert [l.id for l in round.load] == [1, 2] && round.free.is_empty()
-    p.begin()
-    assert p.number(icon("a"), 24) == a
-    assert p.end() == Round { load: [], free: [2] }
-    // 2 is free, but another one is less likely to be on screen still.
-    p.begin()
-    assert p.number(icon("b"), 24).id == 3
+    let _ = p.number(icon("a"), 48)
+    assert p.next() is .Some(l) && l.size == 48
+}
+
+test "a free number is used again as late as possible" {
+    let p = Pictures {}
+    let _ = p.show(["a", "b"])
+    let _ = p.show(["a"])
+    let _ = p.show(["a", "c"])
+    // 2 is free, but it is more likely to be on screen still.
+    assert [n.id for n in p.known] == [1, 3]
 }
 
 test "a picture that can't be loaded is no picture, until nobody asks for it" {
     let p = Pictures {}
+    let _ = p.show(["gone"])
+    assert p.load(false) == ["gone"]
+    assert p.show(["gone"]) == ([0], []) && p.next() is .None
+    assert p.show([]) == ([], [1])
+    let _ = p.show(["gone"])
+    assert p.load(true) == ["gone"] && p.show(["gone"]) == ([2], [])
+}
+
+test "with another theme the icons get new numbers, and at another scale everything does" {
+    let p = Pictures {}
+    for _ in 0..2 {
+        p.begin()
+        let _ = p.number(icon("a"), 24)
+        let _ = p.number(.File { path: "/b" }, 24)
+        let _ = p.end()
+        let _ = p.load(true)
+    }
+    p.renew(false)
     p.begin()
-    let _ = p.number(icon("gone"), 24)
-    let _ = p.end()
-    p.fail(1)
+    assert p.number(icon("a"), 24).id == 0 && p.number(.File { path: "/b" }, 24).id == 2
+    assert p.end() == [1] && p.load(true) == ["a"]
+    p.renew(true)
     p.begin()
-    assert p.number(icon("gone"), 24) == bolts.Picture {}
-    assert p.end() == Round { load: [], free: [] }
-    p.begin()
-    assert p.end().free == [1]
-    p.begin()
-    assert p.number(icon("gone"), 24).id == 2
+    assert p.number(.File { path: "/b" }, 24).id == 0
 }
 
 test "there are 256 pictures at most" {
     let p = Pictures {}
-    p.begin()
-    for i in 0..256 { assert p.number(icon("$i"), 24).id != 0 }
-    assert p.number(icon("one more"), 24).id == 0
-    let _ = p.end()
-    p.begin()
-    let _ = p.end()
-    p.begin()
-    assert p.number(icon("one more"), 24).id == 1
+    let names = ["$i" for i in 0..257u64]
+    let _ = p.show(names)
+    let _ = p.load(true)
+    let (ids, _) = p.show(names)
+    assert ids.count({ i => i != 0 }) == 256 && ids[256] == 0
+    let _ = p.show([])
+    let _ = p.show(["256"])
+    assert p.load(true) == ["256"] && p.show(["256"]) == ([1], [])
 }

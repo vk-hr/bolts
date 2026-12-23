@@ -6,8 +6,10 @@ const SERVER_PATH: str = "/org/freedesktop/Notifications"
 const MAX_NOTES: u64 = 100
 /// Buttons of one notification.
 const MAX_CHOICES: u64 = 8
-/// Pixels on each side of a notification's picture.
-const NOTE_PICTURE: u32 = 64
+/// The size of a notification's picture, in logical pixels.
+const NOTE_PICTURE: u32 = 48
+/// On each side of raw pixels that we keep: enough for scale 2.
+const NOTE_PIXELS: u32 = 96
 const MS: u64 = 1_000_000
 /// How long a notification is a toast, if its sender doesn't say.
 const TOAST_TIME: u64 = 5000 * MS
@@ -72,6 +74,14 @@ pub fn Notifications.new(mut bus: dbus.Connection) -> Notifications fails { dbus
     Notifications {}
 }
 
+/// Stops offering the service, while the connection goes on. Programs hear that theirs are gone, and
+/// the next notification server gets the name.
+pub fn Notifications.close(move n: Notifications, mut bus: dbus.Connection) {
+    for h in n.held { emit(mut bus, h.sender, "NotificationClosed", [.Uint32(h.note.id), .Uint32(1)]) }
+    bus.unexport(SERVER_PATH, SERVER)
+    bus.release_name(SERVER) ?? ()
+}
+
 /// Why no notifications arrive, for the screen. `None` once they do.
 pub fn Notifications.problem(n: Notifications) -> Option<str> { n.problem.clone() }
 
@@ -125,7 +135,7 @@ pub fn Notifications.fill(mut n: Notifications, mut pictures: Pictures, mut stat
 /// Does what the user asked for. Actions that aren't for notifications do nothing here.
 pub fn Notifications.act(mut n: Notifications, mut bus: dbus.Connection, action: bolts.Action, now: u64) -> bool {
     let changed = match action {
-        .CloseNotification { id } => n.close(mut bus, id, .Dismissed)
+        .CloseNotification { id } => n.remove(mut bus, id, .Dismissed)
         .OpenNotification { id } => n.invoke(mut bus, id, DEFAULT)
         .ChooseNotification { id, key } => n.invoke(mut bus, id, key)
         _ => false
@@ -152,7 +162,7 @@ pub fn Notifications.wake(mut n: Notifications, mut bus: dbus.Connection, now: u
             if h.transient { gone.push(h.note.id) }
         }
     }
-    for id in gone { let _ = n.close(mut bus, id, .Expired) }
+    for id in gone { let _ = n.remove(mut bus, id, .Expired) }
     changed && n.tell(now)
 }
 
@@ -172,7 +182,7 @@ priv fn Notifications.serve(mut n: Notifications, mut bus: dbus.Connection, m: d
             true
         }
         "CloseNotification" => {
-            let closed = n.close(mut bus, m.body[0].u32() ?? 0, .ByCall)
+            let closed = n.remove(mut bus, m.body[0].u32() ?? 0, .ByCall)
             // The specification wants an error if it is already gone. Other servers send none, and
             // programs that close what the user just closed would fail.
             answer(mut bus, m, [])
@@ -211,7 +221,7 @@ priv fn Notifications.notify(mut n: Notifications, mut bus: dbus.Connection, m: 
     }
     if n.held.len() >= MAX_NOTES {
         let oldest = n.held[0].note.id
-        let _ = n.close(mut bus, oldest, .Expired)
+        let _ = n.remove(mut bus, oldest, .Expired)
     }
     n.held.push(new)
     id
@@ -234,7 +244,7 @@ priv fn Notifications.number(mut n: Notifications, asked: u32) -> u32 {
 }
 
 /// Removes a notification and tells its sender. Returns whether there was one.
-priv fn Notifications.close(mut n: Notifications, mut bus: dbus.Connection, id: u32, why: Closed) -> bool {
+priv fn Notifications.remove(mut n: Notifications, mut bus: dbus.Connection, id: u32, why: Closed) -> bool {
     let i = n.held.find_index({ h => h.note.id == id }) ?? { return false }
     let reason: u32 = match why { .Expired => 1, .Dismissed => 2, .ByCall => 3 }
     emit(mut bus, n.held[i].sender, "NotificationClosed", [.Uint32(id), .Uint32(reason)])
@@ -249,7 +259,7 @@ priv fn Notifications.invoke(mut n: Notifications, mut bus: dbus.Connection, id:
     if !offered { return false }
     // To raise its window, the program needs an ActivationToken before this, from xdg_activation_v1.
     emit(mut bus, n.held[i].sender, "ActionInvoked", [.Uint32(id), .Str(key.clone())])
-    !n.held[i].resident && n.close(mut bus, id, .Dismissed)
+    !n.held[i].resident && n.remove(mut bus, id, .Dismissed)
 }
 
 /// Both only fail for values that D-Bus can't carry, and ours came from D-Bus or are constant.
@@ -305,7 +315,7 @@ priv fn read_pixels(hints: dbus.Value, name: str) -> Option<Source> {
         width: v.at(0)?.i32()?, height: v.at(1)?.i32()?, rowstride: v.at(2)?.i32()?, has_alpha: v.at(3)?.bool()?
         bits_per_sample: v.at(4)?.i32()?, channels: v.at(5)?.i32()?, data: v.at(6)?.bytes()?.to_vec()
     }
-    let pixels = bolts.pictures.from_image_data(image, NOTE_PICTURE) ?? { return .None }
+    let pixels = bolts.pictures.from_image_data(image, NOTE_PIXELS) ?? { return .None }
     .Some(.Pixels { pixels })
 }
 

@@ -55,7 +55,9 @@ fn Desk.notify(mut d: Desk, move note: Note, now: u64) -> u32 fails { dbus.Inval
 fn Desk.shown(mut d: Desk) -> Vec<bolts.Notification> {
     d.pictures.begin()
     d.n.fill(mut d.pictures, mut d.state)
-    d.load = d.pictures.end().load
+    let _ = d.pictures.end()
+    d.load = d.pictures.load_all()
+    d.n.fill(mut d.pictures, mut d.state)
     d.state.notifications.clone()
 }
 
@@ -197,6 +199,16 @@ test "a flood is told 20 times a second, and nothing is missed" {
     assert d.n.act(mut d.bus, .CloseNotification { id: 1000 }, SECOND + 2)
 }
 
+test "after switching it off, senders know and the name is free" {
+    let d = Desk.new()?
+    let _ = d.notify(Note {}, 0)?
+    let Desk { n, bus, .. } = move d
+    let _ = sent(mut bus)?
+    n.close(mut bus)
+    let out = sent(mut bus)?
+    assert [m.member.clone() for m in out] == ["NotificationClosed", "ReleaseName"] && out[0].to == ":1.7"
+}
+
 /// An image of one color, 2 by 2.
 fn image(gray: u8, channels: i32) -> dbus.Value {
     let data: Vec<u8> = []
@@ -210,7 +222,7 @@ fn source(icon: str, move hints: Vec<(str, dbus.Value)>) -> Option<bolts.service
     let _ = d.notify(Note { icon: icon.clone(), hints }, 0)?
     let s = d.shown()
     if d.load.is_empty() { assert s[0].icon.id == 0; return .None }
-    assert s[0].icon.id == d.load[0].id && d.load[0].size == 64
+    assert s[0].icon.id == d.load[0].id && d.load[0].size == 48
     .Some(d.load[0].source.clone())
 }
 

@@ -91,7 +91,9 @@ fn Shell.redraw(mut s: Shell) {
     s.redraws += 1
     s.pictures.begin()
     s.tray.fill(mut s.pictures, mut s.state)
-    s.load = s.pictures.end().load
+    let _ = s.pictures.end()
+    s.load = s.pictures.load_all()
+    s.tray.fill(mut s.pictures, mut s.state)
 }
 
 fn Shell.act(mut s: Shell, action: bolts.Action) { if s.tray.act(mut s.c.bus, action, 0) { s.redraw() } }
@@ -160,12 +162,12 @@ test "items and their pictures" {
         assert s.state.tray.len() == 1
         let first = s.state.tray[0].clone()
         assert first == bolts.TrayItem { id: first.id.clone(), title: "Mail", icon: bolts.Picture { id: 1 }, has_menu: true }
-        assert s.load == [bolts.services.Load { id: 1, source: .Icon { name: "mail", folders: ["/icons"] }, size: 48 }]
+        assert s.load == [bolts.services.Load { id: 1, source: .Icon { name: "mail", folders: ["/icons"] }, size: 20 }]
 
         // It wants attention, and has an icon for that.
         a.set("Status", text("NeedsAttention"), "NewStatus")?
         talk(mut s, mut a)?
-        assert s.state.tray[0].urgent && s.load == [bolts.services.Load { id: 2, source: .Icon { name: "mail-new", folders: ["/icons"] }, size: 48 }]
+        assert s.state.tray[0].urgent && s.load == [bolts.services.Load { id: 2, source: .Icon { name: "mail-new", folders: ["/icons"] }, size: 20 }]
 
         // Pixels come before the name. This one starts hidden.
         let b = App.start(d, "Music", [named("Status", text("Passive")), named("IconName", text("music")), named("IconPixmap", pixel())])?
@@ -229,8 +231,8 @@ test "a menu in the state, and what is chosen" {
             bolts.MenuItem { id: 7, label: "More", icon: bolts.Picture { id: 2 }, children: [bolts.MenuItem { id: 8, label: "Deep" }] }
         ]
         assert s.load == [
-            bolts.services.Load { id: 1, source: .Pixels { pixels: bolts.pictures.Pixels { width: 1, height: 1, rgba: [255, 0, 0, 255] } }, size: 32 }
-            bolts.services.Load { id: 2, source: .Icon { name: "more", folders: ["/menu-icons"] }, size: 32 }
+            bolts.services.Load { id: 1, source: .Pixels { pixels: bolts.pictures.Pixels { width: 1, height: 1, rgba: [255, 0, 0, 255] } }, size: 16 }
+            bolts.services.Load { id: 2, source: .Icon { name: "more", folders: ["/menu-icons"] }, size: 16 }
         ]
         a.heard.clear()
         // What isn't there, is off or belongs to nobody can't be chosen.
@@ -251,6 +253,13 @@ test "a menu in the state, and what is chosen" {
         s.act(.OpenMenu { item: s.state.tray[1].id.clone() })
         talk(mut s, mut a)?
         assert a.heard.any { h => h.starts_with("Event 0 closed ") }
+        // And so does the host, when the popup went away. The second time there is nothing to say.
+        s.act(.OpenMenu { item: id.clone() })
+        talk(mut s, mut a)?
+        a.heard.clear()
+        for _ in 0..2 { s.act(.CloseMenu { item: id.clone() }) }
+        talk(mut s, mut a)?
+        assert a.heard.count({ h => h.starts_with("Event 0 closed ") }) == 1
     }
 }
 

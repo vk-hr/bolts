@@ -3,10 +3,11 @@ namespace bolts.settings.settings_tests
 /// Settings where nothing is at its default, to see what stays.
 fn current() -> bolts.settings.Theme {
     let gray = bolts.settings.Color { red: 9, green: 9, blue: 9 }
-    bolts.settings.Theme { colors: [gray for _ in 0..16u64], font: .Some("Old"), font_size: 20 }
+    bolts.settings.Theme { colors: [gray for _ in 0..16u64], font: .Some("Old"), font_size: 20, icons: .Some("Old") }
 }
+const RUNNING: bolts.settings.Services = bolts.settings.Services { notifications: true, tray_watcher: true }
 
-fn read(text: str) -> bolts.settings.Reading { bolts.settings.read(text, current()) }
+fn read(text: str) -> bolts.settings.Reading { bolts.settings.read(text, current(), RUNNING) }
 
 /// The problems as `line:column message`.
 fn problems(r: bolts.settings.Reading) -> Vec<str> { ["${p.line}:${p.column} ${p.message}" for p in r.problems] }
@@ -33,6 +34,7 @@ test "the example in docs/config.md" {
 scheme = "colors.toml"       # any Base16 file, for example from Stylix or plywood
 font = "Ioskeley Mono"
 font_size = 14
+icons = "Papirus-Dark"
 
 [services]                    # opt-in: these replace other programs
 notifications = true
@@ -46,19 +48,23 @@ background = "/path/to/image.png"
     assert problems(r) == []
     assert r.scheme == .Some("colors.toml")
     assert r.theme.font == .Some("Ioskeley Mono")
-    assert r.theme.font_size == 14
+    assert r.theme.font_size == 14 && r.theme.icons == .Some("Papirus-Dark")
+    assert r.services == RUNNING
     // Until the scheme is read.
     assert r.theme.colors == current().colors
 }
 
 test "a wrong value is reported and the previous one stays" {
-    let r = read("[theme]\nfont = 3\n  font_size = \"big\"\nscheme = false\n")
+    let r = read("[theme]\nfont = 3\n  font_size = \"big\"\nscheme = false\nicons = \"../x\"\n[services]\nnotifications = 1\ntray_watcher = \"no\"")
     assert problems(r) == [
         "2:1 theme.font: must be the name of a font"
         "3:3 theme.font_size: must be a whole number from 1 to 200"
         "4:1 theme.scheme: must be the path of a file"
+        "5:1 theme.icons: must be the name of an icon theme"
+        "7:1 services.notifications: must be true or false"
+        "8:1 services.tray_watcher: must be true or false"
     ]
-    assert r.theme == current()
+    assert r.theme == current() && r.services == RUNNING
     assert r.scheme is .None
 }
 
@@ -105,9 +111,9 @@ test "text that isn't TOML changes nothing" {
     for text in ["[theme]\nfont_size = 18\nfont = \"open", "[theme]\nfont_size = 18\nfont_size = 19", "[theme]\nfont_size = 18\n\u{0}", "{}"] {
         let r = read(text)
         assert r.problems.len() == 1
-        assert r.theme == current()
+        assert r.theme == current() && r.services == RUNNING
     }
-    let r = bolts.settings.read([0xffu8, 0xfe], current())
+    let r = bolts.settings.read([0xffu8, 0xfe], current(), RUNNING)
     assert r.problems.len() == 1
     assert r.theme == current()
     let r = read("[theme]\nfont_size = 18\nfont_size = 19")

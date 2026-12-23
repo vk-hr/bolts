@@ -15,39 +15,38 @@ pub enum Source {
 /// What the renderer holds.
 const MAX_PICTURES: u32 = 256
 
-priv struct Numbered { id: u32, source: Source, size: u32, used: bool, failed: bool = false }
+@derive(Eq, Copy)
+priv enum Progress { Waiting, Ready, Failed, Old }
+
+priv struct Numbered { id: u32, source: Source, size: u32, used: bool = true, progress: Progress = .Waiting }
 
 /// Hands out the numbers of [[bolts.Picture]]. In each round, services ask for every picture they
 /// show, and those that nobody asked for become free.
 ///
 /// The host runs a round whenever a service changed: [[Pictures.begin]], each service's `fill`, then
-/// [[Pictures.end]], and loads what that returns. If one can't be loaded, it says so with
-/// [[Pictures.fail]] and runs another round, so that the state never has a number without a picture.
+/// [[Pictures.end]]. It loads what [[Pictures.next]] returns, one at a time and when it has the time,
+/// and says with [[Pictures.done]] what became of it. After that it runs another round. Until then the
+/// picture isn't there, so the state never has a number without a picture.
 pub struct Pictures {
     priv known: Vec<Numbered> = []
     priv last: u32 = 0
-    priv fresh: Vec<Load> = []
 }
 
-/// A picture to load, at most `size` pixels on each side, before the state is shown.
+/// A picture to load, for a square of `size` logical pixels.
 @derive(Eq, Show)
 pub struct Load { pub id: u32, pub source: Source, pub size: u32 }
-
-/// What a round changed.
-@derive(Eq, Show)
-pub struct Round { pub load: Vec<Load>, pub free: Vec<u32> }
 
 pub fn Pictures.new() -> Pictures { Pictures {} }
 
 pub fn Pictures.begin(mut p: Pictures) { for n in mut p.known { n.used = false } }
 
-/// The number for a picture. The same source and size keep theirs. No picture if it can't be loaded, or if
-/// there are too many.
+/// The number for a picture. The same source and size keep theirs. No picture while it isn't loaded, if
+/// it can't be, or if there are too many.
 pub fn Pictures.number(mut p: Pictures, source: Source, size: u32) -> bolts.Picture {
     for n in mut p.known {
-        if n.size != size || n.source != source { continue }
+        if n.progress == .Old || n.size != size || n.source != source { continue }
         n.used = true
-        return bolts.Picture { id: if n.failed { 0 } else { n.id } }
+        return bolts.Picture { id: if n.progress == .Ready { n.id } else { 0 } }
     }
     let id = p.last
     // In turn, so that a number isn't used again right after it became free.
@@ -55,18 +54,29 @@ pub fn Pictures.number(mut p: Pictures, source: Source, size: u32) -> bolts.Pict
         id = id % MAX_PICTURES + 1
         if p.known.any({ n => n.id == id }) { continue }
         p.last = id
-        p.known.push(Numbered { id, source: source.clone(), size, used: true })
-        p.fresh.push(Load { id, source: source.clone(), size })
-        return bolts.Picture { id }
+        p.known.push(Numbered { id, source: source.clone(), size })
+        break
     }
     bolts.Picture {}
 }
 
-pub fn Pictures.end(mut p: Pictures) -> Round {
+/// Returns the numbers that are free now.
+pub fn Pictures.end(mut p: Pictures) -> Vec<u32> {
     let free = [n.id for n in p.known if !n.used]
     p.known.retain { n => n.used }
-    Round { load: std.mem.take(mut p.fresh), free }
+    free
 }
 
-/// The picture with this number couldn't be loaded. It isn't tried again while someone asks for it.
-pub fn Pictures.fail(mut p: Pictures, id: u32) { for n in mut p.known { if n.id == id { n.failed = true } } }
+/// The next picture to load, the one that was asked for first.
+pub fn Pictures.next(p: Pictures) -> Option<Load> {
+    for n in p.known { if n.progress == .Waiting { return .Some(Load { id: n.id, source: n.source.clone(), size: n.size }) } }
+    .None
+}
+
+/// The picture with this number was loaded, or can't be. Then it isn't tried again while someone
+/// asks for it.
+pub fn Pictures.done(mut p: Pictures, id: u32, loaded: bool) { for n in mut p.known { if n.id == id && n.progress == .Waiting { n.progress = if loaded { .Ready } else { .Failed } } } }
+
+/// Icons may look different now, and with `all` the others too, because another size is needed. They
+/// get new numbers in the next round.
+pub fn Pictures.renew(mut p: Pictures, all: bool) { for n in mut p.known { if all || n.source is .Icon { .. } { n.progress = .Old } } }
