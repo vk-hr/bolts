@@ -255,9 +255,6 @@ const STANDARD: str = """
   </interface>
   <interface name="org.freedesktop.DBus.Peer">
     <method name="Ping"/>
-    <method name="GetMachineId">
-      <arg name="id" type="s" direction="out"/>
-    </method>
   </interface>
 
 """

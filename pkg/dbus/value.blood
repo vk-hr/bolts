@@ -114,7 +114,6 @@ fn Value.push_signature(v: Value, mut out: str) {
 
 // --- Reading ---
 
-
 /// What is inside the variant, or in the variant inside that. Any other value is returned as it is.
 pub fn Value.inner(v: Value) -> view Value {
     match v { .Variant { value } => value.one[0].inner(), _ => v }
@@ -125,6 +124,7 @@ pub fn Value.str(v: Value) -> Option<view str> {
     match v { .Str { value } | .Path { value } | .Signature { value } => .Some(value), .Variant { value } => value.one[0].str(), _ => .None }
 }
 
+/// A `Bool`.
 pub fn Value.bool(v: Value) -> Option<bool> {
     match v.inner() { .Bool { value } => .Some(value), _ => .None }
 }
@@ -194,6 +194,7 @@ pub fn Value.strs(v: Value) -> Vec<str> {
     out
 }
 
+/// The entries of any dict. For one key, use [[Value.get]].
 pub fn Value.entries(v: Value) -> Option<[Entry]> {
     match v { .Dict { entries, .. } => .Some(entries[..]), .Variant { value } => value.one[0].entries(), _ => .None }
 }

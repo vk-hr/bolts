@@ -305,7 +305,7 @@ test "a remote object, through restarts" {
         s.serve(0.5)?
         assert follow(mut a, mut s, mut r)? && r.is_ready()
         assert r.owner() == .Some(s.name) && r.get("Volume") is .Some(v) && v.f64() == .Some(0.5)
-        assert r.get("Nothing") is .None
+        assert r.get("Nothing") is .None && r.property_names() == ["Volume", "Title"]
 
         // It changes something.
         s.bus.set_property(AT, THING, "Volume", .Double(0.7))?

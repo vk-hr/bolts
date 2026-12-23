@@ -85,6 +85,9 @@ pub fn Remote.get(r: Remote, name: str) -> Option<view Value> {
     .None
 }
 
+/// The names of all its properties.
+pub fn Remote.property_names(r: Remote) -> Vec<str> { [name.clone() for (name, _) in r.properties] }
+
 /// The program's unique name, if it runs.
 pub fn Remote.owner(r: Remote) -> Option<view str> { if r.owner == "" { .None } else { .Some(r.owner) } }
 
