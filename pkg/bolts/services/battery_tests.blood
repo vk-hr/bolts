@@ -1,0 +1,281 @@
+/// Also has the two buses that [[bolts.services.media_tests]] uses: one that is only messages, and a real one.
+namespace bolts.services.battery_tests
+
+const BUS: str = "org.freedesktop.DBus"
+const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+const UPOWER: str = "org.freedesktop.UPower"
+const DEVICE: str = "org.freedesktop.UPower.Device"
+const AT: str = "/org/freedesktop/UPower/devices/DisplayDevice"
+
+fn empty() -> bolts.State {
+    bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+}
+
+// --- A bus that is only messages ---
+
+/// Answers a connection as a bus with some programs would.
+struct Fake {
+    bus: dbus.Connection
+    /// Well-known names and their owners.
+    owners: Vec<(str, str)> = []
+    /// What `GetAll` says, by owner and interface. An error if it isn't here.
+    objects: Vec<(str, str, dbus.Value)> = []
+    /// All other calls, with who gets them.
+    calls: Vec<str> = []
+}
+
+fn Fake.new() -> Fake fails { dbus.Ended } {
+    let bus = dbus.Connection.new()
+    bus.feed(std.bytes.of_str("DATA\r\nOK 0123456789abcdef0123456789abcdef\r\n"))
+    assert bus.next()? is .None
+    // The authentication and Hello.
+    bus.sent(bus.output().len())
+    Fake { bus }
+}
+
+/// Answers what was sent, and returns what comes of that.
+fn Fake.events(mut f: Fake) -> Vec<dbus.Event> fails { dbus.Ended, dbus.Invalid } {
+    let sent = f.bus.output().view_of().to_vec()
+    f.bus.sent(sent.len())
+    let at: u64 = 0
+    while at < sent.len() {
+        let size = dbus.Message.size(sent[at..])? ?? sent.len()
+        if dbus.Message.decode(sent[at..at + size])? is .Some(m) { f.answer(m)? }
+        at += size
+    }
+    let out: Vec<dbus.Event> = []
+    while f.bus.next()? is .Some(e) { out.push(e) }
+    out
+}
+
+priv fn Fake.answer(mut f: Fake, m: dbus.Message) fails { dbus.Invalid } {
+    let first = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    let body: Vec<dbus.Value> = []
+    let known = true
+    match m.member {
+        "AddMatch" | "RemoveMatch" => ()
+        "ListNames" => {
+            let names: Vec<str> = [name.clone() for (name, _) in f.owners]
+            body.push(dbus.strs(names))
+        }
+        "GetNameOwner" => {
+            for (name, owner) in f.owners { if name == first { body.push(.Str(owner.clone())) } }
+            known = !body.is_empty()
+        }
+        "GetAll" => {
+            for (owner, interface, properties) in f.objects { if owner == m.to && interface == first { body.push(properties.clone()) } }
+            known = !body.is_empty()
+        }
+        member => {
+            f.calls.push("${m.to} $member ${[(v.str() ?? "").to_owned() for v in m.body]}")
+            known = false
+        }
+    }
+    let answer = dbus.Message { kind: if known { .Return } else { .Error }, serial: 1, reply_to: m.serial, sender: m.to.clone(), error: if known { "" } else { "org.example.No" }, body }
+    f.bus.feed(answer.encode(.Little)?.view_of())
+}
+
+/// A name goes to a program, or to nobody if that is empty.
+fn Fake.own(mut f: Fake, name: str, owner: str) fails { dbus.Invalid } {
+    f.owners.retain { o => o.0 != name }
+    if owner != "" { f.owners.push((name.clone(), owner.clone())) }
+    let m = dbus.Message { kind: .Signal, serial: 1, sender: BUS.clone(), path: "/org/freedesktop/DBus", interface: BUS.clone(), member: "NameOwnerChanged", body: [.Str(name.clone()), .Str(""), .Str(owner.clone())] }
+    f.bus.feed(m.encode(.Little)?.view_of())
+}
+
+/// A program says what changed.
+fn Fake.change(mut f: Fake, owner: str, path: str, interface: str, move changed: Vec<(str, dbus.Value)>) fails { dbus.Invalid } {
+    let m = dbus.Message { kind: .Signal, serial: 1, sender: owner.clone(), path: path.clone(), interface: PROPERTIES.clone(), member: "PropertiesChanged", body: [.Str(interface.clone()), dbus.dict(move changed), dbus.strs([])] }
+    f.bus.feed(m.encode(.Little)?.view_of())
+}
+
+// --- A real bus ---
+
+struct Daemon { folder: std.r#test.TempDir, child: std.sys.ReadPipeChild, path: str }
+
+/// A private `dbus-daemon`. Never the user's own bus.
+fn Daemon.start() -> Daemon needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let config = std.sys.Env.var("BOLTS_TEST_BUS") ?? { fail std.sys.io(.Invalid, "BOLTS_TEST_BUS isn't set. Run this in the Nix shell") }
+    // A socket's path must be short.
+    let folder = std.r#test.TempDir.new_in("/tmp", "bolts")?
+    let path = "${folder.path()}/bus"
+    // If a test fails, nothing stops the daemon but `timeout`.
+    let words = ["timeout", "--foreground", "60", "dbus-daemon", "--config-file=$config", "--nofork", "--print-address", "--address=unix:path=$path"]
+    let argv: Vec<std.bytes.Bytes> = []
+    for w in words { let b = std.bytes.Bytes.new(); b.push_str(w); argv.push(b) }
+    let command = std.sys.RawCommand.new(move argv)
+    let child = std.sys.spawn_stdout_raw(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => { folder.close_quiet(); fail e } }
+    // It prints the address when it is ready.
+    let ready = std.bytes.Bytes.new()
+    let _ = child.read_some(mut ready) catch { std.sys.IoError { .. } => 0 }
+    Daemon { folder, child, path }
+}
+
+fn Daemon.stop(move d: Daemon) needs { std.sys.Fs, std.sys.Process } {
+    let Daemon { folder, child, .. } = move d
+    child.abort()
+    folder.close_quiet()
+}
+
+/// A program on the bus.
+struct Client { socket: std.os.Fd, bus: dbus.Connection }
+
+fn Daemon.join(d: Daemon) -> Client needs { std.sys.Unix } fails { std.sys.IoError } { Client { socket: std.sys.Unix.connect(d.path)?, bus: dbus.Connection.new() } }
+
+/// As if the program ended.
+fn Client.crash(mut c: Client) needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.shutdown_write(c.socket)? }
+
+/// Closes it, at the end of a test.
+fn Client.leave(move c: Client) needs { std.sys.Net, std.sys.Stdio } {
+    std.sys.Net.close(move c.socket) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not close the socket") }
+}
+
+/// Everything that happened to it until now. The bus handles messages in order, so once it
+/// answers, it has handled and delivered everything before.
+fn Client.settle(mut c: Client) -> Vec<dbus.Event> needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let last = c.bus.call(dbus.Call { to: BUS.clone(), path: "/org/freedesktop/DBus", interface: BUS.clone(), member: "GetId" })?
+    let out: Vec<dbus.Event> = []
+    loop {
+        while c.bus.next()? is .Some(e) {
+            if e is .Reply { serial, .. } && serial == last { return out }
+            out.push(e)
+        }
+        if !c.bus.output().is_empty() {
+            let n = std.sys.Net.send_from(c.socket, c.bus.output(), 0)?
+            c.bus.sent(n)
+            continue
+        }
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(c.socket, mut bytes, 65536)? == 0 { fail std.sys.io(.Invalid, "the bus closed the connection") }
+        c.bus.feed(bytes.view_of())
+    }
+}
+
+// --- Tests ---
+
+/// Handles everything there is. Returns whether the battery changed.
+fn run(mut f: Fake, mut b: bolts.services.Battery) -> bool fails { dbus.Ended, dbus.Invalid } {
+    let changed = false
+    loop {
+        let events = f.events()?
+        if events.is_empty() { return changed }
+        for e in events { if b.handle(mut f.bus, e, 0) { changed = true } }
+    }
+}
+
+fn shown(b: bolts.services.Battery) -> Option<bolts.Battery> {
+    let s = empty()
+    let pictures = bolts.services.no_pictures()
+    b.fill(mut pictures, mut s)
+    s.battery
+}
+
+/// The shown battery after UPower says this.
+fn from(move properties: Vec<(str, dbus.Value)>) -> Option<bolts.Battery> fails { dbus.Ended, dbus.Invalid } {
+    let f = Fake.new()?
+    f.owners.push((UPOWER.clone(), ":1.5"))
+    f.objects.push((":1.5", DEVICE.clone(), dbus.dict(move properties)))
+    let b = bolts.services.Battery.new(mut f.bus)?
+    let changed = run(mut f, mut b)?
+    let out = shown(b)
+    assert changed == out.is_some()
+    out
+}
+
+fn device(percent: f64, state: u32, to_empty: i64, to_full: i64) -> Vec<(str, dbus.Value)> {
+    [("IsPresent", .Bool(true)), ("Percentage", .Double(percent)), ("State", .Uint32(state)), ("TimeToEmpty", .Int64(to_empty)), ("TimeToFull", .Int64(to_full))]
+}
+
+test "every state, with the time that belongs to it" {
+    let expected: Vec<(u32, bolts.Charge, Option<u32>)> = [
+        (0, .Waiting, .None), (1, .Charging, .Some(2)), (2, .Discharging, .Some(1)), (3, .Discharging, .Some(1)), (4, .Full, .None), (5, .Waiting, .None), (6, .Waiting, .None), (99, .Waiting, .None)
+    ]
+    for (state, charge, minutes) in expected { assert from(device(50.0, state, 60, 61))? == .Some(bolts.Battery { percent: 50, charge, minutes }) }
+}
+
+test "percentages and times that make no sense" {
+    let infinite: f64 = 1.0e308 * 10.0
+    let cases: Vec<(f64, u32)> = [(99.5, 100), (99.4, 99), (0.0, 0), (-3.0, 0), (250.0, 100), (infinite, 100), (infinite - infinite, 0)]
+    for (sent, percent) in cases {
+        assert from(device(sent, 4, 0, 0))? == .Some(bolts.Battery { percent, charge: .Full })
+    }
+    for seconds in [0i64, -1, std.i64.MIN, std.i64.MAX] { assert from(device(1.0, 2, seconds, 0))? == .Some(bolts.Battery { percent: 1, charge: .Discharging }) }
+}
+
+test "no battery, and properties that are missing or have other types" {
+    assert from([])? is .None
+    assert from([("IsPresent", .Bool(false)), ("Percentage", .Double(5.0)), ("State", .Uint32(1))])? is .None
+    assert from([("IsPresent", .Str("yes")), ("Percentage", .Double(5.0))])? is .None
+    assert from([("IsPresent", .Bool(true))])? is .None
+    assert from([("IsPresent", .Bool(true)), ("Percentage", .Str("5"))])? is .None
+    assert from([("IsPresent", .Bool(true)), ("Percentage", .Byte(5)), ("State", .Str("1"))])? == .Some(bolts.Battery { percent: 5, charge: .Waiting })
+    assert from([("IsPresent", .Bool(true)), ("Percentage", .Int32(5)), ("State", .Int64(1))])? == .Some(bolts.Battery { percent: 5, charge: .Charging })
+}
+
+test "UPower is started once, and says only what changed" {
+    let f = Fake.new()?
+    let b = bolts.services.Battery.new(mut f.bus)?
+    assert !run(mut f, mut b)? && shown(b) is .None
+    let started = ["$BUS StartServiceByName [$UPOWER, ]"]
+    assert f.calls == started
+
+    // It takes its name before the device is there.
+    f.own(UPOWER, ":1.5")?
+    assert !run(mut f, mut b)? && shown(b) is .None
+    f.objects.push((":1.5", DEVICE.clone(), dbus.dict(device(40.0, 2, 600, 0))))
+    f.change(":1.5", AT, DEVICE, [("Percentage", .Double(40.0))])?
+    assert run(mut f, mut b)? && shown(b) == .Some(bolts.Battery { percent: 40, charge: .Discharging, minutes: .Some(10) })
+
+    // Most of its signals change nothing that anyone sees.
+    f.change(":1.5", AT, DEVICE, [("Energy", .Double(1.0)), ("Percentage", .Double(40.1)), ("TimeToEmpty", .Int64(599))])?
+    assert !run(mut f, mut b)?
+    f.change(":1.5", AT, DEVICE, [("Percentage", .Double(39.0))])?
+    assert run(mut f, mut b)? && shown(b) == .Some(bolts.Battery { percent: 39, charge: .Discharging, minutes: .Some(10) })
+    f.own(UPOWER, "")?
+    assert run(mut f, mut b)? && shown(b) is .None && f.calls == started
+}
+
+/// Makes it UPower, as far as we use it.
+priv fn serve(mut c: Client, percent: f64) fails { dbus.Invalid } {
+    let properties = [dbus.Property { name: name.clone(), value: value.clone() } for (name, value) in device(percent, 1, 0, 3600)]
+    c.bus.export(AT, dbus.Interface { name: DEVICE.clone(), properties })?
+    c.bus.request_name(UPOWER, dbus.NameOptions {})?
+}
+
+/// Lets both handle everything. Returns whether the battery changed.
+priv fn follow(mut shell: Client, mut upower: Client, mut b: bolts.services.Battery) -> bool needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let changed = false
+    // Enough rounds for: who is it, and what are its properties.
+    for _ in 0..4 {
+        let _ = upower.settle()?
+        for e in shell.settle()? { if b.handle(mut shell.bus, e, 0) { changed = true } }
+    }
+    changed
+}
+
+test "a real bus: UPower comes, changes, ends and returns, and so does the bus" {
+    provide { std.sys.Host } {
+        // The second time is after the bus restarted.
+        for start in [20u32, 60] {
+            let d = Daemon.start()?
+            defer d.stop()
+            let shell = d.join()?
+            defer shell.leave()
+            let b = bolts.services.Battery.new(mut shell.bus)?
+            for e in shell.settle()? { assert !b.handle(mut shell.bus, e, 0) }
+            for percent in [start, start + 10] {
+                let upower = d.join()?
+                defer upower.leave()
+                serve(mut upower, percent.to_f64())?
+                assert follow(mut shell, mut upower, mut b)?
+                assert shown(b) == .Some(bolts.Battery { percent, charge: .Charging, minutes: .Some(60) })
+                upower.bus.set_property(AT, DEVICE, "State", .Uint32(4))?
+                assert follow(mut shell, mut upower, mut b)?
+                assert shown(b) == .Some(bolts.Battery { percent, charge: .Full })
+                assert !follow(mut shell, mut upower, mut b)?
+                upower.crash()?
+                while shown(b).is_some() { for e in shell.settle()? { let _ = b.handle(mut shell.bus, e, 0) } }
+            }
+        }
+    }
+}
