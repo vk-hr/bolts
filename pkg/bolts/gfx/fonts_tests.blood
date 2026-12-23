@@ -143,7 +143,9 @@ test "font metrics match what is drawn" {
 test "a loaded library measures with the program's fonts" {
     provide { Native, TestEnv, std.sys.Host } {
         only_test_fonts()?
-        let ran = std.sys.Process.run_status(std.sys.command("pkg/bolts/gfx/load_test/run.sh"))?
+        let run = std.sys.command("bash")
+        std.sys.arg(mut run, "pkg/bolts/gfx/load_test/run.sh")
+        let ran = std.sys.Process.run_status(run)?
         let fonts = Fonts.open()?
         defer fonts.close()
         assert fonts.use_font(FACE, std.sys.Env.var("BOLTS_TEST_FONT") ?? "", ui.FACE_REGULAR)
