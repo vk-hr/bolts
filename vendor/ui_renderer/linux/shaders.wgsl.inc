@@ -485,11 +485,32 @@ fn txb_text_coverage(cov: f32, luminance: f32, pol: u32) -> f32 {
     return mix(txb_srgb_cov(a, ink_lin, ink_srgb, 0.94), txb_srgb_cov(a, ink_lin, ink_srgb, 0.06), t);
 }
 
+// The coverage of a glyph, or of the part of a colour glyph that is 'right' texels further right.
+fn glyph_cov(in: GlyphVOut, right: f32) -> f32 {
+    let uv = in.uv + vec2<f32>(right / f32(textureDimensions(atlas).x), 0.0);
+    var cov = textureSampleLevel(atlas, atlas_samp, uv, 0.0).r;
+    if (in.frac.x > 0.0 || in.frac.y > 0.0) {
+        // The glyph is frac of a pixel right of and below this pixel grid, so each pixel takes its
+        // own texel and the ones to the left and above, weighted by frac: the bitmap moved by a
+        // fraction of a pixel. A texel outside the glyph's own bitmap counts as empty, whatever
+        // the atlas holds there.
+        let texel = 1.0 / vec2<f32>(textureDimensions(atlas));
+        let here = step(in.cell, in.size);
+        let back = step(vec2<f32>(1.0), in.cell);
+        let c00 = cov * here.x * here.y;
+        let c10 = textureSampleLevel(atlas, atlas_samp, uv - vec2<f32>(texel.x, 0.0), 0.0).r * back.x * here.y;
+        let c01 = textureSampleLevel(atlas, atlas_samp, uv - vec2<f32>(0.0, texel.y), 0.0).r * here.x * back.y;
+        let c11 = textureSampleLevel(atlas, atlas_samp, uv - texel, 0.0).r * back.x * back.y;
+        cov = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
+    }
+    return cov;
+}
+
 @fragment
 fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
     var coverage_scale = 1.0;
     let pol = in.clip_ix >> 30u;
-    let slot = in.clip_ix & 0xFFFFu;
+    let slot = in.clip_ix & 0x7FFFu;
     if (slot < arrayLength(&clips)) {
         let cr = clips[slot];
         let cc = clip_coverage(cr, in.pt, 0.5 / max(u.scale, 1.0));
@@ -502,21 +523,16 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
         }
     }
-    var cov = textureSampleLevel(atlas, atlas_samp, in.uv, 0.0).r;
-    if (in.frac.x > 0.0 || in.frac.y > 0.0) {
-        // The glyph is frac of a pixel right of and below this pixel grid, so each pixel takes its
-        // own texel and the ones to the left and above, weighted by frac: the bitmap moved by a
-        // fraction of a pixel. A texel outside the glyph's own bitmap counts as empty, whatever
-        // the atlas holds there.
-        let texel = 1.0 / vec2<f32>(textureDimensions(atlas));
-        let here = step(in.cell, in.size);
-        let back = step(vec2<f32>(1.0), in.cell);
-        let c00 = cov * here.x * here.y;
-        let c10 = textureSampleLevel(atlas, atlas_samp, in.uv - vec2<f32>(texel.x, 0.0), 0.0).r * back.x * here.y;
-        let c01 = textureSampleLevel(atlas, atlas_samp, in.uv - vec2<f32>(0.0, texel.y), 0.0).r * here.x * back.y;
-        let c11 = textureSampleLevel(atlas, atlas_samp, in.uv - texel, 0.0).r * back.x * back.y;
-        cov = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
+    if ((in.clip_ix & 0x8000u) != 0u) {
+        // Blue, green, red and alpha side by side, multiplied by alpha in sRGB. Only the run's own
+        // alpha applies.
+        let a = glyph_cov(in, 3.0 * in.size.x);
+        if (a <= 0.002) { discard; }
+        let c = vec3<f32>(glyph_cov(in, 2.0 * in.size.x), glyph_cov(in, in.size.x), glyph_cov(in, 0.0)) / a;
+        let ink = vec3<f32>(txb_srgb_decode(min(c.r, 1.0)), txb_srgb_decode(min(c.g, 1.0)), txb_srgb_decode(min(c.b, 1.0)));
+        return vec4<f32>(ink * a, a) * in.color.a * coverage_scale;
     }
+    let cov = glyph_cov(in, 0.0);
     if (cov <= 0.002) { discard; }
     // Unpremultiply the linear run colour to judge polarity, then apply polarity-aware coverage.
     let lin = in.color;

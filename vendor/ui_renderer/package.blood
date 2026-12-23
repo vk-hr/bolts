@@ -6,10 +6,10 @@ Package {
     ffi: Ffi {
         symbols: ["ui_gpu_*"]
         linux: Link {
-            c_sources: ["linux/wgpu_linux.c", "linux/text_linux.c"]
+            c_sources: ["linux/wgpu_linux.c", "linux/text_linux.c", "linux/shape_linux.c"]
             include_dirs: ["linux"]
             c_flags: ["-std=gnu23"]
-            libs: ["wgpu_native", "harfbuzz", "freetype", "fontconfig", "m"]
+            libs: ["wgpu_native", "harfbuzz", "freetype", "fontconfig", "fribidi", "m"]
         }
     }
 }
