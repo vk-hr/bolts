@@ -1,0 +1,88 @@
+/// The cache folder: the sources to build, and the libraries.
+///
+///     build/          the sources, and what the compiler keeps beside them
+///     shell-<n>.so    build n
+///     good            the number of the last good build
+///     lock            held while a supervisor runs
+namespace bolts.supervisor
+
+/// A file to build. `path` is relative, and never leaves the folder.
+@derive(Eq, Show)
+pub struct SourceFile { pub path: str, pub bytes: Vec<u8> }
+
+/// Why a config can't be built. The message is for the user.
+@derive(Eq, Show)
+pub struct Unusable { pub message: str }
+
+/// Makes a package that can be built from the user's files.
+pub trait Packager {
+    /// Files to add to the user's, or to use in place of theirs.
+    fn extra(p: Self, files: [SourceFile]) -> Vec<SourceFile> fails { Unusable };
+}
+
+/// Reads the user's files.
+priv fn read_sources(found: [Found]) -> Vec<SourceFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    [SourceFile { path: f.path.clone(), bytes: std.sys.Fs.read(f.real)? } for f in found]
+}
+
+/// Makes `dir` hold these files, and leaves alone what didn't change and what Blood keeps there.
+/// If a path is there twice, the last one counts.
+priv fn write_sources(dir: str, files: [SourceFile]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wanted: std.Map<str, u64> = std.Map.new()
+    let folders: std.Map<str, bool> = std.Map.new()
+    for i in 0..files.len() {
+        wanted.insert(files[i].path.clone(), i)
+        let path = files[i].path.clone()
+        while (try std.path.parent(path)).ok() is .Some(up) && up != "" && up != "." { folders.insert(up.clone(), true); path = up.clone() }
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    clear(dir, "", wanted, folders)?
+    for path in folders.keys_view() { std.sys.Fs.make_dir_all(std.path.join(dir, path))? }
+    for i in 0..files.len() {
+        if wanted.lookup(files[i].path) != .Some(i) { continue }
+        let to = std.path.join(dir, files[i].path)
+        let same = (std.sys.Fs.read(to) ?? []) == files[i].bytes && (std.sys.Fs.exists(to) ?? false)
+        if !same { std.sys.Fs.write(to, files[i].bytes.clone())? }
+    }
+}
+
+priv fn clear(dir: str, prefix: str, wanted: std.Map<str, u64>, folders: std.Map<str, bool>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(std.path.join(dir, prefix))? {
+        let path = "$prefix${e.name}"
+        if e.name.starts_with(".") || path == "package.lock" { continue }
+        let full = std.path.join(dir, path)
+        if e.kind is .Dir {
+            if folders.contains(path) { clear(dir, "$path/", wanted, folders)? } else { std.sys.Fs.remove_tree(full)? }
+        } else if !wanted.contains(path) { std.sys.Fs.remove(full)? }
+    }
+}
+
+priv fn library(cache: str, build: u64) -> str { std.path.join(cache, "shell-$build.so") }
+
+/// Every file that belongs to a build, with the build's number.
+priv fn built(cache: str) -> Vec<(u64, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(u64, str)> = []
+    for e in std.sys.Fs.list(cache)? {
+        let rest = std.text.strip_prefix(e.name, "shell-") catch { std.NotFound { .. } => continue }
+        let end = std.text.find(rest, ".") ?? rest.len()
+        let n = std.num.parse_u64(rest[0..end]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        out.push((n, std.path.join(cache, e.name)))
+    }
+    out
+}
+
+/// The good build from last time, if its library is still there.
+priv fn read_good(cache: str) -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(cache, "good")) ?? { return .None }
+    let n = std.num.parse_u64(text.trim()) ?? { return .None }
+    if std.sys.Fs.exists(library(cache, n)) ?? false { .Some(n) } else { .None }
+}
+
+priv fn write_good(cache: str, build: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(std.path.join(cache, "good"), "$build\n")?
+}
+
+/// Deletes the files of every build that `gone` names.
+priv fn delete_builds(cache: str, gone: u64 -> bool from { gone }) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for b in built(cache)? { if gone(b.0) { std.sys.Fs.remove(b.1)? } }
+}

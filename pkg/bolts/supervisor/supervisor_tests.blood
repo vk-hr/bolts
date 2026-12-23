@@ -1,0 +1,212 @@
+/// The whole cycle in a real folder, with stand-ins for the compiler and the shell.
+///
+/// The stand-in compiler in `testdata/` copies `shell.blood`, and the stand-in shell reads from that "library"
+/// what to do. It writes everything it hears and does to a log, and crashes when the settings say so.
+namespace bolts.supervisor.supervisor_tests
+
+/// Adds one file, as the real one will add `glue.blood`.
+@derive(Copy)
+struct Extra {}
+impl bolts.supervisor.Packager for Extra {
+    fn extra(_p: Extra, files: [bolts.supervisor.SourceFile]) -> Vec<bolts.supervisor.SourceFile> fails { bolts.supervisor.Unusable } {
+        for f in files { if f.path == "unusable" { fail bolts.supervisor.Unusable { message: "unusable" } } }
+        let text: [u8] = "extra ${files.len()}\n"
+        [bolts.supervisor.SourceFile { path: "extra", bytes: [b for b in text] }]
+    }
+}
+
+/// A folder with a config, a cache and the stand-in shell's log.
+struct Place { dir: str, seen: u64, compiler: str, shell: str }
+
+/// Tests run from the workspace root.
+fn script(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("pkg/bolts/supervisor/testdata/$name.sh")? }
+
+fn Place.new(dir: str) -> Place needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let p = Place { dir: dir.clone(), seen: 0, compiler: script("compiler")?, shell: script("shell")? }
+    std.sys.Fs.make_dir_all("$dir/config/shell")?
+    p.save("one")?
+    p.set("quiet")?
+    std.sys.write_text("$dir/log", "")?
+    p
+}
+fn Place.save(p: Place, what: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("${p.dir}/config/shell/shell.blood", "$what\n")? }
+fn Place.set(p: Place, what: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("${p.dir}/config/settings.toml", "$what\n")? }
+fn Place.log(p: Place) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("${p.dir}/log")? }
+
+fn Place.options(p: Place) -> bolts.supervisor.Options {
+    bolts.supervisor.Options {
+        config: "${p.dir}/config"
+        cache: "${p.dir}/cache"
+        build: ["sh", "-c", p.compiler.clone(), "${p.dir}/log"]
+        shell: ["sh", "-c", p.shell.clone(), "${p.dir}/log", "${p.dir}/config"]
+        timing: bolts.supervisor.Timing { settle: 20_000_000, trial: 100_000_000, crash_window: 60_000_000_000 }
+    }
+}
+
+/// Runs the supervisor until the log has `text`, after what earlier calls found.
+fn Place.expect<P: bolts.supervisor.Packager>(mut p: Place, mut s: bolts.supervisor.Supervisor<P>, text: str) needs { bolts.supervisor.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, bolts.supervisor.GaveUp, Missing } {
+    let end = std.sys.Clock.now() + 60_000_000_000
+    loop {
+        if (try std.text.find_from(p.log()?, text, p.seen)).ok() is .Some(at) { p.seen = at + text.len(); return }
+        if std.sys.Clock.now() > end { fail Missing { text: text.clone(), log: p.log()? } }
+        s.step(-1, 1_000)?
+    }
+}
+@derive(Eq, Show)
+struct Missing { text: str, log: str }
+
+/// Runs the supervisor for a while.
+fn run_for<P: bolts.supervisor.Packager>(mut s: bolts.supervisor.Supervisor<P>, ms: u64) needs { bolts.supervisor.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } fails { std.sys.IoError, bolts.supervisor.GaveUp } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < end { s.step(-1, 10)? }
+}
+
+fn Place.libraries(p: Place) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    [e.name.clone() for e in std.sys.Fs.list("${p.dir}/cache")? if e.name.starts_with("shell-")]
+}
+
+test "the whole cycle: build, reload, break, crash early, crash later, give up on user code, recover" {
+    provide { std.sys.Host, std.sys.ProcSys, bolts.supervisor.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place.new(t.path())?
+        let s = bolts.supervisor.Supervisor.open(p.options(), Extra {})?
+        defer s.close()
+        p.expect(mut s, "start")?
+        p.expect(mut s, "drew one")?
+        // The packager's file was built as well, and it saw the user's.
+        assert std.sys.Fs.read_text("${p.dir}/cache/shell-1.so")? == "one\nextra 1\n"
+
+        p.save("two")?
+        p.expect(mut s, "drew two")?
+        run_for(mut s, 200)?
+        assert std.sys.Fs.read_text("${p.dir}/cache/good")? == "2\n"
+        assert p.libraries()? == ["shell-2.so"]
+
+        p.save("broken")?
+        p.expect(mut s, "{\"BuildFailed\":{\"output\":\"shell.blood:1: broken\\n\"}}")?
+
+        p.save("refused")?
+        p.expect(mut s, "shell-4.so")?
+
+        p.save("early")?
+        p.expect(mut s, "shell-5.so")?
+        p.expect(mut s, "start")?
+        p.expect(mut s, "shell-2.so")?
+        p.expect(mut s, "{\"Crashed\":{\"reason\":\"the shell ended with exit code 101\\ntrap: early\"}}")?
+        assert p.libraries()? == ["shell-2.so"]
+
+        p.save("three")?
+        p.expect(mut s, "drew three")?
+        p.set("crash")?
+        p.expect(mut s, "SettingsChanged")?
+        p.expect(mut s, "start")?
+        p.expect(mut s, "drew three")?
+        p.expect(mut s, "trap: later")?
+        p.set("crash")?
+        p.expect(mut s, "start")?
+        p.expect(mut s, "Crashed")?
+        assert !p.log()?[p.seen..].contains("Load")
+
+        p.set("quiet")?
+        p.save("four")?
+        p.expect(mut s, "drew four")?
+    }
+}
+
+test "a change during a build ends it, with everything it started" {
+    provide { std.sys.Host, std.sys.ProcSys, bolts.supervisor.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place.new(t.path())?
+        p.save("slow")?
+        let s = bolts.supervisor.Supervisor.open(p.options(), Extra {})?
+        defer s.close()
+        p.expect(mut s, "building")?
+        p.save("fast")?
+        p.expect(mut s, "shell-2.so")?
+        p.expect(mut s, "drew fast")?
+    }
+}
+
+test "the next supervisor starts with the last good build" {
+    provide { std.sys.Host, std.sys.ProcSys, bolts.supervisor.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place.new(t.path())?
+        {
+            let s = bolts.supervisor.Supervisor.open(p.options(), Extra {})?
+            defer s.close()
+            p.expect(mut s, "drew one")?
+            run_for(mut s, 200)?
+            // Two of them would delete each other's libraries.
+            let refused = try { let o = bolts.supervisor.Supervisor.open(p.options(), Extra {})?; o.close(); false } catch { std.sys.IoError { kind, .. } => kind is .WouldBlock }
+            assert refused
+        }
+        // The shell noticed that we left.
+        p.save("broken")?
+        std.sys.write_text("${p.dir}/cache/shell-7.so", "old")?
+        let s = bolts.supervisor.Supervisor.open(p.options(), Extra {})?
+        defer s.close()
+        p.expect(mut s, "left")?
+        assert p.libraries()? == ["shell-1.so"]
+        p.expect(mut s, "drew one")?
+        p.expect(mut s, "BuildFailed")?
+    }
+}
+
+test "a config that isn't there yet, or can't be packaged, is reported and then picked up" {
+    provide { std.sys.Host, std.sys.ProcSys, bolts.supervisor.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place.new(t.path())?
+        std.sys.Fs.rename("${p.dir}/config", "${p.dir}/away")?
+        let s = bolts.supervisor.Supervisor.open(p.options(), Extra {})?
+        defer s.close()
+        p.expect(mut s, "BuildFailed")?
+        std.sys.write_text("${p.dir}/away/shell/unusable", "")?
+        std.sys.Fs.rename("${p.dir}/away", "${p.dir}/config")?
+        p.expect(mut s, "{\"BuildFailed\":{\"output\":\"unusable\"}}")?
+        std.sys.Fs.remove("${p.dir}/config/shell/unusable")?
+        p.expect(mut s, "drew one")?
+    }
+}
+
+test "closing leaves no process and no descriptor behind" {
+    provide { std.sys.Host, std.sys.ProcSys, bolts.supervisor.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place.new(t.path())?
+        p.save("slow")?
+        let before = std.sys.Fs.list("/proc/self/fd")?.len()
+        // Other tests open descriptors at the same time, but not this many.
+        for _ in 0..100 {
+            let s = bolts.supervisor.Supervisor.open(p.options(), Extra {})?
+            defer s.close()
+            p.expect(mut s, "start")?
+        }
+        assert std.sys.Fs.list("/proc/self/fd")?.len() < before + 90
+        for line in p.log()?.lines() {
+            // An ended child that nobody waited for would still be there.
+            let pid = std.text.strip_prefix(line, "start ") catch { std.NotFound { .. } => continue }
+            assert !std.sys.Fs.exists("/proc/$pid")?
+        }
+    }
+}
+
+test "Blood builds the config's library" {
+    provide { std.sys.Host, std.sys.ProcSys, bolts.supervisor.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place.new(t.path())?
+        p.save("namespace shell\n@export(\"bolts_config\") pub fn config() -> u64 { 1 }")?
+        std.sys.write_text("${p.dir}/config/shell/package.blood", "Package { name: \"shell\", entry: \"shell.config\", caps: [], ffi: Ffi { symbols: [\"bolts_config\"] } }\n")?
+        let options = p.options()
+        options.build = ["blood", "build", "--dev", "--emit", "cdylib"]
+        let s = bolts.supervisor.Supervisor.open(move options, Extra {})?
+        defer s.close()
+        p.expect(mut s, "shell-1.so")?
+        let library = std.sys.Fs.read("${p.dir}/cache/shell-1.so")?
+        assert std.text.from_utf8_lossy(library.view_of()[1..4]) == "ELF"
+    }
+}

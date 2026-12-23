@@ -1,1 +1,269 @@
+/// Watches a config, builds it, and keeps the shell running.
+///
+/// It never runs the user's code. What it does when is in `rules.blood`.
 namespace bolts.supervisor
+
+/// What to watch and what to run. Commands are a program and its arguments.
+pub struct Options {
+    /// The config's folder, as an absolute path. Its code is in `shell/` in there.
+    pub config: str
+    /// A folder of our own, such as `$XDG_CACHE_HOME/bolts`. One supervisor can use it at a time.
+    pub cache: str
+    /// Builds the package in the current folder. It also gets `-o` and the library to write.
+    pub build: Vec<str> = ["blood", "build", "--dev", "--emit", "cdylib"]
+    /// Starts the shell. See [[bolts.control]] for how it talks to us.
+    pub shell: Vec<str>
+    pub timing: Timing = Timing {}
+}
+
+/// How much of the compiler's output reaches the shell, from the start.
+const MAX_OUTPUT: u64 = 65_536
+/// How much of the shell's stderr goes into a crash report, from the end.
+const MAX_LAST_WORDS: u64 = 4_096
+/// How long the shell gets to leave when we do.
+const LEAVE_MS: i32 = 1_000
+
+priv struct RunningBuild { number: u64, process: Process, output: std.bytes.Bytes }
+
+priv struct RunningShell {
+    process: Process
+    socket: i32
+    reader: bolts.control.Reader
+    /// What the socket had no room for.
+    unsent: std.bytes.Bytes
+    last_words: std.bytes.Bytes
+}
+
+/// End it with [[Supervisor.close]].
+pub linear struct Supervisor<P: Packager> {
+    priv options: Options
+    priv packager: P
+    priv rules: Rules
+    priv lock: std.os.Fd
+    priv watcher: Watcher
+    priv build: Option<RunningBuild>
+    /// Only missing between a crash and the start of the next one.
+    priv shell: Option<RunningShell>
+    /// What happened because of commands, and hasn't been handled yet.
+    priv events: std.VecDeque<Event>
+}
+
+/// Runs until SIGINT, SIGTERM or SIGHUP. It fails if even an empty shell keeps crashing.
+pub fn run<P: Packager>(move options: Options, move packager: P) needs { Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, GaveUp } {
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer { std.sys.Signals.close(move signals) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("bolts: could not close the signals") } }
+    let fd = if std.sys.Signals.poll_fd(signals) is .Some(f) { f.raw_fd() } else { -1 }
+    let s = Supervisor.open(move options, move packager)?
+    defer s.close()
+    while std.sys.Signals.try_recv(signals)? is .None { s.step(fd, -1)? }
+}
+
+/// Starts the shell and the first build.
+pub fn Supervisor.open<P: Packager>(move options: Options, move packager: P) -> Supervisor<P> needs { Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } fails { std.sys.IoError } {
+    let cache = options.cache.clone()
+    std.sys.Fs.make_dir_all(cache)?
+    let watcher = Watcher.open(options.config)?
+    let lock = lock_cache(cache) catch { e => { watcher.close(); fail e } }
+    let good = read_good(cache)
+    let (rules, commands) = Rules.start(options.timing, good, good ?? 0)
+    let s = Supervisor { options, packager, rules, lock, watcher, build: .None, shell: .None, events: std.VecDeque.new() }
+    try {
+        delete_builds(cache) { n => Option.Some(n) != good }?
+        s.carry_out(commands)?
+    } catch { e => { s.close(); fail e } }
+    s
+}
+
+priv fn lock_cache(cache: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open(std.path.join(cache, "lock"), .ReadWriteCreate)?
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move lock)
+            fail std.sys.io(kind, "$cache: another supervisor uses it")
+        }
+    }
+    lock
+}
+
+/// Ends the shell and any build. The shell notices that its connection closes, and has a second to
+/// leave by itself.
+pub fn Supervisor.close<P: Packager>(move s: Supervisor<P>) needs { Native, std.sys.Fs, std.sys.ProcSys } {
+    let Supervisor { build, shell, watcher, lock, .. } = move s
+    if build is .Some(b) { let _ = b.process.kill() }
+    if shell is .Some(sh) {
+        let _ = Native.close(sh.socket)
+        // Nobody reads its stderr any more, and it must not wait for that.
+        let _ = if wait_any([sh.process.ended], -1, LEAVE_MS)[0] { sh.process.reap() } else { sh.process.kill() }
+    }
+    watcher.close()
+    std.sys.Fs.close_quiet(move lock)
+}
+
+/// Waits until something happens and handles it. It also returns when `other` can be read, which
+/// may be -1, or after `timeout_ms`, unless that is negative. After it fails, close the supervisor.
+pub fn Supervisor.step<P: Packager>(mut s: Supervisor<P>, other: i32, timeout_ms: i32) needs { Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } fails { std.sys.IoError, GaveUp } {
+    let fds: Vec<i32> = [other, s.watcher.fd, -1, -1, -1, -1, -1]
+    if s.build is .Some(b) { fds[2] = b.process.ended; fds[3] = b.process.output }
+    let full = -1
+    if s.shell is .Some(sh) {
+        fds[4] = sh.process.ended
+        fds[5] = sh.process.output
+        fds[6] = sh.socket
+        if !sh.unsent.is_empty() { full = sh.socket }
+    }
+    let ready = wait_any(fds, full, s.patience(timeout_ms))
+
+    if ready[1] {
+        let c = s.watcher.read()
+        if c.sources { s.events.push_back(.SourcesChanged) }
+        if c.settings { s.events.push_back(.SettingsChanged) }
+    }
+    if ready[3] || ready[2] { s.hear_build(ready[2]) }
+    if ready[4] || ready[5] || ready[6] { s.hear_shell(ready[4], ready[5], ready[6]) }
+    if s.events.is_empty() { s.events.push_back(.Time) }
+    while s.events.pop_front() is .Some(e) {
+        let commands = s.rules.on(std.sys.Clock.now(), e)?
+        s.carry_out(commands)?
+    }
+}
+
+/// How long to wait, in milliseconds: until the rules need the time, but not longer than `most`.
+priv fn Supervisor.patience<P: Packager>(s: Supervisor<P>, most: i32) -> i32 needs { std.sys.Clock } {
+    let .Some(at) = s.rules.wake_at() else { return most }
+    let now = std.sys.Clock.now()
+    // Rounded up, so that it is time when we wake.
+    let left = if at > now { std.num.min((at - now + 999_999) / 1_000_000, 1_000_000).to_i32() } else { 0 }
+    if most < 0 { left } else { std.num.min(left, most) }
+}
+
+priv fn Supervisor.hear_build<P: Packager>(mut s: Supervisor<P>, ended: bool) needs { Native, std.sys.ProcSys } {
+    let .Some(b) = std.mem.replace(mut s.build, .None) else { return }
+    if !ended {
+        b.process.read_output(mut b.output)
+        // A compiler that says more than anyone can read must not fill our memory.
+        if b.output.len() > MAX_OUTPUT { b.output.truncate(MAX_OUTPUT) }
+        s.build = .Some(move b)
+        return
+    }
+    b.process.read_rest(mut b.output)
+    if b.output.len() > MAX_OUTPUT { b.output.truncate(MAX_OUTPUT) }
+    let build = b.number
+    let exit = b.process.reap()
+    if exit is .Code { code: 0 } { s.events.push_back(.Built { build }); return }
+    let output = std.text.from_utf8_lossy(b.output.view_of())
+    s.events.push_back(.BuildFailed { build, output: if output == "" { "the build ended with ${describe(exit)}" } else { output } })
+}
+
+priv fn Supervisor.hear_shell<P: Packager>(mut s: Supervisor<P>, ended: bool, spoke: bool, answered: bool) needs { Native, std.sys.ProcSys, std.sys.Stdio } {
+    let .Some(sh) = std.mem.replace(mut s.shell, .None) else { return }
+    // What it said before it ended comes first, or a build that drew looks like one that didn't.
+    if ended || answered { sh.receive(mut s.events) }
+    if ended || spoke {
+        let new = std.bytes.Bytes.new()
+        if ended { sh.process.read_rest(mut new) } else { sh.process.read_output(mut new) }
+        std.sys.Stdio.write_err_bytes(new.view_of()) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("bolts: lost some of the shell's output") }
+        sh.last_words.push_bytes(new.view_of())
+        if sh.last_words.len() > MAX_LAST_WORDS { sh.last_words.consume(sh.last_words.len() - MAX_LAST_WORDS) }
+    }
+    if !ended { sh.flush(); s.shell = .Some(move sh); return }
+    let _ = Native.close(sh.socket)
+    let exit = sh.process.reap()
+    s.events.push_back(.ShellExited { reason: "the shell ended with ${describe(exit)}\n${std.text.from_utf8_lossy(sh.last_words.view_of())}".trim() })
+}
+
+priv fn describe(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit code $code"
+        .Signal { number } => "signal $number"
+        .Unknown => "an unknown status"
+    }
+}
+
+/// Turns what arrived into events.
+priv fn RunningShell.receive(mut sh: RunningShell, mut events: std.VecDeque<Event>) needs { Native, std.sys.Stdio } {
+    let chunk: Vec<u8> = [0 for _ in 0..4096]
+    loop {
+        let n = Native.recv(sh.socket, mut chunk, DONTWAIT)
+        if n <= 0 { break }
+        sh.reader.feed(chunk.view_of()[0..n.to_u64()])
+    }
+    while sh.reader.next<bolts.control.FromShell>() is .Some(m) {
+        match m {
+            .Ok(message) => events.push_back(.Shell { message: message.clone() })
+            .Err(bad) => std.sys.Stdio.eprintln("bolts: skipped a line from the shell: ${bad.reason}")
+        }
+    }
+}
+
+/// Sends what still waits, as far as there is room. If the shell is gone, we will hear that.
+priv fn RunningShell.flush(mut sh: RunningShell) needs { Native } {
+    while !sh.unsent.is_empty() {
+        let n = Native.send(sh.socket, sh.unsent.view_of(), DONTWAIT)
+        if n <= 0 { return }
+        sh.unsent.consume(n.to_u64())
+    }
+}
+
+priv fn Supervisor.tell<P: Packager>(mut s: Supervisor<P>, message: bolts.control.ToShell) needs { Native } {
+    let .Some(sh) = std.mem.replace(mut s.shell, .None) else { return }
+    sh.unsent.push_str(message.encode())
+    sh.flush()
+    s.shell = .Some(move sh)
+}
+
+priv fn Supervisor.carry_out<P: Packager>(mut s: Supervisor<P>, commands: Vec<Command>) needs { Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } fails { std.sys.IoError } {
+    let cache = s.options.cache.clone()
+    for c in commands {
+        match c {
+            .Build { build } => {
+                std.sys.Stdio.eprintln("bolts: building $build")
+                s.start_build(build) catch {
+                    Unusable { message } => s.events.push_back(.BuildFailed { build, output: message })
+                    std.sys.IoError { kind, path } => s.events.push_back(.BuildFailed { build, output: "$path: ${kind.message()}" })
+                }
+            }
+            .StopBuild => if std.mem.replace(mut s.build, .None) is .Some(b) {
+                let _ = b.process.kill()
+                delete_builds(cache) { n => n == b.number }?
+            }
+            .Rescan => try { let _ = s.watcher.scan()? } catch { std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bolts: $path: ${kind.message()}") }
+            .StartShell => s.start_shell()?
+            .Load { build } => s.tell(.Load { build, library: library(cache, build) })
+            .Tell { message } => {
+                match message {
+                    .BuildFailed { output } => std.sys.Stdio.eprintln("bolts: the build failed\n$output")
+                    .Crashed { reason } => std.sys.Stdio.eprintln("bolts: $reason")
+                    _ => ()
+                }
+                s.tell(message)
+            }
+            .MarkGood { build } => { write_good(cache, build)?; delete_builds(cache) { n => n < build }? }
+            .MarkBad { build } => {
+                std.sys.Stdio.eprintln("bolts: build $build is bad")
+                delete_builds(cache) { n => n == build }?
+            }
+        }
+    }
+}
+
+priv fn Supervisor.start_build<P: Packager>(mut s: Supervisor<P>, number: u64) needs { Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys } fails { std.sys.IoError, Unusable } {
+    let files = read_sources(s.watcher.scan()?)?
+    let extra = s.packager.extra(files)?
+    files.append_move(move extra)
+    let dir = std.path.join(s.options.cache, "build")
+    write_sources(dir, files)?
+    let command = s.options.build.clone()
+    command.push("-o")
+    command.push(library(s.options.cache, number))
+    let process = Launch { command, dir: .Some(dir), quiet: true }.start()?
+    s.build = .Some(RunningBuild { number, process, output: std.bytes.Bytes.new() })
+}
+
+priv fn Supervisor.start_shell<P: Packager>(mut s: Supervisor<P>) needs { Native, std.sys.Env, std.sys.ProcSys } fails { std.sys.IoError } {
+    let pair: Vec<i32> = [-1, -1]
+    // AF_UNIX, SOCK_STREAM
+    let _ = Native.socketpair(1, 1 | CLOEXEC, 0, mut pair) catch { std.os.Errno { code } => fail std.sys.io_of(code, "socketpair") }
+    defer { let _ = Native.close(pair[1]) }
+    let process = Launch { command: s.options.shell.clone(), stdin: .Some(pair[1]) }.start() catch { e => { let _ = Native.close(pair[0]); fail e } }
+    s.shell = .Some(RunningShell { process, socket: pair[0], reader: bolts.control.Reader.new(), unsent: std.bytes.Bytes.new(), last_words: std.bytes.Bytes.new() })
+}

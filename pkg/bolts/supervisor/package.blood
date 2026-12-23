@@ -2,6 +2,12 @@
 Package {
     name: "bolts.supervisor"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Stdio]
     deps: [Dep { name: "bolts.control" }]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: [
+            "inotify_*", "socketpair", "pipe2", "poll", "read", "recv", "send", "close"
+            "pidfd_open"
+        ]
+    }
 }

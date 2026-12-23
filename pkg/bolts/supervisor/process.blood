@@ -1,0 +1,94 @@
+/// Child processes: the build and the shell.
+namespace bolts.supervisor
+
+/// A running child. End it with [[Process.reap]] or [[Process.kill]].
+@derive(Copy)
+struct Process {
+    pid: i32
+    /// Can be read once the child has ended.
+    ended: i32
+    /// What it writes to stderr, and to stdout if `Launch.quiet`. -1 after it closed that.
+    output: i32
+    quiet: bool
+}
+
+struct Launch {
+    /// The program, looked up in `$PATH`, and its arguments.
+    command: Vec<str>
+    dir: Option<str> = .None
+    /// Its standard input. Otherwise it gets an empty one.
+    stdin: Option<i32> = .None
+    /// Also catch stdout, and put it in a process group of its own, so that [[Process.kill]] also
+    /// ends what it started.
+    quiet: bool = false
+}
+
+fn Launch.start(l: Launch) -> Process needs { Native, std.sys.Env, std.sys.ProcSys } fails { std.sys.IoError } {
+    let program = l.command.get(0) catch { std.NotFound { .. } => fail std.sys.io(.Invalid, "an empty command") }
+    let pipe: Vec<i32> = [-1, -1]
+    let _ = Native.pipe2(mut pipe, CLOEXEC) catch { std.os.Errno { code } => fail std.sys.io_of(code, program) }
+    let pid = l.spawn(program, pipe[1]) catch { e => { let _ = Native.close(pipe[0]); let _ = Native.close(pipe[1]); fail e } }
+    let _ = Native.close(pipe[1])
+    let p = Process { pid, ended: -1, output: pipe[0], quiet: l.quiet }
+    p.ended = Native.pidfd_open(pid, 0) catch { std.os.Errno { code } => { let _ = p.kill(); fail std.sys.io_of(code, program) } }
+    p
+}
+
+priv fn Launch.spawn(l: Launch, program: str, output: i32) -> i32 needs { std.sys.Env, std.sys.ProcSys } fails { std.sys.IoError } {
+    let environment: Vec<str> = ["${v.0}=${v.1}" for v in std.sys.Env.vars()]
+    let pid = std.sys.SpawnPid { value: 0 }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attributes = std.sys.SpawnAttrs { words: [0; 48] }
+    // Children would keep our blocked and ignored signals. Block none, and let SIGPIPE end them.
+    let blocked = std.sys.SigSet { words: [0; 16] }
+    let defaults = std.sys.SigSet { words: [0; 16] }
+    defaults.words[0] = 1 << 12
+    let flags = std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
+    // The group's number is 0, which means a new one.
+    if l.quiet { flags |= std.sys.SPAWN_SETPGROUP }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let _ = std.sys.ProcSys.attrs_init(mut attributes)
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attributes) }
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attributes, mut blocked)
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attributes, mut defaults)
+    let _ = std.sys.ProcSys.attrs_flags(mut attributes, flags)
+    let code = if l.stdin is .Some(fd) { std.sys.ProcSys.actions_dup(mut actions, fd, 0) } else { std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", 0, 0) }
+    if code == 0 && l.quiet { code = std.sys.ProcSys.actions_dup(mut actions, output, 1) }
+    if code == 0 { code = std.sys.ProcSys.actions_dup(mut actions, output, 2) }
+    if code == 0 && l.dir is .Some(dir) { code = std.sys.ProcSys.actions_dir(mut actions, dir) catch { std.os.Errno { code: e } => e } }
+    if code == 0 { code = std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attributes), l.command, environment) catch { std.os.Errno { code: e } => e } }
+    if code != 0 { fail std.sys.io_of(code, program) }
+    pid.value
+}
+
+/// Waits for the end, closes everything, and says how it ended.
+fn Process.reap(p: Process) -> std.sys.Exit needs { Native, std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let got = std.sys.ProcSys.wait(p.pid, mut status, 0) ?? -1
+    for fd in [p.ended, p.output] { if fd >= 0 { let _ = Native.close(fd) } }
+    if got == p.pid { std.sys.wait_exit(status.value) } else { .Unknown }
+}
+
+/// Ends it at once.
+fn Process.kill(p: Process) -> std.sys.Exit needs { Native, std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.kill(if p.quiet { -p.pid } else { p.pid }, std.sys.SIGKILL)
+    p.reap()
+}
+
+/// Adds what it wrote since the last time. Call it when `output` can be read.
+fn Process.read_output(mut p: Process, mut into: std.bytes.Bytes) needs { Native } {
+    if !read_some(p.output, mut into) {
+        let _ = Native.close(p.output)
+        p.output = -1
+    }
+}
+
+/// Adds the last it wrote, after it ended. Something it started may still hold the pipe and write
+/// to it, so this doesn't wait for the pipe's end, and gives up after a while.
+fn Process.read_rest(mut p: Process, mut into: std.bytes.Bytes) needs { Native } {
+    for _ in 0..64 {
+        if p.output < 0 || !wait_any([p.output], -1, 0)[0] { return }
+        p.read_output(mut into)
+    }
+}
