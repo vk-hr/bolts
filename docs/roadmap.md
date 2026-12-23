@@ -33,7 +33,7 @@ A bar on niri with workspaces, the focused window's title and a clock, from a ho
 
 - [x] Workspace, tests and two Nix shells: pinned release and pinned `dev` commit
 - [x] [`wayland`](../pkg/wayland/README.md) API, generator and `libwayland` backend
-- [ ] The Blood backend and `fdio`. The bar doesn't wait for these
+- [x] The Blood backend and [`fdio`](../pkg/fdio/README.md), with a fake compositor for tests
 - [x] [`niri`](specs/niri.md) library
 - [x] [`bolts.gfx`](specs/rendering.md). Frame times with layout come with `bolts.host`
 - [x] `bolts.windows`: bars per monitor, scale and the pointer. The [copy fallback](specs/rendering.md#failures) is still missing

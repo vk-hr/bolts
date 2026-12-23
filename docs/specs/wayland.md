@@ -45,8 +45,11 @@ Pure code, `caps: []`. It holds the connection's state and no socket.
 ```blood
 pub fn Client.new() -> Client
 pub fn Client.feed(mut c: Client, bytes: [u8], move fds: Vec<std.os.Fd>) fails { Error }
-pub fn Client.take_output(mut c: Client) -> Output   // bytes and descriptors to send
+pub fn Client.take_output(mut c: Client) -> Output   // bytes and descriptors to send, and descriptors to close
+pub fn Client.close(move c: Client) -> Vec<std.os.Fd> // the descriptors that are left, to close
 ```
+
+The client can't close descriptors, because that is I/O. So it gives back the ones that nobody needs.
 
 ### Messages
 
@@ -65,9 +68,9 @@ pub fn Client.take_output(mut c: Client) -> Output   // bytes and descriptors to
 
 ### Errors
 
-`wl_display.error` is fatal. Report the object, its interface, the code and the text. The shell then exits and the supervisor restarts it.
+`wl_display.error` is fatal. Report the interface, the code and the text. The shell then exits and the supervisor restarts it.
 
-Broken input returns an error. It never traps, because the compositor is outside our control.
+Broken input returns an error from `next`, after the events that came before it. It never traps, because the compositor is outside our control.
 
 ## `libwayland` backend
 

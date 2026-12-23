@@ -1,5 +1,5 @@
 /// The bar itself. Nothing here depends on how we're connected.
-namespace shm_bar
+namespace bar
 
 /// Globals by name, as the compositor announced them.
 pub struct Globals { pub found: Vec<(str, u32, u32)> }

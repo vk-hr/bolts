@@ -3,8 +3,8 @@ Package {
     name: "shm_bar"
     entry: "shm_bar.main"
     caps: [.Env, .Stdio]
-    test_caps: [.Fs]
     deps: [
+        Dep { name: "bar" }
         Dep { name: "wayland" }
         Dep { name: "wayland.protocols" }
         Dep { name: "fdio", allow_ffi: true }

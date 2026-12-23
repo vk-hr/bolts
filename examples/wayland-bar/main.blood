@@ -19,7 +19,7 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.os.Libc, Memory, wayland.libwayla
     let registry = conn.display().get_registry(mut conn)?
     // `done` arrives after every global that exists now.
     let ready = conn.display().sync(mut conn)?
-    let globals = Globals { found: [] }
+    let globals = bar.Globals { found: [] }
     let waiting = true
     while waiting {
         conn.wait(-1)?
@@ -28,16 +28,16 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.os.Libc, Memory, wayland.libwayla
             if ready.event(e).is_some() { waiting = false }
         }
     }
-    let bar = open_bar(registry, globals, mut conn) catch {
-        Missing { interface } => { std.sys.Stdio.eprintln("wayland-bar: the compositor has no $interface"); conn.close(); return 1 }
+    let b = open_bar(registry, globals, mut conn) catch {
+        bar.Missing { interface } => { std.sys.Stdio.eprintln("wayland-bar: the compositor has no $interface"); conn.close(); return 1 }
         std.os.Errno { code } => { std.sys.Stdio.eprintln("wayland-bar: can't share memory: error $code"); conn.close(); return 1 }
         _ => ?
     }
-    while !bar.closed && bar.clicks < LIMIT {
+    while !b.closed && b.clicks < LIMIT {
         conn.wait(-1)?
         while conn.next()? is .Some(e) {
-            if bar.handle(mut conn, e)? is .Some(line) { std.sys.Stdio.eprintln(line) }
-            if bar.keyboard is .Some(k) && k.event(e) is .Some(.Keymap { fd, size, .. }) && conn.take_fd(fd) is .Some(file) {
+            if b.handle(mut conn, e)? is .Some(line) { std.sys.Stdio.eprintln(line) }
+            if b.keyboard is .Some(k) && k.event(e) is .Some(.Keymap { fd, size, .. }) && conn.take_fd(fd) is .Some(file) {
                 // The text ends with a NUL.
                 let last: Vec<u8> = [1]
                 let read = file.pread(mut last, size.to_u64() - 1) catch { std.os.Errno { .. } => 0 }
@@ -50,18 +50,18 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.os.Libc, Memory, wayland.libwayla
     0
 }
 
-priv fn open_bar(registry: wayland.protocols.WlRegistry, globals: Globals, mut conn: wayland.libwayland.Connection) -> Bar
-    needs { std.os.Libc, Memory } fails { wayland.Error, Missing, std.os.Errno } {
+priv fn open_bar(registry: wayland.protocols.WlRegistry, globals: bar.Globals, mut conn: wayland.libwayland.Connection) -> bar.Bar
+    needs { std.os.Libc, Memory } fails { wayland.Error, bar.Missing, std.os.Errno } {
     let shm = globals.bind<wayland.libwayland.Connection, wayland.protocols.WlShm>(registry, mut conn)?
     // The connection closes the file once it's sent.
-    let pool = shm.create_pool(mut conn, image_file()?, IMAGES.len().to_i32())?
-    Bar.open(pool, registry, globals, mut conn)?
+    let pool = shm.create_pool(mut conn, image_file()?, bar.IMAGES.len().to_i32())?
+    bar.Bar.open(pool, registry, globals, mut conn)?
 }
 
 priv fn image_file() -> std.os.Fd needs { std.os.Libc, Memory } fails { std.os.Errno } {
     // 1 closes it in programs we start.
     let file = std.os.from_raw(Memory.memfd_create(b"wayland-bar\0", 1)?)
     errdefer std.os.close_quiet(move file)
-    std.os.write_all(file, IMAGES)?
+    std.os.write_all(file, bar.IMAGES)?
     file
 }

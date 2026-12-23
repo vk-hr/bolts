@@ -4,6 +4,7 @@ Package {
     entry: "wayland_bar.main"
     caps: [.Stdio]
     deps: [
+        Dep { name: "bar" }
         Dep { name: "wayland" }
         Dep { name: "wayland.protocols" }
         Dep { name: "wayland.libwayland", allow_ffi: true }
