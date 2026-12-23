@@ -96,7 +96,7 @@ Done in [`experiments/hot-reload`](../../experiments/hot-reload/README.md):
 
 - [x] A library hands a frame to the host, which draws it
 - [x] A second build replaces it and the window stays open
-- [x] State survives, and resets when its type changes
+- [x] State survives, and fields whose type changed are reset
 - [x] Memory kept after 50 reloads
 - [ ] Time from saving to showing, for the first build and for a one-line edit
 

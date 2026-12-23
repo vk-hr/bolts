@@ -77,7 +77,7 @@ The supervisor compiles the config, together with `bolts` and `ui`, into a share
 |---|---|
 | Windows | Stay open, matched by id. New ones open and removed ones close |
 | Service connections and data | Untouched |
-| The user's own state | Kept if its type has not changed. Otherwise reset, with a notice |
+| The user's own state | Kept. Fields whose type changed are reset, with a notice |
 | Scroll position, focus, running animations | Reset |
 | `settings.toml` | Reloads on its own, without compiling |
 
