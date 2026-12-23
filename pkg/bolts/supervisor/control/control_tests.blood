@@ -1,0 +1,52 @@
+namespace bolts.control.control_tests
+
+fn read_all(text: [u8], size: u64) -> Vec<Result<bolts.control.ToShell, bolts.control.Invalid>> {
+    let r = bolts.control.Reader.new()
+    let out: Vec<Result<bolts.control.ToShell, bolts.control.Invalid>> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + size, text.len())
+        r.feed(text[at..end])
+        while r.next<bolts.control.ToShell>() is .Some(m) { out.push(m.clone()) }
+        at = end
+    }
+    out
+}
+
+test "every message to the shell survives, however the bytes are cut" {
+    let messages: Vec<bolts.control.ToShell> = [
+        .Load { build: 7, library: "/cache/shell-7.so" }
+        .BuildFailed { output: "shell.blood:3: \"no\"\n\u{1b}[31mæ\n" }
+        .Crashed { reason: "exit code 101" }
+        .SettingsChanged
+    ]
+    let text = ""
+    for m in messages { text.push(m.encode()) }
+    for size in [1u64, 7, 1000] {
+        let got = read_all(text, size)
+        assert got.len() == messages.len()
+        for i in 0..got.len() { assert got[i] == .Ok(messages[i].clone()) }
+    }
+}
+
+test "every message from the shell survives" {
+    let messages: Vec<bolts.control.FromShell> = [.Loaded { build: 1 }, .Failed { build: 2, message: "abi" }, .Ready { build: 3 }]
+    let r = bolts.control.Reader.new()
+    for m in messages { r.feed(m.encode()) }
+    for m in messages { assert r.next<bolts.control.FromShell>() == .Some(.Ok(m.clone())) }
+    assert r.next<bolts.control.FromShell>() is .None
+}
+
+test "the lines are the documented JSON" {
+    assert bolts.control.ToShell.Load { build: 7, library: "/a.so" }.encode() == "{\"Load\":{\"build\":7,\"library\":\"/a.so\"}}\n"
+    assert bolts.control.ToShell.SettingsChanged.encode() == "\"SettingsChanged\"\n"
+}
+
+test "a broken line is reported and the next one still read" {
+    for line in ["", "nope", "{\"Load\":", "{\"Load\":{\"build\":-1}}", "{\"Else\":{}}", "\"SettingsChanged\" 1"] {
+        let got = read_all("$line\n\"SettingsChanged\"\n", 100)
+        assert got.len() == 2
+        assert got[0] is .Err(_)
+        assert got[1] == .Ok(.SettingsChanged)
+    }
+}

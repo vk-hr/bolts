@@ -1,0 +1,53 @@
+/// The C functions, and the few things built directly on them.
+namespace bolts.supervisor
+
+/// Functions from libc. Provide it in `main`: `provide { bolts.supervisor.Native } { ... }`.
+pub extern service Native {
+    priv fn inotify_init1(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1"
+    priv fn inotify_add_watch(fd: i32, @ptr path: [u8], mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch"
+    priv fn inotify_rm_watch(fd: i32, wd: i32) -> i32 = "inotify_rm_watch"
+    priv fn socketpair(domain: i32, kind: i32, protocol: i32, @ptr mut fds: [i32]) -> i32 fails { std.os.Errno } = "socketpair"
+    priv fn pipe2(@ptr mut fds: [i32], flags: i32) -> i32 fails { std.os.Errno } = "pipe2"
+    priv fn poll(@ptr mut fds: [u32], n: u64, timeout_ms: i32) -> i32 = "poll"
+    priv fn read(fd: i32, mut to: [u8]) -> i64 = "read"
+    priv fn recv(fd: i32, mut to: [u8], flags: i32) -> i64 = "recv"
+    priv fn send(fd: i32, from: [u8], flags: i32) -> i64 = "send"
+    priv fn close(fd: i32) -> i32 = "close"
+    priv fn pidfd_open(pid: i32, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_open"
+    /// `std` has this too, but newer versions only for macOS.
+    priv fn actions_chdir(mut actions: std.sys.SpawnActions, @ptr path: [u8]) -> i32 = "posix_spawn_file_actions_addchdir_np"
+}
+
+const CLOEXEC: i32 = 0x80000
+const NONBLOCK: i32 = 0x800
+/// `MSG_DONTWAIT`, and `MSG_NOSIGNAL`: a closed socket is an error and not a signal.
+const DONTWAIT: i32 = 0x4040
+
+/// Waits until one of the descriptors can be read, has ended, or, if it is `writable`, can be
+/// written to. Returns which. Negative descriptors are skipped, and a negative timeout is forever.
+priv fn wait_any(fds: [i32], writable: i32, timeout_ms: i32) -> Vec<bool> needs { Native } {
+    // struct pollfd { int fd; short events, revents; }, with POLLIN 1 and POLLOUT 4.
+    let polled: Vec<u32> = []
+    for fd in fds {
+        polled.push(fd.to_u32())
+        polled.push(if fd == writable { 5 } else { 1 })
+    }
+    if Native.poll(mut polled, fds.len(), timeout_ms) <= 0 { return [false for _ in fds] }
+    [polled[i * 2 + 1] >> 16 != 0 for i in 0..fds.len()]
+}
+
+/// Adds what can be read at once. Only call it when [[wait_any]] says there is something.
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> bool needs { Native } {
+    let chunk: Vec<u8> = [0 for _ in 0..4096]
+    let n = Native.read(fd, mut chunk)
+    if n > 0 { into.push_bytes(chunk.view_of()[0..n.to_u64()]) }
+    n > 0
+}
+
+/// Text as C reads it, with a NUL at the end.
+priv fn c_text(s: str) -> Vec<u8> {
+    let bytes: [u8] = s
+    let out: Vec<u8> = [b for b in bytes]
+    out.push(0)
+    out
+}

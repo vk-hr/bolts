@@ -1,0 +1,5 @@
+/// `bolts.control`: what the supervisor and the shell tell each other. No I/O.
+Package {
+    name: "bolts.control"
+    caps: []
+}

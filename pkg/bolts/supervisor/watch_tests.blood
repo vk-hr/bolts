@@ -1,0 +1,140 @@
+/// Links and the ways editors save, in a real folder.
+namespace bolts.supervisor
+
+priv struct Ground { dir: str, w: Watcher }
+
+priv fn ground(dir: str) -> Ground needs { Native, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/config/shell/deep")?
+    std.sys.write_text("$dir/config/shell/shell.blood", "one")?
+    std.sys.write_text("$dir/config/settings.toml", "one")?
+    Ground { dir: dir.clone(), w: Watcher.open("$dir/config")? }
+}
+
+/// The events of a change are there as soon as the call that made it returns.
+priv fn Ground.changes(g: Ground) -> Changes needs { Native } { g.w.read() }
+
+test "every way to save is noticed, and what editors leave behind is not" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = ground(t.path())?
+        defer g.w.close()
+        let code = "${g.dir}/config/shell"
+        std.sys.write_text("$code/deep/more.blood", "x")?
+        std.sys.write_text("$code/.hidden", "x")?
+        assert [f.path.clone() for f in g.w.scan()?] == ["deep/more.blood", "shell.blood"]
+        assert g.changes() == Changes {}
+
+        std.sys.write_text("$code/shell.blood", "two")?
+        assert g.changes() == SOURCES
+        assert g.changes() == Changes {}
+        std.sys.write_text("$code/.shell.blood.swp", "x")?
+        std.sys.write_text("$code/shell.blood~", "x")?
+        assert g.changes() == Changes {}
+        std.sys.Fs.rename("$code/.shell.blood.swp", "$code/shell.blood")?
+        assert g.changes() == SOURCES
+        std.sys.write_text("$code/shell.blood", "again")?
+        assert g.changes() == SOURCES
+        std.sys.Fs.remove("$code/deep/more.blood")?
+        assert g.changes() == SOURCES
+        std.sys.write_text("${g.dir}/config/settings.toml", "two")?
+        assert g.changes() == SETTINGS
+    }
+}
+
+test "new folders are watched after the next scan" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = ground(t.path())?
+        defer g.w.close()
+        let _ = g.w.scan()?
+        std.sys.Fs.make_dir_all("${g.dir}/config/shell/new")?
+        assert g.changes() == SOURCES
+        let _ = g.w.scan()?
+        std.sys.write_text("${g.dir}/config/shell/new/a.blood", "x")?
+        assert g.changes() == SOURCES
+        std.sys.Fs.remove_tree("${g.dir}/config/shell/new")?
+        assert g.w.scan()?.len() == 1
+        // What the kernel says about the folder that is gone means nothing now.
+        let _ = g.changes()
+        assert g.changes() == Changes {}
+    }
+}
+
+test "links are followed, and so are changes to where they lead" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = ground(t.path())?
+        defer g.w.close()
+        let dir = g.dir.clone()
+        // As Home Manager does it: config/shell/shell.blood -> generation -> the file.
+        for n in ["1", "2"] {
+            std.sys.Fs.make_dir_all("$dir/store/$n")?
+            std.sys.write_text("$dir/store/$n/file", n)?
+            std.sys.Fs.symlink("../$n/file", "$dir/store/$n/link")?
+        }
+        std.sys.Fs.remove("$dir/config/shell/shell.blood")?
+        std.sys.Fs.symlink("$dir/store/1/link", "$dir/config/shell/shell.blood")?
+        std.sys.Fs.remove("$dir/config/settings.toml")?
+        std.sys.Fs.symlink("$dir/store/1/file", "$dir/config/settings.toml")?
+        // The whole folder may be a link as well.
+        std.sys.Fs.rename("$dir/config", "$dir/real")?
+        std.sys.Fs.symlink("real", "$dir/config")?
+        assert g.w.scan()? == [Found { path: "shell.blood", real: "$dir/store/1/file" }]
+        assert g.changes() == Changes {}
+
+        std.sys.write_text("$dir/store/1/file", "both use it")?
+        assert g.changes() == BOTH
+        std.sys.write_text("$dir/store/1/other", "nobody uses it")?
+        std.sys.write_text("$dir/store/2/file", "nor this")?
+        assert g.changes() == Changes {}
+        std.sys.Fs.symlink("$dir/store/2/link", "$dir/real/shell/.new")?
+        std.sys.Fs.rename("$dir/real/shell/.new", "$dir/real/shell/shell.blood")?
+        assert g.changes() == SOURCES
+        assert g.w.scan()? == [Found { path: "shell.blood", real: "$dir/store/2/file" }]
+        std.sys.Fs.remove("$dir/config")?
+        assert g.changes() == BOTH
+    }
+}
+
+test "links in a circle and links to nothing are left out" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = ground(t.path())?
+        defer g.w.close()
+        let code = "${g.dir}/config/shell"
+        std.sys.Fs.symlink("..", "$code/deep/up")?
+        std.sys.Fs.symlink("self", "$code/self")?
+        std.sys.Fs.symlink("$code/later", "$code/dangling")?
+        assert [f.path.clone() for f in g.w.scan()?] == ["shell.blood"]
+        let _ = g.changes()
+        std.sys.write_text("$code/later", "x")?
+        assert g.changes() == SOURCES
+        assert [f.path.clone() for f in g.w.scan()?] == ["dangling", "later", "shell.blood"]
+    }
+}
+
+test "copying leaves what didn't change, and removes what is gone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${t.path()}/build"
+        write_sources(dir, [SourceFile { path: "a.blood", bytes: [1] }, SourceFile { path: "x/y/b.blood", bytes: [2] }, SourceFile { path: "c", bytes: [3] }])?
+        std.sys.Fs.make_dir_all("$dir/.blood")?
+        std.sys.write_text("$dir/.blood/store", "kept")?
+        std.sys.write_text("$dir/package.lock", "kept")?
+        let old = std.sys.Fs.stat("$dir/a.blood")?
+        // `x` turns from a folder into a file, `c` the other way round, and `d` is there twice.
+        write_sources(dir, [
+            SourceFile { path: "a.blood", bytes: [1] }, SourceFile { path: "x", bytes: [] }, SourceFile { path: "c/d", bytes: [4] }, SourceFile { path: "c/d", bytes: [5] }
+        ])?
+        assert std.sys.Fs.stat("$dir/a.blood")? == old
+        assert std.sys.Fs.read("$dir/x")? == []
+        assert std.sys.Fs.read("$dir/c/d")? == [5]
+        assert std.sys.Fs.read_text("$dir/.blood/store")? == "kept"
+        assert std.sys.Fs.read_text("$dir/package.lock")? == "kept"
+    }
+}

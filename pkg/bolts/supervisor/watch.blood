@@ -1,0 +1,184 @@
+/// Finds the files of a config, and notices when they change.
+///
+/// The config, or anything in it, may be a link, for example into the Nix store. So this watches
+/// the folder that holds each link on the way as well, where a new link would appear.
+namespace bolts.supervisor
+
+/// Which parts of the config changed.
+@derive(Copy, Eq, Show)
+struct Changes { sources: bool = false, settings: bool = false }
+
+priv fn Changes.and(a: Changes, b: Changes) -> Changes {
+    Changes { sources: a.sources || b.sources, settings: a.settings || b.settings }
+}
+
+const SOURCES: Changes = Changes { sources: true }
+const SETTINGS: Changes = Changes { settings: true }
+const BOTH: Changes = Changes { sources: true, settings: true }
+
+/// The folder inside the config with the code. Everything beside it is settings.
+const CODE: str = "shell"
+
+/// A watched folder: what a change of any file means, and of certain ones.
+struct Watched { any: Changes, names: std.Map<str, Changes> }
+
+/// A file of the config's code: where it is in there, and where its contents really are.
+@derive(Eq, Show)
+struct Found { path: str, real: str }
+
+/// End it with [[Watcher.close]].
+struct Watcher {
+    fd: i32
+    config: str
+    watched: std.Map<i32, Watched>
+}
+
+/// MODIFY, CLOSE_WRITE, MOVED_FROM, MOVED_TO, CREATE and DELETE, and only for folders.
+const MASK: u32 = 0x010003ca
+const OVERFLOW: u32 = 0x4000
+const MAX_LINKS: u64 = 40
+const MAX_FILES: u64 = 10_000
+
+/// `config` has to be absolute. Call [[Watcher.scan]] to begin.
+fn Watcher.open(config: str) -> Watcher needs { Native } fails { std.sys.IoError } {
+    if !config.starts_with("/") { fail std.sys.io(.Invalid, config) }
+    let fd = Native.inotify_init1(CLOEXEC | NONBLOCK) catch { std.os.Errno { code } => fail std.sys.io_of(code, "inotify") }
+    Watcher { fd, config: config.clone(), watched: std.Map.new() }
+}
+
+fn Watcher.close(w: Watcher) needs { Native } { let _ = Native.close(w.fd) }
+
+/// What changed since the last call. Call it when `fd` can be read.
+fn Watcher.read(w: Watcher) -> Changes needs { Native } {
+    let bytes = std.bytes.Bytes.new()
+    while read_some(w.fd, mut bytes) {}
+    let b = bytes.view_of()
+    let changes = Changes {}
+    let at: u64 = 0
+    // struct inotify_event { int wd; uint32_t mask, cookie, len; char name[len]; }
+    while at + 16 <= b.len() {
+        let folder = word(b, at).to_i32()
+        if word(b, at + 4) & OVERFLOW != 0 { changes = BOTH }
+        let start = at + 16
+        at = start + word(b, at + 12).to_u64()
+        if w.watched.get_view(folder) is .Some(dir) {
+            let name = std.text.from_utf8_lossy(b[start..std.bytes.find_byte(b, start, at, 0)])
+            if dir.names.lookup(name) is .Some(c) { changes = changes.and(c) }
+            if !ignored(name) { changes = changes.and(dir.any) }
+        }
+    }
+    changes
+}
+
+priv fn word(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24
+}
+
+/// Hidden files, and what editors leave beside the file being edited.
+priv fn ignored(name: str) -> bool { name == "" || name.starts_with(".") || name.starts_with("#") || name.ends_with("~") }
+
+/// Lists the files of the code, and from now on watches what there is now. Each folder is watched
+/// before it is read, so a later change is always noticed.
+fn Watcher.scan(mut w: Watcher) -> Vec<Found> needs { Native, std.sys.Fs } fails { std.sys.IoError } {
+    let before = std.mem.replace(mut w.watched, std.Map.new())
+    let found = w.look() catch {
+        e => {
+            // Keep watching the rest, or no later change could start a new attempt.
+            for id in before.keys_view() { if !w.watched.contains(id) && before.get_cloned(id) is .Some(d) { w.watched.insert(id, move d) } }
+            fail e
+        }
+    }
+    for id in before.keys_view() { if !w.watched.contains(id) { let _ = Native.inotify_rm_watch(w.fd, id) } }
+    found
+}
+
+priv fn Watcher.look(mut w: Watcher) -> Vec<Found> needs { Native, std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<Found> = []
+    let config = w.config.clone()
+    let .Some(root) = w.follow(config, BOTH)? else { fail std.sys.io(.NotFound, config) }
+    w.watch(root, .None, SETTINGS)?
+    for e in std.sys.Fs.list(root)? {
+        if e.kind is .Symlink && !ignored(e.name) && e.name != CODE { let _ = w.follow(std.path.join(root, e.name), SETTINGS)? }
+    }
+    let .Some(code) = w.follow(std.path.join(root, CODE), SOURCES)? else { fail std.sys.io(.NotFound, std.path.join(config, CODE)) }
+    w.walk(code, "", [], mut found)?
+    found
+}
+
+/// Adds the files below the folder `dir`. `inside` are the folders it is in, to notice links that
+/// go in circles.
+priv fn Watcher.walk(mut w: Watcher, dir: str, prefix: str, inside: Vec<str>, mut found: Vec<Found>) needs { Native, std.sys.Fs } fails { std.sys.IoError } {
+    if inside.contains(dir) { return }
+    let path: Vec<str> = [d.clone() for d in inside]
+    path.push(dir.clone())
+    w.watch(dir, .None, SOURCES)?
+    for e in std.sys.Fs.list(dir)? {
+        if ignored(e.name) { continue }
+        if found.len() >= MAX_FILES { fail std.sys.io_of(std.os.EFBIG, "$dir: too many files") }
+        let real = std.path.join(dir, e.name)
+        let kind = e.kind
+        if kind is .Symlink {
+            let .Some(target) = w.follow(real, SOURCES)? else { continue }
+            real = target
+            kind = std.sys.Fs.stat(real)?.kind
+        }
+        let name = "$prefix${e.name}"
+        match kind {
+            .File => found.push(Found { path: name, real })
+            .Dir => w.walk(real, "$name/", path, mut found)?
+            _ => ()
+        }
+    }
+}
+
+/// Finds what `path` really is, or `.None` if there is nothing, and watches every place where
+/// that could change.
+priv fn Watcher.follow(mut w: Watcher, path: str, changes: Changes) -> Option<str> needs { Native, std.sys.Fs } fails { std.sys.IoError } {
+    let todo = parts(path)
+    let at = "/"
+    let links: u64 = 0
+    while (try todo.pop()).ok() is .Some(part) {
+        if part == "" || part == "." { continue }
+        if part == ".." { at = std.path.parent(at) ?? "/"; continue }
+        let here = std.path.join(at, part)
+        let link = (try std.sys.Fs.read_link(here)).ok()
+        let last = todo.is_empty()
+        if link is .Some(_) || last || !(std.sys.Fs.exists(here) ?? false) {
+            w.watch(at, .Some(part), changes)?
+            // It may have changed before we watched it.
+            link = (try std.sys.Fs.read_link(here)).ok()
+            if link is .None && !(std.sys.Fs.exists(here) ?? false) { return .None }
+        }
+        if link is .Some(target) {
+            links += 1
+            if links > MAX_LINKS { return .None }
+            if target.starts_with("/") { at = "/" }
+            for p in parts(target) { todo.push(p.clone()) }
+        } else { at = here }
+    }
+    .Some(at)
+}
+
+/// The parts of a path, last one first.
+priv fn parts(path: str) -> Vec<str> {
+    let out = path.split("/")
+    out.reverse()
+    out
+}
+
+/// Watches a folder for one name, or for all of them.
+priv fn Watcher.watch(mut w: Watcher, dir: str, name: Option<str>, changes: Changes) needs { Native } fails { std.sys.IoError } {
+    // Nothing in the store ever changes, but every Nix build adds to it.
+    if dir == "/nix/store" || dir.starts_with("/nix/store/") { return }
+    let id = Native.inotify_add_watch(w.fd, c_text(dir), MASK) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOSPC || code == std.os.ENOMEM { fail std.sys.io_of(code, "$dir: can't watch it") }
+            // It is gone or not ours. Reading it will tell.
+            return
+        }
+    }
+    let entry = w.watched.get_cloned(id) ?? Watched { any: Changes {}, names: std.Map.new() }
+    if name is .Some(n) { entry.names.insert(n.clone(), changes.and(entry.names.lookup(n) ?? Changes {})) }
+    else { entry.any = changes.and(entry.any) }
+    w.watched.insert(id, move entry)
+}

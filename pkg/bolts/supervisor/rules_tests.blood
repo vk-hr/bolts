@@ -1,0 +1,265 @@
+/// The rules in `docs/specs/reload.md`, row by row. Times are in milliseconds.
+namespace bolts.supervisor.rules_tests
+
+const MS: u64 = 1_000_000
+const CRASH: str = "exit code 101"
+
+/// Feeds events with the default times, and returns the commands of the last one.
+struct World { rules: bolts.supervisor.Rules, out: Vec<bolts.supervisor.Command> }
+
+fn start(good: Option<u64>) -> World {
+    let (rules, out) = bolts.supervisor.Rules.start(bolts.supervisor.Timing {}, good, 10)
+    World { rules: move rules, out: move out }
+}
+
+fn World.on(mut w: World, ms: u64, event: bolts.supervisor.Event) fails { bolts.supervisor.GaveUp } {
+    w.out = w.rules.on(ms * MS, event)?
+}
+fn World.crash(mut w: World, ms: u64) fails { bolts.supervisor.GaveUp } { w.on(ms, .ShellExited { reason: CRASH })? }
+fn World.ready(mut w: World, ms: u64, build: u64) fails { bolts.supervisor.GaveUp } {
+    w.on(ms, .Shell { message: .Loaded { build } })?
+    assert w.out == []
+    w.on(ms, .Shell { message: .Ready { build } })?
+}
+
+/// Build 11 is on screen since 100 ms, and nothing else happens.
+fn showing() -> World fails { bolts.supervisor.GaveUp } {
+    let w = start(.None)
+    w.on(100, .Built { build: 11 })?
+    w.ready(100, 11)?
+    w
+}
+
+/// The same, but it counts as good. Build 12 was made from a change and is about to load.
+fn replacing() -> World fails { bolts.supervisor.GaveUp } {
+    let w = showing()?
+    w.on(5100, .Time)?
+    w.on(6000, .SourcesChanged)?
+    w.on(6050, .Time)?
+    w.on(7000, .Built { build: 12 })?
+    assert w.out == [.Load { build: 12 }]
+    w
+}
+
+fn crashed() -> bolts.supervisor.Command { .Tell { message: .Crashed { reason: CRASH } } }
+
+test "at first there is a shell without user code, and a build" {
+    let w = start(.None)
+    assert w.out == [.StartShell, .Build { build: 11 }]
+    assert w.rules.wake_at() is .None
+    w.on(100, .Built { build: 11 })?
+    assert w.out == [.Load { build: 11 }]
+}
+
+test "the good build from last time is shown while the first build runs" {
+    let w = start(.Some(4))
+    assert w.out == [.StartShell, .Load { build: 4 }, .Build { build: 11 }]
+    w.ready(10, 4)?
+    assert w.rules.wake_at() is .None
+}
+
+test "a build starts after 50 ms of quiet" {
+    let w = showing()?
+    w.on(200, .SourcesChanged)?
+    assert w.out == []
+    assert w.rules.wake_at() == .Some(250 * MS)
+    w.on(240, .SourcesChanged)?
+    w.on(250, .Time)?
+    assert w.out == []
+    w.on(290, .Time)?
+    assert w.out == [.Build { build: 12 }]
+}
+
+test "a change during a build stops it and starts over" {
+    let w = showing()?
+    w.on(200, .SourcesChanged)?
+    w.on(250, .Time)?
+    w.on(260, .SourcesChanged)?
+    assert w.out == [.StopBuild]
+    // Its result may already have been on the way.
+    w.on(261, .Built { build: 12 })?
+    assert w.out == []
+    w.on(310, .Time)?
+    assert w.out == [.Build { build: 13 }]
+}
+
+test "a failed build only shows its message" {
+    let w = showing()?
+    w.on(200, .SourcesChanged)?
+    w.on(250, .Time)?
+    w.on(300, .BuildFailed { build: 12, output: "no" })?
+    assert w.out == [.Tell { message: .BuildFailed { output: "no" } }]
+    w.crash(400)?
+    assert w.out == [.StartShell, .Load { build: 11 }, crashed()]
+}
+
+test "changed settings are passed on after 50 ms, without a build" {
+    let w = showing()?
+    w.on(200, .SettingsChanged)?
+    assert w.rules.wake_at() == .Some(250 * MS)
+    w.on(250, .Time)?
+    assert w.out == [.Rescan, .Tell { message: .SettingsChanged }]
+    assert w.rules.wake_at() == .Some(5100 * MS)
+}
+
+test "a build is good after it drew and ran for 5 seconds" {
+    let w = showing()?
+    assert w.rules.wake_at() == .Some(5100 * MS)
+    w.on(5099, .Time)?
+    assert w.out == []
+    w.on(5100, .Time)?
+    assert w.out == [.MarkGood { build: 11 }]
+    assert w.rules.wake_at() is .None
+}
+
+test "a build that is still shown while the next one loads can become good" {
+    let w = showing()?
+    w.on(200, .SourcesChanged)?
+    w.on(250, .Time)?
+    w.on(5000, .Built { build: 12 })?
+    w.on(5100, .Time)?
+    assert w.out == [.MarkGood { build: 11 }]
+    w.crash(5200)?
+    assert w.out == [.MarkBad { build: 12 }, .StartShell, .Load { build: 11 }, crashed()]
+}
+
+test "a build that is replaced within 5 seconds isn't good" {
+    let w = showing()?
+    w.on(200, .SourcesChanged)?
+    w.on(250, .Time)?
+    w.on(1000, .Built { build: 12 })?
+    w.ready(1010, 12)?
+    w.on(5100, .Time)?
+    assert w.out == []
+    w.on(6010, .Time)?
+    assert w.out == [.MarkGood { build: 12 }]
+}
+
+test "a crash before the first frame marks the build bad and starts the last good one" {
+    let w = replacing()?
+    w.on(7001, .Shell { message: .Loaded { build: 12 } })?
+    w.crash(7002)?
+    assert w.out == [.MarkBad { build: 12 }, .StartShell, .Load { build: 11 }, crashed()]
+}
+
+test "without a good build, that leaves a shell without user code" {
+    let w = start(.None)
+    w.on(100, .Built { build: 11 })?
+    w.crash(110)?
+    assert w.out == [.MarkBad { build: 11 }, .StartShell, crashed()]
+}
+
+test "a later crash starts the same build again" {
+    let w = replacing()?
+    w.ready(7010, 12)?
+    w.crash(7500)?
+    assert w.out == [.StartShell, .Load { build: 12 }, crashed()]
+    // The five seconds start over.
+    w.ready(7600, 12)?
+    assert w.rules.wake_at() == .Some(12_600 * MS)
+}
+
+test "a build the shell refuses is bad, and the shown one stays" {
+    let w = replacing()?
+    w.on(7010, .Shell { message: .Failed { build: 12, message: "abi" } })?
+    assert w.out == [.MarkBad { build: 12 }]
+    w.crash(7500)?
+    assert w.out == [.StartShell, .Load { build: 11 }, crashed()]
+}
+
+test "a good build from last time that the shell refuses isn't tried again" {
+    let w = start(.Some(4))
+    w.on(10, .Shell { message: .Failed { build: 4, message: "abi" } })?
+    assert w.out == [.MarkBad { build: 4 }]
+    w.crash(20)?
+    assert w.out == [.StartShell, crashed()]
+}
+
+test "three crashes in 30 seconds start the shell without user code" {
+    let w = showing()?
+    w.on(5100, .Time)?
+    for ms in [10_000u64, 20_000] {
+        w.crash(ms)?
+        assert w.out == [.StartShell, .Load { build: 11 }, crashed()]
+        w.ready(ms + 10, 11)?
+    }
+    w.crash(39_999)?
+    assert w.out == [.StartShell, crashed()]
+}
+
+test "crashes further apart don't add up" {
+    let w = showing()?
+    w.on(5100, .Time)?
+    for ms in [10_000u64, 25_000, 40_000, 55_000, 70_000] {
+        w.crash(ms)?
+        assert w.out == [.StartShell, .Load { build: 11 }, crashed()]
+        w.ready(ms + 10, 11)?
+    }
+}
+
+test "a good build that crashes before its first frame gets its three tries" {
+    let w = start(.Some(4))
+    w.crash(10)?
+    assert w.out == [.StartShell, .Load { build: 4 }, crashed()]
+    w.crash(20)?
+    assert w.out == [.StartShell, .Load { build: 4 }, crashed()]
+    w.crash(30)?
+    assert w.out == [.StartShell, crashed()]
+}
+
+test "a config change after three crashes tries again, and gets three crashes of its own" {
+    let w = showing()?
+    for ms in [200u64, 300, 400] { w.crash(ms)?; w.on(ms + 10, .Shell { message: .Ready { build: 11 } })? }
+    w.on(500, .SourcesChanged)?
+    w.on(550, .Time)?
+    assert w.out == [.Build { build: 12 }]
+    w.on(600, .Built { build: 12 })?
+    assert w.out == [.Load { build: 12 }]
+    w.ready(610, 12)?
+    for ms in [700u64, 800] {
+        w.crash(ms)?
+        assert w.out == [.StartShell, .Load { build: 12 }, crashed()]
+        w.ready(ms + 10, 12)?
+    }
+    w.crash(900)?
+    assert w.out == [.StartShell, crashed()]
+}
+
+test "a build waits until the one before it has drawn" {
+    let w = replacing()?
+    w.on(7010, .SourcesChanged)?
+    w.on(7060, .Time)?
+    w.on(7100, .Built { build: 13 })?
+    assert w.out == []
+    w.ready(7200, 12)?
+    assert w.out == [.Load { build: 13 }]
+    // An answer about an older build changes nothing.
+    w.on(7201, .Shell { message: .Ready { build: 12 } })?
+    assert w.out == []
+    w.crash(7300)?
+    assert w.out == [.MarkBad { build: 13 }, .StartShell, .Load { build: 11 }, crashed()]
+}
+
+test "a build that waits is loaded after the one before it was refused or crashed" {
+    for refused in [true, false] {
+        let w = replacing()?
+        w.on(7010, .SourcesChanged)?
+        w.on(7060, .Time)?
+        w.on(7100, .Built { build: 13 })?
+        if refused {
+            w.on(7200, .Shell { message: .Failed { build: 12, message: "no" } })?
+            assert w.out == [.MarkBad { build: 12 }, .Load { build: 13 }]
+        } else {
+            w.crash(7200)?
+            assert w.out == [.MarkBad { build: 12 }, .StartShell, .Load { build: 13 }, crashed()]
+        }
+    }
+}
+
+test "a shell that keeps crashing without user code ends the supervisor" {
+    let w = start(.None)
+    w.crash(10)?
+    assert w.out == [.StartShell, crashed()]
+    w.crash(20)?
+    assert try { w.crash(30)? } is .Err(_)
+}
