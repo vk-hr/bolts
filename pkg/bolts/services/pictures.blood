@@ -37,6 +37,8 @@ pub struct Load { pub id: u32, pub source: Source, pub size: u32 }
 @derive(Eq, Show)
 pub struct Round { pub load: Vec<Load>, pub free: Vec<u32> }
 
+pub fn Pictures.new() -> Pictures { Pictures {} }
+
 pub fn Pictures.begin(mut p: Pictures) { for n in mut p.known { n.used = false } }
 
 /// The number for a picture. The same source and size keep theirs. No picture if it can't be loaded, or if

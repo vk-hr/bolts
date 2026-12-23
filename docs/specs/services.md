@@ -19,17 +19,30 @@ A service leaves out what it doesn't need.
 
 - Each fills only its own part, and says whether that changed.
 - `fill` asks `Pictures.number` for each picture it shows, by name, path or pixels, and gets a `bolts.Picture`. The host loads what is new before anyone sees the state.
-- Everything that other programs send is untrusted. Text is cut to 1024 bytes, lists have a limit, and markup is removed.
+- Everything that other programs send is untrusted. Text is cut to 1024 bytes, and lists have a limit.
 - A missing service leaves its part empty and is no problem. When it comes back, so does its part.
-- A call that isn't answered within 5 seconds is forgotten.
+- A call that isn't answered within 5 seconds is forgotten. `dbus.Remote` can't do that yet, so what doesn't tell its properties stays hidden until it restarts.
 
 ## Battery
 
-UPower's display device on the system bus, `/org/freedesktop/UPower/devices/DisplayDevice`, which joins all batteries. Without `IsPresent` there is none.
+UPower's display device on the system bus, `/org/freedesktop/UPower/devices/DisplayDevice`, which joins all batteries. Without `IsPresent` there is none. The bus is asked to start UPower once for each connection.
+
+| UPower says | `Charge` |
+|---|---|
+| Charging | `Charging` |
+| Discharging, empty | `Discharging` |
+| Fully charged | `Full` |
+| Waiting to charge or to discharge, unknown | `Waiting` |
 
 ## Media
 
 Every name that starts with `org.mpris.MediaPlayer2.` on the session bus is a player. The one that last started playing is first. Covers come from `mpris:artUrl`, only for `file:` addresses, since Bolts doesn't use the network.
+
+- A player's `id` is its bus name without that prefix. Some players put a different number in it each time.
+- `playerctld` is left out, because it only repeats another player. A program with several names for its player shows once. Another program that mirrors a player, such as the one of Plasma's browser extension, shows as a second one.
+- `can_play` says whether the button does something now. A player that can't pause is told `Play`.
+- At most 32 players. Position and seeking aren't covered.
+- A cover's path can lead to anything, so the host only reads regular files, up to 16 MB.
 
 ## Tray
 

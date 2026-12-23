@@ -49,7 +49,13 @@ pub struct Window { pub title: str, pub app: str }
 pub struct Picture { pub id: u32 = 0 }
 
 @derive(Eq, Show, Copy, std.Json)
-pub enum Charge { Charging, Discharging, Full, Waiting }
+pub enum Charge {
+    Charging
+    Discharging
+    Full
+    /// Plugged in without charging, or unknown.
+    Waiting
+}
 
 @derive(Eq, Show, Copy, std.Json)
 pub struct Battery {
@@ -66,7 +72,7 @@ pub enum Playback { Playing, Paused, Stopped }
 /// A program that plays music or video.
 @derive(Eq, Show, std.Json)
 pub struct Player {
-    /// Identifies it.
+    /// Identifies it: its bus name without `org.mpris.MediaPlayer2.`, such as `mpv`.
     pub id: str
     pub name: str
     pub playback: Playback
@@ -74,6 +80,7 @@ pub struct Player {
     pub artist: str = ""
     pub album: str = ""
     pub cover: Picture = Picture {}
+    /// [[Action.PlayPause]] does something now.
     pub can_play: bool = false
     pub can_next: bool = false
     pub can_previous: bool = false

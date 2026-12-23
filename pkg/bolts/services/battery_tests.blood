@@ -165,7 +165,7 @@ fn run(mut f: Fake, mut b: bolts.services.Battery) -> bool fails { dbus.Ended, d
 
 fn shown(b: bolts.services.Battery) -> Option<bolts.Battery> {
     let s = empty()
-    let pictures = bolts.services.no_pictures()
+    let pictures = bolts.services.Pictures.new()
     b.fill(mut pictures, mut s)
     s.battery
 }

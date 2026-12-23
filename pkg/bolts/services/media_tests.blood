@@ -18,7 +18,7 @@ fn run(mut f: bolts.services.battery_tests.Fake, mut m: bolts.services.Media) ->
 /// The players, and the pictures that they want.
 fn shown(m: bolts.services.Media) -> (Vec<bolts.Player>, Vec<bolts.services.Load>) {
     let s = bolts.services.battery_tests.empty()
-    let pictures = bolts.services.no_pictures()
+    let pictures = bolts.services.Pictures.new()
     pictures.begin()
     m.fill(mut pictures, mut s)
     (s.players.clone(), pictures.end().load)
