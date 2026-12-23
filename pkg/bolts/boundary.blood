@@ -3,7 +3,7 @@
 namespace bolts.boundary
 
 /// Goes up when the functions below change in a way that [[abi]] can't see.
-priv const VERSION: u64 = 1
+priv const VERSION: u64 = 2
 
 /// The face number that `State.theme.font` is registered under, with the renderer and for
 /// measuring. Without a font in the theme, text uses face 0.
@@ -23,12 +23,33 @@ pub const CLOSE: u32 = 6
 pub struct Surface {
     pub id: str
     pub output: str
-    pub edge: bolts.Edge
-    /// In logical pixels, away from the edge.
-    pub size: u32
+    pub place: Place
     /// It looks different from when it was last drawn.
     pub redraw: bool
 }
+
+/// Where a surface is, and how large. All sizes are in logical pixels.
+@derive(Eq, Show, std.Json)
+pub enum Place {
+    /// `size` is away from the edge.
+    Bar { edge: bolts.Edge, size: u32 }
+    Panel { corner: bolts.Corner, width: u32, height: u32 }
+    /// On that `side` of `button`, which is on the surface `parent`. Parents come before it.
+    Popup { parent: str, button: Area, side: bolts.Edge, width: u32, height: u32 }
+}
+
+/// Whether both have the same size, as far as the config decides it.
+pub fn Place.same_size(a: Place, b: Place) -> bool {
+    match (a, b) {
+        (.Panel { width, height, .. }, .Panel { width: w, height: h, .. }) => width == w && height == h
+        (.Popup { width, height, .. }, .Popup { width: w, height: h, .. }) => width == w && height == h
+        _ => a == b
+    }
+}
+
+/// A part of a surface, in logical pixels from its top left.
+@derive(Eq, Show, Copy, std.Json)
+pub struct Area { pub x: u32, pub y: u32, pub width: u32, pub height: u32 }
 
 /// The library's answer to `open`, `state` and `input`.
 @derive(Eq, Show, std.Json)
@@ -58,6 +79,8 @@ pub enum Input {
     /// `fonts` is a `bolts.gfx.Fonts.handle` for the surface's scale, since text is a little wider or
     /// narrower on another one.
     Resize { width: u32, height: u32, fonts: u64 }
+    /// The compositor closed this popup, because the user clicked somewhere else.
+    Dismissed
 }
 
 @derive(Eq, Show, std.Json)
@@ -77,8 +100,12 @@ pub fn abi() -> u64 {
         clock: bolts.Clock { unix: 0, offset: 0 }
         theme: bolts.settings.Theme { colors: [bolts.settings.Color { red: 0, green: 0, blue: 0 }] }
     }
+    let places: [Place; 3] = [
+        .Bar { edge: .Top, size: 0 }, .Panel { corner: .TopLeft, width: 0, height: 0 }
+        .Popup { parent: "", button: Area { x: 0, y: 0, width: 0, height: 0 }, side: .Top, width: 0, height: 0 }
+    ]
     let reply = Reply {
-        surfaces: [Surface { id: "", output: "", edge: .Top, size: 0, redraw: false }]
+        surfaces: [Surface { id: "", output: "", place: place.clone(), redraw: false } for place in places]
         actions: [
             .FocusWorkspace { id: 0 }, .Spawn { command: [] }, .PlayPause { player: "" }, .NextTrack { player: "" }, .PreviousTrack { player: "" }
             .CloseNotification { id: 0 }, .OpenNotification { id: 0 }, .ChooseNotification { id: 0, key: "" }
@@ -122,19 +149,37 @@ pub fn metrics(host: u64, size: f32, face: u64, mut out: [f32]) -> u64 needs { C
 }
 
 /// What a click does.
-pub enum Target<Msg> { Run(bolts.Action), Send(Msg) }
+pub enum Target<Msg> {
+    Run(bolts.Action)
+    Send(Msg)
+    /// Opens or closes a popup. `opened` is done when it opens, and `click` is for the left button.
+    Popup { id: str, click: Option<bolts.Action>, opened: Option<bolts.Action> }
+}
 
 @derive(Eq, Show, Copy)
-pub enum Kind { Text, Title, Spacer, Button, Workspace { active: bool, focused: bool, urgent: bool } }
+pub enum Kind {
+    Text, Title, Spacer, Separator, Picture, Row, Button
+    Popup { open: bool }
+    Workspace { active: bool, focused: bool, urgent: bool }
+}
 
-/// One widget. `target` is its place in [[Drawn]]'s targets.
+/// One widget. `target` is its place in [[Drawn]]'s targets. Only a row has `items`.
 @derive(Eq, Show)
-pub struct Item { pub key: str, pub text: str, pub kind: Kind, pub target: Option<u32> }
+pub struct Item { pub key: str, pub label: bolts.Label, pub kind: Kind, pub target: Option<u32>, pub items: Vec<Item> = [] }
 
-/// A bar as the config described it.
+/// What kind of surface the config described, as far as it decides that.
+@derive(Eq, Show)
+pub enum Shape {
+    Bar { edge: bolts.Edge, size: u32, length: u32 }
+    Panel { corner: bolts.Corner, width: u32 }
+    Popup { parent: str, side: bolts.Edge }
+}
+
+/// A surface as the config described it. Popups are here even when they are closed.
 pub struct Drawn<Msg> {
-    pub surface: Surface
-    pub length: u32
+    pub id: str
+    pub output: str
+    pub shape: Shape
     pub items: Vec<Item>
     pub targets: Vec<Target<Msg>>
 }

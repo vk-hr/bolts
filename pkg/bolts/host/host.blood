@@ -64,6 +64,11 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
         match event {
             .OutputsChanged => { h.state.outputs = outputs(windows); h.changed() }
             .Pointer { inputs } => for i in inputs { h.point(i, fonts) }
+            .Dismissed { id } => {
+                if h.alive { h.heard(try { h.library.input(id, .Dismissed)? }, fonts) }
+                // Now, because the next event may open it again.
+                windows.want(wanted(h.surfaces, h.problems.lines().len(), h.state))
+            }
         }
     }
     let wall = std.sys.Clock.wall()
@@ -81,7 +86,8 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     for id in std.mem.take(mut h.redraw) { windows.redraw(id) }
     for r in windows.ready() { h.draw(r, fonts, mut windows)? }
 
-    // Drawing can crash the config, after which other surfaces may be wanted.
+    // Drawing can change where popups go. It can also crash the config, which may want others then.
+    windows.want(wanted(h.surfaces, h.problems.lines().len(), h.state))
     let quiet = windows.prepare()? && !h.news && h.redraw.is_empty() && h.actions.is_empty()
     let wayland_fd = windows.poll_fd()
     let fds: Vec<i32> = [SUPERVISOR, wayland_fd, h.link.events]
@@ -112,16 +118,36 @@ priv fn Host.patience(h: Host) -> i32 needs { std.sys.Clock } {
 fn wanted(surfaces: Vec<bolts.boundary.Surface>, problems: u64, s: bolts.State) -> Vec<bolts.windows.Surface> {
     let out: Vec<bolts.windows.Surface> = []
     for x in surfaces {
-        let edge: bolts.windows.Edge = match x.edge { .Top => .Top, .Bottom => .Bottom, .Left => .Left, .Right => .Right }
-        out.push(bolts.windows.Surface { id: x.id.clone(), output: x.output.clone(), edge, size: x.size })
+        out.push(bolts.windows.Surface { id: x.id.clone(), output: x.output.clone(), place: same_place(x.place, surfaces), transparent: !(x.place is .Bar { .. }) })
     }
     if problems == 0 { return out }
     for o in s.outputs {
-        // Over other windows, because moving them for every typo would be a nuisance.
-        out.push(bolts.windows.Surface { id: "$PANEL${o.name}", output: o.name.clone(), edge: .Top, size: panel_size(problems, s.theme), reserve: false })
+        // Over other windows and popups, because moving them for every typo would be a nuisance.
+        out.push(bolts.windows.Surface { id: "$PANEL${o.name}", output: o.name.clone(), place: .Bar { edge: .Top, size: panel_size(problems, s.theme), reserve: false }, above: true })
     }
     out
 }
+
+/// Between a button and its popup, in logical pixels.
+priv const GAP: u32 = 4
+
+priv fn same_place(p: bolts.boundary.Place, all: Vec<bolts.boundary.Surface>) -> bolts.windows.Place {
+    match p {
+        .Bar { edge, size } => .Bar { edge: same_edge(edge), size, reserve: true }
+        .Panel { corner, width, height } => .Corner {
+            corner: match corner { .TopLeft => .TopLeft, .TopRight => .TopRight, .BottomLeft => .BottomLeft, .BottomRight => .BottomRight }
+            width, height, margin: bolts.boundary.MARGIN
+        }
+        .Popup { parent, button, side, width, height } => .Popup {
+            parent: parent.clone(), side: same_edge(side), width, height
+            // A submenu often goes to the other side, where it has to touch as well.
+            gap: if all.any({ s => s.id == parent && s.place is .Popup { .. } }) { 0 } else { GAP }
+            at: bolts.windows.Area { x: button.x, y: button.y, width: button.width, height: button.height }
+        }
+    }
+}
+
+priv fn same_edge(e: bolts.Edge) -> bolts.windows.Edge { match e { .Top => .Top, .Bottom => .Bottom, .Left => .Left, .Right => .Right } }
 
 // --- The config ---
 
@@ -140,6 +166,8 @@ priv fn Host.heard(mut h: Host, answer: Result<bolts.boundary.Reply, bolts.libra
 /// Starts the config again, unless it crashed too often lately. Then it has to wait for its next try.
 priv fn Host.crashed(mut h: Host, e: bolts.library.Error, fonts: bolts.gfx.Fonts) needs { bolts.library.Native, std.sys.Clock, std.sys.Stdio } {
     h.alive = false
+    // Nothing could close them. If the crash was in one, the next try would crash in it again.
+    h.surfaces.retain { s => !(s.place is .Popup { .. }) }
     h.crash = e.text()
     std.sys.Stdio.eprintln(h.crash)
     let now = std.sys.Clock.now()
@@ -229,7 +257,11 @@ priv fn Host.draw(mut h: Host, r: bolts.windows.Ready, fonts: bolts.gfx.Fonts, m
     if !h.alive { return }
     let frame = try {
         let size = bolts.boundary.Input.Resize { width: r.size.width, height: r.size.height, fonts: fonts.handle(r.scale) }
-        for a in h.library.input(r.id, size)?.actions { h.actions.push_back(a.clone()) }
+        let reply = h.library.input(r.id, size)?
+        for a in reply.actions { h.actions.push_back(a.clone()) }
+        // With another size its buttons moved, and popups with them.
+        for s in reply.surfaces { if s.redraw && s.id != r.id { h.redraw.push(s.id.clone()) } }
+        h.surfaces = reply.surfaces.clone()
         h.library.draw(r.id)?
     } catch { e => return h.crashed(e, fonts) }
     windows.draw(r.id, frame.buffers, frame.text)?

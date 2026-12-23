@@ -1,0 +1,63 @@
+/// Which popups are open: a chain, from the one that a bar or panel opened to its last submenu. Pure
+/// code.
+namespace bolts.boundary
+
+/// Of the open popups, those that the config still describes in the same place. `described` has the
+/// id and parent of each popup that there is.
+fn still_open(open: Vec<str>, described: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in open {
+        let there = described.any { d => d.0 == id && (out.is_empty() || d.1 == out[out.len() - 1]) }
+        if !there { break }
+        out.push(id.clone())
+    }
+    out
+}
+
+/// How many of the open popups stay when something happens on `surface`: it and those before it.
+/// None do if it is a bar or panel.
+fn up_to(open: Vec<str>, surface: str) -> u64 { if open.find_index({ o => o == surface }) is .Some(i) { i + 1 } else { 0 } }
+
+/// Closes what a press on `surface` closes. `popup` is the one that the pressed button is for: if
+/// that is open, the click will close it, so it has to stay until then.
+fn press(mut open: Vec<str>, surface: str, popup: Option<str>) {
+    let keep = up_to(open, surface)
+    if keep < open.len() && popup is .Some(id) && id == open[keep] { keep += 1 }
+    open.truncate(keep)
+}
+
+/// A click on the button of `popup`, which is on `surface`. Returns whether it opened. One that is
+/// open but not `shown`, because nothing is in it, counts as closed.
+fn toggle(mut open: Vec<str>, surface: str, popup: str, shown: bool) -> bool {
+    let keep = up_to(open, surface)
+    let was = shown && keep < open.len() && open[keep] == popup
+    open.truncate(keep)
+    if !was { open.push(popup.clone()) }
+    !was
+}
+
+/// Closes a popup and its submenus.
+fn dismiss(mut open: Vec<str>, id: str) { if open.find_index({ o => o == id }) is .Some(i) { open.truncate(i) } }
+
+/// Between a popup and the edges of the monitor, and between a panel and its corner.
+pub const MARGIN: u32 = 8
+
+/// The largest size of a popup or panel on an output of this size, below a bar of `bar` pixels.
+fn largest(output: bolts.Output, bar: u32) -> Extent {
+    Extent { width: std.num.max(output.width.saturating_sub(MARGIN * 2), 1), height: std.num.max(output.height.saturating_sub(bar + MARGIN * 2), 1) }
+}
+
+/// The whole pixels that `r` touches, inside a surface of this size. Never empty, because the
+/// compositor ends the connection over that.
+fn area(r: ui.Rect, width: f32, height: f32) -> Area {
+    let (x, wide) = span(r.x, r.w, width)
+    let (y, high) = span(r.y, r.h, height)
+    Area { x, y, width: wide, height: high }
+}
+
+priv fn span(from: f32, size: f32, all: f32) -> (u32, u32) {
+    let last = std.f32.max(all, 1.0) - 1.0
+    let start = std.f32.floor(std.f32.min(std.f32.max(from, 0.0), last))
+    let end = std.f32.ceil(std.f32.min(std.f32.max(from + size, start + 1.0), last + 1.0))
+    (start.to_u32(), std.num.max((end - start).to_u32(), 1))
+}

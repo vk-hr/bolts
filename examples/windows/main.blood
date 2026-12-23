@@ -2,6 +2,10 @@
 /// standard input, one on each line.
 ///
 ///     show ID OUTPUT top|bottom|left|right SIZE [float] [clear]    open it, or change it
+///     corner ID OUTPUT top-left|top-right|bottom-left|bottom-right WIDTH HEIGHT
+///     popup ID PARENT X Y WIDTH HEIGHT top|bottom|left|right WIDTH HEIGHT    beside that part of its parent
+///     picture NUMBER red|green|none    keep one, or forget it
+///     image ID NUMBER                  show it on a surface, on its left
 ///     hide ID
 ///     redraw ID         in the other colour
 ///     cursor arrow|hand|text
@@ -27,6 +31,8 @@ priv struct Demo {
     surfaces: Vec<bolts.windows.Surface> = []
     /// Those drawn in the second colour.
     orange: Vec<str> = []
+    /// Which picture is on which surface.
+    images: Vec<(str, u32)> = []
     /// Openings left of `cycle`.
     cycles: u64 = 0
     done: bool = false
@@ -47,6 +53,11 @@ priv fn Demo.run(mut demo: Demo, mut windows: bolts.windows.Windows) needs { std
             match event {
                 .OutputsChanged => print_outputs(windows)?
                 .Pointer { inputs } => for i in inputs { say("pointer ${i.surface} ${i.x} ${i.y} ${i.action}")? }
+                .Dismissed { id } => {
+                    say("dismissed $id")?
+                    demo.hide(id)
+                    windows.want(demo.surfaces.clone())
+                }
             }
         }
         for r in windows.ready() { demo.draw(mut windows, r)? }
@@ -74,19 +85,37 @@ priv fn print_outputs(windows: bolts.windows.Windows) needs { std.sys.Stdio } fa
     say("outputs:${std.text.join(names, "")}")?
 }
 
-priv fn Demo.command(mut demo: Demo, mut windows: bolts.windows.Windows, line: str) needs { std.sys.Stdio, std.sys.Fs } fails { wayland.Error, std.sys.IoError, std.Malformed } {
+priv fn Demo.command(mut demo: Demo, mut windows: bolts.windows.Windows, line: str) needs { std.sys.Stdio, std.sys.Fs, bolts.gfx.Native } fails { wayland.Error, bolts.gfx.Error, std.sys.IoError, std.Malformed } {
     let words = std.text.split(line, " ")
     match words[0] {
         "show" if words.len() >= 5 => {
-            let edge: bolts.windows.Edge = match words[3] { "bottom" => .Bottom, "left" => .Left, "right" => .Right, _ => .Top }
-            let size = std.num.parse_u64(words[4]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
-            let surface = bolts.windows.Surface {
-                id: words[1].clone(), output: words[2].clone(), edge, size: size.to_u32()
-                reserve: !words.any({ w => w == "float" }), transparent: words.any { w => w == "clear" }
-            }
-            if demo.surfaces.find_index({ s => s.id == surface.id }) is .Some(i) { demo.surfaces[i] = surface } else { demo.surfaces.push(surface) }
+            let place = bolts.windows.Place.Bar { edge: edge(words[3]), size: to_number(words[4]), reserve: !words.any({ w => w == "float" }) }
+            demo.show(bolts.windows.Surface { id: words[1].clone(), output: words[2].clone(), place, transparent: words.any { w => w == "clear" } })
         }
-        "hide" if words.len() == 2 => { let id = words[1].clone(); demo.surfaces.retain { s => s.id != id } }
+        "corner" if words.len() == 6 => {
+            let corner: bolts.windows.Corner = match words[3] { "top-left" => .TopLeft, "bottom-left" => .BottomLeft, "bottom-right" => .BottomRight, _ => .TopRight }
+            demo.show(bolts.windows.Surface { id: words[1].clone(), output: words[2].clone(), place: .Corner { corner, width: to_number(words[4]), height: to_number(words[5]), margin: 8 } })
+        }
+        "popup" if words.len() == 10 => {
+            let at = bolts.windows.Area { x: to_number(words[3]), y: to_number(words[4]), width: to_number(words[5]), height: to_number(words[6]) }
+            let side = edge(words[7])
+            let gap: u32 = if side is .Top | .Bottom { 4 } else { 0 }
+            let place = bolts.windows.Place.Popup { parent: words[2].clone(), at, side, width: to_number(words[8]), height: to_number(words[9]), gap }
+            demo.show(bolts.windows.Surface { id: words[1].clone(), output: "", place })
+        }
+        "picture" if words.len() == 3 => {
+            let id = to_number(words[1])
+            let red = words[2] == "red"
+            if words[2] == "none" { windows.remove_picture(id) }
+            else { windows.put_picture(id, bolts.gfx.Size { width: 1, height: 1 }, if red { [255, 0, 0, 255] } else { [0, 255, 0, 255] }) catch { bolts.gfx.Error.BadImage => say("refused picture $id")?, _ => ? } }
+        }
+        "image" if words.len() == 3 => {
+            let id = words[1].clone()
+            demo.images.retain { i => i.0 != id }
+            demo.images.push((id.clone(), to_number(words[2])))
+            windows.redraw(id)
+        }
+        "hide" if words.len() == 2 => demo.hide(words[1])
         "redraw" if words.len() == 2 => {
             let id = words[1].clone()
             if demo.orange.any({ o => o == id }) { demo.orange.retain { o => o != id } } else { demo.orange.push(id.clone()) }
@@ -104,9 +133,20 @@ priv fn Demo.command(mut demo: Demo, mut windows: bolts.windows.Windows, line: s
     windows.want(demo.surfaces.clone())
 }
 
+priv fn edge(word: str) -> bolts.windows.Edge { match word { "bottom" => .Bottom, "left" => .Left, "right" => .Right, _ => .Top } }
+
+priv fn to_number(word: str) -> u32 { (std.num.parse_u64(word) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }).to_u32() }
+
+priv fn Demo.show(mut demo: Demo, move surface: bolts.windows.Surface) {
+    if demo.surfaces.find_index({ s => s.id == surface.id }) is .Some(i) { demo.surfaces[i] = surface } else { demo.surfaces.push(surface) }
+}
+
+/// Its popups go because their parent does.
+priv fn Demo.hide(mut demo: Demo, id: str) { demo.surfaces.retain { s => s.id != id && !(s.place is .Popup { parent, .. } && parent == id) } }
+
 priv fn Demo.open_cycle(mut demo: Demo, windows: bolts.windows.Windows) {
     for o in windows.outputs() {
-        demo.surfaces.push(bolts.windows.Surface { id: "cycle", output: o.name.clone(), edge: .Bottom, size: 30 })
+        demo.surfaces.push(bolts.windows.Surface { id: "cycle", output: o.name.clone(), place: .Bar { edge: .Bottom, size: 30, reserve: true } })
         return
     }
 }
@@ -118,6 +158,7 @@ priv fn Demo.draw(mut demo: Demo, mut windows: bolts.windows.Windows, r: bolts.w
     // The left third is solid, the middle is half transparent, and the right third is empty.
     fill(mut frame, 0.0, width / 3.0, height, if orange { ui.Color.srgb(0xff, 0x99, 0x33, 1.0) } else { ui.Color.srgb(0x33, 0x66, 0xff, 1.0) })
     fill(mut frame, width / 3.0, width / 3.0, height, ui.Color.srgb(255, 255, 255, 0.5))
+    for (id, picture) in demo.images { if id == r.id { frame.images.push(ui.engine.image_inst(ui.Rect.new(0.0, 0.0, 20.0, 20.0), ui.Rect.zero(), ui.ImageId { raw: picture }, 0, 1.0)) } }
     let text: [u8] = r.id
     frame.runs.push(ui.engine.text_run(ui.Rect.new(8.0, 5.0, 200.0, 20.0), ui.Rect.zero(), 0, text.len().to_u32(), 13.0, ui.FACE_REGULAR, 0, 255, 255, 255, 255))
     let start = std.sys.Clock.now()

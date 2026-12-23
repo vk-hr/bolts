@@ -52,7 +52,7 @@ pub fn prepare(config: Vec<File>) -> Vec<File> fails { Error } {
 }
 
 /// The files of the `bolts` package, without its tests.
-priv const SOURCES: [str; 7] = ["package", "state", "clock", "shell", "boundary", "canvas", "config"]
+priv const SOURCES: [str; 9] = ["package", "state", "clock", "shell", "widgets", "boundary", "canvas", "popups", "config"]
 
 /// Returns whether the config has a state of its own.
 priv fn Names.check(n: Names) -> bool fails { Error } {
@@ -134,17 +134,17 @@ pub fn table(which: u32) -> u64 {
 pub fn abi() -> u64 { bolts.boundary.abi() }
 
 @export("bolts_config_open")
-pub fn open(host: [u64], ctx: u64, saved: [u8], state: [u8]) -> u64 {
-    provide { std.Unsafe } { provide { bolts.boundary.Calls } {
+pub fn open(host: [u64], ctx: u64, saved: [u8], popups: [u8], state: [u8]) -> u64 {
+    provide { std.Unsafe } { provide { bolts.boundary.Calls, ui.WindowHost } {
         // The compiler shows the next line to users who forgot a default.
         let fresh = @STATE {} // Every field of your `State` needs a default
-        bolts.boundary.open<@TYPES>(host, ctx, saved, state, fresh) @DRAW
+        bolts.boundary.open<@TYPES>(host, ctx, saved, popups, state, fresh) @DRAW
     } }
 }
 
 @export("bolts_config_state")
 pub fn state(handle: u64, ctx: u64, state: [u8]) {
-    provide { std.Unsafe } { provide { bolts.boundary.Calls } {
+    provide { std.Unsafe } { provide { bolts.boundary.Calls, ui.WindowHost } {
         bolts.boundary.set_state<@TYPES>(handle, ctx, state) @DRAW
     } }
 }

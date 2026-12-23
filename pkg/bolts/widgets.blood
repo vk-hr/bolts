@@ -1,0 +1,211 @@
+/// What goes into bars, popups and panels.
+namespace bolts
+
+/// What a bar shows, from left to right. Also what [[Panel.row]] fills.
+pub struct Bar<Msg = ()> { sheet: Sheet<Msg> }
+
+/// What a popup or panel shows, from top to bottom.
+pub struct Panel<Msg = ()> { sheet: Sheet<Msg> }
+
+/// What a button shows, if that is more than a text.
+@derive(Eq, Show)
+pub struct Label {
+    pub text: str = ""
+    /// Before the text.
+    pub picture: Picture = Picture {}
+    /// Of the picture, in logical pixels.
+    pub size: u32 = 16
+    /// Whether it can be clicked.
+    pub enabled: bool = true
+    /// Whether it has a check mark. `None` is for what can't have one.
+    pub checked: Option<bool> = .None
+}
+
+/// What a button can show: a text or a [[Label]].
+pub trait Labelled { fn label(l: Self) -> Label }
+impl Labelled for str { fn label(l: str) -> Label { Label { text: l.clone() } } }
+impl Labelled for Label { fn label(l: Label) -> Label { l.clone() } }
+
+// --- Bars ---
+
+/// Text on one line.
+pub fn Bar.text<Msg>(mut b: Bar<Msg>, text: str) { b.sheet.add(Label { text: one_line(text) }, .Text) }
+
+/// A button that has `action` done. In a popup, that also closes it, except for what is often done
+/// again: see [[Action.closes_popup]].
+pub fn Bar.button<Msg, L: Labelled>(mut b: Bar<Msg>, label: L, move action: Action) { b.sheet.press(label.label(), .Run(move action)) }
+
+/// A button that sends `msg` to the config's `update`. A popup stays open, since it may show what
+/// changed.
+pub fn Bar.send<Msg, L: Labelled>(mut b: Bar<Msg>, label: L, move msg: Msg) { b.sheet.press(label.label(), .Send(move msg)) }
+
+/// A button that opens what `body` describes, and closes it again. Bolts remembers which popup is
+/// open. While it has nothing in it, it doesn't show.
+pub fn Bar.popup<Msg, L: Labelled>(mut b: Bar<Msg>, label: L, body: |mut Panel<Msg>| -> ()) {
+    let key = b.sheet.next_key()
+    b.sheet.popup(key, label.label(), .None, .None, body)
+}
+
+/// A popup for the right button that has `opened` done each time it opens, such as `.OpenMenu`. The
+/// left button does `click`, or opens it too if that is `None`. It is known by `opened` instead of by
+/// its place, so it stays open when others come and go.
+pub fn Bar.menu<Msg, L: Labelled>(mut b: Bar<Msg>, label: L, move click: Option<Action>, move opened: Action, body: |mut Panel<Msg>| -> ()) {
+    let key = "menu ${std.json.encode(opened)}"
+    if b.sheet.items.any({ i => i.key == key }) { key = b.sheet.next_key() }
+    b.sheet.popup(key, label.label(), move click, .Some(move opened), body)
+}
+
+/// A picture, `size` logical pixels wide and high. Without a picture it takes no room.
+pub fn Bar.picture<Msg>(mut b: Bar<Msg>, picture: Picture, size: u32) { b.sheet.add(Label { picture, size }, .Picture) }
+
+/// Empty room that pushes what is around it apart. Several share the room.
+pub fn Bar.spacer<Msg>(mut b: Bar<Msg>) { b.sheet.add(Label {}, .Spacer) }
+
+/// The workspaces of `output`. A click goes to one.
+pub fn Bar.workspaces<Msg>(mut b: Bar<Msg>, output: Output) {
+    let place = b.sheet.next_key()
+    for w in b.sheet.known.workspaces.clone() {
+        if !(w.output is .Some(name) && name == output.name) { continue }
+        let text = w.name ?? "${w.index}"
+        // Named by id, so a press stays on its workspace when others come and go.
+        b.sheet.put("$place.${w.id}", Label { text: one_line(text) }, .Workspace { active: w.active, focused: w.focused, urgent: w.urgent }, .Some(.Run(.FocusWorkspace { id: w.id })))
+    }
+}
+
+/// The title of the focused window. It is cut off where the bar has no more room.
+pub fn Bar.title<Msg>(mut b: Bar<Msg>) {
+    let title = match b.sheet.known.window { .Some(w) => one_line(w.title), .None => "" }
+    b.sheet.add(Label { text: title }, .Title)
+}
+
+// --- Popups and panels ---
+
+/// Text that continues on the next line where it doesn't fit.
+pub fn Panel.text<Msg>(mut p: Panel<Msg>, text: str) { p.sheet.add(Label { text: clean(text, true) }, .Text) }
+
+/// Like [[Bar.button]], as wide as the panel.
+pub fn Panel.button<Msg, L: Labelled>(mut p: Panel<Msg>, label: L, move action: Action) { p.sheet.press(label.label(), .Run(move action)) }
+
+/// Like [[Bar.send]], as wide as the panel.
+pub fn Panel.send<Msg, L: Labelled>(mut p: Panel<Msg>, label: L, move msg: Msg) { p.sheet.press(label.label(), .Send(move msg)) }
+
+/// A submenu, which opens beside its entry.
+pub fn Panel.popup<Msg, L: Labelled>(mut p: Panel<Msg>, label: L, body: |mut Panel<Msg>| -> ()) {
+    let key = p.sheet.next_key()
+    p.sheet.popup(key, label.label(), .None, .None, body)
+}
+
+/// Like [[Bar.picture]].
+pub fn Panel.picture<Msg>(mut p: Panel<Msg>, picture: Picture, size: u32) { p.sheet.add(Label { picture, size }, .Picture) }
+
+/// A line across.
+pub fn Panel.separator<Msg>(mut p: Panel<Msg>) { p.sheet.add(Label {}, .Separator) }
+
+/// Widgets beside each other, as in a bar.
+pub fn Panel.row<Msg>(mut p: Panel<Msg>, body: |mut Bar<Msg>| -> ()) {
+    let key = p.sheet.next_key()
+    let r = Bar<Msg> { sheet: Sheet.new<Msg>(std.mem.take(mut p.sheet.known), p.sheet.id, p.sheet.output, p.sheet.side) }
+    r.sheet.prefix = "$key."
+    r.sheet.first = p.sheet.first + p.sheet.targets.len()
+    body(mut r)
+    let Sheet { known, items, targets, popups, .. } = move r.sheet
+    p.sheet.known = move known
+    p.sheet.targets.append_move(move targets)
+    p.sheet.popups.append_move(move popups)
+    p.sheet.items.push(bolts.boundary.Item { key: move key, label: Label {}, kind: .Row, target: .None, items: move items })
+}
+
+/// Whether a click on a button for this closes the popup that the button is in. It doesn't for what
+/// people do several times, or while they look at the result.
+pub fn Action.closes_popup(a: Action) -> bool {
+    match a {
+        .PlayPause { .. } | .NextTrack { .. } | .PreviousTrack { .. } | .CloseNotification { .. } | .OpenMenu { .. } => false
+        .FocusWorkspace { .. } | .Spawn { .. } | .OpenNotification { .. } | .ChooseNotification { .. } | .ActivateTray { .. } | .ChooseMenu { .. } => true
+    }
+}
+
+// --- What they have in common ---
+
+/// What widgets show without being told. It moves from one surface to the next, since copying it for
+/// each would add up.
+@derive(std.Default)
+struct Known { workspaces: Vec<Workspace> = [], window: Option<Window> = .None, open: Vec<str> = [] }
+
+/// A surface while the config describes it.
+struct Sheet<Msg> {
+    known: Known
+    id: str
+    output: str
+    /// Where its popups open, seen from their button.
+    side: Edge
+    /// Before the keys of its widgets.
+    prefix: str = ""
+    /// How many widgets have such a key. Not the number of items, because workspaces come and go.
+    places: u64 = 0
+    items: Vec<bolts.boundary.Item> = []
+    targets: Vec<bolts.boundary.Target<Msg>>
+    /// The number of its first target. A row adds its own to those of the surface.
+    first: u64 = 0
+    popups: Vec<bolts.boundary.Drawn<Msg>>
+}
+
+fn Sheet.new<Msg>(move known: Known, id: str, output: str, side: Edge) -> Sheet<Msg> {
+    Sheet<Msg> { known: move known, id: id.clone(), output: output.clone(), side, targets: [], popups: [] }
+}
+
+/// For a widget that is known by its place among the others.
+priv fn Sheet.next_key<Msg>(mut s: Sheet<Msg>) -> str {
+    s.places += 1
+    "${s.prefix}${s.places - 1}"
+}
+
+priv fn Sheet.put<Msg>(mut s: Sheet<Msg>, key: str, label: Label, kind: bolts.boundary.Kind, move target: Option<bolts.boundary.Target<Msg>>) {
+    let at = (s.first + s.targets.len()).to_u32()
+    let place: Option<u32> = .None
+    if move target is .Some(t) {
+        s.targets.push(move t)
+        place = .Some(at)
+    }
+    s.items.push(bolts.boundary.Item { key: key.clone(), label: label.clone(), kind, target: place })
+}
+
+priv fn Sheet.add<Msg>(mut s: Sheet<Msg>, label: Label, kind: bolts.boundary.Kind) {
+    let key = s.next_key()
+    s.put(key, label, kind, .None)
+}
+
+priv fn Sheet.press<Msg>(mut s: Sheet<Msg>, label: Label, move target: bolts.boundary.Target<Msg>) {
+    let shown = Label { text: one_line(label.text), ..label.clone() }
+    let key = s.next_key()
+    s.put(key, shown, .Button, if label.enabled { .Some(move target) } else { .None })
+}
+
+priv fn Sheet.popup<Msg>(mut s: Sheet<Msg>, key: str, label: Label, move click: Option<Action>, move opened: Option<Action>, body: |mut Panel<Msg>| -> ()) {
+    let id = "${s.id}/$key"
+    let p = Panel<Msg> { sheet: Sheet.new<Msg>(std.mem.take(mut s.known), id, s.output, .Right) }
+    body(mut p)
+    let Sheet { known, items, targets, popups, .. } = move p.sheet
+    s.known = move known
+    let shown = Label { text: one_line(label.text), ..label.clone() }
+    let open = s.known.open.any({ o => o == id })
+    s.put(key, shown, .Popup { open }, if label.enabled { .Some(.Popup { id: id.clone(), click: move click, opened: move opened }) } else { .None })
+    if !label.enabled { return }
+    s.popups.push(bolts.boundary.Drawn<Msg> { id: move id, output: s.output.clone(), shape: .Popup { parent: s.id.clone(), side: s.side }, items: move items, targets: move targets })
+    s.popups.append_move(move popups)
+}
+
+/// No bar can show more, and measuring a title of megabytes would take a while.
+priv const LONGEST: u64 = 1024
+
+/// Titles come from other programs: line breaks and other control characters become spaces.
+priv fn one_line(text: str) -> str { clean(text, false) }
+
+priv fn clean(text: str, lines: bool) -> str {
+    let end = text.floor_char_boundary(std.num.min(text.len(), LONGEST))
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let b = text.byte(i)
+        out.push_byte(if b == '\n' && lines { b } else if b < 32 || b == 127 { ' ' } else { b })
+    }
+    out.to_str() ?? ""
+}

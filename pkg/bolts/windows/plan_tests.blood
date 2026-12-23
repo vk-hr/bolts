@@ -1,6 +1,7 @@
 namespace bolts.windows
 
-priv fn bar(id: str, output: str) -> Surface { Surface { id: id.clone(), output: output.clone(), edge: .Top, size: 30 } }
+priv fn bar(id: str, output: str) -> Surface { Surface { id: id.clone(), output: output.clone(), place: top(30) } }
+priv fn top(size: u32) -> Place { .Bar { edge: .Top, size, reserve: true } }
 priv fn output(name: str) -> Output { Output { name: name.clone(), width: 1920, height: 1080 } }
 
 /// What was decided since the last call, as `open 1 bar on 7`, `change 1` and `close 1`.
@@ -60,8 +61,8 @@ test "wanting and unwanting before anything happened still ends right" {
 
 test "a different size, edge or reserved space keeps the surface" {
     let p = on_screen()
-    for changed in [Surface { size: 40, ..bar("bar", "A") }, Surface { edge: .Left, ..bar("bar", "A") }, Surface { reserve: false, ..bar("bar", "A") }] {
-        p.want([changed.clone()])
+    for place in [Place.Bar { edge: .Top, size: 40, reserve: true }, .Bar { edge: .Left, size: 30, reserve: true }, .Bar { edge: .Top, size: 30, reserve: false }] {
+        p.want([Surface { place: place.clone(), ..bar("bar", "A") }])
         assert done(mut p) == ["change 1"]
         // The compositor hasn't answered yet.
         assert ready(p) == []
@@ -83,17 +84,17 @@ test "moving to another output opens it again" {
 
 test "only the first of two surfaces with the same id counts" {
     let p = on_screen()
-    p.want([bar("bar", "A"), Surface { size: 50, ..bar("bar", "A") }])
+    p.want([bar("bar", "A"), Surface { place: top(50), ..bar("bar", "A") }])
     assert done(mut p) == []
 }
 
 test "sizes fit the output, because the compositor ends the connection over 0" {
     let p = on_screen()
-    p.want([Surface { size: 0, ..bar("bar", "A") }])
-    assert p.todo[0] is .Change { surface: Surface { size: 1, .. }, .. }
+    p.want([Surface { place: top(0), ..bar("bar", "A") }])
+    assert p.todo[0] is .Change { surface: Surface { place: .Bar { size: 1, .. }, .. }, .. }
     let _ = done(mut p)
-    p.want([Surface { size: 4000000000, edge: .Left, ..bar("bar", "A") }])
-    assert p.todo[0] is .Change { surface: Surface { size: 1920, .. }, .. }
+    p.want([Surface { place: .Bar { edge: .Left, size: 4000000000, reserve: true }, ..bar("bar", "A") }])
+    assert p.todo[0] is .Change { surface: Surface { place: .Bar { size: 1920, .. }, .. }, .. }
 }
 
 test "surfaces close with their output and return with it" {
@@ -116,8 +117,8 @@ test "an output that returns before it has left" {
 
 test "a surface the compositor closed stays closed until its output returns" {
     let p = on_screen()
-    p.closed(1)
-    p.want([Surface { size: 50, ..bar("bar", "A") }])
+    let _ = p.closed(1)
+    p.want([Surface { place: top(50), ..bar("bar", "A") }])
     p.redraw("bar")
     assert done(mut p) == [] && ready(p) == []
     let _ = p.disconnect(7)
@@ -153,7 +154,7 @@ test "a surface is drawn after it has a size, and again only when something chan
 
 test "a size of 0 leaves the choice to us" {
     let p = on_screen()
-    p.want([Surface { edge: .Right, size: 50, ..bar("bar", "A") }])
+    p.want([Surface { place: .Bar { edge: .Right, size: 50, reserve: true }, ..bar("bar", "A") }])
     p.configure(1, 0, 0)
     assert p.ready()[0].size == bolts.gfx.Size { width: 50, height: 1080 }
 }
@@ -170,6 +171,80 @@ test "drawing is tried again, and gives up at the third failure in a row" {
     assert !p.failed(1) && !p.failed(1) && p.failed(1)
 }
 
+priv fn popup(id: str, parent: str, x: u32) -> Surface {
+    Surface { id: id.clone(), output: "", place: .Popup { parent: parent.clone(), at: Area { x, y: 0, width: 20, height: 30 }, side: .Bottom, width: 200, height: 5000, gap: 4 } }
+}
+
+/// The compositor gives surface `key` a size, and it is drawn.
+priv fn show(mut p: Plan, key: u64) {
+    p.configure(key, 200, 100)
+    p.drew(key)
+    p.presented(key)
+}
+
+/// The bar of `on_screen`, 1, with a popup, 2, and a submenu, 3, on screen.
+priv fn with_popups() -> Plan {
+    let p = on_screen()
+    p.want([bar("bar", "A"), popup("menu", "bar", 5), popup("sub", "menu", 5)])
+    show(mut p, 2)
+    show(mut p, 3)
+    p
+}
+
+test "a popup opens after its parent shows, on its output, and at most as large" {
+    let p = with_popups()
+    assert p.todo[0] is .Open { global: 7, surface: Surface { place: .Popup { width: 200, height: 1080, .. }, .. }, .. }
+    assert done(mut p) == ["open 2 menu on 7", "open 3 sub on 7"]
+    let q = Plan {}
+    let _ = q.connect(7, output("A"))
+    q.want([bar("bar", "A"), popup("menu", "bar", 5), popup("lost", "nothing", 5)])
+    assert done(mut q) == ["open 1 bar on 7"]
+    show(mut q, 1)
+    assert done(mut q) == ["open 2 menu on 7"]
+}
+
+test "popups close in the reverse order, before their parent and before others open" {
+    let p = with_popups()
+    let _ = done(mut p)
+    p.want([bar("bar", "A"), popup("other", "bar", 90)])
+    assert done(mut p) == ["close 3", "close 2", "open 4 other on 7"]
+    p = with_popups()
+    let _ = done(mut p)
+    let _ = p.disconnect(7)
+    assert done(mut p) == ["close 3", "close 2", "close 1"]
+}
+
+test "only one popup is open at a time, with those that belong to it" {
+    let p = with_popups()
+    let _ = done(mut p)
+    p.want([bar("bar", "A"), popup("menu", "bar", 5), popup("other", "bar", 90), popup("sub", "menu", 5), popup("sub too", "menu", 5)])
+    assert done(mut p) == []
+}
+
+test "a popup moves with its button" {
+    let p = with_popups()
+    let _ = done(mut p)
+    p.want([bar("bar", "A"), popup("menu", "bar", 6), popup("sub", "menu", 5)])
+    assert done(mut p) == ["change 2"] && ready(p) == []
+    // The answer needs a frame, even if the size is the same.
+    p.configure(2, 200, 100)
+    p.moved(2)
+    assert ready(p) == ["menu"]
+}
+
+test "a popup that the compositor closed takes its submenus along, and opens again when wanted anew" {
+    let p = with_popups()
+    let _ = done(mut p)
+    assert p.closed(2) == [3, 2]
+    // Until the caller knows.
+    p.want([bar("bar", "A"), popup("menu", "bar", 5)])
+    assert done(mut p) == [] && ready(p) == []
+    p.want([bar("bar", "A")])
+    p.want([bar("bar", "A"), popup("menu", "bar", 5)])
+    assert done(mut p) == ["open 4 menu on 7"]
+    assert p.closed(1) == [4, 1]
+}
+
 test "news about a surface that is gone does nothing" {
     let p = on_screen()
     p.want([])
@@ -177,7 +252,7 @@ test "news about a surface that is gone does nothing" {
     p.rescale(1, bolts.gfx.Scale {})
     p.drew(1)
     p.presented(1)
-    p.closed(1)
+    let _ = p.closed(1)
     assert !p.failed(1)
     assert p.shown == [] && ready(p) == []
 }
@@ -198,4 +273,17 @@ test "the logical size of an output" {
     assert d.output() == Output { name: "eDP-1", width: 1200, height: 1920 }
     d.apply(.Scale { factor: -1 })
     assert d.whole_scale() == bolts.gfx.Scale {}
+}
+
+test "a picture that isn't square gets empty sides" {
+    let (wide, high) = (bolts.gfx.Size { width: 3, height: 1 }, bolts.gfx.Size { width: 1, height: 2 })
+    let none: Vec<u8> = [0 for _ in 0..12]
+    let (size, rgba) = square(wide, [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3])
+    assert size == bolts.gfx.Size { width: 3, height: 3 }
+    assert rgba[0..12].to_vec() == none && rgba[12..24].to_vec() == [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3] && rgba[24..36].to_vec() == none
+    assert square(high, [1, 1, 1, 1, 2, 2, 2, 2]).1 == [1, 1, 1, 1, 0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0]
+    assert usable(wide, none) && !usable(high, none) && !usable(bolts.gfx.Size { width: 0, height: 1 }, [])
+    let long: Vec<u8> = [0 for _ in 0..1028u64]
+    assert !usable(bolts.gfx.Size { width: 257, height: 1 }, long)
+    assert square(bolts.gfx.Size { width: 1, height: 1 }, [1, 2, 3, 4]).1 == [1, 2, 3, 4]
 }

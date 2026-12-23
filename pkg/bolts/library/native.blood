@@ -12,7 +12,7 @@ pub extern service Native {
     // The functions of a library.
     @indirect priv fn table(f: u64, which: u32) -> u64
     @indirect priv fn abi(f: u64) -> u64
-    @indirect priv fn open(f: u64, host: [u64], ctx: u64, saved: [u8], state: [u8]) -> u64
+    @indirect priv fn open(f: u64, host: [u64], ctx: u64, saved: [u8], popups: [u8], state: [u8]) -> u64
     @indirect priv fn send(f: u64, handle: u64, ctx: u64, bytes: [u8])
     @indirect priv fn save(f: u64, handle: u64, ctx: u64)
     @indirect priv fn close(f: u64, handle: u64)

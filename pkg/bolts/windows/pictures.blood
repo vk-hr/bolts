@@ -1,0 +1,25 @@
+/// Pictures fit the squares that widgets have for them. Pure code.
+namespace bolts.windows
+
+priv const MAX_SIDE: u32 = 256
+
+/// Whether it has a size that we show, and as many bytes as that needs.
+fn usable(p: bolts.gfx.Size, rgba: [u8]) -> bool { p.width > 0 && p.height > 0 && p.width <= MAX_SIDE && p.height <= MAX_SIDE && p.fits(rgba) }
+
+/// Makes a picture a square with the same middle.
+fn square(p: bolts.gfx.Size, rgba: [u8]) -> (bolts.gfx.Size, Vec<u8>) {
+    let side = std.num.max(p.width, p.height)
+    let (left, top) = ((side - p.width) / 2, (side - p.height) / 2)
+    let out = std.bytes.Bytes.with_capacity(side.to_u64() * side.to_u64() * 4)
+    let row = p.width.to_u64() * 4
+    for y in 0..side {
+        if y < top || y >= top + p.height { empty(mut out, side); continue }
+        let from = (y - top).to_u64() * row
+        empty(mut out, left)
+        out.push_bytes(rgba[from..from + row])
+        empty(mut out, side - left - p.width)
+    }
+    (bolts.gfx.Size { width: side, height: side }, out.view_of().to_vec())
+}
+
+priv fn empty(mut out: std.bytes.Bytes, pixels: u32) { for _ in 0..pixels.to_u64() * 4 { out.push_byte(0) } }

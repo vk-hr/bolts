@@ -1,9 +1,33 @@
 /// Decides what to open, change, close and draw. Pure code: `windows.blood` carries it out.
 namespace bolts.windows
 
-/// Where a surface sticks to its output. It is as long as that edge.
 @derive(Eq, Show, Copy)
 pub enum Edge { Top, Bottom, Left, Right }
+
+@derive(Eq, Show, Copy)
+pub enum Corner { TopLeft, TopRight, BottomLeft, BottomRight }
+
+/// A part of a surface, in logical pixels from its top left.
+@derive(Eq, Show, Copy)
+pub struct Area { pub x: u32, pub y: u32, pub width: u32, pub height: u32 }
+
+/// Where a surface is. All sizes are in logical pixels. They are at least 1, and at most the output.
+@derive(Eq, Show)
+pub enum Place {
+    /// Along an edge, over its whole length. `size` is how far it reaches from there. With `reserve`,
+    /// other windows make room for it.
+    Bar { edge: Edge, size: u32, reserve: bool }
+    /// Over other windows, `margin` away from a corner of what bars leave.
+    Corner { corner: Corner, width: u32, height: u32, margin: u32 }
+    /// On that `side` of the area `at` of another surface, `gap` away from it. Where it doesn't fit,
+    /// the compositor moves it along that side, or to the other one, where niri has it overlap by `gap`.
+    /// It takes the output of its `parent`.
+    ///
+    /// It opens with a grab from the last press of a button, so that the compositor can report a click
+    /// somewhere else: see [[Event.Dismissed]]. Only one popup can be open, and one popup of that, and
+    /// so on. Of others, only the first counts.
+    Popup { parent: str, at: Area, side: Edge, width: u32, height: u32, gap: u32 }
+}
 
 /// A surface that should exist while its output is connected.
 @derive(Eq, Show)
@@ -12,11 +36,10 @@ pub struct Surface {
     pub id: str
     /// The name of a connected monitor or of one that may come, such as `eDP-1`.
     pub output: str
-    pub edge: Edge
-    /// How far it reaches from the edge, in logical pixels. At least 1, and at most the output.
-    pub size: u32
-    /// Whether other windows make room for it.
-    pub reserve: bool = true
+    pub place: Place
+    /// Whether it is over everything else, even over fullscreen windows. Popups are where their parent
+    /// is.
+    pub above: bool = false
     /// Whether what is behind it shows where nothing is drawn.
     pub transparent: bool = false
 }
@@ -50,6 +73,8 @@ struct Shown {
     /// Whether the last frame hasn't been shown yet.
     waiting: bool = false
     failures: u32 = 0
+    /// It was drawn at least once, so popups can open on it.
+    drawn: bool = false
     /// The compositor closed it. It stays in the list so that it doesn't open again right away.
     closed: bool = false
 }
@@ -57,7 +82,7 @@ struct Shown {
 @derive(Eq, Show)
 enum Step {
     Open { key: u64, global: u32, surface: Surface }
-    /// Its edge, size or reserved space is different.
+    /// Its place is different.
     Change { key: u64, surface: Surface }
     Close { key: u64 }
 }
@@ -111,18 +136,24 @@ priv fn Plan.update(mut p: Plan) {
     let targets: Vec<(u32, Surface)> = []
     for s in p.wanted {
         if targets.any({ t => t.1.id == s.id }) { continue }
-        if p.monitor(s.output) is .Some(m) {
-            let room = if s.edge is .Top | .Bottom { m.output.height } else { m.output.width }
-            // The compositor ends the connection over a size of 0.
-            targets.push((m.global, Surface { size: std.num.max(1u32, std.num.min(s.size, room)), ..s.clone() }))
+        let output = s.output.clone()
+        if s.place is .Popup { parent, .. } {
+            // The chain so far ends with the last popup, and starts on anything else.
+            let last = ""
+            for t in targets { if t.1.place is .Popup { .. } { last = t.1.id.clone() } }
+            let .Some(on) = targets.find_index({ t => t.1.id == parent }) else { continue }
+            if last != "" && last != parent { continue }
+            output = targets[on].1.output.clone()
         }
+        if p.monitor(output) is .Some(m) { targets.push((m.global, Surface { output: output.clone(), place: s.place.inside(m.output), ..s.clone() })) }
     }
-    // First those that go, so that new ones find the space free.
-    for s in p.shown {
-        let stays = targets.any { t => t.1.id == s.surface.id && t.0 == s.global }
-        if !stays && !s.closed { p.todo.push(.Close { key: s.key }) }
+    // First those that go, so that new ones find the space free. Popups have to close in the reverse of
+    // the order that they opened in, and before their parent.
+    for i in 0..p.shown.len() {
+        let s = p.shown[p.shown.len() - 1 - i].clone()
+        if !stays(s, targets) && !s.closed { p.todo.push(.Close { key: s.key }) }
     }
-    p.shown.retain { s => targets.any { t => t.1.id == s.surface.id && t.0 == s.global } }
+    p.shown.retain { s => stays(s, targets) }
     for (global, surface) in targets {
         if p.shown.find_index({ s => s.surface.id == surface.id }) is .Some(i) {
             let old = p.shown[i].surface.clone()
@@ -130,14 +161,40 @@ priv fn Plan.update(mut p: Plan) {
             p.shown[i].surface = surface.clone()
             if p.shown[i].closed { continue }
             if old.transparent != surface.transparent { p.shown[i].changed = true }
-            if (Surface { transparent: old.transparent, ..surface.clone() }) != old { p.todo.push(.Change { key: p.shown[i].key, surface: surface.clone() }) }
+            if old.place != surface.place || old.above != surface.above { p.todo.push(.Change { key: p.shown[i].key, surface: surface.clone() }) }
         } else {
+            // It opens once its parent shows.
+            if surface.place is .Popup { parent, .. } && !p.shown.any({ s => s.surface.id == parent && s.drawn && !s.closed }) { continue }
             p.last += 1
             p.shown.push(Shown { key: p.last, global, surface: surface.clone() })
             p.todo.push(.Open { key: p.last, global, surface: surface.clone() })
         }
     }
 }
+
+/// Whether an open surface can become one of those that are wanted now.
+priv fn stays(s: Shown, targets: Vec<(u32, Surface)>) -> bool {
+    let .Some(i) = targets.find_index({ t => t.1.id == s.surface.id && t.0 == s.global }) else { return false }
+    match (s.surface.place, targets[i].1.place) {
+        (.Popup { parent, .. }, .Popup { parent: other, .. }) => parent == other
+        (.Popup { .. }, _) | (_, .Popup { .. }) => false
+        _ => true
+    }
+}
+
+/// With sizes that fit the output. The compositor ends the connection over a size of 0.
+priv fn Place.inside(p: Place, o: Output) -> Place {
+    match p {
+        .Bar { edge, size, reserve } => .Bar { edge, size: within(size, if edge is .Top | .Bottom { o.height } else { o.width }), reserve }
+        .Corner { corner, width, height, margin } => .Corner { corner, width: within(width, o.width), height: within(height, o.height), margin }
+        .Popup { parent, at, side, width, height, gap } => .Popup {
+            parent: parent.clone(), side, width: within(width, o.width), height: within(height, o.height), gap
+            at: Area { width: std.num.max(at.width, 1), height: std.num.max(at.height, 1), ..at }
+        }
+    }
+}
+
+priv fn within(size: u32, most: u32) -> u32 { std.num.max(1u32, std.num.min(size, most)) }
 
 /// The place of a surface that is open.
 fn Plan.find(p: Plan, key: u64) -> Option<u64> { p.shown.find_index { s => s.key == key && !s.closed } }
@@ -160,7 +217,11 @@ fn Plan.configure(mut p: Plan, key: u64, width: u32, height: u32) {
     let .Some(i) = p.find(key) else { return }
     let s = p.shown[i].surface.clone()
     let output = if p.monitor(s.output) is .Some(m) { m.output.clone() } else { Output { name: "", width: 1, height: 1 } }
-    let (w, h) = if s.edge is .Top | .Bottom { (output.width, s.size) } else { (s.size, output.height) }
+    let (w, h) = match s.place {
+        .Bar { edge: .Top | .Bottom, size, .. } => (output.width, size)
+        .Bar { size, .. } => (size, output.height)
+        .Corner { width: wide, height: high, .. } | .Popup { width: wide, height: high, .. } => (wide, high)
+    }
     let size = bolts.gfx.Size { width: if width == 0 { w } else { width }, height: if height == 0 { h } else { height } }
     if p.shown[i].size == .Some(size) { return }
     p.shown[i].size = .Some(size)
@@ -180,6 +241,10 @@ fn Plan.drew(mut p: Plan, key: u64) {
     p.shown[i].changed = false
     p.shown[i].waiting = true
     p.shown[i].failures = 0
+    if !p.shown[i].drawn {
+        p.shown[i].drawn = true
+        p.update()
+    }
 }
 
 /// Drawing failed. That is normal for a window that is going away, so it is tried again after
@@ -195,8 +260,28 @@ fn Plan.failed(mut p: Plan, key: u64) -> bool {
 /// The compositor is ready for the next frame.
 fn Plan.presented(mut p: Plan, key: u64) { if p.find(key) is .Some(i) { p.shown[i].waiting = false } }
 
-/// The compositor closed it, usually because the output is about to go.
-fn Plan.closed(mut p: Plan, key: u64) { if p.find(key) is .Some(i) { p.shown[i].closed = true } }
+/// The compositor closed it: a popup because of a click somewhere else, and others usually because the
+/// output is about to go. Its popups close too. Returns what to close, in that order.
+fn Plan.closed(mut p: Plan, key: u64) -> Vec<u64> {
+    let .Some(i) = p.find(key) else { return [] }
+    let ids: Vec<str> = [p.shown[i].surface.id.clone()]
+    let out: Vec<u64> = [key]
+    p.shown[i].closed = true
+    // Popups come after their parents.
+    for s in mut p.shown {
+        if s.closed { continue }
+        if s.surface.place is .Popup { parent, .. } && ids.any({ id => id == parent }) {
+            ids.push(s.surface.id.clone())
+            out.push(s.key)
+            s.closed = true
+        }
+    }
+    out.reverse()
+    out
+}
+
+/// A popup has a new place, which only counts once a frame follows.
+fn Plan.moved(mut p: Plan, key: u64) { if p.find(key) is .Some(i) { p.shown[i].changed = true } }
 
 /// What an output has said about itself so far.
 struct Details {

@@ -1,0 +1,58 @@
+namespace bolts.boundary
+
+priv fn chain() -> Vec<str> { ["bar/1", "bar/1/2", "bar/1/2/0"] }
+
+test "a press closes the popups that it isn't in" {
+    for (surface, button, left) in [
+        ("bar", "", 0u64), ("other", "", 0), ("bar/1", "", 1), ("bar/1/2", "", 2), ("bar/1/2/0", "", 3)
+        // The button of an open one. The click closes it.
+        ("bar", "bar/1", 1), ("bar/1", "bar/1/2", 2)
+        ("bar", "bar/7", 0), ("bar/1", "bar/1/7", 1)
+    ] {
+        let open = chain()
+        press(mut open, surface, if button == "" { .None } else { .Some(button.clone()) })
+        assert open.len() == left
+    }
+}
+
+test "a click on a popup's button opens it, and closes it again with what it opened" {
+    let open: Vec<str> = []
+    assert toggle(mut open, "bar", "bar/1", false) && open == ["bar/1"]
+    assert toggle(mut open, "bar/1", "bar/1/2", false) && open == ["bar/1", "bar/1/2"]
+    assert !toggle(mut open, "bar", "bar/1", true) && open == []
+    // Only one at a time.
+    open = chain()
+    assert toggle(mut open, "bar", "bar/3", false) && open == ["bar/3"]
+    // Its contents never came, so the click asks for them again.
+    assert toggle(mut open, "bar", "bar/3", false) && open == ["bar/3"]
+}
+
+test "the compositor closes a popup with its submenus" {
+    let open = chain()
+    dismiss(mut open, "bar/9")
+    assert open.len() == 3
+    dismiss(mut open, "bar/1/2")
+    assert open == ["bar/1"]
+}
+
+test "what the config doesn't describe any more is closed" {
+    let all: Vec<(str, str)> = [("bar/1", "bar"), ("bar/1/2", "bar/1"), ("bar/1/2/0", "bar/1/2"), ("bar/4", "bar")]
+    assert still_open(chain(), all) == chain()
+    assert still_open(chain(), [("bar/1", "bar"), ("bar/1/2/0", "bar/1/2")]) == ["bar/1"]
+    assert still_open(chain(), []) == []
+}
+
+test "a button's area has whole pixels and is on its surface" {
+    assert area(ui.Rect.new(10.4, 3.0, 20.2, 24.0), 100.0, 32.0) == Area { x: 10, y: 3, width: 21, height: 24 }
+    assert area(ui.Rect.new(90.0, -5.0, 50.0, 90.0), 100.0, 32.0) == Area { x: 90, y: 0, width: 10, height: 32 }
+    for r in [ui.Rect.zero(), ui.Rect.new(500.0, 500.0, 0.0, 0.0), ui.Rect.new(-50.0, -50.0, 10.0, 10.0)] {
+        let a = area(r, 100.0, 32.0)
+        assert a.width == 1 && a.height == 1 && a.x < 100 && a.y < 32
+    }
+}
+
+test "popups are never larger than the monitor" {
+    let o = bolts.Output { name: "A", width: 800, height: 600 }
+    assert largest(o, 32) == Extent { width: 784, height: 552 }
+    assert largest(bolts.Output { name: "A", width: 3, height: 3 }, 32) == Extent { width: 1, height: 1 }
+}

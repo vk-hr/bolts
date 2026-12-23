@@ -4,32 +4,77 @@ priv fn state(name: str) -> State {
     State { outputs: [Output { name: name.clone(), width: 100, height: 50 }], clock: Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
 }
 
+priv fn length_of(s: bolts.boundary.Shape) -> u32 { if s is .Bar { length, .. } { length } else { 0 } }
+
 test "every bar has an id of its own" {
     let s = state("eDP-1")
-    let v = Shell.new<()>(s)
+    let v = Shell.new<()>(s, [])
     v.bar(s.primary(), .Top, 32) { mut _b => () }
     v.bar(s.primary(), .Top, 20) { mut _b => () }
     v.bar(s.primary(), .Left, 20) { mut _b => () }
-    let bars = v.into_bars()
-    assert [b.surface.id.clone() for b in bars] == ["eDP-1:top", "eDP-1:top:2", "eDP-1:left"]
-    assert [b.length for b in bars] == [100, 100, 50]
+    let bars = v.into_surfaces()
+    assert [b.id.clone() for b in bars] == ["eDP-1:top", "eDP-1:top:2", "eDP-1:left"]
+    assert [length_of(b.shape) for b in bars] == [100, 100, 50]
 }
 
 test "without a monitor there is no bar" {
     let s = State { outputs: [], ..state("") }
-    let v = Shell.new<()>(s)
+    let v = Shell.new<()>(s, [])
     v.bar(s.primary(), .Top, 32) { mut _b => () }
-    assert v.into_bars().is_empty()
+    assert v.into_surfaces().is_empty()
 }
 
 test "text from other programs stays on one line and is not endless" {
     let s = State { window: .Some(Window { title: "one\ntwo\t\u{7f}three", app: "" }), ..state("eDP-1") }
-    let v = Shell.new<()>(s)
+    let v = Shell.new<()>(s, [])
     v.bar(s.primary(), .Top, 32) { mut b =>
         b.title()
         b.text("é".repeat(100_000))
     }
-    let bars = v.into_bars()
-    assert bars[0].items[0].text == "one two  three"
-    assert bars[0].items[1].text.len() == 1024
+    let bars = v.into_surfaces()
+    assert bars[0].items[0].label.text == "one two  three"
+    assert bars[0].items[1].label.text.len() == 1024
+}
+
+test "popups come after what they belong to, and panels only with something in them" {
+    let s = state("eDP-1")
+    let picture = Picture { id: 3 }
+    let v = Shell.new<()>(s, ["eDP-1:top/1"])
+    v.bar(s.primary(), .Top, 32) { mut b =>
+        b.text("one")
+        b.popup("two") { mut p =>
+            p.text("line\nline")
+            p.row { mut r =>
+                r.text("three")
+                r.popup(Label { picture }) { mut q => q.button("four", .Spawn { command: [] }) }
+            }
+            p.button(Label { text: "five", enabled: false, checked: .Some(true) }, .Spawn { command: [] })
+            p.popup(Label { text: "six", enabled: false }) { mut q => q.text("seven") }
+        }
+        b.popup("empty") { mut _p => () }
+    }
+    v.panel("toasts", s.primary(), .TopRight, 360) { mut _p => () }
+    v.panel("toasts", s.primary(), .TopRight, 360) { mut p => p.separator() }
+    v.panel("toasts", s.primary(), .TopLeft, 360) { mut p => p.separator() }
+    let all = v.into_surfaces()
+    assert [d.id.clone() for d in all] == ["eDP-1:top", "eDP-1:top/1", "eDP-1:top/1/1.1", "eDP-1:top/2", "eDP-1:panel:toasts", "eDP-1:panel:toasts:2"]
+    assert all[1].shape == .Popup { parent: "eDP-1:top", side: .Bottom } && all[2].shape == .Popup { parent: "eDP-1:top/1", side: .Right }
+    assert [i.kind for i in all[0].items] == [.Text, .Popup { open: true }, .Popup { open: false }]
+    assert all[1].items[0].label.text == "line\nline" && all[1].items[1].items[1].label.picture == picture
+    // What is disabled does nothing.
+    assert all[1].items[2].target is .None && all[1].items[3].target is .None && all[1].targets.len() == 1
+}
+
+test "a menu keeps its name when others come and go" {
+    let s = state("eDP-1")
+    let ids: Vec<Vec<str>> = []
+    let all: Vec<Vec<str>> = [["a", "b"], ["b"], ["b", "b"]]
+    for items in all {
+        let v = Shell.new<()>(s, [])
+        v.bar(s.primary(), .Top, 32) { mut b =>
+            for item in items { b.menu(item, .None, .OpenMenu { item: item.clone() }) { mut _p => () } }
+        }
+        ids.push([d.id.clone() for d in v.into_surfaces()])
+    }
+    assert ids[0][2] == ids[1][1] && ids[1][1] == ids[2][1] && ids[2][1] != ids[2][2]
 }

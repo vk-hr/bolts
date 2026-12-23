@@ -5,9 +5,35 @@ priv const GAP: f32 = 8.0
 priv const SIDE: f32 = 8.0
 /// Beside the text of buttons and workspaces.
 priv const INSIDE: f32 = 8.0
+/// Between the edge of a popup or panel and what is in it.
+priv const FRAME: f32 = 6.0
+/// The key of what holds everything on a surface.
+priv const ROOT: str = "bar"
+
+/// How the widgets are arranged: in a bar along the top or bottom, in one along a side, or below each
+/// other in a popup or panel.
+@derive(Eq, Show, Copy)
+enum Way { Along, Upright, Sheet }
 
 /// What `ui` draws from. A click adds the target of what was hit.
-priv struct Look { items: Vec<Item>, theme: bolts.settings.Theme, upright: bool, hits: Vec<u32> = [] }
+priv struct Look {
+    items: Vec<Item>
+    theme: bolts.settings.Theme
+    way: Way
+    /// To find out how large it wants to be: with this width, or as wide as what is in it.
+    measuring: Option<Option<u32>> = .None
+    /// It is higher than its surface.
+    scrolls: bool = false
+    hits: Vec<u32> = []
+}
+
+/// A size in whole logical pixels.
+@derive(Eq, Show, Copy)
+struct Extent { width: u32, height: u32 }
+
+/// A click on something, with the left or the right button.
+@derive(Copy)
+struct Click { target: u32, right: bool }
 
 /// Encodes a finished frame into flat arrays, as the renderer reads them.
 priv struct Encoder { frame: ui.engine.FrameBuffers }
@@ -38,28 +64,75 @@ struct Canvas {
     priv y: f32 = -1.0
     /// Changed since the last time it was drawn.
     priv changed: bool = true
+    /// What the right button went down on.
+    priv right: Option<u32> = .None
+    /// The size that `fit` found, and what it was found for.
+    priv found: Extent = Extent { width: 1, height: 1 }
+    priv found_for: Option<(Option<u32>, Extent)> = .None
 }
 
-/// `upright` puts the items below each other.
-fn Canvas.open(items: Vec<Item>, theme: bolts.settings.Theme, upright: bool, width: u32, height: u32) -> Canvas {
+fn Canvas.open(items: Vec<Item>, theme: bolts.settings.Theme, way: Way, width: u32, height: u32) -> Canvas {
     let (w, h) = (width.to_f32(), height.to_f32())
     let scene = ui.Scene.open<u32>(64, w, h)
     // Without this, everything that moves would ask for more frames.
     scene.prefer(.Instant)
-    Canvas { scene, encoder: Encoder { frame: ui.engine.FrameBuffers.empty() }, look: Look { items: items.clone(), theme: theme.clone(), upright }, width: w, height: h }
+    Canvas { scene, encoder: Encoder { frame: ui.engine.FrameBuffers.empty() }, look: Look { items: items.clone(), theme: theme.clone(), way }, width: w, height: h }
 }
 
 fn Canvas.show(mut c: Canvas, items: Vec<Item>, theme: bolts.settings.Theme) {
     if c.look.items == items && c.look.theme == theme { return }
     if c.look.theme != theme { c.fonts_changed += 1 }
-    c.look = Look { items: items.clone(), theme: theme.clone(), upright: c.look.upright }
-    c.scene.invalidate()
-    c.changed = true
+    c.look.items = items.clone()
+    c.look.theme = theme.clone()
+    c.lay_out_again()
 }
 
 /// The size from the description, which counts until the compositor gives one.
 fn Canvas.suggest(mut c: Canvas, width: u32, height: u32) {
     if !c.sized { c.set_size(width.to_f32(), height.to_f32()) }
+}
+
+/// The fonts of the surface that opened this one, which count until it has its own.
+fn Canvas.use_fonts(mut c: Canvas, fonts: Option<u64>) {
+    if c.sized || c.fonts == fonts { return }
+    c.fonts = fonts
+    c.fonts_changed += 1
+    c.lay_out_again()
+}
+
+fn Canvas.fonts(c: Canvas) -> Option<u64> { c.fonts }
+/// The size that it has.
+fn Canvas.size(c: Canvas) -> (f32, f32) { (c.width, c.height) }
+/// The size that it should have, from the last [[Canvas.fit]].
+fn Canvas.wanted(c: Canvas) -> Extent { c.found }
+
+/// Finds the size for what is in a popup or panel. Without a `width` it is as wide as its contents. It
+/// is `most` at most, and scrolls if that isn't enough.
+fn Canvas.fit(mut c: Canvas, host: u64, width: Option<u32>, most: Extent) needs { ui.WindowHost } {
+    if c.found_for == .Some((width, most)) { return }
+    let scene = ui.Scene.open<u32>(64, most.width.to_f32(), ENDLESS)
+    scene.prefer(.Instant)
+    let look = Look { items: c.look.items.clone(), theme: c.look.theme.clone(), way: c.look.way, measuring: .Some(width) }
+    let nowhere = Encoder { frame: ui.engine.FrameBuffers.empty() }
+    let _ = scene.step_host_text_with(look, mut nowhere, c.text(host), lay_out)
+    let size = scene.rect_of(ui.key("room").child(ROOT)) ?? ui.Rect.zero()
+    let (w, h) = ((width ?? up(size.w)), up(size.h))
+    c.found = Extent { width: std.num.min(w, most.width), height: std.num.min(h, most.height) }
+    c.found_for = .Some((width, most))
+    c.look.scrolls = h > most.height
+    if !c.sized { c.set_size(c.found.width.to_f32(), c.found.height.to_f32()) }
+}
+
+/// Higher than anything on a surface.
+priv const ENDLESS: f32 = 1_000_000.0
+
+/// Rounds up to a whole pixel, but not for what is only an error of the sum.
+priv fn up(size: f32) -> u32 { std.num.max(std.f32.ceil(size - 0.01).to_u32(), 1) }
+
+/// How `ui` measures text for this surface.
+priv fn Canvas.text(c: Canvas, host: u64) -> ui.engine.HostText {
+    std.hot.with_box_mut<Host, ()>(host) { mut h => h.fonts = c.fonts ?? h.first_fonts }
+    ui.engine.HostText { handle: host, fontset_rev: c.fonts_changed }
 }
 
 priv fn Canvas.set_size(mut c: Canvas, width: f32, height: f32) {
@@ -70,8 +143,9 @@ priv fn Canvas.set_size(mut c: Canvas, width: f32, height: f32) {
     c.lay_out_again()
 }
 
-/// A title may have more or less room now.
+/// Something that decides where things are has changed.
 priv fn Canvas.lay_out_again(mut c: Canvas) {
+    c.found_for = .None
     c.scene.invalidate()
     c.changed = true
 }
@@ -79,12 +153,12 @@ priv fn Canvas.lay_out_again(mut c: Canvas) {
 fn Canvas.needs_drawing(c: Canvas) -> bool { c.changed || c.scene.wants_frame_now() }
 
 /// Lays out and encodes what changed.
-priv fn Canvas.update(mut c: Canvas, host: u64) needs { ui.WindowHost } {
+fn Canvas.update(mut c: Canvas, host: u64) needs { ui.WindowHost } {
     if !c.scene.wants_frame_now() { return }
     c.changed = true
-    std.hot.with_box_mut<Host, ()>(host) { mut h => h.fonts = c.fonts ?? h.first_fonts }
-    let cut = Look { items: cut_titles(c.look, host, c.width), theme: c.look.theme.clone(), upright: c.look.upright }
-    let _ = c.scene.step_host_text_with(cut, mut c.encoder, ui.engine.HostText { handle: host, fontset_rev: c.fonts_changed }, lay_out)
+    let text = c.text(host)
+    let cut = Look { items: if c.look.way is .Sheet { c.look.items.clone() } else { cut_titles(c.look, host, c.width) }, theme: c.look.theme.clone(), way: c.look.way, scrolls: c.look.scrolls }
+    let _ = c.scene.step_host_text_with(cut, mut c.encoder, text, lay_out)
 }
 
 fn Canvas.draw(mut c: Canvas, host: u64, ctx: u64, to: u64) needs { ui.WindowHost, Calls } {
@@ -96,8 +170,8 @@ fn Canvas.draw(mut c: Canvas, host: u64, ctx: u64, to: u64) needs { ui.WindowHos
     Calls.frame(to, ctx, f.quads, f.tris, f.runs, text, f.strokes, f.icons, f.images, f.clips)
 }
 
-/// Returns the targets that were clicked.
-fn Canvas.input(mut c: Canvas, host: u64, input: Input) -> Vec<u32> needs { ui.WindowHost } {
+/// Returns what was clicked.
+fn Canvas.input(mut c: Canvas, host: u64, input: Input) -> Vec<Click> needs { ui.WindowHost } {
     // The pointer hits what was laid out last, so that has to be up to date.
     c.update(host)
     match input {
@@ -107,8 +181,18 @@ fn Canvas.input(mut c: Canvas, host: u64, input: Input) -> Vec<u32> needs { ui.W
             c.send(.Move { x, y })
         }
         .Leave => c.send(.Cancel)
-        .Press { button } => if button is .Left { c.send(.Down { x: c.x, y: c.y }) } else { [] }
-        .Release { button } => if button is .Left { c.send(.Up { x: c.x, y: c.y }) } else { [] }
+        .Press { button: .Left } => c.send(.Down { x: c.x, y: c.y })
+        .Release { button: .Left } => c.send(.Up { x: c.x, y: c.y })
+        // `ui` only knows the left button.
+        .Press { button: .Right } => {
+            c.right = c.under_pointer()
+            []
+        }
+        .Release { button: .Right } => {
+            let target = std.mem.take(mut c.right) ?? { return [] }
+            if c.under_pointer() == .Some(target) { [Click { target, right: true }] } else { [] }
+        }
+        .Press { .. } | .Release { .. } | .Dismissed => []
         .Scroll { dx, dy } => c.send(.Wheel { x: c.x, y: c.y, dx, dy })
         .Resize { width, height, fonts } => {
             c.sized = true
@@ -123,9 +207,32 @@ fn Canvas.input(mut c: Canvas, host: u64, input: Input) -> Vec<u32> needs { ui.W
     }
 }
 
-priv fn Canvas.send(mut c: Canvas, e: ui.Input) -> Vec<u32> {
+priv fn Canvas.send(mut c: Canvas, e: ui.Input) -> Vec<Click> {
     c.scene.input_with(mut c.look, e, lay_out, on_hit)
-    std.mem.take(mut c.look.hits)
+    [Click { target, right: false } for target in std.mem.take(mut c.look.hits)]
+}
+
+/// Where the widget for a target was laid out.
+fn Canvas.place_of(c: Canvas, target: u32) -> Option<ui.Rect> { c.scene.rect_of(find(c.look.items, ui.key(ROOT), target)?) }
+
+priv fn find(items: Vec<Item>, inside: ui.Id, target: u32) -> Option<ui.Id> {
+    for item in items {
+        let id = inside.child(item.key)
+        if item.target == .Some(target) { return .Some(id) }
+        if find(item.items, id, target) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// The target of what the pointer is over.
+fn Canvas.under_pointer(c: Canvas) -> Option<u32> { c.target_at(c.look.items) }
+
+priv fn Canvas.target_at(c: Canvas, items: Vec<Item>) -> Option<u32> {
+    for item in items {
+        if item.target is .Some(t) && c.place_of(t) is .Some(r) && c.x >= r.x && c.x < r.x + r.w && c.y >= r.y && c.y < r.y + r.h { return .Some(t) }
+        if c.target_at(item.items) is .Some(t) { return .Some(t) }
+    }
+    .None
 }
 
 priv fn on_hit(mut l: Look, move target: u32, move cmds: ui.Cmds<u32>) -> ui.Cmds<u32> {
@@ -147,8 +254,9 @@ priv fn style(kind: Kind, theme: bolts.settings.Theme) -> ui.Style {
         ..plain
     }
     match kind {
-        .Text | .Title | .Spacer => plain
-        .Button => button
+        .Text | .Title | .Spacer | .Separator | .Picture | .Row => plain
+        .Button | .Popup { open: false } => button
+        .Popup { .. } => ui.Style { bg: .Some(color(theme.colors[2])), hover_bg: .None, ..button }
         .Workspace { urgent: true, .. } => ui.Style { bg: .Some(color(theme.urgent())), color: .Some(color(theme.bg())), ..button }
         .Workspace { focused: true, .. } => ui.Style { bg: .Some(color(theme.accent())), color: .Some(color(theme.bg())), hover_bg: .None, pressed_bg: .None, ..button }
         .Workspace { active: true, .. } => ui.Style { bg: .Some(color(theme.colors[2])), ..button }
@@ -157,45 +265,112 @@ priv fn style(kind: Kind, theme: bolts.settings.Theme) -> ui.Style {
 }
 
 priv fn lay_out(l: Look, mut v: ui.View<u32>) {
-    let pad = if l.upright { ui.Insets.xy(0.0, SIDE) } else { ui.Insets.xy(SIDE, 0.0) }
+    if l.way is .Sheet { return lay_out_sheet(l, mut v) }
+    let pad = if l.way is .Upright { ui.Insets.xy(0.0, SIDE) } else { ui.Insets.xy(SIDE, 0.0) }
     let bar = v.style(ui.Style { bg: .Some(color(l.theme.bg())), pad })
     let box = ui.Box { style: bar, w: .Fill, h: .Fill, align: .Center, gap: GAP }
-    if l.upright { v.col("bar", box) { mut v => put(l, mut v) } } else { v.row("bar", box) { mut v => put(l, mut v) } }
+    if l.way is .Upright { v.col(ROOT, box) { mut v => put(l.items, l, mut v) } } else { v.row(ROOT, box) { mut v => put(l.items, l, mut v) } }
 }
 
-priv fn put(l: Look, mut v: ui.View<u32>) {
-    for item in l.items {
-        let s = v.style(style(item.kind, l.theme))
-        match item.target {
-            .Some(t) => v.button_styled(item.key, item.text, s, t)
-            .None => match item.kind {
-                .Spacer if l.upright => v.spacer(item.key, .Hug, .Fill)
-                .Spacer => v.spacer(item.key, .Fill, .Hug)
-                _ => v.text(item.key, item.text, s)
+/// A popup or panel: a frame with round corners.
+priv fn lay_out_sheet(l: Look, mut v: ui.View<u32>) {
+    let frame = v.style(ui.Style {
+        bg: .Some(color(l.theme.bg())), pad: ui.Insets.all(FRAME), radius: 10.0
+        border: .Some(color(l.theme.colors[2])), border_w: 1.0
+    })
+    let box = ui.Box { style: frame, w: .Fill, h: .Fill, gap: 2.0 }
+    if l.measuring is .Some(width) {
+        // `ui` always gives the outermost box all the room.
+        let small = ui.Box { w: if width is .Some(w) { .Fixed { pt: w.to_f32() } } else { .Hug }, h: .Hug, ..box }
+        return v.col("room", ui.Box { w: .Fill, h: .Fill }) { mut v => v.col(ROOT, small) { mut v => put(l.items, l, mut v) } }
+    }
+    if l.scrolls { v.scroll(ROOT, box) { mut v => put(l.items, l, mut v) } } else { v.col(ROOT, box) { mut v => put(l.items, l, mut v) } }
+}
+
+priv fn put(items: Vec<Item>, l: Look, mut v: ui.View<u32>) {
+    // Entries stay in line if any of them has a check mark.
+    let marks = l.way is .Sheet && items.any { i => i.label.checked is .Some(_) }
+    for item in items { put_one(item, l, marks, mut v) }
+}
+
+priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
+    let plain = style(item.kind, l.theme)
+    let label = item.label
+    // Directly in a popup or panel, not in a row there.
+    let sheet = l.way is .Sheet
+    match item.kind {
+        .Button | .Popup { .. } | .Workspace { .. } => {
+            let s = if item.target is .Some(_) { plain } else { ui.Style { color: .Some(color(l.theme.muted())), hover_bg: .None, pressed_bg: .None, ..plain } }
+            if !sheet && !shows(label.picture) && label.checked is .None && item.target is .Some(t) {
+                let own = v.style(s)
+                return v.button_styled(item.key, label.text, own, t)
             }
+            let own = v.style(if sheet { ui.Style { pad: ui.Insets.xy(INSIDE, 4.0), ..s } } else { s })
+            let words = v.style(ui.Style { font: s.font, color: s.color })
+            v.row(item.key, ui.Box { style: own, w: if sheet { .Fill } else { .Hug }, h: .Hug, align: .Center, gap: GAP }) { mut v =>
+                if item.target is .Some(t) { v.on_click(t) }
+                if marks || label.checked is .Some(_) { v.text_box("mark", if label.checked == .Some(true) { "✓" } else { "" }, .Fixed { pt: l.theme.font_size.to_f32() }, .Hug, words) }
+                if shows(label.picture) { picture("picture", label, mut v) }
+                if label.text != "" { v.text_box("text", label.text, if sheet { .Fill } else { .Hug }, .Hug, words) }
+                if sheet && item.kind is .Popup { .. } {
+                    if label.text == "" { v.spacer("room", .Fill, .Hug) }
+                    v.text("more", "▸", words)
+                }
+            }
+        }
+        .Spacer if l.way is .Upright => v.spacer(item.key, .Hug, .Fill)
+        .Spacer => v.spacer(item.key, .Fill, .Hug)
+        .Separator => {
+            let line = v.style(ui.Style { bg: .Some(color(l.theme.colors[2])) })
+            v.col(item.key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(INSIDE, 4.0) }) { mut v => v.rect("line", ui.Box { style: line, w: .Fill, h: .Fixed { pt: 1.0 } }) }
+        }
+        .Picture => if shows(label.picture) { picture(item.key, label, mut v) }
+        .Row => {
+            let inside = Look { items: [], theme: l.theme.clone(), way: .Along }
+            v.row(item.key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: GAP, pad: ui.Insets.xy(INSIDE, 2.0) }) { mut v => put(item.items, inside, mut v) }
+        }
+        .Text | .Title => {
+            v.text(item.key, label.text, v.style(if sheet { ui.Style { pad: ui.Insets.xy(INSIDE, 2.0), ..plain } } else { plain }))
         }
     }
 }
 
-/// The items, with titles cut to the room that the others leave. `ui` would wrap them.
+priv fn shows(p: bolts.Picture) -> bool { p.id != 0 }
+
+priv fn picture(key: str, label: bolts.Label, mut v: ui.View<u32>) {
+    let side = label.size.to_f32()
+    v.image(key, ui.Size { w: side, h: side }, ui.ImageId { raw: label.picture.id })
+}
+
+/// The items of a bar, with titles cut to the room that the others leave. `ui` would wrap them.
 priv fn cut_titles(l: Look, host: u64, width: f32) -> Vec<Item> needs { ui.WindowHost } {
     let items = l.items.clone()
-    if l.upright {
-        for item in mut items { if item.kind is .Title { item.text = cut(item.text, width, l.theme, host) } }
+    if l.way is .Upright {
+        for item in mut items { if item.kind is .Title { item.label.text = cut(item.label.text, width, l.theme, host) } }
         return items
     }
     let titles: u64 = 0
-    let room = width - SIDE * 2.0 - GAP * std.num.max(items.len(), 1).to_f32() + GAP
+    let room = width - SIDE * 2.0 + GAP
     for item in items {
+        if item.kind is .Picture && !shows(item.label.picture) { continue }
+        room -= GAP
         match item.kind {
             .Title => titles += 1
-            .Spacer => ()
-            .Text => room -= text_width(item.text, l.theme, host)
-            _ => room -= text_width(item.text, l.theme, host) + INSIDE * 2.0
+            .Spacer | .Separator | .Row => ()
+            .Picture => room -= item.label.size.to_f32()
+            .Text => room -= text_width(item.label.text, l.theme, host)
+            _ => {
+                let parts: Vec<f32> = []
+                if item.label.checked is .Some(_) { parts.push(l.theme.font_size.to_f32()) }
+                if shows(item.label.picture) { parts.push(item.label.size.to_f32()) }
+                if item.label.text != "" { parts.push(text_width(item.label.text, l.theme, host)) }
+                room -= INSIDE * 2.0 - GAP
+                for p in parts { room -= p + GAP }
+            }
         }
     }
     for item in mut items {
-        if item.kind is .Title { item.text = cut(item.text, room / titles.to_f32(), l.theme, host) }
+        if item.kind is .Title { item.label.text = cut(item.label.text, room / titles.to_f32(), l.theme, host) }
     }
     items
 }

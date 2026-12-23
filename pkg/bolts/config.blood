@@ -10,7 +10,11 @@ priv struct Handles { host: u64, config: u64, kept: u64 }
 priv struct Config<My, Msg> {
     state: bolts.State
     my: My
-    bars: Vec<Drawn<Msg>>
+    /// The open popups, each after the one it belongs to.
+    open: Vec<str>
+    /// The surfaces that show, each popup after its parent.
+    drawn: Vec<Drawn<Msg>>
+    /// One for each of `drawn`.
     canvases: Vec<Canvas>
 }
 
@@ -19,27 +23,30 @@ priv struct Config<My, Msg> {
 pub struct Nothing {}
 
 /// Starts a config with the state that `saved` holds as JSON, or from `fresh` if it is empty.
+/// `popups` lists as JSON which popups were open.
 pub fn open<My: std.Json + std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
-    host: [u64], ctx: u64, saved: [u8], state: [u8], move fresh: My
+    host: [u64], ctx: u64, saved: [u8], popups: [u8], state: [u8], move fresh: My
     draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()
-) -> u64 needs { Calls } {
+) -> u64 needs { Calls, ui.WindowHost } {
     assert host.len() == 5
     let h = Host { reply: host[0], frame: host[1], measure: host[2], metrics: host[3], first_fonts: host[4], fonts: host[4] }
+    let measuring = std.hot.box_new<Host>(h)
     let reset: Vec<str> = []
     let my = if saved.is_empty() { move fresh } else { restore(saved, move fresh, mut reset) }
-    let c = Config<My, Msg> { state: read_state(state), my: move my, bars: [], canvases: [] }
-    c.refresh(draw)
+    let open = std.json.decode_bytes<Vec<str>>(popups) catch { std.json.Bad { .. } => broken() }
+    let c = Config<My, Msg> { state: read_state(state), my: move my, open: move open, drawn: [], canvases: [] }
+    c.refresh(measuring, draw)
     c.answer(h, ctx, [], move reset)
     let kept = std.hot.box_new<My>(c.my.clone())
-    std.hot.box_new<Handles>(Handles { host: std.hot.box_new<Host>(h), config: std.hot.box_new<Config<My, Msg>>(move c), kept })
+    std.hot.box_new<Handles>(Handles { host: measuring, config: std.hot.box_new<Config<My, Msg>>(move c), kept })
 }
 
 /// Has a new `bolts.State`.
-pub fn set_state<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(handle: u64, ctx: u64, state: [u8], draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) needs { Calls } {
+pub fn set_state<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(handle: u64, ctx: u64, state: [u8], draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) needs { Calls, ui.WindowHost } {
     let at = handles(handle)
     let c = std.hot.box_take<Config<My, Msg>>(at.config)
     c.state = read_state(state)
-    c.refresh(draw)
+    c.refresh(at.host, draw)
     c.answer(host_of(at), ctx, [], [])
     std.hot.box_put<Config<My, Msg>>(at.config, move c)
 }
@@ -54,21 +61,36 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
     let c = std.hot.box_take<Config<My, Msg>>(at.config)
     let cmds = bolts.Cmds.new<Msg>()
     let sent = false
+    let before = c.open.clone()
     // The surface may have closed while this was on its way.
-    for i in 0..c.bars.len() {
-        if c.bars[i].surface.id != e.surface { continue }
-        for hit in c.canvases[i].input(at.host, e.input) {
-            match c.bars[i].targets[hit.to_u64()] {
-                .Run(action) => cmds.run(action.clone())
+    if e.input is .Dismissed { dismiss(mut c.open, e.surface) }
+    else if c.drawn.find_index({ d => d.id == e.surface }) is .Some(i) {
+        let clicks = c.canvases[i].input(at.host, e.input)
+        if e.input is .Press { .. } {
+            let under: Option<str> = .None
+            if c.canvases[i].under_pointer() is .Some(t) && c.drawn[i].targets[t.to_u64()] is .Popup { id, .. } { under = .Some(id.clone()) }
+            press(mut c.open, e.surface, under)
+        }
+        for click in clicks {
+            match c.drawn[i].targets[click.target.to_u64()] {
+                .Popup { click: .Some(action), .. } if !click.right => cmds.run(action.clone())
+                .Popup { id, opened, .. } => {
+                    let shown = c.drawn.any { d => d.id == id }
+                    if toggle(mut c.open, e.surface, id, shown) && opened is .Some(action) { cmds.run(action.clone()) }
+                }
+                _ if click.right => ()
+                .Run(action) => {
+                    if c.drawn[i].shape is .Popup { .. } && action.closes_popup() { c.open.clear() }
+                    cmds.run(action.clone())
+                }
                 .Send(msg) => {
                     update(mut c.my, msg.clone(), mut cmds)
                     sent = true
                 }
             }
         }
-        break
     }
-    if sent { c.refresh(draw) }
+    if sent || c.open != before { c.refresh(at.host, draw) } else { c.settle(at.host) }
     c.answer(host_of(at), ctx, cmds.into_actions(), [])
     // Only a state that could be shown is worth keeping.
     if sent { std.hot.with_box_mut<My, ()>(at.kept, |mut kept| { kept = c.my.clone() }) }
@@ -79,8 +101,8 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
 pub fn draw<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(handle: u64, ctx: u64, id: [u8]) needs { Calls, ui.WindowHost } {
     let at = handles(handle)
     let c = std.hot.box_take<Config<My, Msg>>(at.config)
-    for i in 0..c.bars.len() {
-        if std.bytes.eq(c.bars[i].surface.id, id) { c.canvases[i].draw(at.host, ctx, host_of(at).frame) }
+    for i in 0..c.drawn.len() {
+        if std.bytes.eq(c.drawn[i].id, id) { c.canvases[i].draw(at.host, ctx, host_of(at).frame) }
     }
     std.hot.box_put<Config<My, Msg>>(at.config, move c)
 }
@@ -113,34 +135,94 @@ priv fn broken<T>() -> T {
 }
 
 /// Runs the user's `shell`, and matches the result with what is open.
-priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) {
-    let shell = bolts.Shell.new<Msg>(c.state)
+priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) needs { ui.WindowHost } {
+    let shell = bolts.Shell.new<Msg>(c.state, c.open)
     // Copies, because Blood would take what comes back for a view of what it was given.
     draw(c.state.clone(), c.my.clone(), mut shell)
-    let bars = shell.into_bars()
+    let all = shell.into_surfaces()
+    let popups: Vec<(str, str)> = []
+    for d in all { if d.shape is .Popup { parent, .. } { popups.push((d.id.clone(), parent.clone())) } }
+    c.open = still_open(c.open, popups)
+    // One with nothing in it, such as a menu that is still on its way, opens once it has something.
+    all.retain { d => !(d.shape is .Popup { .. }) || !d.items.is_empty() && c.open.any({ o => o == d.id }) }
     let old = std.mem.take(mut c.canvases)
-    let ids = [b.surface.id.clone() for b in c.bars]
-    for b in bars {
-        let upright = b.surface.edge is .Left | .Right
-        let (width, height) = if upright { (b.surface.size, b.length) } else { (b.length, b.surface.size) }
-        let found = for i in 0..ids.len() { if ids[i] == b.surface.id { break Option.Some(i) } } else { Option<u64>.None }
-        match found {
+    let ids = [d.id.clone() for d in c.drawn]
+    for d in all {
+        let (way, width, height) = match d.shape {
+            .Bar { edge: .Left | .Right, size, length } => (Way.Upright, size, length)
+            .Bar { size, length, .. } => (Way.Along, length, size)
+            // Their size comes from what is in them.
+            .Panel { width, .. } => (Way.Sheet, width, 1u32)
+            .Popup { .. } => (Way.Sheet, 1u32, 1u32)
+        }
+        match ids.find_index({ id => id == d.id }) {
             .Some(i) => {
                 let _ = ids.remove(i) catch { NotFound => broken<str>() }
                 let canvas = old.remove(i) catch { NotFound => broken<Canvas>() }
-                canvas.show(b.items, c.state.theme)
-                canvas.suggest(width, height)
+                canvas.show(d.items, c.state.theme)
+                if way != .Sheet { canvas.suggest(width, height) }
                 c.canvases.push(move canvas)
             }
-            .None => c.canvases.push(Canvas.open(b.items, c.state.theme, upright, width, height))
+            .None => c.canvases.push(Canvas.open(d.items, c.state.theme, way, width, height))
         }
     }
-    c.bars = move bars
+    c.drawn = move all
+    c.settle(host)
+}
+
+/// Lays out everything, and finds the sizes that depend on what is in a surface.
+priv fn Config.settle<My, Msg>(mut c: Config<My, Msg>, host: u64) needs { ui.WindowHost } {
+    for i in 0..c.drawn.len() {
+        let output = bolts.Output { name: "", width: 1, height: 1 }
+        for o in c.state.outputs { if o.name == c.drawn[i].output { output = o.clone() } }
+        match c.drawn[i].shape {
+            .Bar { .. } => ()
+            .Panel { width, .. } => {
+                let most = largest(output, 0)
+                c.canvases[i].fit(host, .Some(std.num.max(std.num.min(width, most.width), 1)), most)
+            }
+            .Popup { parent, .. } => {
+                let bar: u32 = 0
+                if c.place(parent) is .Some(p) {
+                    if c.drawn[p].shape is .Bar { edge: .Top | .Bottom, size, .. } { bar = size }
+                    let fonts = c.canvases[p].fonts()
+                    c.canvases[i].use_fonts(fonts)
+                }
+                let most = largest(output, bar)
+                c.canvases[i].fit(host, .None, most)
+            }
+        }
+        c.canvases[i].update(host)
+    }
+}
+
+priv fn Config.place<My, Msg>(c: Config<My, Msg>, id: str) -> Option<u64> { c.drawn.find_index { d => d.id == id } }
+
+/// Where the button for the popup `id` is on the surface at `p`. Away from the bar or menu that it is
+/// on, the button counts as reaching to the edge, so that the popup doesn't cover it.
+priv fn Config.button<My, Msg>(c: Config<My, Msg>, p: u64, id: str, side: bolts.Edge) -> Area {
+    let out = Area { x: 0, y: 0, width: 1, height: 1 }
+    let (width, height) = c.canvases[p].size()
+    for t in 0..c.drawn[p].targets.len() {
+        if c.drawn[p].targets[t] is .Popup { id: other, .. } && other == id && c.canvases[p].place_of(t.to_u32()) is .Some(r) { out = area(r, width, height) }
+    }
+    if side is .Top | .Bottom { Area { y: 0, height: height.to_u32(), ..out } } else { Area { x: 0, width: width.to_u32(), ..out } }
 }
 
 priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move actions: Vec<bolts.Action>, move reset: Vec<str>) needs { Calls } {
     let surfaces: Vec<Surface> = []
-    for i in 0..c.bars.len() { surfaces.push(Surface { redraw: c.canvases[i].needs_drawing(), ..c.bars[i].surface.clone() }) }
+    for i in 0..c.drawn.len() {
+        let Extent { width, height } = c.canvases[i].wanted()
+        let place: Place = match c.drawn[i].shape {
+            .Bar { edge, size, .. } => .Bar { edge, size }
+            .Panel { corner, .. } => .Panel { corner, width, height }
+            .Popup { parent, side } => {
+                let button = if c.place(parent) is .Some(p) { c.button(p, c.drawn[i].id, side) } else { Area { x: 0, y: 0, width: 1, height: 1 } }
+                .Popup { parent: parent.clone(), button, side, width, height }
+            }
+        }
+        surfaces.push(Surface { id: c.drawn[i].id.clone(), output: c.drawn[i].output.clone(), place, redraw: c.canvases[i].needs_drawing() })
+    }
     Calls.reply(host.reply, ctx, std.json.encode(Reply { surfaces, actions: move actions, reset: move reset }))
 }
 
