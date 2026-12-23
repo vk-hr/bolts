@@ -1,0 +1,175 @@
+/// Draws scenes with the software driver and compares them with `images/`. The Nix shells set
+/// `BOLTS_TEST_DRIVER` and `BOLTS_TEST_FONT`, so results don't depend on the machine.
+///
+/// A picture that differs is saved as `out/gfx/NAME.png`. If the new one is right, copy it here.
+namespace bolts.gfx
+
+extern service TestEnv { priv fn setenv(@ptr name: [u8], @ptr value: [u8], replace: i32) -> i32 = "setenv" }
+
+const FACE: u8 = ui.FACE_USER
+/// Of 255, for each colour of each pixel.
+const TOLERANCE: u8 = 3
+
+priv fn open(size: Size, scale: Scale, transparent: bool) -> Renderer needs { Native, TestEnv, std.sys.Env } fails { Error } {
+    if std.sys.Env.var("BOLTS_TEST_DRIVER") is .Some(path) { let _ = TestEnv.setenv(b"VK_DRIVER_FILES\0", "$path\0", 1) }
+    let r = Renderer.open(.Offscreen, size, scale, transparent)?
+    let _ = r.use_font(FACE, std.sys.Env.var("BOLTS_TEST_FONT") ?? "", ui.FACE_REGULAR)
+    r
+}
+
+/// What a PNG holds: red, green, blue, alpha, not multiplied.
+priv fn picture(mut r: Renderer) -> image.Image needs { Native } fails { Error } {
+    let size = r.size.at(r.scale)
+    let px: Vec<u8> = [0 for _ in 0..size.width.to_u64() * size.height.to_u64() * 4]
+    r.read_pixels(mut px)?
+    for i in 0..px.len() / 4 {
+        let a = px[i * 4 + 3].to_u32()
+        let (blue, red) = (px[i * 4], px[i * 4 + 2])
+        px[i * 4] = red
+        px[i * 4 + 2] = blue
+        for c in 0..3u64 { px[i * 4 + c] = if a == 0 { 0u8 } else { std.num.min(255u32, (px[i * 4 + c].to_u32() * 255 + a / 2) / a).to_u8() } }
+    }
+    image.Image { w: size.width, h: size.height, pixels: move px }
+}
+
+priv fn matches(name: str, got: image.Image) -> bool needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let stored = "pkg/bolts/gfx/images/$name.png"
+    if std.sys.Fs.exists(stored)? {
+        let want = image.decode(std.sys.Fs.read(stored)?, image.Caps.default())?
+        let same_size = want.w == got.w && want.h == got.h
+        if same_size && image.diff(want, got, image.DiffOptions.within(TOLERANCE))?.passed() { return true }
+    }
+    std.sys.Fs.make_dir_all("out/gfx")?
+    std.sys.Fs.write("out/gfx/$name.png", image.png_encode(got)?)?
+    false
+}
+
+priv struct Scene { frame: ui.engine.FrameBuffers, text: Vec<u8> }
+priv fn Scene.new() -> Scene { Scene { frame: ui.engine.FrameBuffers.empty(), text: [] } }
+priv fn Scene.shape(mut s: Scene, x: f32, y: f32, w: f32, h: f32, radius: f32, color: ui.Color) {
+    s.frame.quads.push(ui.engine.quad(ui.Rect.new(x, y, w, h), ui.Rect.zero(), ui.engine.QUAD_RECT, 0, radius, 0.0, color, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0))
+}
+priv fn Scene.write(mut s: Scene, x: f32, y: f32, w: f32, clip: ui.Rect, size: f32, text: str) {
+    let bytes: [u8] = text
+    s.frame.runs.push(ui.engine.text_run(ui.Rect.new(x, y, w, size * 1.5), clip, s.text.len().to_u32(), bytes.len().to_u32(), size, FACE, 0, 230, 230, 235, 255))
+    s.text.push_bytes(bytes)
+}
+
+/// The simple bar: workspaces, a title and a clock.
+priv fn bar() -> Scene {
+    let s = Scene.new()
+    s.shape(0.0, 0.0, 400.0, 30.0, 0.0, ui.Color.srgb(24, 24, 32, 1.0))
+    for i in 0..4u32 {
+        let x = 8.0 + i.to_f32() * 26.0
+        s.shape(x, 5.0, 20.0, 20.0, 6.0, if i == 1 { ui.Color.srgb(120, 160, 255, 1.0) } else { ui.Color.srgb(50, 50, 64, 1.0) })
+        s.write(x + 6.0, 5.0, 20.0, ui.Rect.zero(), 13.0, "${i + 1}")
+    }
+    // The title is cut off by its clip.
+    s.write(130.0, 5.0, 400.0, ui.Rect.new(130.0, 0.0, 150.0, 30.0), 13.0, "A window title that is far too long")
+    s.write(350.0, 5.0, 45.0, ui.Rect.zero(), 13.0, "12:34")
+    s
+}
+
+test "the bar looks right at each scale" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let scene = bar()
+        let r = open(Size { width: 400, height: 30 }, Scale {}, false)?
+        defer r.close()
+        let wrong: Vec<str> = []
+        for (name, in_120ths) in [("bar-1", 120u32), ("bar-1.5", 180), ("bar-2", 240)] {
+            r.resize(Size { width: 400, height: 30 }, Scale { in_120ths })
+            r.draw(scene.frame, scene.text)?
+            if !matches(name, picture(mut r)?)? { wrong.push(name.clone()) }
+        }
+        assert wrong == []
+    }
+}
+
+test "shapes, strokes, triangles, images and clips look right" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let r = open(Size { width: 200, height: 120 }, Scale {}, true)?
+        defer r.close()
+        let s = Scene.new()
+        let white = ui.Color.srgb(255, 255, 255, 1.0)
+        s.shape(10.0, 10.0, 60.0, 40.0, 12.0, ui.Color.srgb(255, 80, 80, 1.0))
+        // Half transparent over the first one, and over nothing.
+        s.shape(40.0, 30.0, 60.0, 40.0, 0.0, ui.Color.srgb(80, 80, 255, 0.5))
+        // A border and a shadow.
+        s.frame.quads.push(ui.engine.quad(ui.Rect.new(120.0, 15.0, 60.0, 35.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0, 8.0, 2.0, ui.Color.srgb(40, 40, 50, 1.0), white, 6.0, 3.0, 0.8, 1.0))
+        s.frame.quads.push(ui.engine.gradient_quad(ui.Rect.new(120.0, 70.0, 60.0, 30.0), ui.Rect.zero(), 0, 4.0, ui.Color.srgb(255, 200, 0, 1.0), ui.Color.srgb(0, 200, 255, 1.0), false, 0.0, 0.0, 1.0))
+        s.frame.strokes.push(ui.engine.stroke_inst(10.0, 110.0, 30.0, 60.0, 50.0, 110.0, 1.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0, ui.engine.STROKE_BEZIER, ui.CAP_ROUND, white, 1.0, ui.engine.NO_CLIP))
+        s.frame.tris.push(ui.engine.tri_solid(60.0, 110.0, 75.0, 80.0, 90.0, 110.0, ui.Color.srgb(80, 220, 120, 1.0), 1.0, ui.engine.NO_CLIP, 0))
+        // Red, green, blue and half transparent white, cut into a circle.
+        let picture_id = r.add_image(Size { width: 2, height: 2 }, [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128])?
+        s.frame.clips.push(ui.engine.clip_rect_uniform(ui.Rect.new(95.0, 85.0, 20.0, 20.0), 10.0))
+        s.frame.images.push(ui.engine.image_inst(ui.Rect.new(95.0, 85.0, 20.0, 20.0), ui.Rect.zero(), picture_id, 0, 1.0).with_clip_ix(0))
+        r.draw(s.frame, s.text)?
+        assert matches("shapes", picture(mut r)?)?
+
+        // Nothing is left of an earlier frame, or of an image that was removed.
+        r.remove_image(picture_id)
+        s.frame.clear()
+        s.frame.images.push(ui.engine.image_inst(ui.Rect.new(0.0, 0.0, 200.0, 120.0), ui.Rect.zero(), picture_id, 0, 1.0))
+        r.draw(s.frame, s.text)?
+        assert picture(mut r)?.pixels == [0 for _ in 0..200u64 * 120 * 4]
+    }
+}
+
+test "reading needs a buffer of the right size" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let r = open(Size { width: 11, height: 3 }, Scale { in_120ths: 180 }, false)?
+        defer r.close()
+        // 16.5 and 4.5 round up.
+        assert Size { width: 11, height: 3 }.at(Scale { in_120ths: 180 }) == Size { width: 17, height: 5 }
+        r.draw(ui.engine.FrameBuffers.empty(), [])?
+        let small: Vec<u8> = [0 for _ in 0..16u64 * 5 * 4]
+        assert try { r.read_pixels(mut small)? } is .Err(.NotReadable)
+        let right: Vec<u8> = [0 for _ in 0..17u64 * 5 * 4]
+        r.read_pixels(mut right)?
+        assert right[..4] == [24, 22, 22, 255]
+        assert try { r.add_image(Size { width: 2, height: 2 }, [0, 0, 0])? } is .Err(.BadImage)
+        assert !r.use_font(FACE, "No such font", ui.FACE_REGULAR)
+    }
+}
+
+/// The memory this process uses, in MB. The software driver's textures count too.
+priv fn memory() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    for line in std.sys.Fs.read_text("/proc/self/status")?.lines() {
+        if line.starts_with("VmRSS:") { return std.text.parse_u64(line.replace("VmRSS:", "").replace("kB", "").trim())? / 1024 }
+    }
+    0
+}
+
+test "resizing a thousand times doesn't use more memory" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let scene = bar()
+        // Not transparent: Mesa's software driver then keeps every texture. Real GPUs don't, which
+        // was measured by hand. See docs/specs/rendering.md.
+        let r = open(Size { width: 400, height: 30 }, Scale {}, false)?
+        defer r.close()
+        let early: u64 = 0
+        for i in 0..1000u32 {
+            r.resize(Size { width: 300 + i % 200, height: 30 + i % 7 }, Scale { in_120ths: 120 + i % 3 * 60 })
+            r.draw(scene.frame, scene.text)?
+            if i == 200 { early = memory()? }
+        }
+        let late = memory()?
+        // Every size is about 0.1 MB, so keeping them would add 80 MB or more.
+        assert early > 0 && late < early + 10
+    }
+}
+
+test "the renderer rounds sizes as we do" {
+    let wrong: Vec<(u32, u32)> = []
+    for in_120ths in 60..=480u32 {
+        let scale = Scale { in_120ths }
+        for width in 1..=8192u32 {
+            // C's roundf, as the renderer uses it.
+            let exact = width.to_f32() * scale.factor()
+            let down = std.f32.floor(exact)
+            let theirs = down.to_u32() + (if exact - down >= 0.5 { 1 } else { 0 })
+            if theirs != scale.pixels(width) { wrong.push((width, in_120ths)) }
+        }
+    }
+    assert wrong == []
+}

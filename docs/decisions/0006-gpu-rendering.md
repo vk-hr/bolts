@@ -37,7 +37,7 @@ With other programs using most of the CPU, opening the renderer took 135–556 m
 
 The traced run shows the driver sending GPU buffers (`zwp_linux_dmabuf_v1`) and never creating a shared-memory pool.
 
-**Not tested yet:** several surfaces at once, resizing, transparency, monitors coming and going, hidden surfaces, other GPUs and long runs. The prototype drew shapes and text directly, without `ui`'s layout.
+**Not tested yet:** several surfaces at once, monitors coming and going, hidden surfaces, other GPUs and long runs. The prototype drew shapes and text directly, without `ui`'s layout. Resizing and transparency were tested later, with [`bolts.gfx`](../specs/rendering.md).
 
 ## The fallback
 
@@ -66,5 +66,5 @@ These times and the prototype's cover different work, so don't compare them.
 
 ## Known problems
 
-- `wgpu-native` reserves about 200 MB of GPU memory for a small window ([#812](https://github.com/anomalyco/blood/issues/812)). Upstream documents a one-line change that lowers it. Our flake will apply it.
+- `wgpu-native` reserves about 200 MB of GPU memory for a small window ([#812](https://github.com/anomalyco/blood/issues/812)). Our flake builds it with a one-line change, and one bar then uses [about 40 MB](../specs/rendering.md#measured).
 - Startup is slower than drawing on the CPU ([#783](https://github.com/anomalyco/blood/issues/783)). The shell starts once per session, so this matters mainly for the lock screen.

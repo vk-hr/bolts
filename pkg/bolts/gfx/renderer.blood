@@ -1,0 +1,133 @@
+/// One renderer per surface, or per picture. What does the drawing stays hidden behind it.
+namespace bolts.gfx
+
+/// The C functions of the renderer. Provide it in `main`: `provide { bolts.gfx.Native } { ... }`.
+pub extern service Native {
+    priv fn create(@ptr surface: [u64], width: u32, height: u32, scale: f32) -> u64 = "ui_gpu_create"
+    priv fn enable_transparency(r: u64) = "ui_gpu_enable_transparency"
+    priv fn resize(r: u64, width: u32, height: u32, scale: f32) = "ui_gpu_resize"
+    priv fn render(
+        r: u64, @ptr tris: [ui.engine.TriInst], tri_count: u32, @ptr quads: [ui.engine.QuadInst], quad_count: u32
+        @ptr runs: [ui.engine.TextRun], run_count: u32, @ptr text: [u8], text_len: u64
+        @ptr strokes: [ui.engine.StrokeInst], stroke_count: u32, @ptr images: [ui.engine.ImageInst], image_count: u32
+        @ptr clips: [ui.engine.ClipRect], clip_count: u32, sidebar: f32
+    ) -> u64 = "ui_gpu_render_scene"
+    priv fn register_face(r: u64, face: u32, @ptr name: [u8], len: u64, weight: u32) -> bool = "ui_gpu_register_face"
+    priv fn upload_image(r: u64, image: u32, @ptr rgba: [u8], len: u64, width: u32, height: u32) -> u32 = "ui_gpu_upload_image"
+    priv fn release_image(r: u64, image: u32) = "ui_gpu_release_image"
+    priv fn read_pixels(r: u64, @ptr mut into: [u8], len: u64) -> u64 = "ui_gpu_read_pixels"
+    priv fn destroy(r: u64) = "ui_gpu_destroy"
+}
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// No GPU or software driver can draw to the target, or libraries are missing.
+    NoDriver
+    /// The frame wasn't shown. The window may be hidden or gone, or the GPU was lost.
+    NotDrawn
+    /// There is no room for the image, or it doesn't have 4 bytes for each pixel.
+    BadImage
+    /// Only offscreen renderers can be read, into exactly as many bytes as there are.
+    NotReadable
+}
+
+@derive(Eq, Show, Copy)
+pub enum Target {
+    /// `wl_display *` and `wl_surface *`, from `raw_display` and `raw_object` of
+    /// `wayland.libwayland`. Both must outlive the renderer.
+    Window { display: u64, surface: u64 }
+    /// Memory, for tests and for windows that can't be drawn to directly.
+    Offscreen
+}
+
+/// A size in logical pixels, or in real ones after [[Size.at]].
+@derive(Eq, Show, Copy)
+pub struct Size { pub width: u32, pub height: u32 }
+
+/// How many real pixels a logical one has, in 120ths like `wp_fractional_scale_v1` sends it.
+@derive(Eq, Show, Copy)
+pub struct Scale { pub in_120ths: u32 = 120 }
+
+/// The size in real pixels: what the renderer draws, and what Wayland expects of a buffer.
+pub fn Size.at(s: Size, scale: Scale) -> Size { Size { width: scale.pixels(s.width), height: scale.pixels(s.height) } }
+
+/// Rounds half up.
+fn Scale.pixels(s: Scale, logical: u32) -> u32 { ((logical.to_u64() * s.in_120ths.to_u64() + 60) / 120).to_u32() }
+
+/// Never less than the exact scale. The renderer rounds sizes in 32-bit floats, and with a scale
+/// that is a little too small it loses a pixel wherever [[Scale.pixels]] rounds up from a half.
+fn Scale.factor(s: Scale) -> f32 {
+    let nearest = s.in_120ths.to_f32() / 120.0
+    if nearest.to_f64() * 120.0 < s.in_120ths.to_f64() { std.f32.from_bits(nearest.to_bits() + 1) } else { nearest }
+}
+
+/// The compiler makes sure that it is closed, once.
+pub linear struct Renderer { priv raw: u64, priv offscreen: bool, priv size: Size, priv scale: Scale }
+
+/// `transparent` lets what is behind the window show where nothing is drawn. Without it that is
+/// dark grey.
+pub fn Renderer.open(target: Target, size: Size, scale: Scale, transparent: bool) -> Renderer needs { Native } fails { Error } {
+    // UiSurface { int kind; void *display, *wl_surface; uint32_t xcb_window; }
+    let surface: [u64; 4] = match target {
+        .Offscreen => [0, 0, 0, 0]
+        .Window { display, surface } => [1, display, surface, 0]
+    }
+    let raw = Native.create(surface, size.width, size.height, scale.factor())
+    if raw == 0 { fail .NoDriver }
+    if transparent { Native.enable_transparency(raw) }
+    Renderer { raw, offscreen: target is .Offscreen, size, scale }
+}
+
+/// Call it before the window's connection is closed.
+pub fn Renderer.close(move r: Renderer) needs { Native } {
+    let Renderer { raw, .. } = move r
+    Native.destroy(raw)
+}
+
+pub fn Renderer.resize(mut r: Renderer, size: Size, scale: Scale) needs { Native } {
+    if size == r.size && scale == r.scale { return }
+    Native.resize(r.raw, size.width, size.height, scale.factor())
+    r.size = size
+    r.scale = scale
+}
+
+/// Draws what `ui` encoded. `text` is what the text runs point into. Icons are not drawn yet.
+///
+/// In a window this also attaches the buffer and commits the surface, so first send everything
+/// that belongs to the same commit, and `submit` it.
+pub fn Renderer.draw(mut r: Renderer, frame: ui.engine.FrameBuffers, text: [u8]) needs { Native } fails { Error } {
+    let took = Native.render(
+        r.raw, frame.tris, frame.tris.len().to_u32(), frame.quads, frame.quads.len().to_u32()
+        frame.runs, frame.runs.len().to_u32(), text, text.len()
+        frame.strokes, frame.strokes.len().to_u32(), frame.images, frame.images.len().to_u32()
+        frame.clips, frame.clips.len().to_u32(), 0.0
+    )
+    if took == 0 { fail .NotDrawn }
+}
+
+/// Uses a font for text runs with this `face`, from `ui.FACE_USER` up. `name` is a family or the
+/// path of a file, and `weight` one of `ui.FACE_REGULAR` to `ui.FACE_BOLD`. Returns whether it was
+/// found: if not, the system's sans-serif font is used.
+pub fn Renderer.use_font(mut r: Renderer, face: u8, name: str, weight: u8) -> bool needs { Native } {
+    let bytes: [u8] = name
+    Native.register_face(r.raw, face.to_u32(), bytes, bytes.len(), weight.to_u32())
+}
+
+/// Makes an image that frames can show, from 4 bytes per pixel: red, green, blue and alpha, not
+/// multiplied. A renderer holds up to 256.
+pub fn Renderer.add_image(mut r: Renderer, size: Size, rgba: [u8]) -> ui.ImageId needs { Native } fails { Error } {
+    if rgba.len() != size.width.to_u64() * size.height.to_u64() * 4 { fail .BadImage }
+    let id = Native.upload_image(r.raw, 0, rgba, rgba.len(), size.width, size.height)
+    if id == 0 { fail .BadImage }
+    ui.ImageId { raw: id }
+}
+
+pub fn Renderer.remove_image(mut r: Renderer, image: ui.ImageId) needs { Native } { Native.release_image(r.raw, image.raw) }
+
+/// Copies the last frame out of an offscreen renderer: 4 bytes per pixel in the order blue, green,
+/// red, alpha, multiplied by alpha, from the top left. That is Wayland's `ARGB8888`.
+pub fn Renderer.read_pixels(mut r: Renderer, mut into: [u8]) needs { Native } fails { Error } {
+    let size = r.size.at(r.scale)
+    if !r.offscreen || into.len() != size.width.to_u64() * size.height.to_u64() * 4 { fail .NotReadable }
+    if Native.read_pixels(r.raw, mut into, into.len()) == 0 { fail .NotDrawn }
+}

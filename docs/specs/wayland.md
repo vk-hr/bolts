@@ -91,7 +91,7 @@ The prototype showed how to do this:
 - **Requests** go through `wl_proxy_marshal_array_flags`. It takes an array, so no variadic C calls are needed.
 - **Events** all arrive in one Blood function registered with `wl_proxy_add_dispatcher`. It copies the event into a queue and returns. No other Blood code runs inside a C callback.
 - **Event data** such as strings is only valid during that callback, so it must be copied there. Queues grow as needed and never drop events. The prototype's fixed queue did drop them when full.
-- **Interface tables** are built from the generator's output, for the core protocol too, so every interface works the same way. Tested on niri without a GPU driver. `bolts.host` still has to confirm that drivers accept surfaces made this way.
+- **Interface tables** are built from the generator's output, for the core protocol too, so every interface works the same way. Mesa's Intel driver accepts surfaces made this way: [`gpu-bar`](../../examples/gpu-bar/main.blood) draws to one on niri. Other drivers are untested.
 - **Memory** in C is only touched through `memcpy`, because Blood lets no library read raw memory outside a C callback.
 - **The GPU driver sends its own requests** when it draws, ahead of any that still wait. Call `submit` before drawing.
 - **Reading** follows `prepare_read`, `flush`, `poll`, then `read_events` or `cancel_read`, then `dispatch_pending`. The GPU driver reads the same connection with its own queue, and skipping a step can hang or lose events.

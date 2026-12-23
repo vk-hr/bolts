@@ -34,7 +34,7 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 
 ## Pinned copy of `ui`
 
-`vendor/ui` is a copy of `pkg/ui` and the packages it needs, at a recorded upstream commit.
+[`vendor/`](../vendor/README.md) has a copy of `pkg/ui` and the packages it needs, at a recorded upstream commit. Its C renderer is a package of its own, `ui_renderer`, so only what draws has to link it.
 
 - It is copied because `ui` cannot be built as an external package on NixOS. See [#1775](https://github.com/anomalyco/blood/issues/1775).
 - Our changes are kept as patch files in `vendor/patches/`, one per change, so an update is copy, reapply, test.
@@ -98,5 +98,5 @@ Workspaces and windows come from niri's own IPC. `ext_workspace_v1` and `ext_for
 | `std` can't pass file descriptors ([#796](https://github.com/anomalyco/blood/issues/796)) | No shared-memory buffers in pure Blood | `fdio` calls libc. Remove it when `std` can |
 | External packages with C sources fail on Nix | `ui` and similar can't be ordinary dependencies | Pinned copy. Reported as [#1775](https://github.com/anomalyco/blood/issues/1775) |
 | Closures can't be stored in variables or fields | No signals or stored callbacks in configs | State, draw and messages. See [config](config.md) |
-| `wgpu-native` reserves about 200 MB of GPU memory by default ([#812](https://github.com/anomalyco/blood/issues/812)) | Too much for a bar | Build it in our flake with the memory setting upstream documents |
+| `wgpu-native` reserves about 200 MB of GPU memory by default ([#812](https://github.com/anomalyco/blood/issues/812)) | Too much for a bar | Our flake builds it with smaller blocks: about 40 MB |
 | Upstream takes no outside pull requests | We can't land fixes ourselves | Issues with reproductions and patches |

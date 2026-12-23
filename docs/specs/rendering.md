@@ -7,15 +7,21 @@ Implements [decision 6](../decisions/0006-gpu-rendering.md).
 One renderer per surface. The interface doesn't mention wgpu, so what is behind it can change.
 
 ```blood
-pub fn Renderer.open(target: Target, size: Size, scale: Scale) -> Renderer fails { Error }
+pub fn Renderer.open(target: Target, size: Size, scale: Scale, transparent: bool) -> Renderer fails { Error }
 pub fn Renderer.resize(mut r: Renderer, size: Size, scale: Scale)
-pub fn Renderer.draw(mut r: Renderer, frame: Frame) fails { Error }
+pub fn Renderer.draw(mut r: Renderer, frame: ui.engine.FrameBuffers, text: [u8]) fails { Error }
+pub fn Renderer.use_font(mut r: Renderer, face: u8, name: str, weight: u8) -> bool
+pub fn Renderer.add_image(mut r: Renderer, size: Size, rgba: [u8]) -> ui.ImageId fails { Error }
+pub fn Renderer.remove_image(mut r: Renderer, image: ui.ImageId)
 pub fn Renderer.read_pixels(mut r: Renderer, mut into: [u8]) fails { Error }   // offscreen only
+pub fn Renderer.close(move r: Renderer)
 ```
+
+All of them need `bolts.gfx.Native`. The compiler rejects a program that forgets to close a renderer, or uses it afterwards.
 
 `Target` is either a window, given as the raw display and surface from the `libwayland` backend, or offscreen. Tests and the fallback use offscreen.
 
-`Frame` holds the shapes, strokes, text runs, images and clips that `ui` produces.
+A frame is what `ui` encodes: shapes, strokes, text runs, images and clips. Its icons aren't drawn yet, because upstream does that in the window code we left out.
 
 The copied renderer provides this through `ui_gpu_create`, `ui_gpu_render` or `ui_gpu_render_scene`, and `ui_gpu_read_pixels`.
 
@@ -25,7 +31,10 @@ The copied renderer provides this through `ui_gpu_create`, `ui_gpu_render` or `u
 - Request the frame callback before drawing, so it belongs to that commit.
 - Set the viewport before drawing, for the same reason.
 - The driver creates, reuses and frees the buffers.
-- The renderer picks an opaque surface unless asked otherwise. Windows with rounded corners or transparency must call `ui_gpu_enable_transparency` before the first draw.
+- Windows with rounded corners or translucent colours must open the renderer with `transparent`. Others are opaque, and dark grey where nothing is drawn.
+- Close the renderer before the connection.
+
+[`examples/gpu-bar`](../../examples/gpu-bar/main.blood) does all of this in the right order.
 
 ## Fallback: copying
 
@@ -42,6 +51,7 @@ Sizes in configs are logical. With fractional scaling, the compositor sends the 
 
 - buffer size = logical size × scale, rounded half up
 - the viewport's destination is the logical size
+- the renderer computes in 32-bit floats and comes out one pixel short in some cases that round up from a half. `bolts.gfx` gives it the scale rounded up instead of to nearest, and a test compares all widths to 8192
 - text is shaped at the real scale, never resized afterwards
 
 On the test laptop a bar of 1920×32 at scale 1.5 is 2880×48 pixels.
@@ -56,10 +66,9 @@ On the test laptop a bar of 1920×32 at scale 1.5 is 2880×48 pixels.
 
 | Question | Why |
 |---|---|
-| Do transparent edges look right in a window? | The prototype was opaque |
 | Does closing a monitor during a draw block the event loop? | The driver may be waiting for a window that is gone |
 | Can renderers share one GPU device? | Opening one took 40 to 80 ms, which adds up over many surfaces |
-| How much GPU memory do three surfaces use with the smaller setting? | Decides how urgent the memory problem in decision 6 is |
+| How much GPU memory do three surfaces use? | One uses about 40 MB, see below |
 
 ## Failures
 
@@ -77,12 +86,29 @@ At run time the Vulkan loader must be on the library path.
 
 ## Tests
 
-Render fixed scenes and compare them with stored images. Use the software driver, so results don't depend on the machine's GPU. Allow a small difference per pixel, and save the result when a test fails.
+`blood test bolts.gfx` renders fixed scenes and compares them with [stored images](../../pkg/bolts/gfx/images/). It uses the software driver and one font, both set by the Nix shell, so results don't depend on the machine. A small difference per pixel is allowed, and a picture that differs is saved in `out/gfx/`.
 
-Cover text, clipping, rounded corners, transparency, images, and scales 1, 1.5 and 2.
+The scenes cover text, clipping, rounded corners, transparency, images, and scales 1, 1.5 and 2.
+
+`examples/gpu-bar/try.sh` draws in a real niri without a screen, at scale 1.5, and checks colours, transparency, a click and a resize.
 
 ## Done when
 
-- The simple bar matches its stored image.
-- A bar frame takes under 2 ms at the 95th percentile on the test laptop, from layout to commit.
-- Resizing 1,000 times doesn't grow memory.
+- [x] The simple bar matches its stored image.
+- [ ] A bar frame takes under 2 ms at the 95th percentile on the test laptop, from layout to commit. Drawing alone does. Layout comes with `bolts.host`.
+- [x] Resizing 1,000 times doesn't grow memory.
+
+## Measured
+
+On 2026-12-23, on an Intel Arc B390, offscreen. A bar of 1920×32 at scale 1.5, with 5 shapes and 6 pieces of text.
+
+| | Opaque | Transparent |
+|---|---|---|
+| Drawing one frame, median of 580 | 0.15 ms | 0.18 ms |
+| The same, 95th percentile | 0.25 ms | 0.20 ms |
+| GPU memory | 37 MB | 41 MB |
+| Resident memory | 82 MB | 83 MB |
+
+GPU memory is with the smaller setting in our flake. It stayed the same through 1,500 resizes, both opaque and transparent.
+
+With Mesa's software driver, transparent renderers keep about one texture for each resize. Opaque ones don't. The cause isn't known, so the memory test is opaque.

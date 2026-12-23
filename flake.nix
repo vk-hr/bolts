@@ -116,20 +116,55 @@
         };
       });
 
+      # By default this reserves about 200 MB of GPU memory for even a small window, and has no
+      # setting for it. See https://github.com/anomalyco/blood/issues/812.
+      wgpu-native = pkgs.wgpu-native.overrideAttrs (old: {
+        postPatch = (old.postPatch or "") + ''
+          substituteInPlace src/conv.rs --replace-fail "memory_hints: Default::default()" \
+            "memory_hints: wgt::MemoryHints::Manual { suballocated_device_memory_block_size: 4194304..4194304 }"
+        '';
+      });
+
       # What our packages link.
-      libraries = [ pkgs.wayland ];
+      libraries = [
+        pkgs.wayland
+        wgpu-native
+        pkgs.harfbuzz
+        pkgs.freetype
+        pkgs.fontconfig
+      ];
+
+      # Blood removes CPATH and similar variables, so extra folders go in a wrapper. The defines turn
+      # a missing header into a build error: without them the renderer builds and then fails to start.
+      cc = pkgs.writeShellScript "clang" ''
+        exec ${clang}/bin/clang \
+          -I${pkgs.lib.getDev pkgs.harfbuzz}/include/harfbuzz \
+          -I${pkgs.lib.getDev pkgs.freetype}/include/freetype2 \
+          -DUI_LINUX_HAS_WGPU=1 -DUI_LINUX_HAS_TEXT=1 "$@"
+      '';
+
+      environment = {
+        BLOOD_CC = "${cc}";
+        # The renderer loads Vulkan while running.
+        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ];
+        # Tests of drawing use these, so that pictures are the same on every machine.
+        BOLTS_TEST_DRIVER = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
+        BOLTS_TEST_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
+      };
 
       shell =
         compiler:
-        pkgs.mkShell {
-          packages = [
-            compiler
-            clang
-            bintools
-          ];
-          buildInputs = libraries;
-          BLOOD_CC = "${clang}/bin/clang";
-        };
+        pkgs.mkShell (
+          environment
+          // {
+            packages = [
+              compiler
+              clang
+              bintools
+            ];
+            buildInputs = libraries;
+          }
+        );
 
       # The packages in package.lock, because checks have no network. After changing package.lock,
       # set outputHash to pkgs.lib.fakeHash and copy the hash that Nix reports.
@@ -142,7 +177,7 @@
               pkgs.cacert
             ];
             outputHashMode = "recursive";
-            outputHash = "sha256-DgO4DsLWhuozSb4trUA9YDsSsmGNfERaPoty/VHMeaM=";
+            outputHash = "sha256-21/4fmtz7PGnNiGKsfNv9ilvMXm2V9yd+fqyO6hoDMU=";
           }
           ''
             export HOME=$TMPDIR/home BLOOD_PKG_CACHE=$out
@@ -164,7 +199,10 @@
               bintools
             ];
             buildInputs = libraries;
-            env.BLOOD_CC = "${clang}/bin/clang";
+            env = environment // {
+              # Fontconfig has no other fonts here.
+              FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+            };
           }
           ''
             export HOME=$TMPDIR/home BLOOD_PKG_CACHE=$TMPDIR/packages
@@ -175,7 +213,8 @@
             cd source
             blood check
             blood test
-            blood lint
+            # Not vendor/, which isn't ours to clean up.
+            blood lint $(find pkg examples -name package.blood | xargs sed -n 's/^    name: "\(.*\)"/\1/p')
             touch $out
           '';
     in

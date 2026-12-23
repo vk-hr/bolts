@@ -4,7 +4,7 @@
 
 A toolkit for building status bars, widgets, lock screens and other desktop components on Wayland, written in [Blood](https://github.com/anomalyco/blood). You write your desktop in Blood, and it reloads when you save.
 
-> **Design stage.** There is no shell to install yet, only [experiments](docs/roadmap.md#first-three-experiments) and the first libraries, [`niri`](pkg/niri/README.md) and [`wayland`](pkg/wayland/README.md). The first milestone is a bar on [niri](https://github.com/YaLTeR/niri).
+> **Design stage.** There is no shell to install yet, only [experiments](docs/roadmap.md#first-three-experiments) the first libraries, [`niri`](pkg/niri/README.md) and [`wayland`](pkg/wayland/README.md), and the [renderer](docs/specs/rendering.md). The first milestone is a bar on [niri](https://github.com/YaLTeR/niri).
 
 Bolts has two goals:
 
@@ -37,4 +37,4 @@ nix flake check # everything, with the Blood release and a `dev` commit
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). [`vendor/`](vendor/README.md) is copied from Blood and has its own license and notices.

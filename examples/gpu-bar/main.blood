@@ -1,0 +1,138 @@
+/// Shows how `wayland.libwayland` and `bolts.gfx` work together, and in which order.
+namespace gpu_bar
+
+const HEIGHT: u32 = 30
+/// The bar closes after this many clicks.
+const LIMIT: u64 = 2
+
+pub fn main() needs { std.sys.Stdio } fails { wayland.Error, bolts.gfx.Error, Missing } {
+    provide { wayland.libwayland.Native, bolts.gfx.Native } { run()? }
+}
+
+/// The compositor doesn't have a global we need.
+@derive(Eq, Show)
+priv struct Missing { interface: str }
+
+priv struct Globals { found: Vec<(str, u32, u32)> }
+
+/// Binds a global at the lower of its version and ours.
+priv fn Globals.bind<T: wayland.Object>(g: Globals, registry: wayland.protocols.WlRegistry, mut conn: wayland.libwayland.Connection) -> T fails { wayland.Error, Missing } {
+    let ours = wayland.Object.interface<T>()
+    for (interface, name, version) in g.found {
+        if interface == ours.name { return registry.bind(mut conn, name, std.num.min(version, ours.version))? }
+    }
+    fail Missing { interface: ours.name.clone() }
+}
+
+priv struct Bar {
+    surface: wayland.protocols.WlSurface
+    viewport: wayland.protocols.WpViewport
+    layer: wayland.protocols.ZwlrLayerSurfaceV1
+    pointer: Option<wayland.protocols.WlPointer>
+    size: bolts.gfx.Size
+    scale: bolts.gfx.Scale
+    scaler: wayland.protocols.WpFractionalScaleV1
+    seat: wayland.protocols.WlSeat
+    /// Answered when the compositor wants the next frame. Until then, don't draw.
+    frame: Option<wayland.protocols.WlCallback>
+    changed: bool
+    clicks: u64
+    closed: bool
+}
+
+priv fn run() needs { std.sys.Stdio, wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, bolts.gfx.Error, Missing } {
+    let conn = wayland.libwayland.Connection.open()?
+    let registry = conn.display().get_registry(mut conn)?
+    let ready = conn.display().sync(mut conn)?
+    let globals = Globals { found: [] }
+    let waiting = true
+    while waiting {
+        conn.wait(-1)?
+        while conn.next()? is .Some(e) {
+            if registry.event(e) is .Some(.Global { name, interface, version }) { globals.found.push((interface.clone(), name, version)) }
+            if ready.event(e).is_some() { waiting = false }
+        }
+    }
+    let compositor: wayland.protocols.WlCompositor = globals.bind(registry, mut conn)?
+    let shell: wayland.protocols.ZwlrLayerShellV1 = globals.bind(registry, mut conn)?
+    let viewporter: wayland.protocols.WpViewporter = globals.bind(registry, mut conn)?
+    let scales: wayland.protocols.WpFractionalScaleManagerV1 = globals.bind(registry, mut conn)?
+    let seat: wayland.protocols.WlSeat = globals.bind(registry, mut conn)?
+    let surface = compositor.create_surface(mut conn)?
+    let viewport = viewporter.get_viewport(mut conn, surface)?
+    let scaler = scales.get_fractional_scale(mut conn, surface)?
+    let layer = shell.get_layer_surface(mut conn, surface, .None, .Top, "gpu-bar")?
+    layer.set_anchor(mut conn, wayland.protocols.ZwlrLayerSurfaceV1.Anchor.TOP.with(wayland.protocols.ZwlrLayerSurfaceV1.Anchor.LEFT).with(wayland.protocols.ZwlrLayerSurfaceV1.Anchor.RIGHT))?
+    layer.set_size(mut conn, 0, HEIGHT)?
+    // Nothing may be drawn before the compositor answers this with `configure`.
+    surface.commit(mut conn)?
+
+    let bar = Bar { surface, viewport, layer, pointer: .None, size: bolts.gfx.Size { width: 0, height: 0 }, scale: bolts.gfx.Scale {}, scaler, seat, frame: .None, changed: false, clicks: 0, closed: false }
+    // The renderer needs a size to start with.
+    while bar.size.width == 0 && !bar.closed { bar.turn(mut conn)? }
+    let target = bolts.gfx.Target.Window { display: conn.raw_display(), surface: conn.raw_object(surface.id)? }
+    let renderer = bolts.gfx.Renderer.open(target, bar.size, bar.scale, true)?
+    // It uses the window's surface, so it goes before the connection.
+    errdefer renderer.close()
+    while !bar.closed && bar.clicks < LIMIT {
+        if bar.changed && bar.frame is .None { bar.draw(mut renderer, mut conn)? }
+        bar.turn(mut conn)?
+    }
+    renderer.close()
+    conn.close()
+}
+
+/// Waits for events and handles them.
+priv fn Bar.turn(mut bar: Bar, mut conn: wayland.libwayland.Connection) needs { std.sys.Stdio, wayland.libwayland.Native } fails { wayland.Error } {
+    conn.wait(-1)?
+    while conn.next()? is .Some(e) { bar.handle(mut conn, e)? }
+}
+
+priv fn Bar.handle(mut bar: Bar, mut conn: wayland.libwayland.Connection, e: wayland.Event) needs { std.sys.Stdio } fails { wayland.Error } {
+    if bar.seat.event(e) is .Some(.Capabilities { capabilities }) && capabilities.has(wayland.protocols.WlSeat.Capability.POINTER) && bar.pointer is .None {
+        bar.pointer = .Some(bar.seat.get_pointer(mut conn)?)
+    }
+    if bar.scaler.event(e) is .Some(.PreferredScale { scale }) { bar.scale = bolts.gfx.Scale { in_120ths: scale }; bar.changed = true }
+    if bar.layer.event(e) is .Some(event) {
+        match event {
+            .Configure { serial, width, height } => {
+                bar.layer.ack_configure(mut conn, serial)?
+                bar.size = bolts.gfx.Size { width, height }
+                bar.changed = true
+            }
+            .Closed => bar.closed = true
+        }
+    }
+    if bar.frame is .Some(f) && f.event(e).is_some() { bar.frame = .None; std.sys.Stdio.eprintln("shown") }
+    if bar.pointer is .Some(p) && p.event(e) is .Some(.Button { state: .Pressed, .. }) {
+        bar.clicks += 1
+        std.sys.Stdio.eprintln("click ${bar.clicks}")
+        // A taller bar. `configure` follows, and then we draw.
+        bar.layer.set_size(mut conn, 0, HEIGHT * 2)?
+        bar.surface.commit(mut conn)?
+    }
+}
+
+priv fn Bar.draw(mut bar: Bar, mut r: bolts.gfx.Renderer, mut conn: wayland.libwayland.Connection) needs { std.sys.Stdio, wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, bolts.gfx.Error } {
+    let (width, height) = (bar.size.width.to_f32(), bar.size.height.to_f32())
+    let frame = ui.engine.FrameBuffers.empty()
+    // The left third is solid, the middle is half transparent, and the right third is empty.
+    fill(mut frame, 0.0, width / 3.0, height, if bar.clicks == 0 { ui.Color.srgb(0x33, 0x66, 0xff, 1.0) } else { ui.Color.srgb(0xff, 0x99, 0x33, 1.0) })
+    fill(mut frame, width / 3.0, width / 3.0, height, ui.Color.srgb(255, 255, 255, 0.5))
+    let text = b"bolts.gfx"
+    frame.runs.push(ui.engine.text_run(ui.Rect.new(8.0, 5.0, 200.0, 20.0), ui.Rect.zero(), 0, text.len().to_u32(), 13.0, ui.FACE_REGULAR, 0, 255, 255, 255, 255))
+
+    // These belong to the commit that drawing makes, so they are sent before it.
+    bar.frame = .Some(bar.surface.frame(mut conn)?)
+    bar.viewport.set_destination(mut conn, bar.size.width.to_i32(), bar.size.height.to_i32())?
+    conn.submit()?
+    r.resize(bar.size, bar.scale)
+    r.draw(frame, text)?
+    bar.changed = false
+    let real = bar.size.at(bar.scale)
+    std.sys.Stdio.eprintln("drew ${bar.size.width}x${bar.size.height} as ${real.width}x${real.height}")
+}
+
+priv fn fill(mut frame: ui.engine.FrameBuffers, x: f32, w: f32, h: f32, color: ui.Color) {
+    frame.quads.push(ui.engine.quad(ui.Rect.new(x, 0.0, w, h), ui.Rect.zero(), ui.engine.QUAD_RECT, 0, 0.0, 0.0, color, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0))
+}
