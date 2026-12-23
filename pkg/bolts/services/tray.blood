@@ -1,0 +1,172 @@
+/// The tray and its menus. See docs/specs/services.md.
+namespace bolts.services
+
+/// Bytes of a text to keep.
+priv const MAX_TRAY_TEXT: u64 = 1024
+/// Items to show. Each has a picture, and the renderer holds 256.
+priv const MAX_TRAY_ITEMS: u64 = 64
+/// Entries of a menu that get their icon.
+priv const MAX_MENU_ICONS: u64 = 64
+/// Pixels of icons on each side: enough for the usual sizes at scale 2.
+priv const TRAY_ICON: u32 = 48
+priv const MENU_ICON: u32 = 32
+
+/// Owns `tray` in [[bolts.State]]. Make one only if `services.tray_watcher` is on, because it
+/// becomes the tray's watcher for all programs.
+pub struct Tray {
+    priv watcher: sni.Watcher
+    priv host: sni.Host
+    priv shown: Vec<ShownItem> = []
+    /// The item whose menu was opened last, or empty.
+    priv open: str = ""
+}
+
+/// An item, with where its pictures come from.
+@derive(Eq)
+priv struct ShownItem { item: bolts.TrayItem, icon: Option<Source>, menu: Vec<MenuLine> = [] }
+
+@derive(Eq)
+priv struct MenuLine { item: bolts.MenuItem, icon: Option<Source>, children: Vec<MenuLine> }
+
+/// On every new connection to the session bus. `pid` is the number of this process.
+pub fn Tray.new(mut bus: dbus.Connection, pid: u32) -> Tray fails { dbus.Invalid } {
+    Tray { watcher: sni.Watcher.new(mut bus, sni.host_name(pid))?, host: sni.Host.new(mut bus, pid)? }
+}
+
+/// Returns whether [[Tray.fill]] gives something else now.
+pub fn Tray.handle(mut t: Tray, mut bus: dbus.Connection, event: dbus.Event, now: u64) -> bool {
+    t.watcher.handle(mut bus, event)
+    let changes = t.host.handle(mut bus, event, now)
+    t.take(changes)
+}
+
+/// Replaces `tray`.
+pub fn Tray.fill(t: Tray, mut pictures: Pictures, mut state: bolts.State) {
+    state.tray = [bolts.TrayItem { icon: tray_picture(s.icon, TRAY_ICON, mut pictures), menu: show_lines(s.menu, mut pictures), ..s.item.clone() } for s in t.shown]
+}
+
+/// Returns whether [[Tray.fill]] gives something else now. The answer of a program comes later.
+pub fn Tray.act(mut t: Tray, mut bus: dbus.Connection, action: bolts.Action, now: u64) -> bool {
+    match action {
+        .ActivateTray { item } => t.host.activate(mut bus, item, 0, 0, now)
+        .OpenMenu { item } => {
+            // One is on screen at a time.
+            if t.open != item { t.host.close_menu(mut bus, t.open) }
+            t.open = item.clone()
+            t.host.open_menu(mut bus, item, now)
+        }
+        // Choosing closes the menu.
+        .ChooseMenu { item, id } => if t.host.choose(mut bus, item, id) { t.host.close_menu(mut bus, item) }
+        _ => ()
+    }
+    false
+}
+
+/// When to call [[Tray.wake]].
+pub fn Tray.wake_at(t: Tray) -> Option<u64> { t.host.wake_at() }
+
+/// Returns whether [[Tray.fill]] gives something else now.
+pub fn Tray.wake(mut t: Tray, mut bus: dbus.Connection, now: u64) -> bool {
+    let changes = t.host.wake(mut bus, now)
+    t.take(changes)
+}
+
+/// Brings `shown` up to date.
+priv fn Tray.take(mut t: Tray, changes: Vec<sni.Change>) -> bool {
+    if changes.is_empty() { return false }
+    let shown: Vec<ShownItem> = []
+    for id in t.host.ids() {
+        if shown.len() == MAX_TRAY_ITEMS { break }
+        let old = t.shown.find_index({ s => s.item.id == id })
+        let same_item = !changes.contains(.Item(id.clone()))
+        // Most often it is one item that changed, and the others keep their pictures.
+        let next = if same_item && old is .Some(i) { t.shown[i].clone() } else {
+            let .Some(item) = t.host.item(id) else { continue }
+            if item.status == .Passive { continue }
+            let menu: Vec<MenuLine> = if old is .Some(i) { t.shown[i].menu.clone() } else { [] }
+            show_item(move item, move menu)
+        }
+        if old is .None || !same_item || changes.contains(.Menu(id.clone())) { next.menu = t.read_menu(id) }
+        shown.push(next)
+    }
+    if shown == t.shown { return false }
+    t.shown = shown
+    true
+}
+
+priv fn show_item(move from: sni.Item, move menu: Vec<MenuLine>) -> ShownItem {
+    let urgent = from.status == .NeedsAttention
+    let folders: Vec<str> = []
+    if from.icon_folder != "" { folders.push(from.icon_folder.clone()) }
+    let item = bolts.TrayItem { id: from.id.clone(), title: cut_tray(from.label()), urgent, only_menu: from.only_menu, has_menu: from.has_menu }
+    let sni.Item { icon, attention, .. } = move from
+    let picture = if urgent { item_source(move attention, folders) } else { Option<Source>.None }
+    if picture is .None { picture = item_source(move icon, folders) }
+    ShownItem { item, icon: picture, menu }
+}
+
+/// Pixels if there are any, else the name.
+priv fn item_source(move icon: sni.Icon, folders: Vec<str>) -> Option<Source> {
+    let sni.Icon { name, pixmaps } = move icon
+    let sizes: Vec<bolts.pictures.Pixmap> = []
+    for p in move pixmaps {
+        let sni.Pixmap { width, height, argb } = move p
+        sizes.push(bolts.pictures.Pixmap { width, height, argb })
+    }
+    let pixels = try { Option<bolts.pictures.Pixels>.Some(bolts.pictures.from_pixmaps(sizes, TRAY_ICON)?) } catch { bolts.pictures.Error.Unsupported | bolts.pictures.Error.TooLarge | bolts.pictures.Error.Damaged => Option<bolts.pictures.Pixels>.None }
+    if move pixels is .Some(p) { .Some(.Pixels(p)) } else { named_icon(name, folders) }
+}
+
+priv fn named_icon(name: str, folders: Vec<str>) -> Option<Source> {
+    if name == "" || name.len() > MAX_TRAY_TEXT { .None } else { .Some(.Icon { name: name.clone(), folders: folders.clone() }) }
+}
+
+priv fn Tray.read_menu(t: Tray, id: str) -> Vec<MenuLine> {
+    let .Some(menu) = t.host.menu(id) else { return [] }
+    let folders = [f.clone() for f in menu.icon_folders]
+    if t.host.item(id) is .Some(i) && i.icon_folder != "" { folders.push(i.icon_folder.clone()) }
+    let icons = MAX_MENU_ICONS
+    read_menu_lines(menu.entries, folders, mut icons)
+}
+
+/// `icons` is how many entries may still have one.
+priv fn read_menu_lines(entries: [sni.Entry], folders: Vec<str>, mut icons: u64) -> Vec<MenuLine> {
+    let out: Vec<MenuLine> = []
+    for e in entries {
+        if !e.visible { continue }
+        let icon: Option<Source> = .None
+        if icons > 0 {
+            icon = if small_png(e.png) is .Some(p) { .Some(.Pixels(p.clone())) } else { named_icon(e.icon, folders) }
+            if icon is .Some(_) { icons -= 1 }
+        }
+        let children = read_menu_lines(e.children, folders, mut icons)
+        let item = bolts.MenuItem {
+            id: e.id, label: cut_tray(e.label), separator: e.separator
+            // A submenu with nothing in it would look like something to choose.
+            enabled: e.enabled && !(e.submenu && children.is_empty())
+            checked: if e.toggle == .Plain { .None } else { .Some(e.checked ?? false) }
+        }
+        out.push(MenuLine { item, icon, children })
+    }
+    out
+}
+
+/// Only a PNG that is as small as icons are, because each one takes time.
+priv fn small_png(bytes: [u8]) -> Option<bolts.pictures.Pixels> {
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return .None }
+    // The width and the height, with the highest byte first. Both must be at most 256.
+    for at in [16u64, 20] {
+        if bytes[at] != 0 || bytes[at + 1] != 0 || bytes[at + 2] > 1 || bytes[at + 2] == 1 && bytes[at + 3] != 0 { return .None }
+    }
+    try { Option<bolts.pictures.Pixels>.Some(bolts.pictures.decode(bytes, MENU_ICON)?) } catch { bolts.pictures.Error.Unsupported | bolts.pictures.Error.TooLarge | bolts.pictures.Error.Damaged => .None }
+}
+
+priv fn show_lines(from: [MenuLine], mut pictures: Pictures) -> Vec<bolts.MenuItem> {
+    [bolts.MenuItem { icon: tray_picture(l.icon, MENU_ICON, mut pictures), children: show_lines(l.children, mut pictures), ..l.item.clone() } for l in from]
+}
+
+priv fn tray_picture(icon: Option<Source>, size: u32, mut pictures: Pictures) -> bolts.Picture {
+    if icon is .Some(s) { pictures.number(s, size) } else { bolts.Picture {} }
+}
+
+priv fn cut_tray(text: str) -> str { text[0..text.floor_char_boundary(MAX_TRAY_TEXT)].clone() }
