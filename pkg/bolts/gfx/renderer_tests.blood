@@ -115,7 +115,8 @@ test "shapes, strokes, triangles, images and clips look right" {
         s.frame.strokes.push(ui.engine.stroke_inst(10.0, 110.0, 30.0, 60.0, 50.0, 110.0, 1.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0, ui.engine.STROKE_BEZIER, ui.CAP_ROUND, white, 1.0, ui.engine.NO_CLIP))
         s.frame.tris.push(ui.engine.tri_solid(60.0, 110.0, 75.0, 80.0, 90.0, 110.0, ui.Color.srgb(80, 220, 120, 1.0), 1.0, ui.engine.NO_CLIP, 0))
         // Red, green, blue and half transparent white, cut into a circle.
-        let picture_id = r.add_image(Size { width: 2, height: 2 }, [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128])?
+        let picture_id = ui.ImageId { raw: 256 }
+        r.put_image(picture_id, Size { width: 2, height: 2 }, [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128])?
         s.frame.clips.push(ui.engine.clip_rect_uniform(ui.Rect.new(95.0, 85.0, 20.0, 20.0), 10.0))
         s.frame.images.push(ui.engine.image_inst(ui.Rect.new(95.0, 85.0, 20.0, 20.0), ui.Rect.zero(), picture_id, 0, 1.0).with_clip_ix(0))
         r.draw(s.frame, s.text)?
@@ -142,7 +143,8 @@ test "reading needs a buffer of the right size" {
         let right: Vec<u8> = [0 for _ in 0..17u64 * 5 * 4]
         r.read_pixels(mut right)?
         assert right[..4] == [24, 22, 22, 255]
-        assert try { r.add_image(Size { width: 2, height: 2 }, [0, 0, 0])? } is .Err(.BadImage)
+        assert try { r.put_image(ui.ImageId { raw: 1 }, Size { width: 2, height: 2 }, [0, 0, 0])? } is .Err(.BadImage)
+        for raw in [0u32, 257] { assert try { r.put_image(ui.ImageId { raw }, Size { width: 1, height: 1 }, [0, 0, 0, 0])? } is .Err(.BadImage) }
         assert !r.use_font(FACE, "No such font", ui.FACE_REGULAR)
     }
 }

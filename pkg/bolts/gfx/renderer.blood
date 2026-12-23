@@ -35,7 +35,7 @@ pub enum Error {
     NoDriver
     /// The frame wasn't shown. The window may be hidden or gone, or the GPU was lost.
     NotDrawn
-    /// There is no room for the image, or it doesn't have 4 bytes for each pixel.
+    /// The image has no number from 1 to 256, or it doesn't have 4 bytes for each pixel.
     BadImage
     /// Only offscreen renderers can be read, into exactly as many bytes as there are.
     NotReadable
@@ -137,13 +137,18 @@ pub fn Renderer.use_font(mut r: Renderer, face: u8, name: str, weight: u8) -> bo
     Native.register_face(r.raw, face.to_u32(), bytes, bytes.len(), weight.to_u32())
 }
 
-/// Makes an image that frames can show, from 4 bytes per pixel: red, green, blue and alpha, not
-/// multiplied. A renderer holds up to 256.
-pub fn Renderer.add_image(mut r: Renderer, size: Size, rgba: [u8]) -> ui.ImageId needs { Native } fails { Error } {
-    if rgba.len() != size.width.to_u64() * size.height.to_u64() * 4 { fail .BadImage }
-    let id = Native.upload_image(r.raw, 0, rgba, rgba.len(), size.width, size.height)
-    if id == 0 { fail .BadImage }
-    ui.ImageId { raw: id }
+/// The highest number of an image.
+pub const MAX_IMAGES: u32 = 256
+
+/// Whether `rgba` has 4 bytes for each pixel of a picture of this size.
+pub fn Size.fits(s: Size, rgba: [u8]) -> bool { rgba.len() == s.width.to_u64() * s.height.to_u64() * 4 }
+
+/// Gives frames an image to show by `image`, a number of your choice from 1 to [[MAX_IMAGES]]. It
+/// has 4 bytes per pixel: red, green, blue and alpha, not multiplied. It replaces the one with the same
+/// number.
+pub fn Renderer.put_image(mut r: Renderer, image: ui.ImageId, size: Size, rgba: [u8]) needs { Native } fails { Error } {
+    if image.raw == 0 || image.raw > MAX_IMAGES || !size.fits(rgba) { fail .BadImage }
+    if Native.upload_image(r.raw, image.raw, rgba, rgba.len(), size.width, size.height) == 0 { fail .BadImage }
 }
 
 pub fn Renderer.remove_image(mut r: Renderer, image: ui.ImageId) needs { Native } { Native.release_image(r.raw, image.raw) }
