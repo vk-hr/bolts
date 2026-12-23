@@ -103,7 +103,7 @@ pub struct Notification {
     pub clickable: bool = false
     /// When it came, in seconds since 1970.
     pub unix: i64
-    /// Its time on screen isn't over yet.
+    /// It should be on screen now. If there are many, some wait for their turn.
     pub toast: bool = false
 }
 

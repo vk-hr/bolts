@@ -15,6 +15,11 @@ const MS: u64 = 1_000_000
 const TOAST_TIME: u64 = 5000 * MS
 /// The least time between two redraws that other programs cause.
 const PACE: u64 = 50 * MS
+/// Toasts on screen at once: this many whose time ends, and this many that stay until they are closed.
+/// They don't compete, so that nothing hides a critical one.
+const MAX_TOASTS: u64 = 5
+/// How many may wait for their turn. After a flood, nobody wants to watch all of it.
+const MAX_WAITING_TOASTS: u64 = 10
 /// The key of the action that a click on the notification itself does.
 const DEFAULT: str = "default"
 
@@ -28,8 +33,12 @@ priv struct Held {
     /// Who gets the signals about it: the unique name of the program that sent it last.
     sender: str
     picture: Option<Source>
-    /// When its time as a toast is up. `None` is never, or already over.
-    until: Option<u64>
+    /// How long it is a toast. `None` is until it is closed.
+    time: Option<u64>
+    /// When that is over. `None` before it is on screen, and after.
+    until: Option<u64> = .None
+    /// Its time as a toast is over.
+    over: bool = false
     /// Goes when its time is up.
     transient: bool
     /// Stays when one of its actions was chosen.
@@ -90,7 +99,7 @@ pub fn Notifications.problem(n: Notifications) -> Option<str> { n.problem.clone(
 /// the rest.
 pub fn Notifications.handle(mut n: Notifications, mut bus: dbus.Connection, event: dbus.Event, now: u64) -> bool {
     let changed = match event {
-        .Call { message } if message.path == SERVER_PATH && (message.interface == SERVER || message.interface == "") => n.serve(mut bus, message, now)
+        .Call { message } if message.path == SERVER_PATH && (message.interface == SERVER || message.interface == "") => n.serve(mut bus, message)
         .NameAcquired { name } if name == SERVER => { n.problem = .None; false }
         .NameTaken { name, .. } if name == SERVER => {
             n.problem = .Some("Another program shows the notifications. Bolts does once that one ends.")
@@ -108,6 +117,7 @@ pub fn Notifications.handle(mut n: Notifications, mut bus: dbus.Connection, even
         _ => false
     }
     if !changed { return false }
+    n.next_toasts(mut bus, now)
     if n.told is .Some(at) && now < at + PACE {
         n.untold = true
         return false
@@ -140,7 +150,9 @@ pub fn Notifications.act(mut n: Notifications, mut bus: dbus.Connection, action:
         .ChooseNotification { id, key } => n.invoke(mut bus, id, key)
         _ => false
     }
-    changed && n.tell(now)
+    if !changed { return false }
+    n.next_toasts(mut bus, now)
+    n.tell(now)
 }
 
 /// When to call [[Notifications.wake]] next.
@@ -156,14 +168,53 @@ pub fn Notifications.wake(mut n: Notifications, mut bus: dbus.Connection, now: u
     let gone: Vec<u32> = []
     for h in mut n.held {
         if h.until is .Some(u) && u <= now {
-            h.until = .None
-            h.note.toast = false
+            h.end()
             changed = true
             if h.transient { gone.push(h.note.id) }
         }
     }
     for id in gone { let _ = n.remove(mut bus, id, .Expired) }
-    changed && n.tell(now)
+    if !changed { return false }
+    n.next_toasts(mut bus, now)
+    n.tell(now)
+}
+
+priv fn Held.end(mut h: Held) {
+    h.until = .None
+    h.over = true
+    h.note.toast = false
+}
+
+/// Decides which are toasts now. The time of one starts when it gets on screen, the oldest first.
+priv fn Notifications.next_toasts(mut n: Notifications, mut bus: dbus.Connection, now: u64) {
+    let staying: u64 = 0
+    let shown: u64 = 0
+    let waiting: u64 = 0
+    let gone: Vec<u32> = []
+    let i = n.held.len()
+    while i > 0 {
+        i -= 1
+        if n.held[i].time is .None {
+            n.held[i].note.toast = staying < MAX_TOASTS
+            staying += 1
+        } else if n.held[i].note.toast { shown += 1 }
+        else if !n.held[i].over {
+            waiting += 1
+            if waiting <= MAX_WAITING_TOASTS { continue }
+            n.held[i].end()
+            if n.held[i].transient { gone.push(n.held[i].note.id) }
+        }
+    }
+    for h in mut n.held {
+        if shown == MAX_TOASTS { break }
+        if h.over || h.note.toast { continue }
+        if h.time is .Some(t) {
+            h.until = .Some(now + t)
+            h.note.toast = true
+            shown += 1
+        }
+    }
+    for id in gone { let _ = n.remove(mut bus, id, .Expired) }
 }
 
 /// Remembers that the host redraws now.
@@ -174,10 +225,10 @@ priv fn Notifications.tell(mut n: Notifications, now: u64) -> bool {
 }
 
 /// Answers a call. The connection has checked its types.
-priv fn Notifications.serve(mut n: Notifications, mut bus: dbus.Connection, m: dbus.Message, now: u64) -> bool {
+priv fn Notifications.serve(mut n: Notifications, mut bus: dbus.Connection, m: dbus.Message) -> bool {
     match m.member.clone() {
         "Notify" => {
-            let id = n.notify(mut bus, m, now)
+            let id = n.notify(mut bus, m)
             answer(mut bus, m, [.Uint32(id)])
             true
         }
@@ -195,14 +246,14 @@ priv fn Notifications.serve(mut n: Notifications, mut bus: dbus.Connection, m: d
 }
 
 /// Keeps what `Notify` brings, and returns its number.
-priv fn Notifications.notify(mut n: Notifications, mut bus: dbus.Connection, m: dbus.Message, now: u64) -> u32 {
+priv fn Notifications.notify(mut n: Notifications, mut bus: dbus.Connection, m: dbus.Message) -> u32 {
     let hints = m.body[6]
     // Usually a byte, but some programs send other integers.
     let urgency: bolts.Urgency = match hint(hints, "urgency") { .Some(0) => .Low, .Some(2) => .Critical, _ => .Normal }
     let timeout = m.body[7].i64() ?? -1
-    let until: Option<u64> = if urgency == .Critical || timeout == 0 { .None }
-        else if timeout < 0 { .Some(now + TOAST_TIME) }
-        else { .Some(now + timeout.to_u64() * MS) }
+    let time: Option<u64> = if urgency == .Critical || timeout == 0 { .None }
+        else if timeout < 0 { .Some(TOAST_TIME) }
+        else { .Some(timeout.to_u64() * MS) }
     let asked = m.body[1].u32() ?? 0
     let place = if asked == 0 { Option<u64>.None } else { n.held.find_index({ h => h.note.id == asked }) }
     let id = n.number(asked)
@@ -210,9 +261,9 @@ priv fn Notifications.notify(mut n: Notifications, mut bus: dbus.Connection, m: 
     let new = Held {
         note: bolts.Notification {
             id, app: plain_line(m.body[0].str() ?? ""), title: plain_line(m.body[3].str() ?? "")
-            body: notification_body(m.body[4].str() ?? ""), urgency, choices, clickable, unix: 0, toast: true
+            body: notification_body(m.body[4].str() ?? ""), urgency, choices, clickable, unix: 0
         }
-        sender: m.sender.clone(), picture: find_picture(m.body[2].str() ?? "", hints), until
+        sender: m.sender.clone(), picture: find_picture(m.body[2].str() ?? "", hints), time
         transient: (hint(hints, "transient") ?? 0) != 0, resident: (hint(hints, "resident") ?? 0) != 0
     }
     if place is .Some(i) {

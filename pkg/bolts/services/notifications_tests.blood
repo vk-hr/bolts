@@ -108,6 +108,42 @@ test "a toast ends in time, and the notification stays" {
     assert d.signals()? == [] && d.n.wake_at() is .None
 }
 
+test "of many toasts five show at once, and each has its time" {
+    let d = Desk.new()?
+    for _ in 0..12 { let _ = d.notify(Note {}, 0)? }
+    let _ = d.n.wake(mut d.bus, SECOND / 20)
+    assert [s.id for s in d.shown() if s.toast] == [5, 4, 3, 2, 1]
+    assert d.n.wake(mut d.bus, 5 * SECOND)
+    assert [s.id for s in d.shown() if s.toast] == [10, 9, 8, 7, 6]
+    // One that the user closes makes room, and the next one's time starts now.
+    assert d.n.act(mut d.bus, .CloseNotification { id: 6 }, 6 * SECOND)
+    assert [s.id for s in d.shown() if s.toast] == [11, 10, 9, 8, 7]
+    assert d.n.wake(mut d.bus, 10 * SECOND)
+    assert [s.id for s in d.shown() if s.toast] == [12, 11]
+    assert d.n.wake(mut d.bus, 15 * SECOND) && d.n.wake_at() is .None
+    // None is lost.
+    assert d.shown().len() == 11
+}
+
+test "nothing hides a critical toast, and it hides nothing" {
+    let d = Desk.new()?
+    let critical = d.notify(Note { hints: [("urgency", .Byte(2))] }, 0)?
+    for _ in 0..6 { let _ = d.notify(Note {}, 0)? }
+    assert [s.id for s in d.shown() if s.toast] == [6, 5, 4, 3, 2, critical]
+    // Nor do programs whose notifications never end.
+    let d = Desk.new()?
+    for _ in 0..7 { let _ = d.notify(Note { timeout: 0 }, 0)? }
+    let normal = d.notify(Note {}, 0)?
+    assert [s.id for s in d.shown() if s.toast] == [normal, 7, 6, 5, 4, 3]
+}
+
+test "after a flood, only the last toasts wait for their turn" {
+    let d = Desk.new()?
+    for _ in 0..50 { let _ = d.notify(Note { hints: [("transient", .Bool(true))] }, 0)? }
+    // The first five are on screen.
+    assert d.ids() == [50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 5, 4, 3, 2, 1]
+}
+
 test "urgency and yes or no come in several types" {
     let d = Desk.new()?
     for v in [dbus.Value.Byte(0), .Uint32(0), .Int32(0)] { let _ = d.notify(Note { hints: [("urgency", v.clone())] }, 0)? }

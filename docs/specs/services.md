@@ -73,7 +73,7 @@ Off unless `services.tray_watcher` is on. The library is `sni`, which doesn't de
 - Icons: pixels if there are any, else the name, first in `IconThemePath`.
 - A menu is `com.canonical.dbusmenu`. The layout is read when the menu opens, by `.OpenMenu`, after `AboutToShow`, and follows `LayoutUpdated` and `ItemsPropertiesUpdated` while it is open. `.CloseMenu` tells the program that it closed. At most 8 levels and 1000 entries.
 - `ItemIsMenu`, or no `Activate` method, opens the menu on a left click too. Some programs don't say that the method is missing, so the first click may only find that out.
-- 64 items and 64 icons in a menu are shown. Overlay icons aren't.
+- 64 items and 64 icons in a menu are shown. Overlay icons aren't. `b.tray()` puts 8 in the bar at most. If there are more, it shows 7 and a popup with the rest.
 
 ## Notifications
 
@@ -81,18 +81,19 @@ Off unless `services.notifications` is on. Bolts is then `org.freedesktop.Notifi
 
 - It never takes the name from another program. If the name is taken, it says so on screen once and waits for it in the queue. The message goes when the name is ours, when the setting is off, or with a click.
 - Capabilities: `actions`, `body`, `icon-static`, `persistence`. Not `body-markup`: tags are removed and entities decoded.
-- `toast` is true until the time is up, 5 seconds unless the sender says otherwise. A critical one stays until it is closed. After that the notification stays in the state, unless it is `transient`.
+- `toast` is true while the notification should be on screen: 5 seconds, unless the sender says otherwise. Five show at once. The others wait, and their time starts when they show. After a flood only the last ten wait. Critical ones, and those without an end, stay until they are closed. They don't count among the five, and there are at most five of them on screen too. After that the notification stays in the state, unless it is `transient`.
 - The state holds 100. The oldest go first.
 - `replaces_id` changes the notification in place. Numbers are never used twice and never 0.
 - Anyone may replace or close a notification, because `notify-send -r` does so from a new connection. Signals go to the one that sent it last. A sender may choose its number, and ours go on after it.
 - The end of a toast sends no signal, since the notification is still there. `CloseNotification` for one that is gone is no error.
 - Only known, well-formed tags with both halves are removed from the body. Titles and labels are plain text. At most 8 choices.
-- Changes from other programs redraw at most 25 times a second.
+- Changes from programs that send notifications count at most 20 times a second, and all services together redraw at most 25 times.
 - Raising a program's window after a click needs `xdg_activation_v1`, which isn't there yet.
 - They are lost when the shell process ends. Writing them to disk follows if someone misses it.
 
 ## Failures
 
+- **An address without `unix:path=`:** say so in the log. Blood can't connect to other kinds.
 - **A bus closes or isn't there:** empty the state, connect again after 1 second, doubling up to 30.
 - **A name is lost:** what we served is empty until it returns.
 - **A bus is slow to read:** what we send waits in memory, up to 128 MB. Then the connection ends.
