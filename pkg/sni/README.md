@@ -6,9 +6,17 @@ It does no I/O, has no clock and draws nothing. [`examples/tray-list`](../../exa
 
 This is a prototype: tested, but young, and its API can still change.
 
+## Add it
+
+```sh
+blood pkg add https://github.com/vk-hr/bolts.git --path=pkg/sni --rev=<commit>
+```
+
+It brings `dbus` along, but add that too, since you make the connection.
+
 ## Use
 
-This prints the tray whenever it changes.
+This prints the tray whenever it changes. Connect the socket as in [`dbus`](../dbus/README.md#use).
 
 ```blood
 fn show_tray(socket: std.os.Fd) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, dbus.Invalid, dbus.Ended } {

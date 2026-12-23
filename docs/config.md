@@ -1,6 +1,6 @@
 # Config
 
-This is what users write, or will. Bars, popups, panels, pictures, buttons, workspaces, the window's title, the clock, battery, media, the tray, notifications and your own state work: see [`examples/shell`](../examples/shell/shell.blood). **Audio, `overlay`, `background` and a calendar don't exist yet**, so examples that use them don't compile.
+This is what users write, or will. Bars, popups, panels, pictures, buttons, workspaces, the window's title, the clock, battery, media, the tray, notifications and your own state work: see [`examples/shell`](../examples/shell/shell.blood). Audio, brightness and network come next.
 
 ## Goals
 
@@ -33,7 +33,7 @@ pub fn shell(s: bolts.State, mut v: bolts.Shell) {
         v.bar(out, .Top, 32) { mut b =>
             b.workspaces(out)
             b.spacer()
-            b.button(s.audio.label(), .ToggleMute)
+            b.tray()
             b.text(s.clock.format("%H:%M"))
         }
     }
@@ -66,7 +66,7 @@ pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
         b.send(s.clock.format("%H:%M"), .ToggleCalendar)
     }
     if my.calendar_open {
-        v.panel("calendar", s.primary(), .TopRight, 300) { mut p => p.calendar(s.clock.today) }
+        v.panel("calendar", s.primary(), .TopRight, 300) { mut p => p.text(s.clock.format("%A, %d %B %Y")) }
     }
 }
 ```
@@ -84,11 +84,11 @@ Blood closures can only be passed directly to a call. They can't be kept in a va
 | `v.bar(output, edge, size)` | A bar that reserves space |
 | `b.popup(id, label)` | A button, and the popup it opens. In a popup, a submenu. See [popups](specs/popups.md) |
 | `b.menu(label, click, opened)` | The same for the right button, with an action done each time it opens |
-| `b.tray()` | The tray, with a menu for each item |
+| `b.tray()` | The tray, with a menu for each item. From the ninth on, the last ones are in a popup |
 | `v.panel(id, output, corner, width)` | A panel that floats in a corner while you describe it |
-| `v.toasts(output, corner)` | The newest notifications, until their time is up |
-| `v.overlay(id, output)` | A full-output layer, for an on-screen display |
-| `v.background(output)` | A layer behind windows |
+| `v.toasts(output, corner)` | Notifications, until their time is up. Many at once take turns |
+
+A layer over the whole monitor, for an on-screen display, and one behind windows come later.
 
 A surface's id is its identity. Keep it stable across redraws and reloads.
 
@@ -119,14 +119,19 @@ A tray menu needs `b.menu` with `.OpenMenu`: programs only send a menu when it o
 
 ## Actions
 
-Built-in actions cover what Bolts already knows how to do: `.ToggleMute`, `.SetVolume`, `.FocusWorkspace`, `.MediaPlayPause`, `.ToggleSurface`, `.Lock`, `.Spawn`. The same list is available from the command line:
+What Bolts can do when a button is clicked, or when `update` calls `cmds.run`:
 
-```sh
-bolts ctl toggle-mute
-bolts ctl toggle-surface calendar
-```
+| Action | Does |
+|---|---|
+| `.FocusWorkspace { id }` | Goes to a workspace |
+| `.Spawn { command: ["foot", "--hold"] }` | Starts a program |
+| `.PlayPause { player }`, `.NextTrack { player }`, `.PreviousTrack { player }` | Controls the player with this `id` |
+| `.OpenNotification { id }`, `.ChooseNotification { id, key }`, `.CloseNotification { id }` | Clicks a notification or one of its buttons, or removes it |
+| `.ActivateTray { item }`, `.OpenMenu { item }`, `.ChooseMenu { item, id }`, `.CloseMenu { item }` | Clicks a tray item, or uses its menu |
 
-There is no unlock action.
+Actions for the volume and the lock screen come with those services, and so does `bolts ctl`, which will do the same from the command line. There will be no action to unlock.
+
+An action keeps what you give it, so copy text out of the state with `.clone()`: `.PlayPause { player: p.id.clone() }`. Without that, the compiler says something about `BorrowedWrite`.
 
 ## Settings
 

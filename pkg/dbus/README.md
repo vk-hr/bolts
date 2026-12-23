@@ -6,11 +6,25 @@ It does no I/O and has no clock. You connect the socket, pass in what arrives an
 
 This is a prototype: tested, but young, and its API can still change.
 
+## Add it
+
+```sh
+blood pkg add https://github.com/vk-hr/bolts.git --path=pkg/dbus --rev=<commit>
+```
+
 ## Use
 
 This follows a battery and prints its charge, also after the service restarts.
 
 ```blood
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio, std.sys.Unix } fails { std.sys.IoError, dbus.Invalid, dbus.Ended } {
+    let paths = dbus.socket_paths(std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") ?? dbus.SYSTEM_BUS)?
+    let socket = std.sys.Unix.connect(paths[0])?
+    defer std.sys.Net.close_quiet(move socket)
+    follow_battery(socket)?
+    0
+}
+
 fn follow_battery(socket: std.os.Fd) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, dbus.Invalid, dbus.Ended } {
     let bus = dbus.Connection.new()
     let battery = dbus.Remote.new(mut bus, "org.freedesktop.UPower", "/org/freedesktop/UPower/devices/DisplayDevice", "org.freedesktop.UPower.Device")?
@@ -21,15 +35,15 @@ fn follow_battery(socket: std.os.Fd) needs { std.sys.Net, std.sys.Stdio } fails 
         bus.feed(bytes.view_of())
         while bus.next()? is .Some(event) {
             if battery.handle(mut bus, event) {
-                let charge = if battery.get("Percentage") is .Some(v) { v.f64() ?? 0.0 } else { 0.0 }
-                std.sys.Stdio.write_out("$charge%\n")?
+                if battery.get("Percentage") is .Some(v) && v.f64() is .Some(charge) { std.sys.Stdio.write_out("$charge%\n")? }
+                else { std.sys.Stdio.write_out("no battery\n")? }
             }
         }
     }
 }
 ```
 
-Get the socket's path from `dbus.socket_paths($DBUS_SESSION_BUS_ADDRESS)`, or for the system bus from `$DBUS_SYSTEM_BUS_ADDRESS` or else `dbus.SYSTEM_BUS`. Connect to the first one that works, with `std.sys.Unix.connect`.
+This needs `caps: [.Env, .Net, .Stdio]` in your package. Get the socket's path from `dbus.socket_paths($DBUS_SESSION_BUS_ADDRESS)`, or for the system bus from `$DBUS_SYSTEM_BUS_ADDRESS` or else `dbus.SYSTEM_BUS`. Connect to the first one that works, with `std.sys.Unix.connect`.
 
 **After everything that you do with the connection, send its `output()`.** Calls, replies and `Remote`s only add to it.
 

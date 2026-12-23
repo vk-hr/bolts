@@ -31,7 +31,7 @@ The user's config can crash or hang. The shell [survives most crashes](decisions
 
 1. **Services produce facts.** Each service (audio, battery, workspaces) owns one part of `bolts.State` and replaces that part when something changes.
 2. **The config turns state into UI.** `shell` declares windows and their contents. It has no side effects.
-3. **Input produces messages.** A click sends either a built-in `bolts.Action`, such as `.ToggleMute`, or one of the user's own messages.
+3. **Input produces messages.** A click sends either a built-in `bolts.Action`, such as `.FocusWorkspace`, or one of the user's own messages.
 4. **Actions go to services.** The result comes back as new state. `bolts ctl` uses this same path, so there is only one way to change anything.
 
 A surface redraws only when something it shows has changed.

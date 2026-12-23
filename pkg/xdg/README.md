@@ -4,12 +4,16 @@ Finds icons by name in the installed icon themes, following the [icon theme spec
 
 It gives you a path. Reading and decoding the file is up to you.
 
+```sh
+blood pkg add https://github.com/vk-hr/bolts.git --path=pkg/xdg --rev=<commit> --caps=Env,Fs
+```
+
 ```blood
 let icons = xdg.Icons.new(xdg.icon_folders())     // once, reads nothing yet
 let path = icons.find(xdg.Search { name: "firefox", size: 24, scale: 2, theme: "Papirus-Dark", shorten: false })
 ```
 
-`find` needs `std.sys.Fs`, and `icon_folders` needs `std.sys.Env`. Your package states `caps: [.Env, .Fs]` for this one.
+`find` needs `std.sys.Fs`, and `icon_folders` needs `std.sys.Env`. So both your package and its dependency on `xdg` state `caps: [.Env, .Fs]`, which `--caps` does for the dependency.
 
 ## Which file it picks
 
