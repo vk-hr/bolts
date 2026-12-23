@@ -1,0 +1,54 @@
+namespace bolts.windows
+
+priv fn fixed(n: f64) -> wayland.Fixed { wayland.Fixed.from_f64(n) }
+priv fn over_bar() -> Pointer {
+    let p = Pointer {}
+    p.enter("bar", fixed(10.5), fixed(4.0))
+    p
+}
+
+test "a group holds everything up to its end, with positions" {
+    let p = over_bar()
+    p.move_to(fixed(11.0), fixed(5.0))
+    p.button(0x110, .Pressed)
+    assert p.frame() == [
+        Input { surface: "bar", x: 10.5, y: 4.0, action: .Enter }
+        Input { surface: "bar", x: 11.0, y: 5.0, action: .Motion }
+        Input { surface: "bar", x: 11.0, y: 5.0, action: .Press { button: .Left } }
+    ]
+    assert p.frame() == []
+}
+
+test "the three buttons, and no others" {
+    let p = over_bar()
+    let _ = p.frame()
+    for code in [0x111u32, 0x112, 0x113] { p.button(code, .Pressed); p.button(code, .Released) }
+    assert [i.action for i in p.frame()] == [.Press { button: .Right }, .Release { button: .Right }, .Press { button: .Middle }, .Release { button: .Middle }]
+}
+
+test "both axes scroll at once" {
+    let p = over_bar()
+    let _ = p.frame()
+    p.scroll(.VerticalScroll, fixed(15.0))
+    p.scroll(.HorizontalScroll, fixed(-2.5))
+    assert [i.action for i in p.frame()] == [.Scroll { right: -2.5, down: 15.0 }]
+}
+
+test "moving from one surface to another" {
+    let p = over_bar()
+    let _ = p.frame()
+    p.leave()
+    p.enter("other", fixed(1.0), fixed(2.0))
+    assert [i.surface.clone() for i in p.frame()] == ["bar", "other"]
+}
+
+test "nothing is reported while it is over no surface" {
+    let p = over_bar()
+    p.leave()
+    let _ = p.frame()
+    p.leave()
+    p.move_to(fixed(1.0), fixed(1.0))
+    p.button(0x110, .Released)
+    p.scroll(.VerticalScroll, fixed(1.0))
+    assert p.frame() == []
+}

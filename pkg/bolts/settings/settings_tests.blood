@@ -1,0 +1,176 @@
+namespace bolts.settings.settings_tests
+
+/// Settings where nothing is at its default, to see what stays.
+fn current() -> bolts.settings.Theme {
+    let gray = bolts.settings.Color { red: 9, green: 9, blue: 9 }
+    bolts.settings.Theme { colors: [gray for _ in 0..16u64], font: .Some("Old"), font_size: 20 }
+}
+
+fn read(text: str) -> bolts.settings.Reading { bolts.settings.read(text, current()) }
+
+/// The problems as `line:column message`.
+fn problems(r: bolts.settings.Reading) -> Vec<str> { ["${p.line}:${p.column} ${p.message}" for p in r.problems] }
+
+fn scheme_text(prefix: str) -> str {
+    let text = prefix.clone()
+    let digits = "0123456789ABCDEF"
+    for i in 0..16u64 { text.push("base0${digits[i..i + 1]} = \"#0000${digits[i..i + 1]}f\"\n") }
+    text
+}
+
+fn blues(t: bolts.settings.Theme) -> Vec<u64> { [c.blue.to_u64() for c in t.colors] }
+
+test "no settings give the defaults" {
+    let r = read("")
+    assert r == bolts.settings.Reading { theme: bolts.settings.Theme.default() }
+    assert r.theme.colors.len() == 16
+    assert r.theme.font_size == 14
+}
+
+test "the example in docs/config.md" {
+    let r = read(r#"
+[theme]
+scheme = "colors.toml"       # any Base16 file, for example from Stylix or plywood
+font = "Ioskeley Mono"
+font_size = 14
+
+[services]                    # opt-in: these replace other programs
+notifications = true
+tray_watcher = true
+polkit_agent = false
+clipboard_history = false
+
+[lock]
+background = "/path/to/image.png"
+"#)
+    assert problems(r) == []
+    assert r.scheme == .Some("colors.toml")
+    assert r.theme.font == .Some("Ioskeley Mono")
+    assert r.theme.font_size == 14
+    // Until the scheme is read.
+    assert r.theme.colors == current().colors
+}
+
+test "a wrong value is reported and the previous one stays" {
+    let r = read("[theme]\nfont = 3\n  font_size = \"big\"\nscheme = false\n")
+    assert problems(r) == [
+        "2:1 theme.font: must be the name of a font"
+        "3:3 theme.font_size: must be a whole number from 1 to 200"
+        "4:1 theme.scheme: must be the path of a file"
+    ]
+    assert r.theme == current()
+    assert r.scheme is .None
+}
+
+test "font sizes that can't be drawn" {
+    for size in ["0", "-1", "201", "4294967310", "14.5", "nan", "9223372036854775807", "[14]", "2024-01-01"] {
+        let r = read("theme.font_size = $size")
+        assert problems(r) == ["1:7 theme.font_size: must be a whole number from 1 to 200"]
+        assert r.theme.font_size == 20
+    }
+}
+
+test "text that a C library would misread" {
+    for text in ["", "a\\u0000b", "a\\nb"] {
+        let r = read("[theme]\nfont = \"$text\"\nscheme = \"$text\"")
+        assert r.problems.len() == 2
+        assert r.theme.font == .Some("Old")
+        assert r.scheme is .None
+    }
+}
+
+test "unknown keys are reported and the rest is used" {
+    let r = read("colour = 1\n[theme]\nfnt = \"x\"\nfont_size = 18\n[services]\nnotifications = 1\nx.y = 2\n[[more]]\n")
+    assert problems(r) == [
+        "1:1 colour: unknown setting"
+        "3:1 theme.fnt: unknown setting"
+        "6:1 services.notifications: must be true or false"
+        "7:1 services.x: unknown setting"
+        "8:3 more: unknown setting"
+    ]
+    assert r.theme.font_size == 18
+}
+
+test "a section that isn't a table" {
+    let r = read("lock = 1\n[[theme]]\nfont = \"x\"")
+    assert problems(r) == ["1:1 lock: must be a table", "2:3 theme: must be a table"]
+    assert r.theme == current()
+}
+
+test "places inside inline tables count characters" {
+    assert problems(read("theme = { font = \"é🦀\", font_size = 0 }")) == ["1:24 theme.font_size: must be a whole number from 1 to 200"]
+}
+
+test "text that isn't TOML changes nothing" {
+    for text in ["[theme]\nfont_size = 18\nfont = \"open", "[theme]\nfont_size = 18\nfont_size = 19", "[theme]\nfont_size = 18\n\u{0}", "{}"] {
+        let r = read(text)
+        assert r.problems.len() == 1
+        assert r.theme == current()
+    }
+    let r = bolts.settings.read([0xffu8, 0xfe], current())
+    assert r.problems.len() == 1
+    assert r.theme == current()
+    let r = read("[theme]\nfont_size = 18\nfont_size = 19")
+    assert r.problems[0].line == 3 && r.problems[0].column == 1
+}
+
+test "large and deep files end quickly" {
+    let deep = "a = "
+    for _ in 0..30000u64 { deep.push("[") }
+    let r = read(deep)
+    assert r.problems.len() == 1 && r.theme == current()
+
+    let many = "[theme]\nfont_size = 18\n"
+    for i in 0..6000u64 { many.push("k$i = 1\n") }
+    let r = read(many)
+    assert r.problems.len() == 20 && r.theme.font_size == 18
+
+    for _ in 0..70000u64 { many.push("#") }
+    let r = read(many)
+    assert problems(r) == ["1:1 the file is larger than 65536 bytes"]
+    assert r.theme == current()
+}
+
+test "odd keys are safe to show" {
+    let long = ""
+    for _ in 0..1000u64 { long.push("é") }
+    let r = read("\"a\\u001b[31m\" = 1\n\"$long\" = 1")
+    assert r.problems[0].message == "\"a\\u001b[31m\": unknown setting"
+    assert r.problems[1].message.len() < 100
+}
+
+test "schemes, flat or in a table" {
+    for prefix in ["name = \"x\"\nauthor = \"y\"\n", "[palette]\nbase10 = \"#000000\"\n", "[colors]\n"] {
+        let r = bolts.settings.read_scheme(scheme_text(prefix), current())
+        assert problems(r) == []
+        assert blues(r.theme) == [i * 16 + 15 for i in 0..16u64]
+        assert r.theme.font == .Some("Old") && r.theme.font_size == 20
+    }
+}
+
+test "colors may leave out the #, and roles map to them" {
+    let r = bolts.settings.read_scheme(scheme_text("").replace("#", ""), current())
+    assert problems(r) == []
+    let t = r.theme
+    assert [c.blue for c in [t.bg(), t.fg(), t.muted(), t.accent(), t.urgent()]] == [0x0fu8, 0x5f, 0x4f, 0xdf, 0x8f]
+}
+
+test "wrong and missing colors keep the previous ones" {
+    for bad in ["12", "\"#12345\"", "\"#12345g\"", "\"##12345\"", "\"0x1234\"", "\"+12345\"", "\"#1234567\"", "\"red\"", "\"\"", "\"éé12\""] {
+        let r = bolts.settings.read_scheme("[palette]\nbase00 = \"#010203\"\nbase0D = $bad\n", current())
+        assert problems(r) == [
+            "1:2 palette: missing colors: base01, base02, base03, base04, base05, base06, base07, base08, base09, base0A, base0B, base0C, base0E, base0F"
+            "3:1 palette.base0D: must be a color such as \"#1a2b3c\""
+        ]
+        assert r.theme.bg() == bolts.settings.Color { red: 1, green: 2, blue: 3 }
+        assert r.theme.accent() == current().accent()
+    }
+}
+
+test "a scheme that isn't TOML changes nothing" {
+    for text in ["base00 = ", "scheme: \"yaml\"\nbase00: \"181818\"\n"] {
+        let r = bolts.settings.read_scheme(text, current())
+        assert r.problems.len() == 1
+        assert r.theme == current()
+    }
+}
