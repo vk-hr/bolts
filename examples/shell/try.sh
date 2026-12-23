@@ -581,6 +581,7 @@ harm() {
   during "a flood of pictures" 6 flood 1000000 "$p"/*
   during "an icon that never stands still" 4 busy
   during "a message of 15 MB" 2 big 15000000; during "one of 40 MB" 2 big 40000000
+  during "a message of 1.8 million structs" 5 many 1800000
   stand hanging hanging; tray_menu "a program that hangs" $cyan; heard "is asked for its menu" hanging '^AboutToShow'
   during "nothing, after all that" 2 item Quiet none
   click 85 16; until_true 5 focused '"web"' && ok "clicks still work" || fail "a dead bar"

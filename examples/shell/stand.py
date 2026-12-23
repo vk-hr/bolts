@@ -8,6 +8,8 @@
     stand busy                    a tray item whose icon changes as fast as it can
     stand flood COUNT PICTURE...  notifications, as fast as the bus takes them, each with one of the pictures in turn
     stand big BYTES               one notification with a body of that size
+    stand many COUNT              one notification with a hint of so many tiny structs. In the shell's memory each would
+                                  be 100 times as large as in the message
     stand ping SECONDS            asks the notification server something all the time, and prints how long the
                                   answers took, in ms: the longest, the longest without the slowest 1 % and the mean
 """
@@ -159,6 +161,16 @@ def big(size):
     notify("Big", "a" * int(size))
     say("sent")
     sys.exit()
+
+
+def many(count):
+    structs = GLib.Variant.new_from_bytes(GLib.VariantType("a(y)"), GLib.Bytes.new(bytes(int(count))), True)
+    # The shell drops it, so there is no answer to wait for.
+    values = GLib.Variant("(susssasa{sv}i)", ("stand", 0, "", "Many", "", [], {"structs": structs}, -1))
+    server = "org.freedesktop.Notifications"
+    bus.call(server, "/org/freedesktop/Notifications", server, "Notify", values, None, 0, -1, None)
+    bus.flush_sync()
+    say("sent")
 
 
 def ping(seconds):
