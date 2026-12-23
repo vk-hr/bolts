@@ -10,6 +10,7 @@ while read -r line; do
       read -r what < "$library"
       case "$what" in
         refused) echo "{\"Failed\":{\"build\":$build,\"message\":\"no\"}}" >&0; continue ;;
+        deaf) exec sleep 60 < /dev/null ;;
         early) echo 'trap: early' >&2; exit 101 ;;
       esac
       echo "{\"Loaded\":{\"build\":$build}}" >&0

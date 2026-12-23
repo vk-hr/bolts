@@ -70,9 +70,12 @@ fn Process.reap(p: Process) -> std.sys.Exit needs { Native, std.sys.ProcSys } {
     if got == p.pid { std.sys.wait_exit(status.value) } else { .Unknown }
 }
 
+/// Makes it end at once. Its end is still to be waited for.
+fn Process.stop(p: Process) needs { std.sys.ProcSys } { let _ = std.sys.ProcSys.kill(if p.quiet { -p.pid } else { p.pid }, std.sys.SIGKILL) }
+
 /// Ends it at once.
 fn Process.kill(p: Process) -> std.sys.Exit needs { Native, std.sys.ProcSys } {
-    let _ = std.sys.ProcSys.kill(if p.quiet { -p.pid } else { p.pid }, std.sys.SIGKILL)
+    p.stop()
     p.reap()
 }
 

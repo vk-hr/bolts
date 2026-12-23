@@ -26,7 +26,7 @@ pub enum Event {
     Built { build: u64 }
     BuildFailed { build: u64, output: str }
     Shell { message: bolts.control.FromShell }
-    /// The shell's process ended. The supervisor never ends it itself, so this is always a crash.
+    /// The shell's process ended. It never should, so this counts as a crash.
     ShellExited { reason: str }
 }
 

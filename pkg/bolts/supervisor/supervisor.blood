@@ -157,7 +157,11 @@ priv fn Supervisor.hear_build<P: Packager>(mut s: Supervisor<P>, ended: bool) ne
 priv fn Supervisor.hear_shell<P: Packager>(mut s: Supervisor<P>, ended: bool, spoke: bool, answered: bool) needs { Native, std.sys.ProcSys, std.sys.Stdio } {
     let .Some(sh) = std.mem.replace(mut s.shell, .None) else { return }
     // What it said before it ended comes first, or a build that drew looks like one that didn't.
-    if ended || answered { sh.receive(mut s.events) }
+    if ended || answered {
+        let connected = sh.receive(mut s.events)
+        // Nobody can tell this shell anything any more. Its end counts as a crash.
+        if !connected && !ended { sh.process.stop() }
+    }
     if ended || spoke {
         let new = std.bytes.Bytes.new()
         if ended { sh.process.read_rest(mut new) } else { sh.process.read_output(mut new) }
@@ -179,11 +183,13 @@ priv fn describe(exit: std.sys.Exit) -> str {
     }
 }
 
-/// Turns what arrived into events.
-priv fn RunningShell.receive(mut sh: RunningShell, mut events: std.VecDeque<Event>) needs { Native, std.sys.Stdio } {
+/// Turns what arrived into events. Returns whether the shell still holds its end.
+priv fn RunningShell.receive(mut sh: RunningShell, mut events: std.VecDeque<Event>) -> bool needs { Native, std.sys.Stdio } {
     let chunk: Vec<u8> = [0 for _ in 0..4096]
+    let connected = true
     loop {
         let n = Native.recv(sh.socket, mut chunk, DONTWAIT)
+        if n == 0 { connected = false }
         if n <= 0 { break }
         sh.reader.feed(chunk.view_of()[0..n.to_u64()])
     }
@@ -193,6 +199,7 @@ priv fn RunningShell.receive(mut sh: RunningShell, mut events: std.VecDeque<Even
             .Err(bad) => std.sys.Stdio.eprintln("bolts: skipped a line from the shell: ${bad.reason}")
         }
     }
+    connected
 }
 
 /// Sends what still waits, as far as there is room. If the shell is gone, we will hear that.

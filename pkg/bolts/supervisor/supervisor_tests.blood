@@ -31,7 +31,8 @@ fn Place.new(dir: str) -> Place needs { std.sys.Fs } fails { std.sys.IoError, st
 }
 fn Place.save(p: Place, what: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("${p.dir}/config/shell/shell.blood", "$what\n")? }
 fn Place.set(p: Place, what: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("${p.dir}/config/settings.toml", "$what\n")? }
-fn Place.log(p: Place) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("${p.dir}/log")? }
+/// A library that Blood built puts bytes in it that aren't text.
+fn Place.log(p: Place) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read("${p.dir}/log")?.view_of()) }
 
 fn Place.options(p: Place) -> bolts.supervisor.Options {
     bolts.supervisor.Options {
@@ -44,7 +45,7 @@ fn Place.options(p: Place) -> bolts.supervisor.Options {
 }
 
 /// Runs the supervisor until the log has `text`, after what earlier calls found.
-fn Place.expect<P: bolts.supervisor.Packager>(mut p: Place, mut s: bolts.supervisor.Supervisor<P>, text: str) needs { bolts.supervisor.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, bolts.supervisor.GaveUp, Missing } {
+fn Place.expect<P: bolts.supervisor.Packager>(mut p: Place, mut s: bolts.supervisor.Supervisor<P>, text: str) needs { bolts.supervisor.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } fails { std.sys.IoError, bolts.supervisor.GaveUp, Missing } {
     let end = std.sys.Clock.now() + 60_000_000_000
     loop {
         if (try std.text.find_from(p.log()?, text, p.seen)).ok() is .Some(at) { p.seen = at + text.len(); return }
@@ -169,6 +170,20 @@ test "a config that isn't there yet, or can't be packaged, is reported and then 
         p.expect(mut s, "{\"BuildFailed\":{\"output\":\"unusable\"}}")?
         std.sys.Fs.remove("${p.dir}/config/shell/unusable")?
         p.expect(mut s, "drew one")?
+    }
+}
+
+test "a shell that hangs up but stays is ended and replaced" {
+    provide { std.sys.Host, std.sys.ProcSys, bolts.supervisor.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place.new(t.path())?
+        p.save("deaf")?
+        let s = bolts.supervisor.Supervisor.open(p.options(), Extra {})?
+        defer s.close()
+        p.expect(mut s, "shell-1.so")?
+        p.expect(mut s, "start")?
+        p.expect(mut s, "the shell ended with signal 9")?
     }
 }
 
