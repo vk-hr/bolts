@@ -1,0 +1,35 @@
+/// Where a bus is.
+namespace dbus
+
+/// The system bus, if `$DBUS_SYSTEM_BUS_ADDRESS` isn't set.
+pub const SYSTEM_BUS: str = "unix:path=/var/run/dbus/system_bus_socket"
+
+/// The paths of the sockets in an address such as `$DBUS_SESSION_BUS_ADDRESS`. Try them in order.
+///
+/// Leaves out what isn't a socket with a path, such as TCP and abstract sockets, because `std`
+/// can't connect to those. Fails if the address is malformed.
+pub fn socket_paths(address: str) -> Vec<str> fails { Invalid } {
+    let paths: Vec<str> = []
+    for one in std.text.split(address, ";") {
+        // An address may end with a semicolon.
+        if one == "" { continue }
+        let colon = one.find(":") catch { NotFound {} => fail Invalid { reason: "$one isn't an address" } }
+        let rest = one[colon + 1..].clone()
+        for pair in std.text.split(rest, ",") {
+            if pair == "" { continue }
+            let equals = pair.find("=") catch { NotFound {} => fail Invalid { reason: "$pair has no value in $one" } }
+            let value = unescape(pair[equals + 1..])?
+            if one[..colon] == "unix" && pair[..equals] == "path" && value != "" && !value.contains("\0") { paths.push(value) }
+        }
+    }
+    paths
+}
+
+priv fn unescape(text: str) -> str fails { Invalid } {
+    for c in std.bytes.of_str(text) {
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || std.bytes.find_byte("-_/.\\*%", 0, 7, c) < 7
+        if !plain { fail Invalid { reason: "$text has a character that must be escaped" } }
+    }
+    let bytes = std.enc.percent_decode_bytes(text) catch { std.Malformed { .. } => fail Invalid { reason: "$text has a broken escape" } }
+    std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail Invalid { reason: "$text isn't UTF-8" } }
+}

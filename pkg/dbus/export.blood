@@ -1,0 +1,263 @@
+/// Our own objects, which other programs can call.
+///
+/// The connection answers `Introspect`, `Properties` and `Peer`, and every call that is wrong. You
+/// only see calls of your own methods, with the types you declared.
+namespace dbus
+
+/// An interface of one of our objects.
+pub struct Interface {
+    pub name: str
+    pub methods: Vec<Method> = []
+    pub signals: Vec<SignalSpec> = []
+    /// Others can read them, but not set them.
+    pub properties: Vec<Property> = []
+}
+
+/// The values in `takes` and `returns` have a name and a type, such as `("title", "s")`. The names
+/// are only for people, and can be empty.
+pub struct Method {
+    pub name: str
+    pub takes: Vec<(str, str)> = []
+    pub returns: Vec<(str, str)> = []
+}
+
+/// A signal that we send with [[Connection.emit]]. Declaring it only tells others about it.
+pub struct SignalSpec { pub name: str, pub args: Vec<(str, str)> = [] }
+
+/// A property and what it is now. Change it with [[Connection.set_property]].
+pub struct Property { pub name: str, pub value: Value }
+
+struct Object { path: str, interfaces: Vec<Interface> }
+
+const PEER: str = "org.freedesktop.DBus.Peer"
+const INTROSPECTABLE: str = "org.freedesktop.DBus.Introspectable"
+const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+
+/// Adds an interface to the object at `path`, which appears with its first one. An interface of
+/// the same name is replaced. Fails if a name or a type in it isn't valid.
+pub fn Connection.export(mut c: Connection, path: str, move interface: Interface) fails { Invalid } {
+    if !is_path(path) { fail Invalid { reason: "$path isn't an object path" } }
+    if interface.name == PEER || interface.name == INTROSPECTABLE || interface.name == PROPERTIES { fail Invalid { reason: "${interface.name} is already there" } }
+    interface.check()?
+    c.unexport(path, interface.name)
+    let i = c.objects.find_index({ o => o.path == path }) ?? {
+        c.objects.push(Object { path: path.clone(), interfaces: [] })
+        c.objects.len() - 1
+    }
+    c.objects[i].interfaces.push(move interface)
+}
+
+/// Removes an interface from an object. The object goes with its last one.
+pub fn Connection.unexport(mut c: Connection, path: str, interface: str) {
+    let o = c.objects.find_index({ o => o.path == path }) ?? { return }
+    let rest = std.mem.take(mut c.objects[o].interfaces)
+    rest.retain { i => i.name != interface }
+    c.objects[o].interfaces = move rest
+    c.objects.retain { o => !o.interfaces.is_empty() }
+}
+
+/// Changes one of our properties, and tells everyone if it is different. Fails if there is no such
+/// property, or if the value has another type than the one before.
+pub fn Connection.set_property(mut c: Connection, path: str, interface: str, name: str, move value: Value) fails { Invalid } {
+    let missing = Invalid { reason: "we don't have the property $name of $interface at $path" }
+    let o = c.objects.find_index({ o => o.path == path }) ?? { fail move missing }
+    let i = c.objects[o].interfaces.find_index({ i => i.name == interface }) ?? { fail move missing }
+    let p = c.objects[o].interfaces[i].properties.find_index({ p => p.name == name }) ?? { fail move missing }
+    {
+        let old = c.objects[o].interfaces[i].properties[p].value
+        if old == value { return }
+        if old.signature() != value.signature() { fail Invalid { reason: "$name is ${old.signature()}, not ${value.signature()}" } }
+    }
+    let body: Vec<Value> = [.Str(interface.clone()), dict([(name.clone(), value.clone())]), strs([])]
+    c.emit(Signal { path: path.clone(), interface: PROPERTIES.clone(), member: "PropertiesChanged", body })?
+    c.objects[o].interfaces[i].properties[p].value = move value
+}
+
+priv fn Interface.check(i: Interface) fails { Invalid } {
+    if !is_interface(i.name) { fail Invalid { reason: "${i.name} isn't the name of an interface" } }
+    for m in i.methods { check_member(m.name)?; check_args(m.takes)?; check_args(m.returns)? }
+    for s in i.signals { check_member(s.name)?; check_args(s.args)? }
+    for p in i.properties {
+        check_member(p.name)?
+        let types = p.value.signature()
+        if count_types(types) != .Some(1) { fail Invalid { reason: "$types isn't one type" } }
+        let w = Writer { out: std.bytes.Bytes.new(), order: .Little }
+        let at: u64 = 0
+        // In a variant in a dict, for GetAll.
+        w.value(p.value, types, mut at, 3)?
+    }
+}
+
+priv fn check_member(name: str) fails { Invalid } { if !is_member(name) { fail Invalid { reason: "$name can't be the name of a member" } } }
+
+priv fn check_args(args: [(str, str)]) fails { Invalid } {
+    for (name, types) in args {
+        if name != "" { check_member(name)? }
+        if count_types(types) != .Some(1) { fail Invalid { reason: "$types isn't one type" } }
+    }
+}
+
+priv fn types_of(args: [(str, str)]) -> str { std.text.join([types.clone() for (_, types) in args], "") }
+
+// --- Answering ---
+
+/// Answers a call, unless it is for one of your methods.
+fn Connection.serve(mut c: Connection, move m: Message) -> Option<Event> {
+    match c.look_up(m) {
+        .Yours => return .Some(.Call(m))
+        .Values { body } => c.reply(m, body.clone()) catch { Invalid { reason } => c.refuse(m, "Failed", reason) }
+        .Wrong { error, text } => c.refuse(m, error, text)
+    }
+    .None
+}
+
+priv enum Answer { Yours, Values { body: Vec<Value> }, Wrong { error: str, text: str } }
+
+/// The error is always allowed, because the text only has names that were checked on arrival.
+priv fn Connection.refuse(mut c: Connection, m: Message, error: str, text: str) {
+    c.reply_error(m, "org.freedesktop.DBus.Error.$error", text) catch { Invalid { reason } => c.end(reason) }
+}
+
+priv fn Connection.look_up(c: Connection, m: Message) -> Answer {
+    let types = m.signature()
+    let known = false
+    // The interface may be left out. Then ours go first.
+    let object = c.objects.find_index({ o => o.path == m.path })
+    if object is .Some(o) {
+        for i in c.objects[o].interfaces {
+            if m.interface != "" && m.interface != i.name { continue }
+            known = m.interface != ""
+            for method in i.methods {
+                if method.name != m.member { continue }
+                let takes = types_of(method.takes)
+                if takes != types { return wrong_types(m, takes, types) }
+                return .Yours
+            }
+        }
+    }
+    let any = m.interface == ""
+    if any || m.interface == PEER {
+        known = known || !any
+        if m.member == "Ping" { return if types == "" { .Values([]) } else { wrong_types(m, "", types) } }
+        // It is in a file, and this library doesn't read files.
+        if m.member == "GetMachineId" { return .Wrong { error: "NotSupported", text: "GetMachineId isn't supported" } }
+    }
+    let below = c.objects.any { o => is_below(o.path, m.path) }
+    if object is .None && !below && (any || !known) { return .Wrong { error: "UnknownObject", text: "there is no object ${m.path}" } }
+    if any || m.interface == INTROSPECTABLE {
+        known = known || !any
+        if m.member == "Introspect" { return if types == "" { .Values([.Str(c.describe(m.path))]) } else { wrong_types(m, "", types) } }
+    }
+    if object is .Some(o) && (any || m.interface == PROPERTIES) {
+        known = known || !any
+        if m.member == "Get" || m.member == "GetAll" || m.member == "Set" { return property_call(c.objects[o], m, types) }
+    }
+    if any || known { .Wrong { error: "UnknownMethod", text: "there is no method ${m.member} at ${m.path}" } }
+    else { .Wrong { error: "UnknownInterface", text: "${m.path} doesn't have the interface ${m.interface}" } }
+}
+
+priv fn wrong_types(m: Message, takes: str, got: str) -> Answer {
+    .Wrong { error: "InvalidArgs", text: "${m.member} takes ($takes), not ($got)" }
+}
+
+priv fn property_call(o: Object, m: Message, types: str) -> Answer {
+    let takes = match m.member { "Get" => "ss", "GetAll" => "s", _ => "ssv" }
+    if types != takes { return wrong_types(m, takes, types) }
+    let interface = m.body[0].str() ?? ""
+    let name = if types == "s" { "" } else { (m.body[1].str() ?? "").to_owned() }
+    let found = o.interfaces.find_index({ i => i.name == interface })
+    let own: Vec<(str, Value)> = []
+    if found is .Some(i) { for p in o.interfaces[i].properties { if types == "s" || p.name == name { own.push((p.name.clone(), p.value.clone())) } } }
+    else if !(interface == PEER || interface == INTROSPECTABLE || interface == PROPERTIES) { return .Wrong { error: "UnknownInterface", text: "there is no such interface at ${o.path}" } }
+    if types == "s" { return .Values([dict(move own)]) }
+    if own.is_empty() { return .Wrong { error: "UnknownProperty", text: "there is no such property at ${o.path}" } }
+    if types == "ssv" { return .Wrong { error: "PropertyReadOnly", text: "$name can't be set" } }
+    .Values([variant(own[0].1.clone())])
+}
+
+/// Whether `path` is below `parent`.
+priv fn is_below(path: str, parent: str) -> bool {
+    if parent == "/" { return path != "/" }
+    path.len() > parent.len() && std.text.starts_with(path, parent) && path.byte(parent.len()) == '/'
+}
+
+/// What `Introspect` returns. Every name in it was checked, so nothing needs escaping.
+priv fn Connection.describe(c: Connection, path: str) -> str {
+    let out = """
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+
+"""
+    if c.objects.find_index({ o => o.path == path }) is .Some(o) {
+        for i in c.objects[o].interfaces {
+            out.push("  <interface name=\"${i.name}\">\n")
+            for m in i.methods {
+                out.push("    <method name=\"${m.name}\">\n")
+                push_args(mut out, m.takes, " direction=\"in\"")
+                push_args(mut out, m.returns, " direction=\"out\"")
+                out.push("    </method>\n")
+            }
+            for s in i.signals {
+                out.push("    <signal name=\"${s.name}\">\n")
+                push_args(mut out, s.args, "")
+                out.push("    </signal>\n")
+            }
+            for p in i.properties { out.push("    <property name=\"${p.name}\" type=\"${p.value.signature()}\" access=\"read\"/>\n") }
+            out.push("  </interface>\n")
+        }
+        out.push(STANDARD)
+    }
+    let start = if path == "/" { 1 } else { path.len() + 1 }
+    let children: Set<str> = []
+    for o in c.objects {
+        if !is_below(o.path, path) { continue }
+        let rest = o.path[start..].clone()
+        let _ = children.insert(std.text.split(rest, "/")[0].clone())
+    }
+    for name in children.items_view() { out.push("  <node name=\"$name\"/>\n") }
+    out.push("</node>\n")
+    out
+}
+
+priv fn push_args(mut out: str, args: [(str, str)], rest: str) {
+    for (name, types) in args {
+        let named = if name == "" { "" } else { " name=\"$name\"" }
+        out.push("      <arg$named type=\"$types\"$rest/>\n")
+    }
+}
+
+const STANDARD: str = """
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get">
+      <arg name="interface" type="s" direction="in"/>
+      <arg name="name" type="s" direction="in"/>
+      <arg name="value" type="v" direction="out"/>
+    </method>
+    <method name="GetAll">
+      <arg name="interface" type="s" direction="in"/>
+      <arg name="properties" type="a{sv}" direction="out"/>
+    </method>
+    <method name="Set">
+      <arg name="interface" type="s" direction="in"/>
+      <arg name="name" type="s" direction="in"/>
+      <arg name="value" type="v" direction="in"/>
+    </method>
+    <signal name="PropertiesChanged">
+      <arg name="interface" type="s"/>
+      <arg name="changed" type="a{sv}"/>
+      <arg name="invalidated" type="as"/>
+    </signal>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect">
+      <arg name="xml" type="s" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Peer">
+    <method name="Ping"/>
+    <method name="GetMachineId">
+      <arg name="id" type="s" direction="out"/>
+    </method>
+  </interface>
+
+"""

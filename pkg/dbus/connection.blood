@@ -1,0 +1,388 @@
+/// A connection to a message bus. It does no I/O: you move the bytes.
+namespace dbus
+
+/// Turns calls into bytes, and bytes into events.
+///
+/// Send what [[Connection.output]] returns, from the start, and pass what arrives to
+/// [[Connection.feed]]. Then call [[Connection.next]] until it returns `.None`. It authenticates
+/// and says `Hello` by itself. You can make calls right away, and they are sent after that.
+pub struct Connection {
+    /// The longest message to accept, in bytes. A longer one ends the connection. Decoded values
+    /// can take 40 times as much memory as the message.
+    pub max_message: u64 = MAX_MESSAGE
+    priv arrived: std.bytes.Bytes
+    /// Where in `arrived` the unread part starts.
+    priv at: u64 = 0
+    priv out: std.bytes.Bytes
+    /// Messages that wait until we are authenticated.
+    priv held: std.bytes.Bytes
+    priv stage: Stage = .Greeted
+    /// The number of the last message sent.
+    priv serial: u32 = 0
+    priv pending: Map<u32, Pending>
+    priv objects: Vec<Object> = []
+    priv ended: Option<Ended> = .None
+}
+
+/// How far authentication is: `AUTH` was sent, then `DATA` was sent, then done.
+@derive(Copy, Eq)
+priv enum Stage { Greeted, Answered, Open }
+
+/// A call without an answer yet.
+priv struct Pending { to: str, purpose: Purpose }
+priv enum Purpose { Yours, Hello, Name { name: str }, Match, Nothing }
+
+/// Whether this unique name can answer. That is the program we called, or the bus in its place. We
+/// don't know the unique name behind any other name.
+priv fn Pending.accepts(p: Pending, sender: str) -> bool {
+    sender == BUS || p.to != BUS && (sender == p.to || !std.text.starts_with(p.to, ":"))
+}
+
+/// Why a connection is over. Make a new one, and new [[Remote]]s, to connect again.
+@derive(Eq, Show)
+pub struct Ended { pub reason: str }
+
+/// Something that arrived.
+@derive(Eq, Show)
+pub enum Event {
+    /// The bus knows us now, by this unique name.
+    Connected { name: str }
+    /// The answer to the call with this number: the values, or an error.
+    Reply { serial: u32, result: Result<Vec<Value>, Failure> }
+    /// A signal that one of the rules from [[Connection.add_match]] asked for, or that was sent to
+    /// us. Your other rules bring signals too, so check whether it is the one you want.
+    Signal { message: Message }
+    /// Someone calls a method that you exported, with the types you gave. Answer it with
+    /// [[Connection.reply]] or [[Connection.reply_error]], now or later.
+    Call { message: Message }
+    /// We own a name that we requested.
+    NameAcquired { name: str }
+    /// We don't own the name any more.
+    NameLost { name: str }
+    /// Another program has the name. If `waiting`, we get it when that program gives it up.
+    NameTaken { name: str, waiting: bool }
+    /// The bus doesn't let us have the name.
+    NameRefused { name: str, failure: Failure }
+    /// The bus didn't accept a match rule, so some signals won't arrive.
+    MatchRefused { failure: Failure }
+}
+
+/// An error that a call returned.
+@derive(Eq, Show)
+pub struct Failure {
+    /// Such as `org.freedesktop.DBus.Error.ServiceUnknown`.
+    pub name: str
+    /// For people. Can be empty.
+    pub message: str
+}
+
+/// A method call to send.
+pub struct Call {
+    /// The program's name on the bus.
+    pub to: str
+    pub path: str
+    pub interface: str
+    pub member: str
+    pub body: Vec<Value> = []
+    /// Lets the bus start the program if nobody has the name.
+    pub start: bool = true
+}
+
+/// A signal to send.
+pub struct Signal {
+    pub path: str
+    pub interface: str
+    pub member: str
+    pub body: Vec<Value> = []
+    /// The only program that gets it. Empty for everyone who asked for it.
+    pub to: str = ""
+}
+
+/// Which signals to receive. Empty fields match everything.
+@derive(Eq, Show)
+pub struct Match {
+    /// A unique name, or another one. The bus then looks up who owns it.
+    pub sender: str = ""
+    pub path: str = ""
+    /// This path and everything below it.
+    pub path_namespace: str = ""
+    pub interface: str = ""
+    pub member: str = ""
+    /// The first value of the body, if it is a string.
+    pub arg0: str = ""
+    /// The first value is this name, or one that starts with it and a dot.
+    pub arg0_namespace: str = ""
+}
+
+/// What to do if someone else has the name.
+@derive(Copy, Eq, Show)
+pub struct NameOptions {
+    /// Wait until we get it.
+    pub queue: bool = true
+    /// Take it from an owner that allows this.
+    pub replace: bool = false
+    /// Let others take it from us.
+    pub allow_replacement: bool = false
+}
+
+/// The bus's own name, object and interface.
+const BUS: str = "org.freedesktop.DBus"
+const BUS_PATH: str = "/org/freedesktop/DBus"
+/// The most that may wait to be sent before we give up on a bus that doesn't read.
+const MAX_WAITING: u64 = 0x800_0000
+/// The longest line in the authentication.
+const MAX_LINE: u64 = 16384
+
+pub fn Connection.new() -> Connection {
+    let c = Connection { arrived: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), held: std.bytes.Bytes.new(), pending: Map.new() }
+    // Without a user name, the bus asks for one, and an empty answer means whoever opened the socket.
+    c.out.push_str("\0AUTH EXTERNAL\r\n")
+    let _ = c.ask_bus("Hello", [], .Hello)
+    c
+}
+
+/// Adds bytes from the socket, in any pieces.
+pub fn Connection.feed(mut c: Connection, bytes: [u8]) {
+    c.arrived.consume(c.at)
+    c.at = 0
+    c.arrived.push_bytes(bytes)
+}
+
+/// What to send. Tell [[Connection.sent]] how much of it you did.
+pub fn Connection.output(c: Connection) -> view std.bytes.Bytes { c.out }
+
+/// The first `len` bytes of [[Connection.output]] were sent.
+pub fn Connection.sent(mut c: Connection, len: u64) { c.out.consume(std.num.min(len, c.out.len())) }
+
+/// The next event, or `.None` until more bytes arrive.
+///
+/// It fails once the connection is over: the bus refused us, or something arrived that isn't
+/// D-Bus. Every later call fails with the same reason. It doesn't notice when the socket closes.
+pub fn Connection.next(mut c: Connection) -> Option<Event> fails { Ended } {
+    loop {
+        if c.ended is .Some(e) { fail e.clone() }
+        if c.stage != .Open {
+            if !c.authenticate() { return .None }
+            continue
+        }
+        let m = c.receive() catch { Invalid { reason } => { c.end("the bus sent $reason"); continue } }
+        match move m {
+            .Nothing => return .None
+            .Skipped => ()
+            .Arrived { message } => if move c.handle(move message) is .Some(event) { return .Some(event) }
+        }
+    }
+}
+
+priv enum Received { Nothing, Skipped, Arrived { message: Message } }
+
+priv fn Connection.receive(mut c: Connection) -> Received fails { Invalid } {
+    let bytes = c.arrived.view_of()[c.at..]
+    let size = Message.size(bytes)? ?? { return .Nothing }
+    if size > c.max_message { fail Invalid { reason: "a message of $size bytes, which is more than we allow" } }
+    if bytes.len() < size { return .Nothing }
+    let m = Message.decode(bytes[..size])?
+    c.at += size
+    if move m is .Some(message) { .Arrived(message) } else { .Skipped }
+}
+
+/// Remembers the first reason.
+fn Connection.end(mut c: Connection, reason: str) {
+    if c.ended is .None { c.ended = .Some(Ended { reason: reason.clone() }) }
+}
+
+/// Handles one line of the authentication. Returns whether there was one.
+priv fn Connection.authenticate(mut c: Connection) -> bool {
+    let bytes = c.arrived.view_of()
+    let end = std.bytes.find_byte(bytes, c.at, bytes.len(), '\n')
+    if end == bytes.len() {
+        if end - c.at > MAX_LINE { c.end("the bus sent something else than authentication") }
+        return c.ended is .Some(_)
+    }
+    let line = std.text.from_utf8_lossy(std.bytes.trim_ascii(bytes[c.at..end]))
+    c.at = end + 1
+    let word = std.text.split(line, " ")[0].clone()
+    match word {
+        "DATA" if c.stage == .Greeted => {
+            c.out.push_str("DATA\r\n")
+            c.stage = .Answered
+        }
+        "OK" => {
+            // To pass descriptors, NEGOTIATE_UNIX_FD and its answer go here.
+            c.out.push_str("BEGIN\r\n")
+            c.out.push_bytes(c.held)
+            c.held = std.bytes.Bytes.new()
+            c.stage = .Open
+        }
+        "REJECTED" | "ERROR" | "DATA" => c.end("the bus doesn't let us in: $line")
+        // The specification wants this answer, for commands that later versions add.
+        _ => c.out.push_str("ERROR\r\n")
+    }
+    true
+}
+
+priv fn Connection.handle(mut c: Connection, move m: Message) -> Option<Event> {
+    match m.kind {
+        .Call => c.serve(move m)
+        .Signal => {
+            if m.sender == BUS && m.interface == BUS && (m.member == "NameAcquired" || m.member == "NameLost") {
+                let name = m.arg(0)?.str()?.to_owned()
+                // The bus also tells us about our unique name.
+                if std.text.starts_with(name, ":") { return .None }
+                return .Some(if m.member == "NameLost" { .NameLost(name) } else { .NameAcquired(name) })
+            }
+            .Some(.Signal(m))
+        }
+        .Return | .Error => {
+            if c.pending.get_view(m.reply_to) is .Some(p) && !p.accepts(m.sender) { return .None }
+            let p = c.pending.remove(m.reply_to)?
+            let result: Result<Vec<Value>, Failure> = if m.kind == .Return { .Ok(std.mem.take(mut m.body)) } else {
+                let text = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+                .Err(Failure { name: std.mem.take(mut m.error), message: move text })
+            }
+            c.answered(m.reply_to, move p.purpose, move result)
+        }
+    }
+}
+
+priv fn Connection.answered(mut c: Connection, serial: u32, move purpose: Purpose, move result: Result<Vec<Value>, Failure>) -> Option<Event> {
+    match move purpose {
+        .Yours => .Some(.Reply { serial, result })
+        .Nothing => .None
+        .Match => match move result { .Err(failure) => .Some(.MatchRefused(failure)), .Ok(_) => .None }
+        .Hello => {
+            if result is .Ok(body) && body.len() == 1 && body[0].str() is .Some(name) { return .Some(.Connected(name.to_owned())) }
+            c.end("the bus didn't accept our Hello")
+            .None
+        }
+        .Name { name } => match move result {
+            .Err(failure) => .Some(.NameRefused { name, failure })
+            // 2 is waiting in the queue, 3 is not. If we got it, NameAcquired says so.
+            .Ok(body) => match if body.is_empty() { Option<u32>.None } else { body[0].u32() } {
+                .Some(2) => .Some(.NameTaken { name, waiting: true })
+                .Some(3) => .Some(.NameTaken { name, waiting: false })
+                _ => .None
+            }
+        }
+    }
+}
+
+// --- Sending ---
+
+/// Calls a method. Returns the number that [[Event.Reply]] will have.
+///
+/// The answer can stay out forever, if the other program hangs. If you stop waiting, tell
+/// [[Connection.forget]]. Fails if something in the call isn't allowed.
+pub fn Connection.call(mut c: Connection, move call: Call) -> u32 fails { Invalid } { c.call_for(move call, .Yours)? }
+
+/// Doesn't wait for the answer to a call any more. If it still comes, you won't see it.
+pub fn Connection.forget(mut c: Connection, serial: u32) { let _ = c.pending.remove(serial) }
+
+/// Sends a signal.
+pub fn Connection.emit(mut c: Connection, move signal: Signal) fails { Invalid } {
+    let Signal { path, interface, member, body, to } = move signal
+    let _ = c.send(Message { kind: .Signal, serial: 0, path, interface, member, body, to })?
+}
+
+/// Answers a call from [[Event.Call]]. Fails, and sends nothing, if a value isn't allowed.
+pub fn Connection.reply(mut c: Connection, call: Message, move body: Vec<Value>) fails { Invalid } {
+    if call.no_reply { return }
+    let _ = c.send(Message { kind: .Return, serial: 0, reply_to: call.serial, to: call.sender.clone(), body })?
+}
+
+/// Answers a call with an error. `name` is like the name of an interface.
+pub fn Connection.reply_error(mut c: Connection, call: Message, name: str, message: str) fails { Invalid } {
+    if call.no_reply { return }
+    let _ = c.send(Message { kind: .Error, serial: 0, reply_to: call.serial, to: call.sender.clone(), error: name.clone(), body: [.Str(message.clone())] })?
+}
+
+/// Asks the bus for signals. If the same rule is added twice, it must be removed twice.
+pub fn Connection.add_match(mut c: Connection, rule: Match) fails { Invalid } {
+    rule.check()?
+    let _ = c.ask_bus("AddMatch", [.Str(rule.text())], .Match)
+}
+
+/// Undoes [[Connection.add_match]] with the same rule.
+pub fn Connection.remove_match(mut c: Connection, rule: Match) fails { Invalid } {
+    rule.check()?
+    c.drop_match(rule)
+}
+
+/// As [[Connection.remove_match]], for a rule that was valid when it was added.
+fn Connection.drop_match(mut c: Connection, rule: Match) { let _ = c.ask_bus("RemoveMatch", [.Str(rule.text())], .Nothing) }
+
+/// Asks for a name that others can find us by. [[Event.NameAcquired]], [[Event.NameTaken]] or
+/// [[Event.NameRefused]] follows. Export your objects first, so that they are there when the name is.
+pub fn Connection.request_name(mut c: Connection, name: str, options: NameOptions) fails { Invalid } {
+    if !is_bus_name(name) || std.text.starts_with(name, ":") { fail Invalid { reason: "$name can't be requested" } }
+    let flags: u32 = (if options.allow_replacement { 1 } else { 0 }) | (if options.replace { 2 } else { 0 }) | (if options.queue { 0 } else { 4 })
+    let _ = c.ask_bus("RequestName", [.Str(name.clone()), .Uint32(flags)], .Name(name.clone()))
+}
+
+/// Gives a name up, or stops waiting for it. If we owned it, [[Event.NameLost]] follows.
+pub fn Connection.release_name(mut c: Connection, name: str) fails { Invalid } {
+    if !is_bus_name(name) { fail Invalid { reason: "$name isn't a name on a bus" } }
+    let _ = c.ask_bus("ReleaseName", [.Str(name.clone())], .Nothing)
+}
+
+priv fn Connection.call_for(mut c: Connection, move call: Call, move purpose: Purpose) -> u32 fails { Invalid } {
+    let Call { to, path, interface, member, body, start } = move call
+    if to == "" { fail Invalid { reason: "a call to nobody" } }
+    let serial = c.send(Message { kind: .Call, serial: 0, to: to.clone(), path, interface, member, body, no_start: !start })?
+    c.pending.insert(serial, Pending { to, purpose })
+    serial
+}
+
+/// Calls the bus itself, with values that are known to be allowed.
+priv fn Connection.ask_bus(mut c: Connection, member: str, move body: Vec<Value>, move purpose: Purpose) -> u32 {
+    let call = Call { to: BUS.clone(), path: BUS_PATH.clone(), interface: BUS.clone(), member: member.clone(), body }
+    c.call_for(move call, move purpose) catch { Invalid { .. } => 0 }
+}
+
+/// A call from [[Remote]], which checked everything in it. No answer has the number 0.
+fn Connection.ask(mut c: Connection, move call: Call) -> u32 { c.call(move call) catch { Invalid { .. } => 0 } }
+
+/// Gives the message a number and queues it.
+priv fn Connection.send(mut c: Connection, move m: Message) -> u32 fails { Invalid } {
+    // They start again after 4 billion. A call can still be waiting then.
+    let serial = c.serial
+    loop {
+        serial = serial.wrapping_add(1)
+        if serial != 0 && !c.pending.contains(serial) { break }
+    }
+    m.serial = serial
+    let bytes = m.encode(.Little)?
+    c.serial = serial
+    if c.out.len() + c.held.len() > MAX_WAITING { c.end("the bus doesn't read what we send") }
+    if c.ended is .Some(_) { return serial }
+    if c.stage == .Open { c.out.push_bytes(bytes) } else { c.held.push_bytes(bytes) }
+    serial
+}
+
+priv fn Match.check(r: Match) fails { Invalid } {
+    let ok = (r.sender == "" || is_bus_name(r.sender)) && (r.path == "" || is_path(r.path))
+        && (r.path_namespace == "" || is_path(r.path_namespace) && r.path == "")
+        && (r.interface == "" || is_interface(r.interface)) && (r.member == "" || is_member(r.member))
+        && !r.arg0.contains("\0") && !r.arg0_namespace.contains("\0")
+    if !ok { fail Invalid { reason: "the match rule ${r.text()} isn't valid" } }
+}
+
+/// The rule as the bus wants it.
+priv fn Match.text(r: Match) -> str {
+    let out = "type='signal'"
+    push_rule(mut out, "sender", r.sender)
+    push_rule(mut out, "path", r.path)
+    push_rule(mut out, "path_namespace", r.path_namespace)
+    push_rule(mut out, "interface", r.interface)
+    push_rule(mut out, "member", r.member)
+    push_rule(mut out, "arg0", r.arg0)
+    push_rule(mut out, "arg0namespace", r.arg0_namespace)
+    out
+}
+
+priv fn push_rule(mut out: str, key: str, value: str) {
+    if value == "" { return }
+    // An apostrophe can only be written outside of quotes, after a backslash.
+    let quoted = value.replace("'", r"'\''")
+    out.push(",$key='$quoted'")
+}

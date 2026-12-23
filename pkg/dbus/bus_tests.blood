@@ -1,0 +1,405 @@
+/// Against a real `dbus-daemon`, which every test starts for itself. Never the user's own bus.
+namespace dbus.bus_tests
+
+const BUS: str = "org.freedesktop.DBus"
+const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+const THING: str = "org.example.Thing"
+const AT: str = "/org/example/Thing"
+
+struct Daemon { folder: std.r#test.TempDir, child: std.sys.ReadPipeChild, path: str }
+
+fn Daemon.start() -> Daemon needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let config = std.sys.Env.var("BOLTS_TEST_BUS") ?? { fail std.sys.io(.Invalid, "BOLTS_TEST_BUS isn't set. Run this in the Nix shell") }
+    // A socket's path must be short.
+    let folder = std.r#test.TempDir.new_in("/tmp", "dbus")?
+    let path = "${folder.path()}/bus"
+    // If a test fails, nothing stops the daemon but `timeout`.
+    let words = ["timeout", "--foreground", "60", "dbus-daemon", "--config-file=$config", "--nofork", "--print-address", "--address=unix:path=$path"]
+    let argv: Vec<std.bytes.Bytes> = []
+    for w in words { let b = std.bytes.Bytes.new(); b.push_str(w); argv.push(b) }
+    let command = std.sys.RawCommand.new(move argv)
+    let child = std.sys.spawn_stdout_raw(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => { folder.close_quiet(); fail e } }
+    // It prints the address when it is ready.
+    let ready = std.bytes.Bytes.new()
+    let _ = child.read_some(mut ready) catch { std.sys.IoError { .. } => 0 }
+    Daemon { folder, child, path }
+}
+
+fn Daemon.stop(move d: Daemon) needs { std.sys.Fs, std.sys.Process } {
+    let Daemon { folder, child, .. } = move d
+    child.abort()
+    folder.close_quiet()
+}
+
+/// A program on the bus.
+struct Client { socket: std.os.Fd, bus: dbus.Connection, name: str }
+
+fn Daemon.join(d: Daemon) -> Client needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let c = Client { socket: std.sys.Unix.connect(d.path)?, bus: dbus.Connection.new(), name: "" }
+    let first = c.settle() catch { e => { c.leave(); fail e } }
+    if first.len() > 0 && first[0] is .Connected(name) { c.name = name.clone() }
+    c
+}
+
+fn Client.leave(move c: Client) needs { std.sys.Net, std.sys.Stdio } {
+    std.sys.Net.close(move c.socket) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not close the socket") }
+}
+
+/// As if the program ended.
+fn Client.crash(mut c: Client) needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.shutdown_write(c.socket)? }
+
+/// Everything that happened to it until now. The bus handles messages in order, so once it
+/// answers, it has handled and delivered everything before.
+fn Client.settle(mut c: Client) -> Vec<dbus.Event> needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let last = c.bus.call(dbus.Call { to: BUS.clone(), path: "/org/freedesktop/DBus", interface: BUS.clone(), member: "GetId" })?
+    let out: Vec<dbus.Event> = []
+    loop {
+        while c.bus.next()? is .Some(e) {
+            if e is .Reply { serial, .. } && serial == last { return out }
+            out.push(e)
+        }
+        if !c.bus.output().is_empty() {
+            let n = std.sys.Net.send_from(c.socket, c.bus.output(), 0)?
+            c.bus.sent(n)
+            continue
+        }
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(c.socket, mut bytes, 65536)? == 0 { fail std.sys.io(.Invalid, "the bus closed the connection") }
+        c.bus.feed(bytes.view_of())
+    }
+}
+
+/// The signals among [[Client.settle]].
+fn Client.signals(mut c: Client) -> Vec<dbus.Message> needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let out: Vec<dbus.Message> = []
+    for e in c.settle()? { if e is .Signal { message } { out.push(message.clone()) } }
+    out
+}
+
+/// Calls `to`, lets it answer by itself, and returns what it said.
+fn Client.ask(mut c: Client, mut to: Client, path: str, interface: str, member: str, move body: Vec<dbus.Value>) -> Result<Vec<dbus.Value>, dbus.Failure>
+needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid, std.NotFound } {
+    let serial = c.bus.call(dbus.Call { to: to.name.clone(), path: path.clone(), interface: interface.clone(), member: member.clone(), body })?
+    let _ = c.settle()?
+    let _ = to.settle()?
+    let _ = to.settle()?
+    for e in c.settle()? { if e is .Reply { serial: s, result } && s == serial { return result.clone() } }
+    fail std.NotFound {}
+}
+
+/// The name of the error, or the values as text.
+fn short(r: Result<Vec<dbus.Value>, dbus.Failure>) -> str {
+    match r { .Err(e) => std.text.replace(e.name, "org.freedesktop.DBus.Error.", ""), .Ok(values) => "$values" }
+}
+
+test "calls, answers and errors" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let a = d.join()?
+        defer a.leave()
+        let b = d.join()?
+        defer b.leave()
+        assert std.text.starts_with(a.name, ":1.") && a.name != b.name
+
+        // Every type goes through the bus, and comes back.
+        b.bus.export(AT, dbus.Interface { name: THING.clone(), methods: [
+            dbus.Method { name: "Echo", takes: [("", "a(iiay)"), ("options", "a{sv}"), ("", "(ybnqiuxtdog)")], returns: [("", "v")] }
+            dbus.Method { name: "Fail" }
+        ] })?
+        let values: Vec<dbus.Value> = [
+            .Array { of: "(iiay)", items: [.Struct([.Int32(2), .Int32(-2), .Bytes(Vec.zeroed_u8(200000))])] }
+            dbus.dict([("urgency", .Byte(1)), ("words", dbus.strs(["ü", ""]))])
+            .Struct([.Byte(1), .Bool(true), .Int16(-1), .Uint16(1), .Int32(-1), .Uint32(1), .Int64(-1), .Uint64(1), .Double(-0.5), .Path("/"), .Signature("a{sv}")])
+        ]
+        let echo = a.bus.call(dbus.Call { to: b.name.clone(), path: AT.clone(), interface: THING.clone(), member: "Echo", body: values.clone() })?
+        let failing = a.bus.call(dbus.Call { to: b.name.clone(), path: AT.clone(), interface: "", member: "Fail" })?
+        let unseen = a.bus.call(dbus.Call { to: b.name.clone(), path: AT.clone(), interface: THING.clone(), member: "Fail" })?
+        a.bus.forget(unseen)
+        let _ = a.settle()?
+        let asked = b.settle()?
+        assert asked.len() == 3
+        for e in asked {
+            let .Call(m) = e else { fail std.NotFound {} }
+            assert m.sender == a.name
+            if m.member == "Echo" { b.bus.reply(m, m.body.clone())? } else { b.bus.reply_error(m, "org.example.No", "I won't")? }
+        }
+        let _ = b.settle()?
+        assert a.settle()? == [
+            .Reply { serial: echo, result: .Ok(values.clone()) }
+            .Reply { serial: failing, result: .Err(dbus.Failure { name: "org.example.No", message: "I won't" }) }
+        ]
+
+        // Nobody there.
+        let missing = a.bus.call(dbus.Call { to: "org.example.Missing", path: AT.clone(), interface: THING.clone(), member: "Echo" })?
+        let answers = a.settle()?
+        assert answers.len() == 1 && answers[0] is .Reply { serial, result: .Err(e) } && serial == missing && e.name == "org.freedesktop.DBus.Error.ServiceUnknown"
+        // `a` exports nothing.
+        assert short(b.ask(mut a, AT, THING, "Echo", [])?) == "UnknownObject"
+        assert short(b.ask(mut a, "/", "org.freedesktop.DBus.Peer", "Ping", [])?) == "[]"
+
+        // Whoever waits for a program that leaves gets an error from the bus.
+        let left = a.bus.call(dbus.Call { to: b.name.clone(), path: AT.clone(), interface: THING.clone(), member: "Fail" })?
+        let _ = a.settle()?
+        let _ = b.settle()?
+        b.crash()?
+        let last: Vec<dbus.Event> = []
+        while last.is_empty() { last = a.settle()? }
+        assert last[0] is .Reply { serial, result: .Err(e) } && serial == left && e.name == "org.freedesktop.DBus.Error.NoReply"
+    }
+}
+
+test "names" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let a = d.join()?
+        defer a.leave()
+        let b = d.join()?
+        defer b.leave()
+        let c = d.join()?
+        defer c.leave()
+        a.bus.request_name(THING, dbus.NameOptions { allow_replacement: true })?
+        assert a.settle()? == [.NameAcquired(THING.clone())]
+        b.bus.request_name(THING, dbus.NameOptions {})?
+        assert b.settle()? == [.NameTaken { name: THING.clone(), waiting: true }]
+        c.bus.request_name(THING, dbus.NameOptions { queue: false })?
+        assert c.settle()? == [.NameTaken { name: THING.clone(), waiting: false }]
+        // The next in the queue gets it.
+        a.bus.release_name(THING)?
+        assert a.settle()? == [.NameLost(THING.clone())]
+        assert b.settle()? == [.NameAcquired(THING.clone())]
+        // `b` doesn't allow this.
+        c.bus.request_name(THING, dbus.NameOptions { queue: false, replace: true })?
+        assert c.settle()? == [.NameTaken { name: THING.clone(), waiting: false }]
+        // It allows it now, and waits to get it back.
+        b.bus.request_name(THING, dbus.NameOptions { allow_replacement: true })?
+        assert b.settle()? == []
+        c.bus.request_name(THING, dbus.NameOptions { replace: true })?
+        assert c.settle()? == [.NameAcquired(THING.clone())]
+        assert b.settle()? == [.NameLost(THING.clone())]
+        c.crash()?
+        let back = b.settle()?
+        while back.is_empty() { back = b.settle()? }
+        assert back == [.NameAcquired(THING.clone())]
+        a.bus.request_name(BUS, dbus.NameOptions {})?
+        let refused = a.settle()?
+        assert refused.len() == 1 && refused[0] is .NameRefused { name, .. } && name == BUS
+    }
+}
+
+test "signals and match rules" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let a = d.join()?
+        defer a.leave()
+        let b = d.join()?
+        defer b.leave()
+        let rule = dbus.Match { sender: b.name.clone(), path_namespace: "/org/example", interface: THING.clone(), member: "Said", arg0: "it's, \\ 'fine'" }
+        a.bus.add_match(rule)?
+        a.bus.add_match(dbus.Match { interface: THING.clone(), arg0_namespace: "com.example" })?
+        assert a.settle()? == []
+        let said = rule.arg0.clone()
+        for (path, member, word) in [(AT, "Said", said.clone()), ("/org/examples", "Said", said.clone()), (AT, "Say", said.clone()), (AT, "Said", "fine"), ("/", "Any", "com.example.a"), ("/", "Any", "com.examples")] {
+            b.bus.emit(dbus.Signal { path: path.clone(), interface: THING.clone(), member: member.clone(), body: [.Str(word.clone())] })?
+        }
+        // Only for `a`, without a rule.
+        b.bus.emit(dbus.Signal { path: "/", interface: "a.b", member: "Direct", to: a.name.clone() })?
+        let _ = b.settle()?
+        let got = ["${m.path} ${m.member}" for m in a.signals()?]
+        assert got == ["$AT Said", "/ Any", "/ Direct"]
+        a.bus.remove_match(rule)?
+        assert a.settle()? == []
+        b.bus.emit(dbus.Signal { path: AT.clone(), interface: THING.clone(), member: "Said", body: [.Str(said.clone())] })?
+        let _ = b.settle()?
+        assert a.settle()? == []
+        a.bus.add_match(dbus.Match { arg0_namespace: "not a name" })?
+        let refused = a.settle()?
+        assert refused.len() == 1 && refused[0] is .MatchRefused(f) && f.name == "org.freedesktop.DBus.Error.MatchRuleInvalid"
+    }
+}
+
+test "an exported object" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let a = d.join()?
+        defer a.leave()
+        let b = d.join()?
+        defer b.leave()
+        b.bus.export(AT, dbus.Interface {
+            name: THING.clone()
+            methods: [dbus.Method { name: "Add", takes: [("a", "i"), ("", "i")], returns: [("sum", "i")] }]
+            signals: [dbus.SignalSpec { name: "Added", args: [("sum", "i")] }]
+            properties: [dbus.Property { name: "Sum", value: .Int32(3) }, dbus.Property { name: "Names", value: dbus.strs([]) }]
+        })?
+        b.bus.export("/org/example/Thing/child/deep", dbus.Interface { name: "org.example.Child" })?
+        a.bus.add_match(dbus.Match { sender: b.name.clone() })?
+
+        for (path, interface, member, body, expected) in [
+            (AT, THING, "Add", dbus.strs(["1"]), "InvalidArgs"), (AT, THING, "Nothing", .Byte(1), "UnknownMethod"), (AT, "org.example.No", "Add", .Byte(1), "UnknownInterface")
+            ("/org/example/No", THING, "Add", .Byte(1), "UnknownObject"), ("/org/example/No", PROPERTIES, "GetAll", .Str(THING.clone()), "UnknownObject")
+            ("/org/example", THING, "Add", .Byte(1), "UnknownInterface")
+            (AT, PROPERTIES, "GetAll", .Str("org.example.No"), "UnknownInterface"), (AT, PROPERTIES, "GetAll", .Byte(1), "InvalidArgs")
+            (AT, PROPERTIES, "GetAll", .Str(PROPERTIES.clone()), "[Value.Dict { key: s, value: v, entries: [] }]")
+        ] { assert short(a.ask(mut b, path, interface, member, [body.clone()])?) == expected }
+        for (interface, name, expected) in [
+            (THING, "Sum", "[Value.Variant { value: Inside { one: [Value.Int32 { value: 3 }] } }]"), (THING, "No", "UnknownProperty"), ("org.example.No", "Sum", "UnknownInterface")
+        ] { assert short(a.ask(mut b, AT, PROPERTIES, "Get", [.Str(interface.clone()), .Str(name.clone())])?) == expected }
+        assert short(a.ask(mut b, AT, PROPERTIES, "Set", [.Str(THING.clone()), .Str("Sum"), dbus.variant(.Int32(1))])?) == "PropertyReadOnly"
+        assert short(a.ask(mut b, "/", "org.freedesktop.DBus.Peer", "GetMachineId", [])?) == "NotSupported"
+
+        let .Ok(all) = a.ask(mut b, AT, PROPERTIES, "GetAll", [.Str(THING.clone())])? else { fail std.NotFound {} }
+        assert all.len() == 1 && all[0] == dbus.dict([("Sum", .Int32(3)), ("Names", dbus.strs([]))])
+
+        let xml = short(a.ask(mut b, AT, "org.freedesktop.DBus.Introspectable", "Introspect", [])?)
+        for part in ["<interface name=\"org.example.Thing\">", "<arg name=\"a\" type=\"i\" direction=\"in\"/>", "<arg type=\"i\" direction=\"in\"/>", "<property name=\"Names\" type=\"as\" access=\"read\"/>", "<signal name=\"Added\">", "<node name=\"child\"/>"] {
+            assert xml.contains(part)
+        }
+        assert short(a.ask(mut b, "/org", "", "Introspect", [])?).contains("<node name=\"example\"/>")
+
+        // Changes are announced once, and only if there is one.
+        b.bus.set_property(AT, THING, "Sum", .Int32(3))?
+        b.bus.set_property(AT, THING, "Sum", .Int32(4))?
+        assert try { b.bus.set_property(AT, THING, "Sum", .Str("4"))?; false } catch { dbus.Invalid { .. } => true }
+        assert try { b.bus.set_property(AT, THING, "No", .Str("4"))?; false } catch { dbus.Invalid { .. } => true }
+        let _ = b.settle()?
+        let told = [m.body.clone() for m in a.signals()?]
+        assert told == [[.Str(THING.clone()), dbus.dict([("Sum", .Int32(4))]), dbus.strs([])]]
+        b.bus.unexport(AT, THING)
+        assert short(a.ask(mut b, AT, THING, "Add", [])?) == "UnknownInterface"
+    }
+}
+
+/// Settles both, and passes everything to the remote. Returns whether something changed.
+fn follow(mut a: Client, mut service: Client, mut r: dbus.Remote) -> bool needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let changed = false
+    // Enough rounds for: who is it, what are its properties, and once more.
+    for _ in 0..4 {
+        let _ = service.settle()?
+        for e in a.settle()? { if r.handle(mut a.bus, e) { changed = true } }
+    }
+    changed
+}
+
+fn Client.serve(mut c: Client, volume: f64) fails { dbus.Invalid } {
+    c.bus.export(AT, dbus.Interface { name: THING.clone(), properties: [dbus.Property { name: "Volume", value: .Double(volume) }, dbus.Property { name: "Title", value: .Str("one") }] })?
+    c.bus.request_name(THING, dbus.NameOptions { allow_replacement: true, replace: true, queue: false })?
+}
+
+test "a remote object, through restarts" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let a = d.join()?
+        defer a.leave()
+        let r = dbus.Remote.new(mut a.bus, THING, AT, THING)?
+        let other = d.join()?
+        defer other.leave()
+        assert !follow(mut a, mut other, mut r)? && !r.is_ready() && r.owner() is .None
+
+        // It starts.
+        let s = d.join()?
+        defer s.leave()
+        s.serve(0.5)?
+        assert follow(mut a, mut s, mut r)? && r.is_ready()
+        assert r.owner() == .Some(s.name) && r.get("Volume") is .Some(v) && v.f64() == .Some(0.5)
+        assert r.get("Nothing") is .None
+
+        // It changes something.
+        s.bus.set_property(AT, THING, "Volume", .Double(0.7))?
+        assert follow(mut a, mut s, mut r)? && r.get("Volume") is .Some(v) && v.f64() == .Some(0.7)
+
+        // Something is only named as changed. Here nothing else is.
+        s.bus.emit(dbus.Signal { path: AT.clone(), interface: PROPERTIES.clone(), member: "PropertiesChanged", body: [.Str(THING.clone()), dbus.dict([("Extra", .Byte(1))]), dbus.strs(["Title"])] })?
+        assert follow(mut a, mut s, mut r)? && r.get("Extra") is .None && r.get("Title") is .Some(_)
+
+        // Another program lies about it, and another object changes.
+        for (path, interface) in [(AT, THING), ("/org/example", THING), (AT, "org.example.Other")] {
+            let from_service = path != AT || interface != THING
+            let lie = dbus.Signal { path: path.clone(), interface: PROPERTIES.clone(), member: "PropertiesChanged", body: [.Str(interface.clone()), dbus.dict([("Title", .Str("lie"))]), dbus.strs([])], to: a.name.clone() }
+            if from_service { s.bus.emit(lie)? } else { other.bus.emit(lie)?; let _ = other.settle()? }
+        }
+        assert !follow(mut a, mut s, mut r)? && r.get("Title") is .Some(t) && t.str() == .Some("one")
+
+        // Its own signals arrive.
+        s.bus.emit(dbus.Signal { path: AT.clone(), interface: THING.clone(), member: "Beep" })?
+        let _ = s.settle()?
+        assert [r.sent(m) && m.named(THING, "Beep") for m in a.signals()?] == [true]
+
+        // Another program takes the name.
+        let t = d.join()?
+        defer t.leave()
+        t.serve(0.1)?
+        assert follow(mut a, mut t, mut r)? && r.owner() == .Some(t.name) && r.get("Volume") is .Some(v) && v.f64() == .Some(0.1)
+
+        // It ends, and starts again.
+        t.crash()?
+        while r.is_ready() { let _ = follow(mut a, mut s, mut r)? }
+        assert r.get("Volume") is .None && r.owner() is .None
+        let u = d.join()?
+        defer u.leave()
+        u.serve(0.2)?
+        assert follow(mut a, mut u, mut r)? && r.get("Volume") is .Some(v) && v.f64() == .Some(0.2)
+
+        // Calls go to it.
+        let ping = r.call(mut a.bus, "Nothing", [])?
+        let _ = a.settle()?
+        let _ = u.settle()?
+        let answers = a.settle()?
+        if answers.is_empty() { let _ = u.settle()?; answers = a.settle()? }
+        assert answers.len() == 1 && answers[0] is .Reply { serial, result: .Err(_) } && serial == ping
+
+        // After this, the bus sends nothing about it.
+        r.close(mut a.bus)
+        u.bus.set_property(AT, THING, "Volume", .Double(0.9))?
+        let _ = a.settle()?
+        u.bus.set_property(AT, THING, "Volume", .Double(0.8))?
+        u.crash()?
+        let _ = s.settle()?
+        assert a.settle()? == []
+    }
+}
+
+test "a remote object that doesn't say its properties" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let a = d.join()?
+        defer a.leave()
+        let s = d.join()?
+        defer s.leave()
+        s.serve(0.5)?
+        let r = dbus.Remote.new(mut a.bus, THING, AT, "org.example.Other")?
+        assert follow(mut a, mut s, mut r)? && r.is_ready()
+        assert r.failure() is .Some(f) && f.name == "org.freedesktop.DBus.Error.UnknownInterface"
+    }
+}
+
+test "names with a prefix" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let a = d.join()?
+        defer a.leave()
+        let s = d.join()?
+        defer s.leave()
+        for name in ["org.mpris.MediaPlayer2.mpv", "org.mpris.MediaPlayer2", "org.mpris.MediaPlayer2x.no"] { s.bus.request_name(name, dbus.NameOptions {})? }
+        let _ = s.settle()?
+        let n = dbus.Names.new(mut a.bus, "org.mpris.MediaPlayer2")?
+        let seen: Vec<dbus.NameChange> = []
+        for e in a.settle()? { for x in n.handle(e) { seen.push(x.clone()) } }
+        assert seen == [.Added("org.mpris.MediaPlayer2.mpv")]
+        s.bus.request_name("org.mpris.MediaPlayer2.vlc.instance7", dbus.NameOptions {})?
+        s.bus.release_name("org.mpris.MediaPlayer2.mpv")?
+        let _ = s.settle()?
+        seen.clear()
+        for e in a.settle()? { for x in n.handle(e) { seen.push(x.clone()) } }
+        assert seen == [.Added("org.mpris.MediaPlayer2.vlc.instance7"), .Removed("org.mpris.MediaPlayer2.mpv")]
+        n.close(mut a.bus)
+        let _ = a.settle()?
+        s.crash()?
+        assert a.settle()? == []
+    }
+}

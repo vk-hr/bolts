@@ -1,0 +1,291 @@
+/// Values as bytes. Padding is counted from the first byte of the message.
+namespace dbus
+
+/// The order of the bytes in a number.
+@derive(Copy, Eq, Show)
+pub enum Order { Little, Big }
+
+/// In bytes.
+const MAX_ARRAY: u64 = 0x400_0000
+/// Containers inside each other in one message. Variants count too.
+const MAX_DEPTH: u64 = 64
+
+/// How values of this type are aligned.
+priv fn alignment(code: u8) -> u64 {
+    match code {
+        'y' | 'g' | 'v' => 1
+        'n' | 'q' => 2
+        'x' | 't' | 'd' | '(' | '{' => 8
+        _ => 4
+    }
+}
+
+priv fn bad(reason: str) -> Invalid { Invalid { reason: reason.clone() } }
+
+// --- Reading ---
+
+/// Reads one whole message.
+@derive(Copy)
+struct Reader { bytes: [u8], order: Order, at: u64 }
+
+fn Reader.take(mut r: Reader, len: u64) -> [u8] fails { Invalid } {
+    if len > r.bytes.len() - r.at { fail bad("a value goes past the end") }
+    r.at += len
+    r.bytes[r.at - len..r.at]
+}
+
+fn Reader.align(mut r: Reader, to: u64) fails { Invalid } {
+    for b in r.take((to - r.at % to) % to)? { if b != 0 { fail bad("padding that isn't zero") } }
+}
+
+fn Reader.u8(mut r: Reader) -> u8 fails { Invalid } { r.take(1)?[0] }
+
+fn Reader.u16(mut r: Reader) -> u16 fails { Invalid } {
+    r.align(2)?
+    let b = r.take(2)?
+    if r.order is .Little { std.bytes.load_u16_le(b, 0) } else { std.bytes.load_u16_be(b, 0) }
+}
+
+fn Reader.u32(mut r: Reader) -> u32 fails { Invalid } {
+    r.align(4)?
+    let b = r.take(4)?
+    if r.order is .Little { std.bytes.load_u32_le(b, 0) } else { std.bytes.load_u32_be(b, 0) }
+}
+
+fn Reader.u64(mut r: Reader) -> u64 fails { Invalid } {
+    r.align(8)?
+    let b = r.take(8)?
+    if r.order is .Little { std.bytes.load_u64_le(b, 0) } else { std.bytes.load_u64_be(b, 0) }
+}
+
+/// Text of a known length, and the zero after it.
+priv fn Reader.text(mut r: Reader, len: u64) -> str fails { Invalid } {
+    let b = r.take(len + 1)?
+    if std.bytes.find_byte(b, 0, b.len(), 0) != len { fail bad("text that doesn't end where it says") }
+    std.bytes.to_str(b[..len]) catch { std.Malformed { .. } => fail bad("text that isn't UTF-8") }
+}
+
+fn Reader.str(mut r: Reader) -> str fails { Invalid } {
+    let len = r.u32()?
+    r.text(len.to_u64())?
+}
+
+fn Reader.signature(mut r: Reader) -> str fails { Invalid } {
+    let len = r.u8()?
+    let s = r.text(len.to_u64())?
+    if !is_signature(s) { fail bad("an invalid signature") }
+    s
+}
+
+/// The length of an array. Leaves the reader at the first item, or where it would be.
+fn Reader.array(mut r: Reader, code: u8) -> u64 fails { Invalid } {
+    let len = r.u32()?.to_u64()
+    if len > MAX_ARRAY { fail bad("an array of more than 64 MiB") }
+    r.align(alignment(code))?
+    if len > r.bytes.len() - r.at { fail bad("an array goes past the end") }
+    len
+}
+
+/// Reads the value of the type at `at` in `sig`, and moves `at` behind it. `sig` was checked.
+/// `depth` is how many containers this is in.
+fn Reader.value(mut r: Reader, sig: [u8], mut at: u64, depth: u64) -> Value fails { Invalid } {
+    let code = sig[at]
+    at += 1
+    if depth == MAX_DEPTH && (code == 'a' || code == '(' || code == 'v') { fail bad("more than 64 values inside each other") }
+    match code {
+        'y' => .Byte(r.u8()?)
+        'b' => {
+            let n = r.u32()?
+            if n > 1 { fail bad("a boolean that is $n") }
+            .Bool(n == 1)
+        }
+        'n' => .Int16(r.u16()?.to_i16())
+        'q' => .Uint16(r.u16()?)
+        'i' => .Int32(r.u32()?.to_i32())
+        'u' => .Uint32(r.u32()?)
+        'x' => .Int64(r.u64()?.to_i64())
+        't' => .Uint64(r.u64()?)
+        'd' => .Double(std.f64.from_bits(r.u64()?))
+        's' => .Str(r.str()?)
+        'o' => {
+            let path = r.str()?
+            if !is_path(path) { fail bad("an invalid object path") }
+            .Path(path)
+        }
+        'g' => .Signature(r.signature()?)
+        'h' => .Fd(r.u32()?)
+        'v' => {
+            let inner = r.signature()?
+            if count_types(inner) != .Some(1) { fail bad("a variant that doesn't have one type") }
+            let start: u64 = 0
+            variant(r.value(inner, mut start, depth + 1)?)
+        }
+        '(' => {
+            r.align(8)?
+            let fields: Vec<Value> = []
+            while sig[at] != ')' { fields.push(r.value(sig, mut at, depth + 1)?) }
+            at += 1
+            .Struct(fields)
+        }
+        // Only `a` is left.
+        _ => r.items(sig, mut at, depth)?
+    }
+}
+
+priv fn Reader.items(mut r: Reader, sig: [u8], mut at: u64, depth: u64) -> Value fails { Invalid } {
+    let start = at
+    at = type_end(sig, start)
+    let len = r.array(sig[start])?
+    if sig[start] == 'y' { return .Bytes(r.take(len)?.to_vec()) }
+    let end = r.at + len
+    let out: Value = if sig[start] == '{' {
+        let entries: Vec<Entry> = []
+        if len > 0 && depth + 1 == MAX_DEPTH { fail bad("more than 64 values inside each other") }
+        while r.at < end {
+            r.align(8)?
+            let p = start + 1
+            let key = r.value(sig, mut p, depth + 2)?
+            entries.push(Entry { key, value: r.value(sig, mut p, depth + 2)? })
+        }
+        .Dict { key: text_of(sig[start + 1..start + 2]), value: text_of(sig[start + 2..at - 1]), entries }
+    } else {
+        let items: Vec<Value> = []
+        while r.at < end {
+            let p = start
+            items.push(r.value(sig, mut p, depth + 1)?)
+        }
+        .Array { of: text_of(sig[start..at]), items }
+    }
+    if r.at != end { fail bad("an array that doesn't end where it says") }
+    out
+}
+
+/// Part of a signature.
+fn text_of(sig: [u8]) -> str { std.text.from_utf8_lossy(sig) }
+
+// --- Writing ---
+
+/// Writes one whole message.
+struct Writer { out: std.bytes.Bytes, order: Order }
+
+fn Writer.align(mut w: Writer, to: u64) {
+    for _ in 0..(to - w.out.len() % to) % to { w.out.push_byte(0) }
+}
+
+fn Writer.u16(mut w: Writer, n: u16) {
+    w.align(2)
+    if w.order is .Little { w.out.push_u16_le(n) } else { w.out.push_u16_be(n) }
+}
+
+fn Writer.u32(mut w: Writer, n: u32) {
+    w.align(4)
+    if w.order is .Little { w.out.push_u32_le(n) } else { w.out.push_u32_be(n) }
+}
+
+fn Writer.u64(mut w: Writer, n: u64) {
+    w.align(8)
+    if w.order is .Little { w.out.push_u64_le(n) } else { w.out.push_u64_be(n) }
+}
+
+/// Changes a number that was written before.
+fn Writer.patch(mut w: Writer, at: u64, n: u32) {
+    if w.order is .Little { w.out.put_u32_le(at, n) } else { w.out.put_u32_be(at, n) }
+}
+
+fn Writer.str(mut w: Writer, s: str) fails { Invalid } {
+    let b: [u8] = s
+    if std.bytes.find_byte(b, 0, b.len(), 0) < b.len() { fail bad("text with a zero byte") }
+    if b.len() > MAX_MESSAGE { fail bad("text that is too long") }
+    w.u32(b.len().to_u32())
+    w.out.push_bytes(b)
+    w.out.push_byte(0)
+}
+
+fn Writer.signature(mut w: Writer, s: str) fails { Invalid } {
+    if !is_signature(s) { fail bad("$s isn't a signature") }
+    w.out.push_byte(s.len().to_u8())
+    w.out.push_str(s)
+    w.out.push_byte(0)
+}
+
+/// Starts an array, and returns where its items start. End it with [[Writer.end_array]].
+fn Writer.array(mut w: Writer, code: u8) -> (u64, u64) {
+    w.u32(0)
+    let size = w.out.len() - 4
+    w.align(alignment(code))
+    (size, w.out.len())
+}
+
+fn Writer.end_array(mut w: Writer, start: (u64, u64)) fails { Invalid } {
+    let len = w.out.len() - start.1
+    if len > MAX_ARRAY { fail bad("an array of more than 64 MiB") }
+    w.patch(start.0, len.to_u32())
+}
+
+/// Writes a value of the type at `at` in `sig`, and moves `at` behind it. `sig` was checked, and
+/// says what the value has to be.
+fn Writer.value(mut w: Writer, v: Value, sig: [u8], mut at: u64, depth: u64) fails { Invalid } {
+    let code = sig[at]
+    let start = at + 1
+    at = type_end(sig, at)
+    if depth == MAX_DEPTH && (code == 'a' || code == '(' || code == 'v') { fail bad("more than 64 values inside each other") }
+    match v {
+        .Byte { value } if code == 'y' => w.out.push_byte(value)
+        .Bool { value } if code == 'b' => w.u32(if value { 1 } else { 0 })
+        .Int16 { value } if code == 'n' => w.u16(value.to_u16())
+        .Uint16 { value } if code == 'q' => w.u16(value)
+        .Int32 { value } if code == 'i' => w.u32(value.to_u32())
+        .Uint32 { value } if code == 'u' => w.u32(value)
+        .Int64 { value } if code == 'x' => w.u64(value.to_u64())
+        .Uint64 { value } if code == 't' => w.u64(value)
+        .Double { value } if code == 'd' => w.u64(std.f64.to_bits(value))
+        .Str { value } if code == 's' => w.str(value)?
+        .Path { value } if code == 'o' => {
+            if !is_path(value) { fail bad("$value isn't an object path") }
+            w.str(value)?
+        }
+        .Signature { value } if code == 'g' => w.signature(value)?
+        .Variant { value } if code == 'v' => {
+            let inner = value.one[0].signature()
+            if count_types(inner) != .Some(1) { fail bad("a variant can't hold $inner") }
+            w.signature(inner)?
+            let p: u64 = 0
+            w.value(value.one[0], inner, mut p, depth + 1)?
+        }
+        .Struct { fields } if code == '(' => {
+            w.align(8)
+            let p = start
+            for f in fields {
+                if sig[p] == ')' { fail bad("a struct with too many fields") }
+                w.value(f, sig, mut p, depth + 1)?
+            }
+            if sig[p] != ')' { fail bad("a struct with too few fields") }
+        }
+        .Bytes { value } if code == 'a' && sig[start] == 'y' => {
+            let a = w.array('y')
+            w.out.push_bytes(value)
+            w.end_array(a)?
+        }
+        .Array { items, .. } if code == 'a' && sig[start] != '{' => {
+            let a = w.array(sig[start])
+            for i in items {
+                let p = start
+                w.value(i, sig, mut p, depth + 1)?
+            }
+            w.end_array(a)?
+        }
+        .Dict { entries, .. } if code == 'a' && sig[start] == '{' => {
+            if !entries.is_empty() && depth + 1 == MAX_DEPTH { fail bad("more than 64 values inside each other") }
+            let a = w.array('{')
+            for e in entries {
+                w.align(8)
+                let p = start + 1
+                w.value(e.key, sig, mut p, depth + 2)?
+                w.value(e.value, sig, mut p, depth + 2)?
+            }
+            w.end_array(a)?
+        }
+        .Fd { .. } => fail bad("descriptors can't be sent yet")
+        _ => fail bad("a ${v.signature()} where ${text_of(sig[start - 1..at])} should be")
+    }
+}
