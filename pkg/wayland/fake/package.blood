@@ -1,0 +1,6 @@
+/// `wayland.fake`: a compositor for tests. It draws nothing and does no I/O.
+Package {
+    name: "wayland.fake"
+    caps: []
+    deps: [Dep { name: "wayland" }, Dep { name: "wayland.protocols" }]
+}
