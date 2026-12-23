@@ -635,6 +635,17 @@ bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t
     return ok;
 }
 
+bool ui_text_measure_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
+    bool ok = ui_text_register_face(t, face, spec, spec_len, weight);
+    ui_measure_note_face(t, face, spec, spec_len, weight, ok);
+    return ok;
+}
+
+void ui_text_measure_destroy(UiText *t) {
+    ui_measure_forget_text(t);
+    ui_text_destroy(t);
+}
+
 static void drop_image(Image *im) {
     if (im->group) wgpuBindGroupRelease(im->group);
     if (im->view) wgpuTextureViewRelease(im->view);
