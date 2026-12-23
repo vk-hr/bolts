@@ -287,6 +287,46 @@ priv fn example(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Fs, std.sys.Proc
     assert l.draw("eDP-1:top")?.words() == ["1", "web", "A window", "Terminal", "13:05"]
     assert l.click("eDP-1:top", "13:05")?.surfaces.len() == 2
     assert l.draw("eDP-1:top/=clock")?.words() == ["Thursday, 01 January 1970", "Calendar"]
+
+    // With something from each service.
+    let s = state()
+    s.battery = .Some(bolts.Battery { percent: 81, charge: .Charging })
+    s.players = [bolts.Player { id: "mpv", name: "mpv", playback: .Playing, title: "A song", artist: "Someone" }]
+    s.tray = [bolts.TrayItem { id: "one", title: "Chat", menu: [
+        bolts.MenuItem { id: 1, label: "Mute", checked: .Some(true) }
+        bolts.MenuItem { id: 2, label: "Old", enabled: false }
+        bolts.MenuItem { id: 3, label: "Status", children: [bolts.MenuItem { id: 4, label: "Away" }] }
+    ] }]
+    s.notifications = [
+        bolts.Notification { id: 7, app: "mail", title: "Two letters", body: "for you", choices: [bolts.Choice { key: "read", label: "Read" }], unix: 0, toast: true }
+        bolts.Notification { id: 6, app: "mail", title: "", unix: 0 }
+    ]
+    let (bar, toasts) = ("eDP-1:top", "eDP-1:panel:toasts")
+    let shown = l.set_state(s)?
+    assert [f.id.clone() for f in shown.surfaces].contains(toasts)
+    let _ = l.click(bar, "13:05")?
+    assert l.draw(bar)?.words() == ["1", "web", "A window", "❚❚", "A song", "Chat", "81%", "✉ 2", "Terminal", "13:05"]
+    // Only the one whose time isn't up.
+    assert l.draw(toasts)?.words() == ["Two letters", "for you", "✕", "Read"]
+    assert l.click(toasts, "Read")?.actions == [.ChooseNotification { id: 7, key: "read" }]
+    assert l.click(toasts, "✕")?.actions == [.CloseNotification { id: 7 }]
+    assert l.click(toasts, "Two letters")?.actions == [.CloseNotification { id: 7 }]
+
+    assert l.click(bar, "❚❚")?.actions == [.PlayPause { player: "mpv" }]
+    let _ = l.click(bar, "A song")?
+    assert l.click("$bar/=track", "▶▶")?.actions == [.NextTrack { player: "mpv" }]
+    let _ = l.click(bar, "✉ 2")?
+    assert l.draw("$bar/=news")?.words() == ["Two letters", "for you", "✕", "Read", "mail", "✕"]
+
+    assert l.click(bar, "Chat")?.actions == [.ActivateTray { item: "one" }]
+    let opened = l.click_with(bar, "Chat", .Right)?
+    assert opened.actions == [.OpenMenu { item: "one" }] && opened.menus == ["one"]
+    let menu = opened.surfaces[1].id
+    let old = l.click(menu, "Old")?
+    assert old.actions.is_empty() && old.menus == ["one"]
+    let sub = l.click(menu, "Status")?.surfaces[2].id
+    let chosen = l.click(sub, "Away")?
+    assert chosen.actions == [.ChooseMenu { item: "one", id: 4 }] && chosen.menus.is_empty()
 }
 
 // One test, for the sake of the build folder. With the unoptimised compiler from Blood's `dev`
