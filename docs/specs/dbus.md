@@ -10,7 +10,7 @@ Pure Blood, `caps: []`, no I/O, no clock. It never depends on Bolts. You connect
 let bus = dbus.Connection.new()               // authenticates and says Hello by itself
 bus.feed(bytes)                               // what the socket sent
 let out = bus.output()                        // what to send, until bus.sent(n)
-while bus.next() is .Some(event) { ... }      // Connected, Reply, Signal, Call, NameLost ...
+while bus.next()? is .Some(event) { ... }      // Connected, Reply, Signal, Call, NameLost ...
 let serial = bus.call(dbus.Call { to: "org.freedesktop.UPower", path, interface, member, body })
 ```
 
@@ -23,7 +23,7 @@ let serial = bus.call(dbus.Call { to: "org.freedesktop.UPower", path, interface,
 | Addresses | Reads `$DBUS_SESSION_BUS_ADDRESS` and finds the system bus's socket |
 
 - **Authentication** is `EXTERNAL`. We don't ask to pass descriptors. The login manager's inhibitors need that in milestone 4, so leave room for it.
-- **Limits.** The specification's limits hold: 128 MiB for a message, 64 MiB for an array, 32 levels of arrays and of structs. The caller can set a lower limit for a message. Bolts uses 16 MiB.
+- **Limits.** The specification's limits hold: 128 MiB for a message, 64 MiB for an array, 32 levels of arrays and of structs in a signature, and 64 levels of anything in a message. The caller can set a lower limit for a message. Bolts uses 16 MiB.
 - **A message that breaks the format ends the connection**, as the specification demands, and is an error. One that is only unexpected is skipped. Input never traps.
 - **A call without an answer** is the caller's to time out, because the library has no clock. A reply after that is ignored.
 
@@ -31,9 +31,9 @@ let serial = bus.call(dbus.Call { to: "org.freedesktop.UPower", path, interface,
 
 This is what makes a service that restarts come back, so every service uses it.
 
-1. Follow the name's owner: match `NameOwnerChanged` for it, then ask `GetNameOwner`.
-2. When there is an owner, match `PropertiesChanged` from the object, then ask `GetAll`. In that order, or a change in between gets lost.
-3. Apply changes. Properties that are only named as invalidated are asked for again.
+1. Match `NameOwnerChanged` for the name and all signals of the object, then ask `GetNameOwner`. In that order, or a change in between gets lost. The bus keeps both rules when the owner changes.
+2. When there is an owner, ask `GetAll`.
+3. Apply `PropertiesChanged`. If properties are only named as invalidated, ask `GetAll` again.
 4. When the owner goes, the properties are empty. When it returns, start at 2.
 
 Changes from an earlier owner are ignored.
@@ -46,7 +46,7 @@ Changes from an earlier owner are ignored.
 
 ## Done when
 
-- [ ] An example without Bolts shows a service's properties and follows changes
-- [ ] It exports an object that another D-Bus program can call and introspect
-- [ ] A service that restarts is followed
-- [ ] `dbus` has a README
+- [x] An example without Bolts shows a service's properties and follows changes
+- [x] It exports an object that another D-Bus program can call and introspect
+- [x] A service that restarts is followed
+- [x] `dbus` has a README

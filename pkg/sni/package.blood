@@ -1,0 +1,7 @@
+/// `sni`: tray items and their menus (StatusNotifierItem and com.canonical.dbusmenu). It does no I/O.
+Package {
+    name: "sni"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
+    deps: [Dep { name: "dbus" }]
+}

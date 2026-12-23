@@ -1,0 +1,45 @@
+namespace bolts.services
+
+priv fn icon(name: str) -> Source { .Icon { name: name.clone() } }
+
+test "a picture keeps its number while someone shows it, and is loaded once" {
+    let p = Pictures {}
+    p.begin()
+    let a = p.number(icon("a"), 24)
+    assert a.id == 1 && p.number(icon("a"), 24) == a && p.number(icon("a"), 48).id == 2
+    let round = p.end()
+    assert [l.id for l in round.load] == [1, 2] && round.free.is_empty()
+    p.begin()
+    assert p.number(icon("a"), 24) == a
+    assert p.end() == Round { load: [], free: [2] }
+    // 2 is free, but another one is less likely to be on screen still.
+    p.begin()
+    assert p.number(icon("b"), 24).id == 3
+}
+
+test "a picture that can't be loaded is no picture, until nobody asks for it" {
+    let p = Pictures {}
+    p.begin()
+    let _ = p.number(icon("gone"), 24)
+    let _ = p.end()
+    p.fail(1)
+    p.begin()
+    assert p.number(icon("gone"), 24) == bolts.Picture {}
+    assert p.end() == Round { load: [], free: [] }
+    p.begin()
+    assert p.end().free == [1]
+    p.begin()
+    assert p.number(icon("gone"), 24).id == 2
+}
+
+test "there are 256 pictures at most" {
+    let p = Pictures {}
+    p.begin()
+    for i in 0..256 { assert p.number(icon("$i"), 24).id != 0 }
+    assert p.number(icon("one more"), 24).id == 0
+    let _ = p.end()
+    p.begin()
+    let _ = p.end()
+    p.begin()
+    assert p.number(icon("one more"), 24).id == 1
+}

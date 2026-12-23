@@ -3,7 +3,14 @@
 Package {
     name: "bolts.services"
     caps: []
-    test_caps: [.Fs]
-    deps: [Dep { name: "bolts", allow_ffi: true }, Dep { name: "bolts.settings" }, Dep { name: "niri" }]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
+    deps: [
+        Dep { name: "bolts", allow_ffi: true }
+        Dep { name: "bolts.pictures" }
+        Dep { name: "bolts.settings" }
+        Dep { name: "dbus" }
+        Dep { name: "niri" }
+        Dep { name: "sni" }
+    ]
     ffi: Ffi {}
 }

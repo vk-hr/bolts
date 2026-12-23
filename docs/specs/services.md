@@ -4,12 +4,24 @@ Battery, media, tray and notifications: what each does and which part of `bolts.
 
 ## Shape
 
-Each service is a struct in `bolts.services` without I/O. It is given a `dbus.Connection`, events from it and the time, changes its part of the state, and says when it needs the time again.
+Each service is a struct in `bolts.services` without I/O. They all have the same functions, so that the host treats them alike. `now` is `std.sys.Clock.now()`, in nanoseconds.
+
+```blood
+pub fn Battery.new(mut bus: dbus.Connection, ...) -> Battery fails { dbus.Invalid }   // on every new connection
+pub fn Battery.handle(mut b: Battery, mut bus: dbus.Connection, event: dbus.Event, now: u64) -> bool   // whether `fill` gives something else now
+pub fn Battery.fill(b: Battery, mut pictures: Pictures, mut state: bolts.State)       // replaces its part of the state
+pub fn Battery.act(mut b: Battery, mut bus: dbus.Connection, action: bolts.Action, now: u64) -> bool   // whether `fill` gives something else now
+pub fn Battery.wake_at(b: Battery) -> Option<u64>
+pub fn Battery.wake(mut b: Battery, mut bus: dbus.Connection, now: u64) -> bool       // when that time has come
+```
+
+A service leaves out what it doesn't need.
 
 - Each fills only its own part, and says whether that changed.
-- Pictures leave a service as a request: a name, a path or pixels. The host turns them into a `bolts.Picture`.
+- `fill` asks `Pictures.number` for each picture it shows, by name, path or pixels, and gets a `bolts.Picture`. The host loads what is new before anyone sees the state.
 - Everything that other programs send is untrusted. Text is cut to 1024 bytes, lists have a limit, and markup is removed.
 - A missing service leaves its part empty and is no problem. When it comes back, so does its part.
+- A call that isn't answered within 5 seconds is forgotten.
 
 ## Battery
 

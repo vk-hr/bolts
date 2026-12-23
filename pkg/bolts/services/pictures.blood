@@ -1,0 +1,70 @@
+/// Numbers for the pictures that services show. The host loads what is behind them.
+namespace bolts.services
+
+/// Where a picture comes from.
+@derive(Eq, Show)
+pub enum Source {
+    /// An icon of the user's theme. `folders` are looked in first. `app` is for an app's own icon,
+    /// whose name must not be shortened.
+    Icon { name: str, folders: Vec<str> = [], app: bool = false }
+    /// A PNG or JPEG file that another program named, as an absolute path.
+    File { path: str }
+    Pixels { pixels: bolts.pictures.Pixels }
+}
+
+/// What the renderer holds.
+const MAX_PICTURES: u32 = 256
+
+priv struct Numbered { id: u32, source: Source, size: u32, used: bool, failed: bool = false }
+
+/// Hands out the numbers of [[bolts.Picture]]. In each round, services ask for every picture they
+/// show, and those that nobody asked for become free.
+///
+/// The host runs a round whenever a service changed: [[Pictures.begin]], each service's `fill`, then
+/// [[Pictures.end]], and loads what that returns. If one can't be loaded, it says so with
+/// [[Pictures.fail]] and runs another round, so that the state never has a number without a picture.
+pub struct Pictures {
+    priv known: Vec<Numbered> = []
+    priv last: u32 = 0
+    priv fresh: Vec<Load> = []
+}
+
+/// A picture to load, at most `size` pixels on each side, before the state is shown.
+@derive(Eq, Show)
+pub struct Load { pub id: u32, pub source: Source, pub size: u32 }
+
+/// What a round changed.
+@derive(Eq, Show)
+pub struct Round { pub load: Vec<Load>, pub free: Vec<u32> }
+
+pub fn Pictures.begin(mut p: Pictures) { for n in mut p.known { n.used = false } }
+
+/// The number for a picture. The same source and size keep theirs. No picture if it can't be loaded, or if
+/// there are too many.
+pub fn Pictures.number(mut p: Pictures, source: Source, size: u32) -> bolts.Picture {
+    for n in mut p.known {
+        if n.size != size || n.source != source { continue }
+        n.used = true
+        return bolts.Picture { id: if n.failed { 0 } else { n.id } }
+    }
+    let id = p.last
+    // In turn, so that a number isn't used again right after it became free.
+    for _ in 0..MAX_PICTURES {
+        id = id % MAX_PICTURES + 1
+        if p.known.any({ n => n.id == id }) { continue }
+        p.last = id
+        p.known.push(Numbered { id, source: source.clone(), size, used: true })
+        p.fresh.push(Load { id, source: source.clone(), size })
+        return bolts.Picture { id }
+    }
+    bolts.Picture {}
+}
+
+pub fn Pictures.end(mut p: Pictures) -> Round {
+    let free = [n.id for n in p.known if !n.used]
+    p.known.retain { n => n.used }
+    Round { load: std.mem.take(mut p.fresh), free }
+}
+
+/// The picture with this number couldn't be loaded. It isn't tried again while someone asks for it.
+pub fn Pictures.fail(mut p: Pictures, id: u32) { for n in mut p.known { if n.id == id { n.failed = true } } }
