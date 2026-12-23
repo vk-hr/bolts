@@ -1,0 +1,235 @@
+/// Decides what to open, change, close and draw. Pure code: `windows.blood` carries it out.
+namespace bolts.windows
+
+/// Where a surface sticks to its output. It is as long as that edge.
+@derive(Eq, Show, Copy)
+pub enum Edge { Top, Bottom, Left, Right }
+
+/// A surface that should exist while its output is connected.
+@derive(Eq, Show)
+pub struct Surface {
+    /// Identifies it, so each surface needs its own.
+    pub id: str
+    /// The name of a connected monitor or of one that may come, such as `eDP-1`.
+    pub output: str
+    pub edge: Edge
+    /// How far it reaches from the edge, in logical pixels. At least 1, and at most the output.
+    pub size: u32
+    /// Whether other windows make room for it.
+    pub reserve: bool = true
+    /// Whether what is behind it shows where nothing is drawn.
+    pub transparent: bool = false
+}
+
+/// A connected monitor. The size is in logical pixels.
+@derive(Eq, Show)
+pub struct Output { pub name: str, pub width: u32, pub height: u32 }
+
+/// A surface that waits to be drawn, and what a frame for it must fit.
+@derive(Eq, Show)
+pub struct Ready { pub id: str, pub size: bolts.gfx.Size, pub scale: bolts.gfx.Scale }
+
+/// How often drawing may fail in a row.
+const MAX_FAILURES: u32 = 3
+
+/// `global` is the output's number on this connection. It gets a new one when it returns.
+@derive(Eq, Show)
+struct Monitor { global: u32, output: Output }
+
+/// A surface that is open, or about to be.
+@derive(Eq, Show)
+struct Shown {
+    /// Never used again, unlike the id.
+    key: u64
+    global: u32
+    surface: Surface
+    /// The size the compositor chose. Before that, nothing may be drawn.
+    size: Option<bolts.gfx.Size> = .None
+    scale: bolts.gfx.Scale = bolts.gfx.Scale {}
+    changed: bool = true
+    /// Whether the last frame hasn't been shown yet.
+    waiting: bool = false
+    failures: u32 = 0
+    /// The compositor closed it. It stays in the list so that it doesn't open again right away.
+    closed: bool = false
+}
+
+@derive(Eq, Show)
+enum Step {
+    Open { key: u64, global: u32, surface: Surface }
+    /// Its edge, size or reserved space is different.
+    Change { key: u64, surface: Surface }
+    Close { key: u64 }
+}
+
+struct Plan {
+    wanted: Vec<Surface> = []
+    monitors: Vec<Monitor> = []
+    shown: Vec<Shown> = []
+    /// What `windows.blood` still has to do, in order.
+    todo: Vec<Step> = []
+    last: u64 = 0
+}
+
+/// Replaces what is wanted.
+fn Plan.want(mut p: Plan, move surfaces: Vec<Surface>) {
+    p.wanted = move surfaces
+    p.update()
+}
+
+/// Returns whether anything is different.
+fn Plan.connect(mut p: Plan, global: u32, output: Output) -> bool {
+    if p.monitors.find_index({ m => m.global == global }) is .Some(i) {
+        if p.monitors[i].output == output { return false }
+        p.monitors[i].output = output.clone()
+    } else {
+        p.monitors.push(Monitor { global, output: output.clone() })
+    }
+    p.update()
+    true
+}
+
+/// Returns whether it was there.
+fn Plan.disconnect(mut p: Plan, global: u32) -> bool {
+    let before = p.monitors.len()
+    p.monitors.retain { m => m.global != global }
+    p.update()
+    p.monitors.len() != before
+}
+
+/// The connected output of that name. If it returned before it left, the newest.
+priv fn Plan.monitor(p: Plan, name: str) -> Option<view Monitor> {
+    for i in 0..p.monitors.len() {
+        let at = p.monitors.len() - 1 - i
+        if p.monitors[at].output.name == name { return p.monitors.get_view(at) }
+    }
+    .None
+}
+
+/// Compares what is wanted with what is shown, and adds what to do about it.
+priv fn Plan.update(mut p: Plan) {
+    let targets: Vec<(u32, Surface)> = []
+    for s in p.wanted {
+        if targets.any({ t => t.1.id == s.id }) { continue }
+        if p.monitor(s.output) is .Some(m) {
+            let room = if s.edge is .Top | .Bottom { m.output.height } else { m.output.width }
+            // The compositor ends the connection over a size of 0.
+            targets.push((m.global, Surface { size: std.num.max(1u32, std.num.min(s.size, room)), ..s.clone() }))
+        }
+    }
+    // First those that go, so that new ones find the space free.
+    for s in p.shown {
+        let stays = targets.any { t => t.1.id == s.surface.id && t.0 == s.global }
+        if !stays && !s.closed { p.todo.push(.Close { key: s.key }) }
+    }
+    p.shown.retain { s => targets.any { t => t.1.id == s.surface.id && t.0 == s.global } }
+    for (global, surface) in targets {
+        if p.shown.find_index({ s => s.surface.id == surface.id }) is .Some(i) {
+            let old = p.shown[i].surface.clone()
+            if old == surface { continue }
+            p.shown[i].surface = surface.clone()
+            if p.shown[i].closed { continue }
+            if old.transparent != surface.transparent { p.shown[i].changed = true }
+            if (Surface { transparent: old.transparent, ..surface.clone() }) != old { p.todo.push(.Change { key: p.shown[i].key, surface: surface.clone() }) }
+        } else {
+            p.last += 1
+            p.shown.push(Shown { key: p.last, global, surface: surface.clone() })
+            p.todo.push(.Open { key: p.last, global, surface: surface.clone() })
+        }
+    }
+}
+
+/// The place of a surface that is open.
+fn Plan.find(p: Plan, key: u64) -> Option<u64> { p.shown.find_index { s => s.key == key && !s.closed } }
+
+/// The surfaces to draw now: open, with a size, different from what is on screen, and with the
+/// last frame shown.
+fn Plan.ready(p: Plan) -> Vec<Ready> {
+    let out: Vec<Ready> = []
+    for s in p.shown {
+        if s.closed || s.waiting || !s.changed { continue }
+        if s.size is .Some(size) { out.push(Ready { id: s.surface.id.clone(), size, scale: s.scale }) }
+    }
+    out
+}
+
+fn Plan.redraw(mut p: Plan, id: str) { for s in mut p.shown { if s.surface.id == id { s.changed = true } } }
+
+/// The compositor chose a size. 0 leaves it to us.
+fn Plan.configure(mut p: Plan, key: u64, width: u32, height: u32) {
+    let .Some(i) = p.find(key) else { return }
+    let s = p.shown[i].surface.clone()
+    let output = if p.monitor(s.output) is .Some(m) { m.output.clone() } else { Output { name: "", width: 1, height: 1 } }
+    let (w, h) = if s.edge is .Top | .Bottom { (output.width, s.size) } else { (s.size, output.height) }
+    let size = bolts.gfx.Size { width: if width == 0 { w } else { width }, height: if height == 0 { h } else { height } }
+    if p.shown[i].size == .Some(size) { return }
+    p.shown[i].size = .Some(size)
+    p.shown[i].changed = true
+}
+
+fn Plan.rescale(mut p: Plan, key: u64, scale: bolts.gfx.Scale) {
+    let .Some(i) = p.find(key) else { return }
+    if scale.in_120ths == 0 || p.shown[i].scale == scale { return }
+    p.shown[i].scale = scale
+    p.shown[i].changed = true
+}
+
+/// A frame is on its way to the screen.
+fn Plan.drew(mut p: Plan, key: u64) {
+    let .Some(i) = p.find(key) else { return }
+    p.shown[i].changed = false
+    p.shown[i].waiting = true
+    p.shown[i].failures = 0
+}
+
+/// Drawing failed. That is normal for a window that is going away, so it is tried again after
+/// hearing from the compositor. Returns whether it failed too often.
+fn Plan.failed(mut p: Plan, key: u64) -> bool {
+    let .Some(i) = p.find(key) else { return false }
+    p.shown[i].changed = true
+    p.shown[i].waiting = true
+    p.shown[i].failures += 1
+    p.shown[i].failures >= MAX_FAILURES
+}
+
+/// The compositor is ready for the next frame.
+fn Plan.presented(mut p: Plan, key: u64) { if p.find(key) is .Some(i) { p.shown[i].waiting = false } }
+
+/// The compositor closed it, usually because the output is about to go.
+fn Plan.closed(mut p: Plan, key: u64) { if p.find(key) is .Some(i) { p.shown[i].closed = true } }
+
+/// What an output has said about itself so far.
+struct Details {
+    name: str = ""
+    /// In real pixels, before it is turned.
+    mode: bolts.gfx.Size = bolts.gfx.Size { width: 0, height: 0 }
+    turned: bool = false
+    /// Real pixels per logical one, rounded up to a whole number.
+    factor: u32 = 1
+    /// The exact size from `xdg_output`.
+    logical: Option<bolts.gfx.Size> = .None
+}
+
+fn Details.apply(mut d: Details, e: wayland.protocols.WlOutput.Event) {
+    match e {
+        .Name { name } => d.name = name.clone()
+        .Geometry { transform, .. } => d.turned = transform is .N90 | .N270 | .Flipped90 | .Flipped270
+        .Mode { flags, width, height, .. } => if flags.has(wayland.protocols.WlOutput.Mode.CURRENT) { d.mode = bolts.gfx.Size { width: positive(width), height: positive(height) } }
+        .Scale { factor } => d.factor = positive(factor)
+        .Done | .Description { .. } => ()
+    }
+}
+
+/// Without `xdg_output` the size is too small at scales such as 1.5, which `wl_output` rounds up.
+fn Details.output(d: Details) -> Output {
+    let (width, height) = if d.logical is .Some(size) { (size.width, size.height) } else {
+        let (w, h) = (d.mode.width / d.factor, d.mode.height / d.factor)
+        if d.turned { (h, w) } else { (w, h) }
+    }
+    Output { name: d.name.clone(), width, height }
+}
+
+/// For compositors that can't tell us fractional scales.
+fn Details.whole_scale(d: Details) -> bolts.gfx.Scale { bolts.gfx.Scale { in_120ths: d.factor * 120 } }
+
+fn positive(n: i32) -> u32 { std.num.max(n, 1).to_u32() }

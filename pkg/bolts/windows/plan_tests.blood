@@ -1,0 +1,201 @@
+namespace bolts.windows
+
+priv fn bar(id: str, output: str) -> Surface { Surface { id: id.clone(), output: output.clone(), edge: .Top, size: 30 } }
+priv fn output(name: str) -> Output { Output { name: name.clone(), width: 1920, height: 1080 } }
+
+/// What was decided since the last call, as `open 1 bar on 7`, `change 1` and `close 1`.
+priv fn done(mut p: Plan) -> Vec<str> {
+    [match step {
+        .Open { key, global, surface } => "open $key ${surface.id} on $global"
+        .Change { key, surface } => "change $key"
+        .Close { key } => "close $key"
+    } for step in std.mem.take(mut p.todo)]
+}
+priv fn ready(p: Plan) -> Vec<str> { [r.id.clone() for r in p.ready()] }
+
+/// One output, 7, with a bar, 1, that is on screen.
+priv fn on_screen() -> Plan {
+    let p = Plan {}
+    let _ = p.connect(7, output("A"))
+    p.want([bar("bar", "A")])
+    p.configure(1, 1920, 30)
+    p.drew(1)
+    p.presented(1)
+    let _ = done(mut p)
+    p
+}
+
+test "surfaces open once their output is there, in any order" {
+    let p = Plan {}
+    p.want([bar("one", "A"), bar("two", "B")])
+    assert done(mut p) == []
+    assert p.connect(7, output("B"))
+    assert done(mut p) == ["open 1 two on 7"]
+    assert p.connect(8, output("A"))
+    assert done(mut p) == ["open 2 one on 8"]
+    p.want([bar("one", "A"), bar("two", "B"), bar("three", "B")])
+    assert done(mut p) == ["open 3 three on 7"]
+}
+
+test "wanting the same again changes nothing" {
+    let p = on_screen()
+    p.want([bar("bar", "A")])
+    assert !p.connect(7, output("A"))
+    assert done(mut p) == [] && ready(p) == []
+}
+
+test "a surface that is no longer wanted closes before others open" {
+    let p = on_screen()
+    p.want([bar("other", "A")])
+    assert done(mut p) == ["close 1", "open 2 other on 7"]
+}
+
+test "wanting and unwanting before anything happened still ends right" {
+    let p = on_screen()
+    p.want([])
+    p.want([bar("bar", "A")])
+    p.want([])
+    assert done(mut p) == ["close 1", "open 2 bar on 7", "close 2"]
+}
+
+test "a different size, edge or reserved space keeps the surface" {
+    let p = on_screen()
+    for changed in [Surface { size: 40, ..bar("bar", "A") }, Surface { edge: .Left, ..bar("bar", "A") }, Surface { reserve: false, ..bar("bar", "A") }] {
+        p.want([changed.clone()])
+        assert done(mut p) == ["change 1"]
+        // The compositor hasn't answered yet.
+        assert ready(p) == []
+    }
+}
+
+test "a different transparency only needs a new frame" {
+    let p = on_screen()
+    p.want([Surface { transparent: true, ..bar("bar", "A") }])
+    assert done(mut p) == [] && ready(p) == ["bar"]
+}
+
+test "moving to another output opens it again" {
+    let p = on_screen()
+    let _ = p.connect(8, output("B"))
+    p.want([bar("bar", "B")])
+    assert done(mut p) == ["close 1", "open 2 bar on 8"]
+}
+
+test "only the first of two surfaces with the same id counts" {
+    let p = on_screen()
+    p.want([bar("bar", "A"), Surface { size: 50, ..bar("bar", "A") }])
+    assert done(mut p) == []
+}
+
+test "sizes fit the output, because the compositor ends the connection over 0" {
+    let p = on_screen()
+    p.want([Surface { size: 0, ..bar("bar", "A") }])
+    assert p.todo[0] is .Change { surface: Surface { size: 1, .. }, .. }
+    let _ = done(mut p)
+    p.want([Surface { size: 4000000000, edge: .Left, ..bar("bar", "A") }])
+    assert p.todo[0] is .Change { surface: Surface { size: 1920, .. }, .. }
+}
+
+test "surfaces close with their output and return with it" {
+    let p = on_screen()
+    assert p.disconnect(7) && !p.disconnect(7)
+    assert done(mut p) == ["close 1"]
+    p.redraw("bar")
+    assert ready(p) == []
+    let _ = p.connect(9, output("A"))
+    assert done(mut p) == ["open 2 bar on 9"]
+}
+
+test "an output that returns before it has left" {
+    let p = on_screen()
+    let _ = p.connect(9, output("A"))
+    assert done(mut p) == ["close 1", "open 2 bar on 9"]
+    assert p.disconnect(7)
+    assert done(mut p) == []
+}
+
+test "a surface the compositor closed stays closed until its output returns" {
+    let p = on_screen()
+    p.closed(1)
+    p.want([Surface { size: 50, ..bar("bar", "A") }])
+    p.redraw("bar")
+    assert done(mut p) == [] && ready(p) == []
+    let _ = p.disconnect(7)
+    assert done(mut p) == []
+    let _ = p.connect(9, output("A"))
+    assert done(mut p) == ["open 2 bar on 9"]
+}
+
+test "a surface is drawn after it has a size, and again only when something changed" {
+    let p = Plan {}
+    let _ = p.connect(7, output("A"))
+    p.want([bar("bar", "A")])
+    p.redraw("bar")
+    assert ready(p) == []
+    p.rescale(1, bolts.gfx.Scale { in_120ths: 180 })
+    p.configure(1, 1920, 30)
+    assert p.ready() == [Ready { id: "bar", size: bolts.gfx.Size { width: 1920, height: 30 }, scale: bolts.gfx.Scale { in_120ths: 180 } }]
+    p.drew(1)
+    // Until the frame is shown, changes wait. A hidden surface stays here.
+    p.redraw("bar")
+    p.configure(1, 1920, 60)
+    assert ready(p) == []
+    p.presented(1)
+    assert ready(p) == ["bar"]
+    p.drew(1)
+    p.presented(1)
+    p.configure(1, 1920, 60)
+    p.rescale(1, bolts.gfx.Scale { in_120ths: 180 })
+    p.rescale(1, bolts.gfx.Scale { in_120ths: 0 })
+    p.redraw("other")
+    assert ready(p) == []
+}
+
+test "a size of 0 leaves the choice to us" {
+    let p = on_screen()
+    p.want([Surface { edge: .Right, size: 50, ..bar("bar", "A") }])
+    p.configure(1, 0, 0)
+    assert p.ready()[0].size == bolts.gfx.Size { width: 50, height: 1080 }
+}
+
+test "drawing is tried again, and gives up at the third failure in a row" {
+    let p = on_screen()
+    for _ in 0..2 {
+        assert !p.failed(1)
+        assert ready(p) == []
+        p.presented(1)
+        assert ready(p) == ["bar"]
+    }
+    p.drew(1)
+    assert !p.failed(1) && !p.failed(1) && p.failed(1)
+}
+
+test "news about a surface that is gone does nothing" {
+    let p = on_screen()
+    p.want([])
+    p.configure(1, 5, 5)
+    p.rescale(1, bolts.gfx.Scale {})
+    p.drew(1)
+    p.presented(1)
+    p.closed(1)
+    assert !p.failed(1)
+    assert p.shown == [] && ready(p) == []
+}
+
+test "the logical size of an output" {
+    let d = Details {}
+    d.apply(.Name { name: "eDP-1" })
+    d.apply(.Mode { flags: wayland.protocols.WlOutput.Mode.CURRENT, width: 2880, height: 1800, refresh: 120000 })
+    // Not in use.
+    d.apply(.Mode { flags: wayland.protocols.WlOutput.Mode.PREFERRED, width: 640, height: 480, refresh: 60000 })
+    d.apply(.Scale { factor: 2 })
+    assert d.output() == Output { name: "eDP-1", width: 1440, height: 900 }
+    assert d.whole_scale() == bolts.gfx.Scale { in_120ths: 240 }
+    d.apply(.Geometry { x: 0, y: 0, physical_width: 0, physical_height: 0, subpixel: .Unknown, make: "", model: "", transform: .N90 })
+    assert d.output() == Output { name: "eDP-1", width: 900, height: 1440 }
+    // `xdg_output` knows better, and has already turned it.
+    d.logical = .Some(bolts.gfx.Size { width: 1200, height: 1920 })
+    assert d.output() == Output { name: "eDP-1", width: 1200, height: 1920 }
+    d.apply(.Scale { factor: -1 })
+    assert d.whole_scale() == bolts.gfx.Scale {}
+}
