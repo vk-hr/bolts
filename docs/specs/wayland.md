@@ -138,7 +138,7 @@ Attaching a buffer before step 4 is a protocol error. Opening the renderer doesn
 
 Bind the lower of what the compositor offers and what we generated. If a required global is missing, exit with a message naming it.
 
-Required in milestone 1: `wl_compositor`, `wl_output`, `wl_seat`, `zwlr_layer_shell_v1`. Without fractional scale or cursor shape, continue with whole-number scaling or the default pointer.
+Required in milestone 1: `wl_compositor`, `wl_seat`, `zwlr_layer_shell_v1`. Starting without a monitor is fine: windows open when one comes. Without fractional scale or cursor shape, continue with whole-number scaling or the default pointer.
 
 ### Pointer
 
