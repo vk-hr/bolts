@@ -1,0 +1,7 @@
+/// `dbus-watch`: follows the properties of a D-Bus service, and answers calls itself.
+Package {
+    name: "dbus_watch"
+    entry: "dbus_watch.main"
+    caps: [.Env, .Net, .Stdio]
+    deps: [Dep { name: "dbus" }]
+}

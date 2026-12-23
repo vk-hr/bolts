@@ -1,0 +1,187 @@
+/// Messages as bytes. [[Connection]] does this for you. It is public for tests and for tools.
+namespace dbus
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Call, Return, Error, Signal }
+
+/// A message. Text that it doesn't have is empty.
+@derive(Eq, Show)
+pub struct Message {
+    pub kind: Kind
+    /// Its number, counted by the sender. Never 0.
+    pub serial: u32
+    /// For `Return` and `Error`, the number of the call.
+    pub reply_to: u32 = 0
+    /// The unique name of the sender, such as `:1.42`. The bus sets it, so it can be trusted.
+    pub sender: str = ""
+    /// Who gets it. Empty for most signals.
+    pub to: str = ""
+    pub path: str = ""
+    /// Can be empty for a call too.
+    pub interface: str = ""
+    /// The method or the signal.
+    pub member: str = ""
+    /// For `Error`, its name.
+    pub error: str = ""
+    /// The sender of a call doesn't want an answer.
+    pub no_reply: bool = false
+    /// The bus shouldn't start a program to answer this call.
+    pub no_start: bool = false
+    pub body: Vec<Value> = []
+}
+
+/// The most that the specification allows, in bytes.
+pub const MAX_MESSAGE: u64 = 0x800_0000
+
+/// Whether this is that signal, or a call of that method.
+pub fn Message.named(m: Message, interface: str, member: str) -> bool { m.member == member && m.interface == interface }
+
+/// One value of the body.
+pub fn Message.arg(m: Message, i: u64) -> Option<view Value> { if i < m.body.len() { .Some(m.body[i]) } else { .None } }
+
+/// The types of the body.
+pub fn Message.signature(m: Message) -> str { signature_of(m.body) }
+
+/// How long the message is that starts here, once its first 16 bytes are there.
+pub fn Message.size(bytes: [u8]) -> Option<u64> fails { Invalid } {
+    if bytes.len() < 16 { return .None }
+    let r = Reader { bytes: bytes[..16], order: order_of(bytes[0])?, at: 4 }
+    let body = r.u32()?.to_u64()
+    r.at = 12
+    let fields = r.u32()?.to_u64()
+    if fields > MAX_ARRAY { fail Invalid { reason: "a header of more than 64 MiB" } }
+    let size = 16 + (fields + 7) / 8 * 8 + body
+    if size > MAX_MESSAGE { fail Invalid { reason: "a message of more than 128 MiB" } }
+    .Some(size)
+}
+
+priv fn order_of(b: u8) -> Order fails { Invalid } {
+    match b { 'l' => .Little, 'B' => .Big, _ => fail Invalid { reason: "bytes that aren't a message" } }
+}
+
+/// Reads exactly one message. `.None` is a kind that this version of D-Bus doesn't have. The
+/// specification wants those skipped.
+pub fn Message.decode(bytes: [u8]) -> Option<Message> fails { Invalid } {
+    if Message.size(bytes)? != .Some(bytes.len()) { fail Invalid { reason: "a message that is cut off" } }
+    let r = Reader { bytes, order: order_of(bytes[0])?, at: 1 }
+    let kind = r.u8()?
+    let flags = r.u8()?
+    let version = r.u8()?
+    if version != 1 { fail Invalid { reason: "version $version of the protocol" } }
+    let body_size = r.u32()?.to_u64()
+    let m = Message { kind: .Call, serial: r.u32()?, no_reply: flags & NO_REPLY != 0, no_start: flags & NO_START != 0 }
+    if m.serial == 0 || kind == 0 { fail Invalid { reason: "a message without a number or a kind" } }
+
+    let signature = ""
+    let seen: u64 = 0
+    let len = r.array('(')?
+    let end = r.at + len
+    while r.at < end {
+        r.align(8)?
+        let field = r.u8()?
+        let types = r.signature()?
+        if count_types(types) != .Some(1) { fail Invalid { reason: "a header field that doesn't have one type" } }
+        let at: u64 = 0
+        // In an array, a struct and a variant.
+        let v = r.value(types, mut at, 3)?
+        if field == 0 { fail Invalid { reason: "a header field with number 0" } }
+        // Fields that later versions add.
+        if field > 9 { continue }
+        if seen >> field.to_u64() & 1 == 1 { fail Invalid { reason: "header field $field twice" } }
+        seen |= 1 << field.to_u64()
+        match move v {
+            .Path { value } if field == 1 => m.path = move value
+            .Str { value } if field == 2 && is_interface(value) => m.interface = move value
+            .Str { value } if field == 3 && is_member(value) => m.member = move value
+            .Str { value } if field == 4 && is_interface(value) => m.error = move value
+            .Uint32 { value } if field == 5 && value != 0 => m.reply_to = value
+            .Str { value } if field == 6 && is_bus_name(value) => m.to = move value
+            .Str { value } if field == 7 && is_bus_name(value) => m.sender = move value
+            .Signature { value } if field == 8 => signature = move value
+            // How many descriptors come with it.
+            .Uint32 { .. } if field == 9 => ()
+            _ => fail Invalid { reason: "an invalid header field $field" }
+        }
+    }
+    if r.at != end { fail Invalid { reason: "a header that doesn't end where it says" } }
+    r.align(8)?
+    if r.bytes.len() - r.at != body_size { fail Invalid { reason: "a message that doesn't end where it says" } }
+    let at: u64 = 0
+    while at < signature.len() { m.body.push(r.value(signature, mut at, 0)?) }
+    if r.at != r.bytes.len() { fail Invalid { reason: "a body that is longer than its values" } }
+    m.kind = match kind { 1 => .Call, 2 => .Return, 3 => .Error, 4 => .Signal, _ => return .None }
+    m.check()?
+    .Some(m)
+}
+
+const NO_REPLY: u8 = 1
+const NO_START: u8 = 2
+
+/// Whether it has what its kind needs.
+priv fn Message.check(m: Message) fails { Invalid } {
+    let complete = match m.kind {
+        .Call => m.path != "" && m.member != ""
+        .Signal => m.path != "" && m.member != "" && m.interface != ""
+        .Return => m.reply_to != 0
+        .Error => m.reply_to != 0 && m.error != ""
+    }
+    if !complete { fail Invalid { reason: "a message without a field that it needs" } }
+}
+
+/// Fails if something in it isn't allowed, such as an invalid name or text with a zero byte.
+pub fn Message.encode(m: Message, order: Order) -> std.bytes.Bytes fails { Invalid } {
+    m.check()?
+    allow(m.path, is_path(m.path))?
+    allow(m.interface, is_interface(m.interface))?
+    allow(m.member, is_member(m.member))?
+    allow(m.error, is_interface(m.error))?
+    allow(m.to, is_bus_name(m.to))?
+    allow(m.sender, is_bus_name(m.sender))?
+    // Buses close the connection of whoever sends these.
+    if m.path == "/org/freedesktop/DBus/Local" || m.interface == "org.freedesktop.DBus.Local" { fail Invalid { reason: "a reserved name" } }
+    if m.serial == 0 { fail Invalid { reason: "a message without a number" } }
+
+    let w = Writer { out: std.bytes.Bytes.new(), order }
+    w.out.push_byte(if order is .Little { 'l' } else { 'B' })
+    w.out.push_byte(match m.kind { .Call => 1, .Return => 2, .Error => 3, .Signal => 4 })
+    w.out.push_byte((if m.no_reply { NO_REPLY } else { 0 }) | (if m.no_start { NO_START } else { 0 }))
+    w.out.push_byte(1)
+    w.u32(0)
+    w.u32(m.serial)
+    let fields = w.array('(')
+    if m.path != "" { w.field(1, .Path(m.path.clone()))? }
+    if m.interface != "" { w.field(2, .Str(m.interface.clone()))? }
+    if m.member != "" { w.field(3, .Str(m.member.clone()))? }
+    if m.error != "" { w.field(4, .Str(m.error.clone()))? }
+    if m.reply_to != 0 { w.field(5, .Uint32(m.reply_to))? }
+    if m.to != "" { w.field(6, .Str(m.to.clone()))? }
+    if m.sender != "" { w.field(7, .Str(m.sender.clone()))? }
+    let signature = m.signature()
+    if signature != "" { w.field(8, .Signature(signature.clone()))? }
+    w.end_array(fields)?
+    w.align(8)
+    let start = w.out.len()
+    let at: u64 = 0
+    // Arrays whose `of` is only part of a type can make this fail.
+    for v in m.body {
+        if at == signature.len() { fail Invalid { reason: "$signature doesn't fit the values" } }
+        w.value(v, signature, mut at, 0)?
+    }
+    if at != signature.len() { fail Invalid { reason: "$signature doesn't fit the values" } }
+    if w.out.len() > MAX_MESSAGE { fail Invalid { reason: "a message of more than 128 MiB" } }
+    w.patch(4, (w.out.len() - start).to_u32())
+    w.out
+}
+
+priv fn allow(name: str, ok: bool) fails { Invalid } {
+    if name != "" && !ok { fail Invalid { reason: "$name isn't a valid name here" } }
+}
+
+priv fn Writer.field(mut w: Writer, number: u8, v: Value) fails { Invalid } {
+    w.align(8)
+    w.out.push_byte(number)
+    let types = v.signature()
+    w.signature(types)?
+    let at: u64 = 0
+    w.value(v, types, mut at, 3)?
+}

@@ -1,0 +1,113 @@
+/// What the specification allows as a path, a name or a signature.
+namespace dbus
+
+/// Something that D-Bus doesn't allow. Nothing was sent.
+@derive(Eq, Show)
+pub struct Invalid { pub reason: str }
+
+const MAX_NAME: u64 = 255
+const MAX_SIGNATURE: u64 = 255
+/// Arrays, and separately structs, inside each other in one signature.
+const MAX_NESTING: u64 = 32
+
+/// Whether this can be the path of an object, such as `/org/freedesktop/UPower`.
+pub fn is_path(s: str) -> bool {
+    if s == "/" { return true }
+    let b: [u8] = s
+    if b.len() == 0 || b[0] != '/' { return false }
+    // Every slash must be followed by an element, also the last one.
+    for i in 0..b.len() {
+        if b[i] == '/' { if i + 1 == b.len() || b[i + 1] == '/' { return false } }
+        else if !is_word(b[i]) { return false }
+    }
+    true
+}
+
+/// Whether this can be the name of a program on a bus, such as `org.freedesktop.UPower` or `:1.42`.
+pub fn is_bus_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() > 0 && b[0] == ':' { elements(b[1..], true, true) && b.len() <= MAX_NAME } else { elements(b, false, true) }
+}
+
+/// Whether this can be the name of an interface or an error, such as `org.freedesktop.DBus`.
+pub fn is_interface(s: str) -> bool { elements(s, false, false) }
+
+/// Whether this can be the name of a method, a signal, or a property.
+pub fn is_member(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > MAX_NAME || is_digit(b[0]) { return false }
+    for c in b { if !is_word(c) { return false } }
+    true
+}
+
+/// Whether these are the types of any number of values, such as `sa{sv}`.
+pub fn is_signature(s: str) -> bool { count_types(s) is .Some(_) }
+
+/// Two or more elements with dots between them.
+priv fn elements(b: [u8], digits_first: bool, dashes: bool) -> bool {
+    if b.len() > MAX_NAME { return false }
+    let dots: u64 = 0
+    let first = true
+    for c in b {
+        if c == '.' {
+            if first { return false }
+            dots += 1
+            first = true
+            continue
+        }
+        if !(is_word(c) || dashes && c == '-') || first && !digits_first && is_digit(c) { return false }
+        first = false
+    }
+    dots > 0 && !first
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_word(c: u8) -> bool { is_digit(c) || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' }
+
+/// How many complete types a signature has, or `.None` if it isn't one.
+fn count_types(sig: [u8]) -> Option<u64> {
+    if sig.len() > MAX_SIGNATURE { return .None }
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < sig.len() {
+        at = check_type(sig, at, 0, 0)?
+        count += 1
+    }
+    .Some(count)
+}
+
+/// Where the complete type at `at` ends.
+priv fn check_type(sig: [u8], at: u64, arrays: u64, structs: u64) -> Option<u64> {
+    if at >= sig.len() { return .None }
+    let c = sig[at]
+    if is_basic(c) || c == 'v' { return .Some(at + 1) }
+    if c == 'a' {
+        if arrays == MAX_NESTING { return .None }
+        if at + 1 < sig.len() && sig[at + 1] == '{' {
+            if at + 2 >= sig.len() || !is_basic(sig[at + 2]) { return .None }
+            let end = check_type(sig, at + 3, arrays + 1, structs)?
+            return if end < sig.len() && sig[end] == '}' { .Some(end + 1) } else { .None }
+        }
+        return check_type(sig, at + 1, arrays + 1, structs)
+    }
+    if c != '(' || structs == MAX_NESTING { return .None }
+    // At least one field.
+    let end = check_type(sig, at + 1, arrays, structs + 1)?
+    while end < sig.len() && sig[end] != ')' { end = check_type(sig, end, arrays, structs + 1)? }
+    if end < sig.len() { .Some(end + 1) } else { .None }
+}
+
+priv fn is_basic(c: u8) -> bool { std.bytes.find_byte("ybnqiuxtdsogh", 0, 13, c) < 13 }
+
+/// Where the complete type at `at` ends, in a signature that was checked.
+fn type_end(sig: [u8], at: u64) -> u64 {
+    let end = at
+    while sig[end] == 'a' { end += 1 }
+    let open: u64 = 0
+    loop {
+        if sig[end] == '(' || sig[end] == '{' { open += 1 }
+        if sig[end] == ')' || sig[end] == '}' { open -= 1 }
+        end += 1
+        if open == 0 { return end }
+    }
+}

@@ -1,0 +1,279 @@
+namespace dbus.message_tests
+
+/// Bytes from hex digits. Text in quotes stands for itself.
+fn bytes(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let parts = std.text.split(text, "'")
+    for i in 0..parts.len() {
+        if i % 2 == 1 { out.push_str(parts[i]) } else { let _ = out.push_hex_decoded(parts[i].replace(" ", "").replace("\n", ""))? }
+    }
+    out
+}
+
+/// A signal with every type. Written after the specification, without this library.
+const LITTLE: str = """
+'l'  04 00 01  9b 00 00 00  07 00 00 00  63 00 00 00
+01  01  'o'  00  02 00 00 00  '/a'  00
+00 00 00 00 00  02  01  's'  00  03 00 00 00  'a.b'  00
+00 00 00 00  03  01  's'  00  01 00 00 00  'X'  00
+00 00 00 00 00 00  07  01  's'  00  04 00 00 00  ':1.5'  00
+00 00 00  08  01  'g'  00  1d  'ybnqiuxtdsogaya(iiay)a{sv}aiv'  00
+00 00 00 00 00
+ff  00 00 00  01 00 00 00  fe ff  ff ff  fd ff ff ff  ff ff ff ff
+00 00 00 00  fc ff ff ff ff ff ff ff  ff ff ff ff ff ff ff ff  00 00 00 00 00 00 e0 3f
+03 00 00 00  'hü'  00  04 00 00 00  '/a/b'  00  05  'a{sv}'  00
+03 00 00 00  01 02 03
+00  13 00 00 00  00 00 00 00  01 00 00 00  02 00 00 00  07 00 00 00  01 02 03 04 05 06 07
+00  0e 00 00 00  03 00 00 00  'key'  00  01  'q'  00  00  09 00
+00 00  00 00 00 00  04  '(yv)'  00  00 00 00 00 00 00  05  01  's'  00  02 00 00 00  'in'  00
+"""
+const BIG: str = """
+'B'  04 00 01  00 00 00 9b  00 00 00 07  00 00 00 63
+01  01  'o'  00  00 00 00 02  '/a'  00
+00 00 00 00 00  02  01  's'  00  00 00 00 03  'a.b'  00
+00 00 00 00  03  01  's'  00  00 00 00 01  'X'  00
+00 00 00 00 00 00  07  01  's'  00  00 00 00 04  ':1.5'  00
+00 00 00  08  01  'g'  00  1d  'ybnqiuxtdsogaya(iiay)a{sv}aiv'  00
+00 00 00 00 00
+ff  00 00 00  00 00 00 01  ff fe  ff ff  ff ff ff fd  ff ff ff ff
+00 00 00 00  ff ff ff ff ff ff ff fc  ff ff ff ff ff ff ff ff  3f e0 00 00 00 00 00 00
+00 00 00 03  'hü'  00  00 00 00 04  '/a/b'  00  05  'a{sv}'  00
+00 00 00 03  01 02 03
+00  00 00 00 13  00 00 00 00  00 00 00 01  00 00 00 02  00 00 00 07  01 02 03 04 05 06 07
+00  00 00 00 0e  00 00 00 03  'key'  00  01  'q'  00  00  00 09
+00 00  00 00 00 00  04  '(yv)'  00  00 00 00 00 00 00  05  01  's'  00  00 00 00 02  'in'  00
+"""
+
+/// What [[LITTLE]] and [[BIG]] say.
+fn by_hand() -> dbus.Message {
+    let icon: dbus.Value = .Struct([.Int32(1), .Int32(2), .Bytes([1, 2, 3, 4, 5, 6, 7])])
+    dbus.Message {
+        kind: .Signal, serial: 7, sender: ":1.5", path: "/a", interface: "a.b", member: "X"
+        body: [
+            .Byte(255), .Bool(true), .Int16(-2), .Uint16(65535), .Int32(-3), .Uint32(4294967295)
+            .Int64(-4), .Uint64(18446744073709551615), .Double(0.5)
+            .Str("hü"), .Path("/a/b"), .Signature("a{sv}")
+            .Bytes([1, 2, 3])
+            .Array { of: "(iiay)", items: [icon] }
+            dbus.Value.Dict { key: "s", value: "v", entries: [dbus.Entry { key: .Str("key"), value: dbus.variant(.Uint16(9)) }] }
+            .Array { of: "i", items: [] }
+            dbus.variant(.Struct([.Byte(5), dbus.variant(.Str("in"))]))
+        ]
+    }
+}
+
+fn invalid(bytes: [u8]) -> bool { try { let _ = dbus.Message.decode(bytes)?; false } catch { dbus.Invalid { .. } => true } }
+
+test "a message by hand, in both byte orders" {
+    let little = bytes(LITTLE)?
+    let big = bytes(BIG)?
+    assert dbus.Message.decode(little)? == .Some(by_hand())
+    assert dbus.Message.decode(big)? == .Some(by_hand())
+    assert std.bytes.eq(by_hand().encode(.Little)?, little)
+    assert std.bytes.eq(by_hand().encode(.Big)?, big)
+}
+
+test "a message that is cut off" {
+    let whole = bytes(LITTLE)?
+    for len in 0..whole.len() {
+        assert invalid(whole[..len])
+        assert dbus.Message.size(whole[..len])? == if len < 16 { Option<u64>.None } else { .Some(whole.len()) }
+    }
+    whole.push(0)
+    assert invalid(whole)
+}
+
+/// A signal with these types and this body.
+fn with_body(types: str, body: str) -> Vec<u8> fails { std.Malformed } {
+    let b = bytes(body)?
+    let out = bytes("'l' 04 00 01 00000000 01000000 00000000  01 01'o'00 02000000 '/a'00 0000000000 02 01's'00 03000000 'a.b'00 00000000 03 01's'00 01000000 'X'00 000000000000 08 01'g'00")?
+    out.push(types.len().to_u8())
+    out.push_str(types)
+    out.push(0)
+    out.put_u32_le(4, b.len().to_u32())
+    out.put_u32_le(12, (out.len() - 16).to_u32())
+    while out.len() % 8 != 0 { out.push(0) }
+    out.push_bytes(b)
+    out
+}
+
+test "bodies that break a rule" {
+    // The helper itself makes valid messages.
+    for (types, body) in [("", ""), ("ai", "00000000"), ("ax", "00000000 00000000"), ("v", "01'y'00 05"), ("yb", "01 000000 01000000"), ("s", "00000000 00")] {
+        assert !invalid(with_body(types, body)?)
+    }
+    for (types, body) in [
+        ("yi", "01 000001 01000000"), ("ax", "00000000 00000001"), ("ax", "00000000")
+        ("b", "02000000"), ("i", "010000"), ("i", "01000000 00"), ("", "00")
+        ("s", "02000000 'hi' 01"), ("s", "02000000 'hi'"), ("s", "02000000 'h' 00 00"), ("s", "01000000 'hi' 00"), ("s", "01000000 FF 00"), ("s", "03000000 EDA080 00")
+        ("s", "FFFFFFFF 'hi' 00"), ("o", "01000000 'a' 00"), ("o", "00000000 00")
+        ("g", "02 'a(' 00"), ("g", "05 'a' 00")
+        ("v", "00 00"), ("v", "02 'yy' 00 01 02"), ("v", "01 'a' 00"), ("v", "01 'i' 00")
+        ("ai", "02000000 0100"), ("ai", "05000000 01000000 02000000"), ("ai", "08000000 01000000"), ("ai", "FFFFFFFF"), ("ay", "01000004")
+        ("a{sv}", "09000000 00000000 01000000 'a'00 01 'y' 00 05 00")
+        ("a", ""), ("ii)", ""), ("{sv}", ""), ("h{", "")
+    ] { assert invalid(with_body(types, body)?) }
+}
+
+/// `n` variants around a byte, or arrays and structs if `types` starts with those.
+fn nested(n: u64) -> dbus.Value {
+    let v: dbus.Value = .Byte(1)
+    for _ in 0..n { v = dbus.variant(move v) }
+    v
+}
+fn signal(move body: Vec<dbus.Value>) -> dbus.Message { dbus.Message { kind: .Signal, serial: 1, path: "/a", interface: "a.b", member: "X", body } }
+fn refused(m: dbus.Message) -> bool { try { let _ = m.encode(.Little)?; false } catch { dbus.Invalid { .. } => true } }
+
+test "values inside each other" {
+    let deepest = signal([nested(64)])
+    let b = deepest.encode(.Little)?
+    assert dbus.Message.decode(b)? == .Some(deepest.clone())
+    assert refused(signal([nested(65)]))
+    // 65 variants, one more than allowed.
+    let text = "01'v'00"
+    assert !invalid(with_body("v", "${std.text.join([text.clone() for _ in 0..63], "")}01'y'0001")?)
+    assert invalid(with_body("v", "${std.text.join([text.clone() for _ in 0..64], "")}01'y'0001")?)
+    // Each level of a dict is two: the array and the entry.
+    let v: dbus.Value = .Byte(1)
+    for _ in 0..21 { v = dbus.dict([("a", move v)]) }
+    let dicts = signal([v.clone()]).encode(.Big)?
+    assert dbus.Message.decode(dicts)? == .Some(signal([v.clone()]))
+    assert refused(signal([dbus.dict([("a", move v)])]))
+}
+
+test "headers that break a rule" {
+    let good = bytes(LITTLE)?
+    // The byte to change, what to, and whether it is still a message.
+    let changes: Vec<(u64, u8, bool)> = [
+        (0, 'L', false), (1, 0, false), (1, 1, true), (1, 2, false), (1, 3, false), (2, 255, true), (3, 2, false), (8, 0, false)
+        (16, 0, false), (16, 2, false), (16, 9, false), (16, 100, false), (18, 's', false), (24, 'x', false), (32, 1, false)
+        (64, 6, true), (64, 100, true), (30, 1, false)
+    ]
+    for (at, to, fine) in changes {
+        let changed = good.clone()
+        changed[at] = to
+        assert invalid(changed) == !fine
+    }
+    // Kinds that later versions add are skipped, if they are well-formed.
+    good[1] = 5
+    assert dbus.Message.decode(good)? is .None
+    good[16] = 0
+    assert invalid(good)
+}
+
+test "messages that are too long" {
+    let start = bytes("'l' 04 00 01 00000008 01000000 00000000")?
+    assert try { let _ = dbus.Message.size(start)?; false } catch { dbus.Invalid { .. } => true }
+    start[7] = 7
+    assert dbus.Message.size(start)? == .Some(16 + 0x700_0000)
+    let big = Vec.zeroed_u8(0x400_0001)
+    assert refused(signal([.Bytes(move big)]))
+}
+
+test "what isn't allowed isn't sent" {
+    for m in [
+        dbus.Message { kind: .Signal, serial: 0, path: "/a", interface: "a.b", member: "X" }
+        dbus.Message { kind: .Signal, serial: 1, path: "/a/", interface: "a.b", member: "X" }
+        dbus.Message { kind: .Signal, serial: 1, path: "/a", member: "X" }
+        dbus.Message { kind: .Call, serial: 1, path: "/a", member: "a.b" }
+        dbus.Message { kind: .Call, serial: 1, member: "X" }
+        dbus.Message { kind: .Call, serial: 1, path: "/a", member: "X", to: "a" }
+        dbus.Message { kind: .Return, serial: 1 }
+        dbus.Message { kind: .Error, serial: 1, reply_to: 5 }
+        dbus.Message { kind: .Signal, serial: 1, path: "/org/freedesktop/DBus/Local", interface: "a.b", member: "X" }
+    ] { assert refused(m) }
+    let values: Vec<dbus.Value> = [
+        .Str("a\0b"), .Path("a"), .Path(""), .Signature("a"), .Struct([]), .Fd(0), dbus.variant(.Struct([]))
+        .Array { of: "s", items: [.Byte(1)] }, .Array { of: "", items: [] }, .Array { of: "ii", items: [] }, .Array { of: "i)(i", items: [] }
+        .Struct([.Array { of: "i)(i", items: [.Int32(1)] }])
+        .Dict { key: "v", value: "s", entries: [] }, .Dict { key: "s", value: "v", entries: [dbus.Entry { key: .Str("a"), value: .Str("b") }] }
+    ]
+    for v in values { assert refused(signal([v.clone()])) }
+    // Together these look like one valid type.
+    assert refused(signal([.Array { of: "(i", items: [] }, .Array { of: "i)", items: [] }]))
+}
+
+/// Messages between dbus-daemon, dbus-send and dbus-monitor. Tests run from the workspace root.
+pub fn recording() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, dbus.Invalid } {
+    let all = std.sys.Fs.read("pkg/dbus/testdata/dbus-1.16.bin")?
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let size = dbus.Message.size(all[at..])? ?? all.len()
+        out.push(all[at..at + size].to_vec())
+        at += size
+    }
+    out
+}
+
+test "recorded messages" {
+    let recorded = provide { std.sys.Host } { recording()? }
+    assert recorded.len() > 30
+    let changed: Option<dbus.Message> = .None
+    let hellos: u64 = 0
+    for one in recorded {
+        let m = dbus.Message.decode(one)? ?? { fail std.NotFound {} }
+        for order in [dbus.Order.Little, .Big] {
+            let again = m.encode(order)?
+            assert dbus.Message.decode(again)? == .Some(m.clone())
+        }
+        if m.named("org.freedesktop.DBus", "Hello") { hellos += 1 }
+        if m.member == "Changed" { changed = .Some(m.clone()) }
+    }
+    assert hellos == 5
+    let m = changed ?? { fail std.NotFound {} }
+    assert m.path == "/org/example/Thing" && m.interface == "org.example.Thing"
+    assert m.signature() == "ybnqiuxtdsoasaya{si}v"
+    assert m.arg(9) is .Some(s) && s.str() == .Some("Ünïcode 🦀")
+    assert m.arg(11) is .Some(l) && l.strs() == ["one", "two"]
+    assert m.arg(12) is .Some(b) && b.bytes() is .Some(raw) && std.bytes.eq(raw, [1, 2, 3])
+    assert m.arg(13) is .Some(d) && d.get("two") is .Some(two) && two.i32() == .Some(2)
+    assert m.arg(14) is .Some(v) && v.str() == .Some("inside")
+}
+
+/// Whether reading this is an error, or gives a message that survives writing and reading.
+fn survives(bytes: [u8]) -> bool fails { dbus.Invalid } {
+    let _ = dbus.Message.size(bytes) catch { dbus.Invalid { .. } => return true }
+    let read = dbus.Message.decode(bytes) catch { dbus.Invalid { .. } => return true }
+    let .Some(m) = read else { return true }
+    // Descriptors can be read, but not written.
+    if m.signature().contains("h") { return true }
+    let once = m.encode(.Big) catch { dbus.Invalid { reason } => return reason == "a reserved name" }
+    let second = dbus.Message.decode(once)? ?? { return false }
+    // Not the messages, because a number can be NaN, which isn't equal to itself.
+    std.bytes.eq(second.encode(.Big)?, once)
+}
+
+test "damaged messages" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let samples = provide { std.sys.Host } { recording()? }
+    samples.push(bytes(LITTLE)?)
+    samples.push(bytes(BIG)?)
+    for sample in samples {
+        for _ in 0..100 {
+            let b = sample.clone()
+            for _ in 0..rng.below(4) + 1 {
+                let at = rng.below(b.len())
+                b[at] = if rng.below(2) == 0 { rng.below(256).to_u8() } else { b[at] ^ (1 << rng.below(8)).to_u8() }
+            }
+            assert survives(b)?
+        }
+    }
+}
+
+test "random bodies" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let types = "ybnqiuxtdsogvh"
+    for _ in 0..2000 {
+        let sig = ""
+        for _ in 0..rng.below(4) + 1 {
+            let one = rng.below(types.len())
+            let t = types[one..one + 1].clone()
+            sig.push(match rng.below(5) { 0 => "a$t", 1 => "a{s$t}", 2 => "(${t}i)", 3 => "a(${t}ay)", _ => t })
+        }
+        // Small numbers, because those are likely lengths.
+        let body = ""
+        for _ in 0..rng.below(64) { body.push(if rng.below(3) == 0 { "01" } else { "00" }) }
+        assert survives(with_body(sig, body)?)?
+    }
+}

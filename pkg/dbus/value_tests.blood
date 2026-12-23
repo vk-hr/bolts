@@ -1,0 +1,67 @@
+namespace dbus.value_tests
+
+test "building and reading options" {
+    let v = dbus.dict([("urgency", .Byte(1)), ("actions", dbus.strs(["play", "stop"])), ("deep", dbus.variant(.Str("in")))])
+    assert v.signature() == "a{sv}"
+    assert v.get("urgency") is .Some(u) && u.u32() == .Some(1)
+    assert v.get("actions") is .Some(a) && a.strs() == ["play", "stop"]
+    assert v.get("deep") is .Some(d) && d.str() == .Some("in")
+    assert v.get("missing") is .None
+}
+
+test "reading icons" {
+    let icon: dbus.Value = .Struct([.Int32(2), .Int32(1), .Bytes([1, 2, 3, 4, 5, 6, 7, 8])])
+    let v = dbus.variant(.Array { of: "(iiay)", items: [icon] })
+    let icons = v.items() ?? { fail std.NotFound {} }
+    assert icons.len() == 1 && icons[0].signature() == "(iiay)"
+    assert icons[0].at(0) is .Some(w) && w.i32() == .Some(2)
+    assert icons[0].at(2) is .Some(p) && p.bytes() is .Some(b) && b.len() == 8
+    assert icons[0].at(3) is .None && icons[0].get("x") is .None
+}
+
+test "numbers of any type, if they fit" {
+    let big: dbus.Value = .Uint64(18446744073709551615)
+    assert big.u64() == .Some(18446744073709551615) && big.i64() is .None && big.u32() is .None
+    let below: dbus.Value = .Int64(-1)
+    assert below.i64() == .Some(-1) && below.i32() == .Some(-1) && below.u64() is .None && below.u32() is .None
+    let large: dbus.Value = .Uint32(3000000000)
+    assert large.u32() == .Some(3000000000) && large.i32() is .None && large.f64() == .Some(3000000000.0)
+    let half: dbus.Value = .Double(0.5)
+    assert half.f64() == .Some(0.5) && half.i64() is .None
+    let text: dbus.Value = .Str("5")
+    assert text.i64() is .None && text.f64() is .None && text.bool() is .None && text.bytes() is .None && text.items() is .None && text.strs() == []
+}
+
+/// Repeats `s`.
+fn times(s: str, n: u64) -> str { std.text.join([s.clone() for _ in 0..n], "") }
+
+test "signatures" {
+    for s in ["", "s", "ii", "a{sv}", "a(iiay)", "aa{s(ii)}", "((i)v)", times("s", 255)] { assert dbus.is_signature(s) }
+    assert dbus.is_signature("${times("a", 32)}i") && !dbus.is_signature("${times("a", 33)}i")
+    assert dbus.is_signature("${times("(", 32)}i${times(")", 32)}") && !dbus.is_signature("${times("(", 33)}i${times(")", 33)}")
+    for s in ["a", "aa", "(", ")", "()", "(i", "i)", "{sv}", "a{s}", "a{}", "a{svv}", "a{vs}", "a{(i)s}", "a{asv}", "a{sv", "({sv})", "r", "e", "m", "z", " ", "ü", times("s", 256)] {
+        assert !dbus.is_signature(s)
+    }
+}
+
+test "names and paths" {
+    for s in ["/", "/a", "/a/B_9/c"] { assert dbus.is_path(s) }
+    for s in ["", "a", "//", "/a/", "/a//b", "/a-b", "/a.b", "/ü", "/a b"] { assert !dbus.is_path(s) }
+    for s in ["a.b", "org.example.X-1", ":1.42", ":a.5", "_a._b"] { assert dbus.is_bus_name(s) }
+    for s in ["", "a", ".a.b", "a..b", "a.b.", "a.1b", ":", ":1", "a:b.c", "a.b c", "a.${times("x", 254)}"] { assert !dbus.is_bus_name(s) }
+    assert dbus.is_bus_name("a.${times("x", 253)}")
+    for s in ["a.b", "org.example._7x"] { assert dbus.is_interface(s) }
+    for s in ["", "a", "a.b-c", ":1.2", "a.7b"] { assert !dbus.is_interface(s) }
+    for s in ["Get", "_1"] { assert dbus.is_member(s) }
+    for s in ["", "1a", "a.b", "a-b", times("x", 256)] { assert !dbus.is_member(s) }
+}
+
+test "addresses" {
+    assert dbus.socket_paths("unix:path=/run/user/1000/bus")? == ["/run/user/1000/bus"]
+    assert dbus.socket_paths("unix:path=/a%20%C3%BC,guid=12;tcp:host=localhost,port=5;unix:abstract=/x;unix:path=/b;")? == ["/a ü", "/b"]
+    assert dbus.socket_paths(dbus.SYSTEM_BUS)? == ["/var/run/dbus/system_bus_socket"]
+    assert dbus.socket_paths("")? == [] && dbus.socket_paths("unix:path=/a%00b")? == []
+    for bad in ["/run/bus", "unix:path", "unix:path=/a b", "unix:path=/a%2", "unix:path=/a%zz", "unix:path=/%FF"] {
+        assert try { dbus.socket_paths(bad)?; true } catch { dbus.Invalid { .. } => false } == false
+    }
+}

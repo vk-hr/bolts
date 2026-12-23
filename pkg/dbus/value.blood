@@ -1,2 +1,209 @@
-/// See docs/specs/dbus.md.
+/// D-Bus values: what they are, how to build them and how to read them.
 namespace dbus
+
+/// Any D-Bus value. The type code of each is in its comment.
+///
+/// The methods that read one, such as [[Value.str]], look through variants and return `.None` if
+/// it is something else. That is what you want for values from other programs.
+@derive(Eq, Show)
+pub enum Value {
+    /// `y`
+    Byte { value: u8 }
+    /// `b`
+    Bool { value: bool }
+    /// `n`
+    Int16 { value: i16 }
+    /// `q`
+    Uint16 { value: u16 }
+    /// `i`
+    Int32 { value: i32 }
+    /// `u`
+    Uint32 { value: u32 }
+    /// `x`
+    Int64 { value: i64 }
+    /// `t`
+    Uint64 { value: u64 }
+    /// `d`
+    Double { value: f64 }
+    /// `s`
+    Str { value: str }
+    /// `o`, such as `/org/freedesktop/UPower`.
+    Path { value: str }
+    /// `g`, the types of some values, such as `a{sv}`.
+    Signature { value: str }
+    /// `h`, a place in the message's list of descriptors. They can't be sent or received yet.
+    Fd { index: u32 }
+    /// `ay`. What arrives with this type is always `Bytes`, never an `Array`.
+    Bytes { value: Vec<u8> }
+    /// `a`, where `of` is the type of every item. It is needed because the list can be empty.
+    Array { of: str, items: Vec<Value> }
+    /// `a{..}`, where `key` and `value` are the types in every entry.
+    Dict { key: str, value: str, entries: Vec<Entry> }
+    /// `(..)`, with at least one field.
+    Struct { fields: Vec<Value> }
+    /// `v`, a value that brings its own type. [[variant]] makes one.
+    Variant { value: Inside }
+}
+
+/// What is in a variant. Read it with [[Value.inner]].
+///
+/// It is a list with one item, because Blood can't lend what a `Box` in an enum holds.
+@derive(Eq, Show)
+pub struct Inside { priv one: Vec<Value> }
+
+/// An entry of a [[Value.Dict]].
+@derive(Eq, Show)
+pub struct Entry { pub key: Value, pub value: Value }
+
+// --- Building ---
+
+/// An `a{sv}`, the usual type for options and properties. Don't wrap the values in variants, this
+/// does it.
+pub fn dict(move entries: Vec<(str, Value)>) -> Value {
+    let out: Vec<Entry> = []
+    for (key, value) in move entries { out.push(Entry { key: .Str(key), value: variant(value) }) }
+    .Dict { key: "s", value: "v", entries: move out }
+}
+
+/// A `v`.
+pub fn variant(move v: Value) -> Value { .Variant(Inside { one: [v] }) }
+
+/// An `as`.
+pub fn strs(items: [str]) -> Value { .Array { of: "s", items: [.Str(s.clone()) for s in items] } }
+
+/// Its type, as D-Bus writes it, such as `a{sv}`.
+pub fn Value.signature(v: Value) -> str {
+    let out = ""
+    v.push_signature(mut out)
+    out
+}
+
+/// The types of several values, one after the other.
+pub fn signature_of(values: [Value]) -> str {
+    let out = ""
+    for v in values { v.push_signature(mut out) }
+    out
+}
+
+fn Value.push_signature(v: Value, mut out: str) {
+    match v {
+        .Byte { .. } => out.push("y")
+        .Bool { .. } => out.push("b")
+        .Int16 { .. } => out.push("n")
+        .Uint16 { .. } => out.push("q")
+        .Int32 { .. } => out.push("i")
+        .Uint32 { .. } => out.push("u")
+        .Int64 { .. } => out.push("x")
+        .Uint64 { .. } => out.push("t")
+        .Double { .. } => out.push("d")
+        .Str { .. } => out.push("s")
+        .Path { .. } => out.push("o")
+        .Signature { .. } => out.push("g")
+        .Fd { .. } => out.push("h")
+        .Bytes { .. } => out.push("ay")
+        .Array { of, .. } => out.push("a$of")
+        .Dict { key, value, .. } => out.push("a{$key$value}")
+        .Struct { fields } => {
+            out.push("(")
+            for f in fields { f.push_signature(mut out) }
+            out.push(")")
+        }
+        .Variant { .. } => out.push("v")
+    }
+}
+
+// --- Reading ---
+
+/// What is inside the variant, or in the variant inside that. Any other value is returned as it is.
+pub fn Value.inner(v: Value) -> view Value {
+    match v { .Variant { value } => value.one[0].inner(), _ => v }
+}
+
+/// A string, an object path or a signature.
+pub fn Value.str(v: Value) -> Option<view str> {
+    match v { .Str { value } | .Path { value } | .Signature { value } => .Some(value), .Variant { value } => value.one[0].str(), _ => .None }
+}
+
+/// A `Bool`.
+pub fn Value.bool(v: Value) -> Option<bool> {
+    match v.inner() { .Bool { value } => .Some(value), _ => .None }
+}
+
+/// An integer of any type, if it fits. Programs don't agree on which type to send.
+pub fn Value.i64(v: Value) -> Option<i64> {
+    match v.inner() {
+        .Byte { value } => .Some(value.to_i64())
+        .Int16 { value } => .Some(value.to_i64())
+        .Uint16 { value } => .Some(value.to_i64())
+        .Int32 { value } => .Some(value.to_i64())
+        .Uint32 { value } => .Some(value.to_i64())
+        .Int64 { value } => .Some(value)
+        .Uint64 { value } if value <= 0x7fff_ffff_ffff_ffff => .Some(value.to_i64())
+        _ => .None
+    }
+}
+
+/// As [[Value.i64]].
+pub fn Value.u64(v: Value) -> Option<u64> {
+    if v.inner() is .Uint64 { value } { return .Some(value) }
+    let n = v.i64()?
+    if n >= 0 { .Some(n.to_u64()) } else { .None }
+}
+
+/// As [[Value.i64]].
+pub fn Value.i32(v: Value) -> Option<i32> {
+    let n = v.i64()?
+    if n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64() { .Some(n.to_i32()) } else { .None }
+}
+
+/// As [[Value.i64]].
+pub fn Value.u32(v: Value) -> Option<u32> {
+    let n = v.u64()?
+    if n <= std.u32.MAX.to_u64() { .Some(n.to_u32()) } else { .None }
+}
+
+/// A `Double`, or an integer.
+pub fn Value.f64(v: Value) -> Option<f64> {
+    match v.inner() {
+        .Double { value } => .Some(value)
+        .Uint64 { value } => .Some(value.to_f64())
+        _ => .Some(v.i64()?.to_f64())
+    }
+}
+
+/// The contents of an `ay`.
+pub fn Value.bytes(v: Value) -> Option<[u8]> {
+    match v { .Bytes { value } => .Some(value[..]), .Variant { value } => value.one[0].bytes(), _ => .None }
+}
+
+/// The items of an array or the fields of a struct. For an `ay`, use [[Value.bytes]].
+pub fn Value.items(v: Value) -> Option<[Value]> {
+    match v { .Array { items, .. } => .Some(items[..]), .Struct { fields } => .Some(fields[..]), .Variant { value } => value.one[0].items(), _ => .None }
+}
+
+/// One item of an array or field of a struct.
+pub fn Value.at(v: Value, i: u64) -> Option<view Value> {
+    let items = v.items()?
+    if i < items.len() { .Some(items[i]) } else { .None }
+}
+
+/// The strings in an array or struct. Empty for anything else.
+pub fn Value.strs(v: Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in v.items() ?? [] { if i.str() is .Some(s) { out.push(s.to_owned()) } }
+    out
+}
+
+/// The entries of any dict. For one key, use [[Value.get]].
+pub fn Value.entries(v: Value) -> Option<[Entry]> {
+    match v { .Dict { entries, .. } => .Some(entries[..]), .Variant { value } => value.one[0].entries(), _ => .None }
+}
+
+/// What a dict has for this key, without its variant.
+pub fn Value.get(v: Value, key: str) -> Option<view Value> {
+    let entries = v.entries()?
+    for i in 0..entries.len() {
+        if entries[i].key.str() is .Some(k) && k == key { return .Some(entries[i].value.inner()) }
+    }
+    .None
+}

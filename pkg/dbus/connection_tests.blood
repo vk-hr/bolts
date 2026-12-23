@@ -1,0 +1,208 @@
+namespace dbus.connection_tests
+
+const BUS: str = "org.freedesktop.DBus"
+const OK: str = "DATA\r\nOK 0123456789abcdef0123456789abcdef\r\n"
+
+/// Bytes of messages from the bus or, with another sender, from a program through the bus.
+fn from(messages: [dbus.Message]) -> Vec<u8> fails { dbus.Invalid } {
+    let out: Vec<u8> = []
+    for m in messages { out.push_bytes(m.encode(.Little)?) }
+    out
+}
+
+fn answer(sender: str, to: u32, body: [dbus.Value]) -> dbus.Message { dbus.Message { kind: .Return, serial: 9, reply_to: to, sender: sender.clone(), body: body.to_vec() } }
+
+/// A connection that the bus calls `:1.1`. Its next call has number 2.
+fn open() -> dbus.Connection fails { dbus.Invalid, dbus.Ended } {
+    let c = dbus.Connection.new()
+    c.feed(std.bytes.of_str(OK))
+    c.feed(from([answer(BUS, 1, [.Str(":1.1")])])?)
+    assert c.next()? == .Some(.Connected(":1.1"))
+    assert c.next()? is .None
+    c.sent(c.output().len())
+    c
+}
+
+/// Everything there is now.
+fn events(mut c: dbus.Connection) -> Vec<dbus.Event> fails { dbus.Ended } {
+    let out: Vec<dbus.Event> = []
+    while c.next()? is .Some(e) { out.push(e) }
+    out
+}
+
+/// What it sends, and marks that as sent.
+fn sends(mut c: dbus.Connection) -> Vec<dbus.Message> fails { dbus.Invalid, std.NotFound } {
+    let out: Vec<dbus.Message> = []
+    let bytes = c.output().view_of().to_vec()
+    c.sent(bytes.len())
+    let at: u64 = 0
+    while at < bytes.len() {
+        let size = dbus.Message.size(bytes[at..])? ?? { fail std.NotFound {} }
+        out.push(dbus.Message.decode(bytes[at..at + size])? ?? { fail std.NotFound {} })
+        at += size
+    }
+    out
+}
+
+fn call(to: str) -> dbus.Call { dbus.Call { to: to.clone(), path: "/a", interface: "a.b", member: "M" } }
+
+fn ends(mut c: dbus.Connection) -> str { try { while c.next()? is .Some(_) {}; "" } catch { dbus.Ended { reason } => reason } }
+
+test "authenticates, then sends what waited" {
+    let c = dbus.Connection.new()
+    let early = c.call(call("a.b"))?
+    assert std.bytes.eq(c.output().view_of(), std.bytes.of_str("\0AUTH EXTERNAL\r\n"))
+    // Sent in two parts.
+    c.sent(5)
+    assert std.bytes.eq(c.output().view_of(), std.bytes.of_str(" EXTERNAL\r\n"))
+    c.sent(11)
+    c.feed(std.bytes.of_str("DATA\r\n"))
+    assert c.next()? is .None
+    assert std.bytes.eq(c.output().view_of(), std.bytes.of_str("DATA\r\n"))
+    c.sent(6)
+    // The bus may say something that later versions add.
+    c.feed(std.bytes.of_str("NEWS today\r\nOK 0123\r\n"))
+    assert c.next()? is .None
+    let out = c.output().view_of()
+    assert std.bytes.eq(out[..14], std.bytes.of_str("ERROR\r\nBEGIN\r\n"))
+    c.sent(14)
+    let sent = sends(mut c)?
+    assert sent.len() == 2 && sent[0].named(BUS, "Hello") && sent[0].serial == 1
+    assert sent[1].serial == early && sent[1].to == "a.b"
+}
+
+test "the bus doesn't let us in" {
+    for (said, reason) in [
+        ("REJECTED EXTERNAL\r\n", "the bus doesn't let us in: REJECTED EXTERNAL")
+        ("DATA\r\nREJECTED\r\n", "the bus doesn't let us in: REJECTED")
+        ("DATA\r\nDATA\r\n", "the bus doesn't let us in: DATA")
+        ("OK\r\nHTTP/1.1 400 Bad Request", "the bus sent bytes that aren't a message")
+        ("a".repeat(16385), "the bus sent something else than authentication")
+    ] {
+        let c = dbus.Connection.new()
+        c.feed(std.bytes.of_str(said))
+        assert ends(mut c) == reason
+        // It stays that way, and calls do no harm.
+        let _ = c.call(call("a.b"))?
+        assert ends(mut c) == reason
+    }
+    let c = dbus.Connection.new()
+    c.feed(std.bytes.of_str(OK))
+    c.feed(from([dbus.Message { kind: .Error, serial: 1, reply_to: 1, sender: BUS.clone(), error: "a.b" }])?)
+    assert ends(mut c) == "the bus didn't accept our Hello"
+}
+
+test "events don't depend on how the bytes are cut" {
+    let all: Vec<u8> = []
+    all.push_str(OK)
+    all.push_bytes(from([
+        answer(BUS, 1, [.Str(":1.1")])
+        dbus.Message { kind: .Signal, serial: 5, sender: ":1.2", path: "/a", interface: "a.b", member: "S", body: [.Bytes([1, 2, 3])] }
+        dbus.Message { kind: .Call, serial: 6, sender: ":1.2", path: "/a", interface: "a.b", member: "M" }
+        dbus.Message { kind: .Signal, serial: 5, sender: ":1.2", path: "/a", interface: "a.b", member: "T" }
+    ])?)
+    let whole = dbus.Connection.new()
+    whole.feed(all)
+    let expected = events(mut whole)?
+    assert expected.len() == 3
+    let output = whole.output().view_of().to_vec()
+    for cut in 0..all.len() {
+        let c = dbus.Connection.new()
+        c.feed(all[..cut])
+        let got = events(mut c)?
+        c.feed(all[cut..])
+        for e in events(mut c)? { got.push(e.clone()) }
+        assert got == expected && std.bytes.eq(c.output().view_of(), output)
+    }
+}
+
+test "answers" {
+    let c = open()?
+    let a = c.call(call(":1.7"))?
+    let b = c.call(call("a.b"))?
+    let gone = c.call(call(":1.7"))?
+    assert a == 2 && b == 3
+    c.forget(gone)
+    c.forget(999)
+    c.feed(from([
+        // Not from the program that we called.
+        answer(":1.8", a, [])
+        // To nothing that we asked.
+        answer(":1.7", 77, [])
+        answer(":1.7", gone, [])
+        dbus.Message { kind: .Error, serial: 9, reply_to: b, sender: BUS.clone(), error: "a.b.No", body: [.Str("sorry")] }
+        answer(":1.7", a, [.Byte(1)])
+        // A second answer.
+        answer(":1.7", a, [.Byte(2)])
+    ])?)
+    assert events(mut c)? == [
+        .Reply { serial: b, result: .Err(dbus.Failure { name: "a.b.No", message: "sorry" }) }
+        .Reply { serial: a, result: .Ok([.Byte(1)]) }
+    ]
+    // The bus says that the program left.
+    let left = c.call(call(":1.7"))?
+    c.feed(from([dbus.Message { kind: .Error, serial: 9, reply_to: left, sender: BUS.clone(), error: "a.b.Gone", body: [.Byte(1)] }])?)
+    assert events(mut c)? == [.Reply { serial: left, result: .Err(dbus.Failure { name: "a.b.Gone", message: "" }) }]
+}
+
+test "calls that aren't allowed" {
+    let c = open()?
+    let wrong: Vec<dbus.Call> = [
+        dbus.Call { to: "", path: "/a", interface: "a.b", member: "M" }
+        dbus.Call { to: "a", path: "/a", interface: "a.b", member: "M" }
+        dbus.Call { to: "a.b", path: "a", interface: "a.b", member: "M" }
+        dbus.Call { to: "a.b", path: "/a", interface: "a.b", member: "M", body: [.Str("\0")] }
+    ]
+    while !wrong.is_empty() {
+        let one = wrong.pop()?
+        assert try { let _ = c.call(move one)?; false } catch { dbus.Invalid { .. } => true }
+    }
+    for name in ["", "a", ":1.5", "a..b"] { assert try { c.request_name(name, dbus.NameOptions {})?; false } catch { dbus.Invalid { .. } => true } }
+    for rule in [dbus.Match { sender: "a" }, dbus.Match { path: "/a/" }, dbus.Match { path: "/a", path_namespace: "/a" }, dbus.Match { arg0: "\0" }] {
+        assert try { c.add_match(rule)?; false } catch { dbus.Invalid { .. } => true }
+    }
+    assert c.output().is_empty()
+    // The numbers have no gaps.
+    assert c.call(call("a.b"))? == 2
+}
+
+test "a message that is too long, and damage" {
+    let c = open()?
+    c.max_message = 1000
+    c.feed(from([dbus.Message { kind: .Signal, serial: 5, sender: ":1.2", path: "/a", interface: "a.b", member: "S", body: [.Bytes(Vec.zeroed_u8(2000))] }])?)
+    assert std.text.starts_with(ends(mut c), "the bus sent a message of 2")
+    let d = open()?
+    let bytes = from([dbus.Message { kind: .Signal, serial: 5, sender: ":1.2", path: "/a", interface: "a.b", member: "S" }])?
+    bytes[3] = 2
+    d.feed(bytes)
+    assert ends(mut d) == "the bus sent version 2 of the protocol"
+}
+
+fn about_name(sender: str, member: str, name: str) -> dbus.Message {
+    dbus.Message { kind: .Signal, serial: 5, sender: sender.clone(), path: "/org/freedesktop/DBus", interface: BUS.clone(), member: member.clone(), body: [.Str(name.clone())] }
+}
+
+test "only the bus can say who has a name" {
+    let c = open()?
+    let forged = about_name(":1.9", "NameLost", "a.b")
+    c.feed(from([about_name(BUS, "NameAcquired", ":1.1"), about_name(BUS, "NameAcquired", "a.b"), forged.clone(), about_name(BUS, "NameLost", "a.b")])?)
+    assert events(mut c)? == [.NameAcquired("a.b"), .Signal(forged), .NameLost("a.b")]
+}
+
+test "random answers from a bus" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let recorded = provide { std.sys.Host } { dbus.message_tests.recording()? }
+    for _ in 0..50 {
+        let c = open()?
+        c.export("/a/b", dbus.Interface { name: "a.b" })?
+        let r = dbus.Remote.new(mut c, "org.example.Thing", "/org/example/Thing", "org.example.Thing")?
+        let n = dbus.Names.new(mut c, "org.example")?
+        for _ in 0..20 {
+            let one = recorded[rng.below(recorded.len())].clone()
+            if rng.below(4) == 0 { one[rng.below(one.len())] = rng.below(256).to_u8() }
+            c.feed(one)
+        }
+        // It ends or it doesn't, but it doesn't trap.
+        let _ = try { while c.next()? is .Some(e) { let _ = r.handle(mut c, e); let _ = n.handle(e) } }
+    }
+}

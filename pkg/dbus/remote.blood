@@ -1,0 +1,224 @@
+/// Following objects and names of other programs.
+namespace dbus
+
+/// One interface of an object in another program, and its properties, kept up to date. It follows
+/// the program when it leaves the bus and comes back.
+///
+/// Pass every event of the connection to [[Remote.handle]]. When the connection ends, make a new
+/// one on the next connection.
+pub struct Remote {
+    priv name: str
+    priv path: str
+    priv interface: str
+    /// The unique name of the owner, or empty.
+    priv owner: str = ""
+    /// The numbers of the calls that wait for an answer, or 0.
+    priv finding: u32 = 0
+    priv loading: u32 = 0
+    /// Something changed while we were loading, so load once more.
+    priv again: bool = false
+    priv loaded: bool = false
+    priv properties: Vec<(str, Value)> = []
+    priv failure: Option<Failure> = .None
+}
+
+/// More than any real interface has. Properties past this are ignored.
+const MAX_PROPERTIES: u64 = 1000
+
+/// Follows `interface` of the object at `path` in the program with this name, which can also be a
+/// unique one. The program doesn't have to run yet, and isn't started.
+pub fn Remote.new(mut bus: Connection, name: str, path: str, interface: str) -> Remote fails { Invalid } {
+    if !is_bus_name(name) || !is_path(path) || !is_interface(interface) { fail Invalid { reason: "$interface of $path in $name can't exist" } }
+    let r = Remote { name: name.clone(), path: path.clone(), interface: interface.clone() }
+    // Both rules come before the questions, so that no change in between gets lost.
+    bus.add_match(r.owner_rule())?
+    bus.add_match(r.signal_rule())?
+    r.finding = bus.ask(Call { to: BUS.clone(), path: BUS_PATH.clone(), interface: BUS.clone(), member: "GetNameOwner", body: [.Str(name.clone())] })
+    r
+}
+
+/// Stops following. Without this, the bus keeps sending its signals.
+pub fn Remote.close(move r: Remote, mut bus: Connection) {
+    bus.forget(r.finding)
+    bus.forget(r.loading)
+    bus.drop_match(r.owner_rule())
+    bus.drop_match(r.signal_rule())
+}
+
+priv fn Remote.owner_rule(r: Remote) -> Match {
+    Match { sender: BUS.clone(), path: BUS_PATH.clone(), interface: BUS.clone(), member: "NameOwnerChanged", arg0: r.name.clone() }
+}
+
+/// Every signal of the object. The bus checks for each one who owns the name at that time.
+priv fn Remote.signal_rule(r: Remote) -> Match { Match { sender: r.name.clone(), path: r.path.clone() } }
+
+/// Takes in an event. Returns whether [[Remote.is_ready]] or a property is different now. Events
+/// that aren't for it do nothing.
+pub fn Remote.handle(mut r: Remote, mut bus: Connection, event: Event) -> bool {
+    match event {
+        .Reply { serial, result } if serial == r.finding => {
+            r.finding = 0
+            let owner = match result { .Ok(body) if body.len() == 1 => (body[0].str() ?? "").to_owned(), _ => "" }
+            r.follow(mut bus, owner)
+        }
+        .Reply { serial, result } if serial == r.loading => r.take(mut bus, result)
+        .Signal { message } if message.sender == BUS && message.named(BUS, "NameOwnerChanged") => {
+            if message.signature() != "sss" || message.body[0].str() != .Some(r.name) { return false }
+            let owner = (message.body[2].str() ?? "").to_owned()
+            r.follow(mut bus, owner)
+        }
+        .Signal { message } if r.sent(message) && message.named(PROPERTIES, "PropertiesChanged") => r.change(mut bus, message)
+        _ => false
+    }
+}
+
+/// Whether a signal comes from this object, for signals other than changed properties. Those
+/// arrive as [[Event.Signal]] without a rule of your own. Check their interface and name too.
+pub fn Remote.sent(r: Remote, signal: Message) -> bool { r.owner != "" && signal.sender == r.owner && signal.path == r.path }
+
+/// Whether the program runs and has told us its properties.
+pub fn Remote.is_ready(r: Remote) -> bool { r.loaded }
+
+/// A property, without its variant.
+pub fn Remote.get(r: Remote, name: str) -> Option<view Value> {
+    for i in 0..r.properties.len() { if r.properties[i].0 == name { return .Some(r.properties[i].1.inner()) } }
+    .None
+}
+
+/// The names of all its properties.
+pub fn Remote.property_names(r: Remote) -> Vec<str> { [name.clone() for (name, _) in r.properties] }
+
+/// The program's unique name, if it runs.
+pub fn Remote.owner(r: Remote) -> Option<view str> { if r.owner == "" { .None } else { .Some(r.owner) } }
+
+/// The name that this follows.
+pub fn Remote.name(r: Remote) -> view str { r.name }
+
+/// Why there are no properties, if the program didn't want to tell us.
+pub fn Remote.failure(r: Remote) -> Option<view Failure> { if r.failure is .Some(f) { .Some(f) } else { .None } }
+
+/// Calls a method of the interface. The answer is an [[Event.Reply]] with the number that this
+/// returns. If the program doesn't run, the bus may start it.
+pub fn Remote.call(r: Remote, mut bus: Connection, member: str, move body: Vec<Value>) -> u32 fails { Invalid } {
+    let to = if r.owner == "" { r.name.clone() } else { r.owner.clone() }
+    bus.call(Call { to, path: r.path.clone(), interface: r.interface.clone(), member: member.clone(), body })?
+}
+
+/// Asks for all properties again. For programs that have a signal of their own for changes, such as
+/// tray icons.
+pub fn Remote.refresh(mut r: Remote, mut bus: Connection) {
+    if r.owner == "" { return }
+    // The answer that is on its way might be from before the change.
+    if r.loading != 0 { r.again = true; return }
+    r.loading = bus.ask(Call { to: r.owner.clone(), path: r.path.clone(), interface: PROPERTIES.clone(), member: "GetAll", body: [.Str(r.interface.clone())] })
+}
+
+/// Starts over with another owner, or with none.
+priv fn Remote.follow(mut r: Remote, mut bus: Connection, owner: str) -> bool {
+    if owner == r.owner { return false }
+    let was_ready = r.loaded
+    // An answer from the owner before must not count.
+    bus.forget(r.loading)
+    r.loading = 0
+    r.again = false
+    r.loaded = false
+    r.properties.clear()
+    r.failure = .None
+    r.owner = owner.clone()
+    r.refresh(mut bus)
+    was_ready
+}
+
+/// The answer to `GetAll`.
+priv fn Remote.take(mut r: Remote, mut bus: Connection, result: Result<Vec<Value>, Failure>) -> bool {
+    r.loading = 0
+    if std.mem.take(mut r.again) { r.refresh(mut bus) }
+    let fresh: Vec<(str, Value)> = []
+    r.failure = .None
+    match result {
+        .Ok(body) if body.len() == 1 && body[0] is .Dict { .. } => {
+            for e in body[0].entries() ?? [] { if fresh.len() < MAX_PROPERTIES { fresh.push(((e.key.str() ?? "").to_owned(), e.value.clone())) } }
+        }
+        .Ok(_) => r.failure = .Some(Failure { name: "org.freedesktop.DBus.Error.InvalidSignature", message: "the answer isn't a list of properties" })
+        .Err(e) => r.failure = .Some(e.clone())
+    }
+    let changed = !r.loaded || fresh != r.properties
+    r.loaded = true
+    r.properties = move fresh
+    changed
+}
+
+/// A `PropertiesChanged` signal.
+priv fn Remote.change(mut r: Remote, mut bus: Connection, m: Message) -> bool {
+    if m.signature() != "sa{sv}as" || m.body[0].str() != .Some(r.interface) { return false }
+    let changed = false
+    let entries = m.body[1].entries() ?? []
+    for i in 0..std.num.min(entries.len(), MAX_PROPERTIES) {
+        let name = entries[i].key.str() ?? ""
+        if r.properties.find_index({ p => p.0 == name }) is .Some(at) {
+            if r.properties[at].1 == entries[i].value { continue }
+            r.properties[at].1 = entries[i].value.clone()
+        } else if r.properties.len() < MAX_PROPERTIES { r.properties.push((name.to_owned(), entries[i].value.clone())) } else { continue }
+        changed = true
+    }
+    // These changed too, but the signal doesn't say to what.
+    if m.body[2].items() is .Some(names) && names.len() > 0 { r.refresh(mut bus) }
+    changed && r.loaded
+}
+
+// --- Names ---
+
+/// Follows every name that starts with a prefix, such as all media players. For each one, make a
+/// [[Remote]] or whatever you need.
+pub struct Names {
+    /// With the dot at the end.
+    priv prefix: str
+    priv rule: Match
+    priv listing: u32
+    priv names: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub enum NameChange { Added { name: str }, Removed { name: str } }
+
+/// For `org.mpris.MediaPlayer2`, this follows `org.mpris.MediaPlayer2.mpv` and everything else with
+/// a dot after the prefix, but not `org.mpris.MediaPlayer2` itself.
+pub fn Names.new(mut bus: Connection, prefix: str) -> Names fails { Invalid } {
+    if !is_bus_name("$prefix.x") { fail Invalid { reason: "no name starts with $prefix" } }
+    let rule = Match { sender: BUS.clone(), path: BUS_PATH.clone(), interface: BUS.clone(), member: "NameOwnerChanged", arg0_namespace: prefix.clone() }
+    bus.add_match(rule)?
+    let listing = bus.ask(Call { to: BUS.clone(), path: BUS_PATH.clone(), interface: BUS.clone(), member: "ListNames" })
+    Names { prefix: "$prefix.", rule, listing }
+}
+
+/// Stops following.
+pub fn Names.close(move n: Names, mut bus: Connection) {
+    bus.forget(n.listing)
+    bus.drop_match(n.rule)
+}
+
+/// Takes in an event. Returns the names that came and went. A name that goes from one program
+/// straight to another isn't a change.
+pub fn Names.handle(mut n: Names, event: Event) -> Vec<NameChange> {
+    let changes: Vec<NameChange> = []
+    match event {
+        .Reply { serial, result: .Ok(body) } if serial == n.listing => {
+            // The list is newer than every signal before it.
+            let now: Set<str> = []
+            if body.len() == 1 { for name in body[0].strs() { if std.text.starts_with(name, n.prefix) { let _ = now.insert(name.clone()) } } }
+            for old in n.names { if !now.contains(old) { changes.push(.Removed(old.clone())) } }
+            for name in now.items_view() { if !n.names.contains(name) { changes.push(.Added(name.clone())) } }
+            n.names = [name.clone() for name in now.items_view()]
+        }
+        .Signal { message } if message.sender == BUS && message.named(BUS, "NameOwnerChanged") && message.signature() == "sss" => {
+            let name = (message.body[0].str() ?? "").to_owned()
+            if !std.text.starts_with(name, n.prefix) { return changes }
+            let there = message.body[2].str() != .Some("")
+            if there == n.names.contains(name) { return changes }
+            if there { n.names.push(name.clone()) } else { n.names.retain { x => x != name } }
+            changes.push(if there { .Added(name) } else { .Removed(name) })
+        }
+        _ => ()
+    }
+    changes
+}

@@ -1,0 +1,16 @@
+/// Speed. Run `blood bench pkg/dbus`.
+namespace dbus.bench_tests
+
+/// Decodes a tray icon of 512 by 512 pixels, `a(iiay)`: 1 MB.
+pub fn bench_decode_pixels(mut b: std.perf.Bencher) -> u64 {
+    let pixels = Vec.zeroed_u8(0x10_0000)
+    let icons: dbus.Value = .Array { of: "(iiay)", items: [.Struct([.Int32(512), .Int32(512), .Bytes(move pixels)])] }
+    let m = dbus.Message { kind: .Signal, serial: 1, path: "/a", interface: "a.b", member: "X", body: [dbus.variant(move icons)] }
+    let bytes = m.encode(.Little) catch { dbus.Invalid { .. } => return 0 }
+    let total: u64 = 0
+    while b.step() {
+        let read = dbus.Message.decode(bytes) catch { dbus.Invalid { .. } => return 0 }
+        if read is .Some(message) { total += message.body.len() }
+    }
+    total
+}
