@@ -1,4 +1,0 @@
-namespace bolts.services
-
-/// For the tests of the tray, which are in a namespace of their own.
-fn no_pictures() -> Pictures { Pictures {} }

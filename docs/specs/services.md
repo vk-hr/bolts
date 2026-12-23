@@ -48,12 +48,13 @@ Every name that starts with `org.mpris.MediaPlayer2.` on the session bus is a pl
 
 Off unless `services.tray_watcher` is on. The library is `sni`, which doesn't depend on Bolts.
 
-- Bolts is a host, `org.kde.StatusNotifierHost-<pid>`, and the watcher, `org.kde.StatusNotifierWatcher`. If another program is the watcher, it is only a host of that one, and waits in the queue for the name.
+- Bolts is a host, `org.kde.StatusNotifierHost-<pid>`, and the watcher, `org.kde.StatusNotifierWatcher`. If another program is the watcher, it is only a host of that one, and asks for the name once it is free. It doesn't wait in the queue, because Qt programs only register again if the name had no owner in between.
 - Some programs register a path and others a bus name. Both work.
 - An item goes when its owner leaves the bus.
 - Icons: pixels if there are any, else the name, first in `IconThemePath`.
 - A menu is `com.canonical.dbusmenu`. The layout is read when the menu opens, after `AboutToShow`, and follows `LayoutUpdated` and `ItemsPropertiesUpdated` while it is open. At most 8 levels and 1000 entries.
-- `ItemIsMenu`, or no `Activate` method, opens the menu on a left click too.
+- `ItemIsMenu`, or no `Activate` method, opens the menu on a left click too. Some programs don't say that the method is missing, so the first click may only find that out.
+- 64 items and 64 icons in a menu are shown. Overlay icons aren't.
 
 ## Notifications
 

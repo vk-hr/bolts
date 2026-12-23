@@ -17,7 +17,7 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 | `wayland.protocols` | Generated code for the protocols we use | `wayland` | 1 |
 | [`niri`](../pkg/niri/README.md) | Typed niri requests, events and state | `std.json` | 1 |
 | [`dbus`](../pkg/dbus/README.md) | D-Bus messages, authentication, calls, signals, properties and exported objects | `std` | 2 |
-| `sni` | Tray items and their menus, as a client and as a watcher | `dbus` | 2 |
+| [`sni`](../pkg/sni/README.md) | Tray items and their menus, as a client and as a watcher | `dbus` | 2 |
 | `xkb` | Keymaps and key input, over xkbcommon | C: `libxkbcommon` | 3 |
 | [`xdg`](../pkg/xdg/README.md) | Icon themes, later desktop entries | `std` | 2 (icons), 3 (apps) |
 | `pipewire` | Devices, volume, mute and streams. No audio processing | See [decision 9](decisions/0009-pipewire.md) | 3 |
