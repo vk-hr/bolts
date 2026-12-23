@@ -1,0 +1,93 @@
+namespace bolts.gfx
+
+const NO_CLIP: ui.Rect = ui.Rect.zero()
+
+/// An icon in a square, where `make` gets the place of its name in the text.
+priv fn Scene.icon(mut s: Scene, name: [u8], make: |u32, u32| -> ui.engine.IconRun from { make }) {
+    s.frame.icons.push(make(s.text.len().to_u32(), name.len().to_u32()))
+    s.text.push_bytes(name)
+}
+priv fn Scene.symbol(mut s: Scene, x: f32, y: f32, side: f32, name: [u8]) {
+    s.icon(name, |at, len| ui.engine.icon_symbol(ui.Rect.new(x, y, side, side), NO_CLIP, at, len, 0.0, 0, false, 120, 200, 255, 255))
+}
+
+test "icons look right at each scale" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let s = Scene.new()
+        let names = [
+            "star", "star.fill", "folder", "folder.fill", "arrow.up", "arrow.down", "arrow.left", "arrow.right", "arrow.clockwise", "chevron.up", "chevron.down", "chevron.right"
+            "plus", "minus", "xmark", "checkmark", "magnifyingglass", "gear", "pencil", "bell", "sparkles", "bolt", "pin", "slider.horizontal.3"
+            "sidebar.left", "message", "info.circle", "exclamationmark.triangle", "play.fill", "pause.fill", "ellipsis", "line.3.horizontal", "terminal", "clock", "calendar", "house"
+        ]
+        for i in 0..names.len() { s.symbol(4.0 + (i % 12).to_f32() * 24.0, 4.0 + (i / 12).to_f32() * 24.0, 20.0, names[i]) }
+        // Not in the list, the character itself, a wide one that has to shrink, a file, a folder and emoji.
+        s.symbol(4.0, 76.0, 20.0, "no.such.icon")
+        s.symbol(28.0, 76.0, 20.0, "♫")
+        s.symbol(52.0, 76.0, 20.0, "WWW\u{2026}")
+        s.icon("notes.txt", |at, len| ui.engine.icon_file(ui.Rect.new(76.0, 76.0, 20.0, 20.0), NO_CLIP, at, len, false, 255))
+        s.icon("/tmp/", |at, len| ui.engine.icon_file(ui.Rect.new(100.0, 76.0, 20.0, 20.0), NO_CLIP, at, len, false, 255))
+        s.icon("😀", |at, len| ui.engine.icon_emoji(ui.Rect.new(124.0, 76.0, 20.0, 20.0), NO_CLIP, at, len, false, 255))
+        s.icon("🚀", |at, len| ui.engine.icon_emoji(ui.Rect.new(148.0, 76.0, 20.0, 20.0), NO_CLIP, at, len, false, 128))
+        s.run(180.0, 76.0, 110.0, NO_CLIP, 13.0, FACE, 0, "and some text")
+        let r = open(Size { width: 292, height: 100 }, Scale {}, false)?
+        defer r.close()
+        let wrong: Vec<str> = []
+        for (name, in_120ths) in [("icons-1", 120u32), ("icons-1.5", 180), ("icons-2", 240)] {
+            r.resize(Size { width: 292, height: 100 }, Scale { in_120ths })
+            r.draw(s.frame, s.text)?
+            if !matches(name, picture(mut r)?)? { wrong.push(name.clone()) }
+        }
+        assert wrong == []
+    }
+}
+
+test "icons are clipped, and covered by what comes later" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let s = Scene.new()
+        for (x, band) in [(4.0f32, 0u32), (40.0, 3), (76.0, 200)] {
+            // The left half only, with the same rectangle given in the ways that `ui` gives it.
+            s.icon("stop.fill", |at, len| ui.engine.icon_symbol(ui.Rect.new(x, 4.0, 32.0, 32.0), ui.Rect.new(x, 4.0, 16.0, 32.0), at, len, 0.0, 0, false, 255, 255, 255, 255).with_band(band))
+        }
+        s.frame.clips.push(ui.engine.clip_rect_uniform(ui.Rect.new(119.0, 12.0, 18.0, 18.0), 9.0))
+        s.icon("stop.fill", |at, len| {
+            let icon = ui.engine.icon_symbol(ui.Rect.new(112.0, 4.0, 32.0, 32.0), NO_CLIP, at, len, 0.0, 0, false, 255, 255, 255, 255)
+            ui.engine.IconRun { kind: icon.kind | ui.engine.ICON_CLIP_INDEX, clip: std.simd.f32x4.from_array([std.f32.from_bits(0), 0.0, 0.0, 0.0]), ..icon }.with_band(1)
+        })
+        // Half covered by a shape of a later band, and then uncovered in the overlay.
+        for (x, overlay) in [(148.0f32, false), (184.0, true)] {
+            s.icon("stop.fill", |at, len| ui.engine.icon_symbol(ui.Rect.new(x, 4.0, 32.0, 32.0), NO_CLIP, at, len, 0.0, 0, overlay, 255, 255, 255, 255).with_band(1))
+            let cover = ui.engine.quad(ui.Rect.new(x, 4.0, 16.0, 32.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0, 0.0, 0.0, ui.Color.srgb(255, 80, 80, 1.0), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0)
+            s.frame.quads.push(ui.engine.QuadInst { flags: cover.flags | 2 << ui.engine.QUAD_DRAW_BAND_SHIFT, ..cover })
+        }
+        let r = open(Size { width: 220, height: 40 }, Scale { in_120ths: 180 }, false)?
+        defer r.close()
+        r.draw(s.frame, s.text)?
+        assert matches("icon-clips", picture(mut r)?)?
+    }
+}
+
+test "icons that can't be drawn are left out, and nothing stays for the next frame" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let r = open(Size { width: 40, height: 40 }, Scale {}, true)?
+        defer r.close()
+        let empty: Vec<u8> = [0 for _ in 0..40u64 * 40 * 4]
+        let s = Scene.new()
+        s.symbol(4.0, 4.0, 32.0, "star")
+        r.draw(s.frame, s.text)?
+        assert picture(mut r)?.pixels != empty
+
+        let bad = Scene.new()
+        bad.symbol(4.0, 4.0, 32.0, b"\xff\xfe")
+        bad.symbol(4.0, 4.0, 32.0, "")
+        bad.symbol(4.0, 4.0, 0.0, "star")
+        bad.symbol(4.0, 4.0, std.f32.NAN, "star")
+        bad.frame.icons.push(ui.engine.icon_prewarm(0, 2))
+        for (at, len) in [(1u32, 100u32), (std.u32.MAX, std.u32.MAX)] {
+            bad.frame.icons.push(ui.engine.icon_file(ui.Rect.new(4.0, 4.0, 32.0, 32.0), NO_CLIP, at, len, false, 255))
+        }
+        r.draw(bad.frame, bad.text)?
+        assert picture(mut r)?.pixels == empty
+        r.draw(ui.engine.FrameBuffers.empty(), [])?
+        assert picture(mut r)?.pixels == empty
+    }
+}

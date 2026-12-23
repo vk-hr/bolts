@@ -1,0 +1,120 @@
+/// Draws icons as characters of the system font, as upstream's window code for Linux does. There is
+/// no icon font behind them, so many are only stand-ins.
+namespace bolts.gfx
+
+/// What is drawn for a frame with icons: its own text and clips, and more after them. Kept between
+/// frames, so that only the first ones allocate.
+@derive(std.Default)
+struct Icons { runs: Vec<ui.engine.TextRun> = [], text: Vec<u8> = [], clips: Vec<ui.engine.ClipRect> = [] }
+
+/// Fills `icons` for a frame, and returns how many of the runs are icons. Those come first.
+fn Icons.lower(mut icons: Icons, frame: ui.engine.FrameBuffers, text: [u8], width: |str, f32| -> f32 from { width }) -> u64 {
+    icons.runs.clear()
+    icons.text.clear()
+    icons.clips.clear()
+    icons.text.push_bytes(text)
+    icons.clips.append_copy(frame.clips)
+    for icon in frame.icons {
+        // Each run takes a clip when it is drawn, and text matters more than icons.
+        if icons.clips.len() + icons.runs.len() + frame.runs.len() + 2 > ui.engine.MAX_CLIPS { break }
+        icons.add(icon, text, width)
+    }
+    let count = icons.runs.len()
+    icons.runs.append_copy(frame.runs)
+    count
+}
+
+priv fn Icons.add(mut icons: Icons, icon: ui.engine.IconRun, text: [u8], width: |str, f32| -> f32 from { width }) {
+    let kind = icon.kind & ui.engine.ICON_KIND_MASK
+    let (from, to) = (icon.byte_off.to_u64(), icon.byte_off.to_u64() + icon.byte_len.to_u64())
+    if kind == ui.engine.ICON_PREWARM || from == to || to > text.len() { return }
+    let name = std.text.from_utf8_slice(text[from..to]) catch { std.Malformed { .. } => return }
+    let rect = std.simd.f32x4.to_array(icon.rect)
+    let side = std.f32.min(rect[2], rect[3])
+    if !(side > 1.0) { return }
+    let shown = match kind {
+        ui.engine.ICON_EMOJI => name
+        ui.engine.ICON_FILE => if name == "folder" || name.ends_with("/") { "■" } else { "□" }
+        // A symbol can also be the character itself.
+        _ => if name.is_ascii() { symbol(name) } else { name }
+    }
+
+    let asked = icon.size_milli.to_f32() / 16.0
+    let size = if kind == ui.engine.ICON_EMOJI { side * 0.65 }
+        else if kind == ui.engine.ICON_SYMBOL && asked > 0.0 { std.f32.min(asked, side * 0.95) }
+        else { side * 0.8 }
+    let wide = width(shown, size)
+    if wide > side { size = size * side * 0.96 / wide }
+
+    // Full-colour icons have no colour of their own here. Upstream uses this one on dark themes.
+    let own_colour = kind != ui.engine.ICON_SYMBOL || icon.weight & ui.engine.ICON_MULTICOLOR != 0
+    let c = if own_colour && icon.rgba[..3] == [0, 0, 0] { [235u8, 235, 235, icon.rgba[3]] } else { icon.rgba }
+
+    let (clip, flags) = icons.clip(icon)
+    let run = ui.engine.text_run(ui.Rect.zero(), ui.Rect.zero(), icons.text.len().to_u32(), shown.len().to_u32(), size, ui.FACE_REGULAR, flags | CENTER | ui.engine.RUN_TRIM_CAP | icon.kind & ui.engine.ICON_OVERLAY, c[0], c[1], c[2], c[3])
+    icons.runs.push(ui.engine.TextRun { rect: icon.rect, clip, ..run })
+    icons.text.push_str(shown)
+}
+
+/// In `TextRun.align`.
+const CENTER: u8 = 1
+
+/// The icon's clip as a text run has it, with the flags that say so. A run only has room for a
+/// rectangle or for a band, which is what decides who covers whom. So one with both gets a clip.
+priv fn Icons.clip(mut icons: Icons, icon: ui.engine.IconRun) -> (simd<f32, 4>, u8) {
+    let band = (icon.weight & ui.engine.ICON_BAND_HI_MASK | (icon.kind & ui.engine.ICON_BAND_LO_MASK) >> ui.engine.ICON_BAND_LO_SHIFT).to_u32()
+    let rect = std.simd.f32x4.to_array(icon.clip)
+    let slot = if icon.kind & ui.engine.ICON_CLIP_INDEX != 0 { rect[0].to_bits() }
+        else if band == 0 { return (icon.clip, 0) }
+        else if rect == [0.0, 0.0, 0.0, 0.0] { ui.engine.NO_CLIP }
+        else {
+            icons.clips.push(ui.engine.clip_rect_uniform(ui.Rect.new(rect[0], rect[1], rect[2], rect[3]), 0.0))
+            (icons.clips.len() - 1).to_u32()
+        }
+    (std.simd.f32x4.from_array([std.f32.from_bits(slot), std.f32.from_bits(band), 0.0, 0.0]), ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_BANDED)
+}
+
+/// Upstream's characters for the names it knows, which are Apple's.
+priv fn symbol(name: str) -> str {
+    match name {
+        "star" => "☆"
+        "star.fill" => "★"
+        "folder" | "doc" | "doc.text" | "doc.on.doc" => "□"
+        "folder.fill" | "doc.fill" | "stop.fill" => "■"
+        "arrow.up" | "arrow.up.message.fill" => "↑"
+        "arrow.down" | "arrow.down.circle" => "↓"
+        "arrow.left" => "←"
+        "arrow.right" => "→"
+        "arrow.clockwise" => "↻"
+        "arrow.counterclockwise" => "↺"
+        "chevron.up" => "▴"
+        "chevron.down" | "chevron.down.square.fill" => "▾"
+        "chevron.left" => "◂"
+        "chevron.right" | "chevron.right.square.fill" | "paperplane" | "paperplane.fill" => "▸"
+        "plus" | "plus.circle" | "plus.circle.fill" => "+"
+        "minus" | "minus.circle" | "eye.slash" => "-"
+        "xmark" | "xmark.circle" | "xmark.circle.fill" | "trash" | "trash.fill" => "×"
+        "checkmark" | "checkmark.circle" | "checkmark.circle.fill" => "✓"
+        "magnifyingglass" => "?"
+        "gear" | "gearshape" | "gearshape.fill" => "⚙"
+        "pencil" | "square.and.pencil" => "✎"
+        "bell" | "bell.fill" => "!"
+        "sparkles" | "flame" | "flame.fill" => "*"
+        "bolt" | "bolt.fill" => "⚡"
+        "pin" | "pin.fill" => "◆"
+        "slider.horizontal.3" => "≡"
+        "rectangle.split.2x1.fill" | "sidebar.left" => "◫"
+        "text.alignleft" | "line.3.horizontal" => "☰"
+        "message" | "message.fill" | "bubble.left" | "bubble.left.fill" | "lock" | "lock.fill" => "•"
+        "info.circle" => "ℹ"
+        "exclamationmark.triangle" => "⚠"
+        "play.fill" => "▶"
+        "pause.fill" | "tray" => "="
+        "ellipsis" => "…"
+        "terminal" | "terminal.fill" => ">"
+        "eye" | "globe" | "clock" | "person" | "person.fill" => "o"
+        "link" | "calendar" => "#"
+        "house" | "house.fill" | "square.and.arrow.up" => "^"
+        _ => "•"
+    }
+}

@@ -1,0 +1,38 @@
+/// Lays out a button, an icon and a text field with `ui`, which measures them through the program.
+namespace bolts.gfx.load_test.library
+
+@derive(Copy)
+priv struct Out {}
+
+impl ui.engine.Backend for Out {
+    fn present(mut _out: Out, _decl: ui.engine.Decl, _shown: ui.engine.Shown, _projected: ui.engine.Projected, _kind: ui.engine.FrameKind) {}
+    fn access(mut _out: Out, _a: ui.engine.Access) {}
+    fn fullscreen(mut _out: Out) {}
+    fn projects_paint() -> bool { false }
+}
+
+@derive(Copy, Eq)
+priv enum Msg { Nothing }
+
+priv fn draw(face: u8, mut v: ui.View<Msg>) {
+    v.row("row", ui.Box { h: ui.Sizing.Fill }, |mut v| {
+        v.button("button", "Press", .Nothing)
+        v.icon("icon", "star", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec {})
+        v.field("field", "Find", "text", ui.FieldSpec {}, |move _text| Msg.Nothing)
+    })
+}
+
+@export("load_test_size")
+pub fn size(fonts: u64, face: u32, mut out: [f32]) {
+    provide { ui.WindowHost } {
+        let host = ui.engine.HostText { handle: fonts }
+        // Only so that the library refers to all that a config would.
+        let scene = ui.Scene.open<Msg>(64, 400.0, 30.0)
+        let nowhere = Out {}
+        let _ = scene.step_host_text_with(face.to_u8(), mut nowhere, host, draw)
+        let text: Vec<u8> = b"Measured by the program".to_vec()
+        let size = host.line(ui.Font.sized(20.0, face.to_u8()), text, 0, text.len().to_u32())
+        out[0] = size.w
+        out[1] = size.h
+    }
+}

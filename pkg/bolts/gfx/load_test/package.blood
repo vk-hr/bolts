@@ -1,0 +1,8 @@
+/// `bolts.gfx.load_test`: loads a library as Bolts loads a config, for a test of `bolts.gfx`.
+Package {
+    name: "bolts.gfx.load_test"
+    entry: "bolts.gfx.load_test.main"
+    caps: [.Stdio, .Env]
+    deps: [Dep { name: "bolts.gfx", allow_ffi: true }, Dep { name: "ui", allow_ffi: true }]
+    ffi: Ffi { symbols: ["dlopen", "dlsym", "@indirect"] }
+}

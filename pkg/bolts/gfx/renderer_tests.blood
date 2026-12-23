@@ -1,5 +1,6 @@
 /// Draws scenes with the software driver and compares them with `images/`. The Nix shells set
-/// `BOLTS_TEST_DRIVER` and `BOLTS_TEST_FONT`, so results don't depend on the machine.
+/// `BOLTS_TEST_DRIVER` and `BOLTS_TEST_FONT`, so results don't depend on the machine. The folder of
+/// that font has the only ones that count as installed.
 ///
 /// A picture that differs is saved as `out/gfx/NAME.png`. If the new one is right, copy it here.
 namespace bolts.gfx
@@ -10,7 +11,21 @@ const FACE: u8 = ui.FACE_USER
 /// Of 255, for each colour of each pixel.
 const TOLERANCE: u8 = 3
 
-priv fn open(size: Size, scale: Scale, transparent: bool) -> Renderer needs { Native, TestEnv, std.sys.Env } fails { Error } {
+/// Call it before anything looks for a font.
+fn only_test_fonts() needs { TestEnv, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(std.sys.Env.var("BOLTS_TEST_FONT") ?? "") ?? ""
+    std.sys.Fs.make_dir_all("out/gfx")?
+    let config: [u8] = "<fontconfig><dir>$folder</dir><cachedir>out/gfx/fonts</cachedir>
+        <alias><family>sans-serif</family><prefer><family>DejaVu Sans</family></prefer></alias>
+        <alias><family>monospace</family><prefer><family>DejaVu Sans Mono</family></prefer></alias></fontconfig>"
+    std.sys.Fs.write_atomic("out/gfx/fonts.conf", config)?
+    // Fontconfig looks for a relative path in its own folder.
+    let file: [u8] = "${std.path.resolve("out/gfx/fonts.conf")?}\0"
+    let _ = TestEnv.setenv(b"FONTCONFIG_FILE\0", file, 1)
+}
+
+fn open(size: Size, scale: Scale, transparent: bool) -> Renderer needs { Native, TestEnv, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    only_test_fonts()?
     if std.sys.Env.var("BOLTS_TEST_DRIVER") is .Some(path) { let _ = TestEnv.setenv(b"VK_DRIVER_FILES\0", "$path\0", 1) }
     let r = Renderer.open(.Offscreen, size, scale, transparent)?
     let _ = r.use_font(FACE, std.sys.Env.var("BOLTS_TEST_FONT") ?? "", ui.FACE_REGULAR)
@@ -18,7 +33,7 @@ priv fn open(size: Size, scale: Scale, transparent: bool) -> Renderer needs { Na
 }
 
 /// What a PNG holds: red, green, blue, alpha, not multiplied.
-priv fn picture(mut r: Renderer) -> image.Image needs { Native } fails { Error } {
+fn picture(mut r: Renderer) -> image.Image needs { Native } fails { Error } {
     let size = r.size.at(r.scale)
     let px: Vec<u8> = [0 for _ in 0..size.width.to_u64() * size.height.to_u64() * 4]
     r.read_pixels(mut px)?
@@ -32,7 +47,7 @@ priv fn picture(mut r: Renderer) -> image.Image needs { Native } fails { Error }
     image.Image { w: size.width, h: size.height, pixels: move px }
 }
 
-priv fn matches(name: str, got: image.Image) -> bool needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+fn matches(name: str, got: image.Image) -> bool needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
     let stored = "pkg/bolts/gfx/images/$name.png"
     if std.sys.Fs.exists(stored)? {
         let want = image.decode(std.sys.Fs.read(stored)?, image.Caps.default())?
@@ -44,14 +59,14 @@ priv fn matches(name: str, got: image.Image) -> bool needs { std.sys.Fs } fails 
     false
 }
 
-priv struct Scene { frame: ui.engine.FrameBuffers, text: Vec<u8> }
-priv fn Scene.new() -> Scene { Scene { frame: ui.engine.FrameBuffers.empty(), text: [] } }
-priv fn Scene.shape(mut s: Scene, x: f32, y: f32, w: f32, h: f32, radius: f32, color: ui.Color) {
+struct Scene { frame: ui.engine.FrameBuffers, text: Vec<u8> }
+fn Scene.new() -> Scene { Scene { frame: ui.engine.FrameBuffers.empty(), text: [] } }
+fn Scene.shape(mut s: Scene, x: f32, y: f32, w: f32, h: f32, radius: f32, color: ui.Color) {
     s.frame.quads.push(ui.engine.quad(ui.Rect.new(x, y, w, h), ui.Rect.zero(), ui.engine.QUAD_RECT, 0, radius, 0.0, color, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0))
 }
-priv fn Scene.write(mut s: Scene, x: f32, y: f32, w: f32, clip: ui.Rect, size: f32, text: str) {
-    let bytes: [u8] = text
-    s.frame.runs.push(ui.engine.text_run(ui.Rect.new(x, y, w, size * 1.5), clip, s.text.len().to_u32(), bytes.len().to_u32(), size, FACE, 0, 230, 230, 235, 255))
+fn Scene.write(mut s: Scene, x: f32, y: f32, w: f32, clip: ui.Rect, size: f32, text: str) { s.run(x, y, w, clip, size, FACE, 0, text) }
+fn Scene.run(mut s: Scene, x: f32, y: f32, w: f32, clip: ui.Rect, size: f32, face: u8, align: u8, bytes: [u8]) {
+    s.frame.runs.push(ui.engine.text_run(ui.Rect.new(x, y, w, size * 1.5), clip, s.text.len().to_u32(), bytes.len().to_u32(), size, face, align, 230, 230, 235, 255))
     s.text.push_bytes(bytes)
 }
 

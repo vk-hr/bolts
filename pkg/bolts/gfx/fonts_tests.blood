@@ -1,0 +1,156 @@
+namespace bolts.gfx
+
+const LEFT: u8 = 0
+const RIGHT: u8 = 2
+
+/// Draws one line in a box of 600 pixels and returns the first column of it that isn't empty.
+priv fn first_column(mut r: Renderer, size: f32, face: u8, align: u8, text: [u8]) -> i64 needs { Native } fails { Error } {
+    let s = Scene.new()
+    s.run(0.0, 2.0, 600.0, ui.Rect.zero(), size, face, align, text)
+    r.draw(s.frame, s.text)?
+    let img = picture(mut r)?
+    for x in 0..img.w.to_u64() {
+        for y in 0..img.h.to_u64() {
+            if img.pixels[(y * img.w.to_u64() + x) * 4 + 3] > 0 { return x.to_i64() }
+        }
+    }
+    -1
+}
+
+test "text is as wide as it is measured, before and after windows open" {
+    provide { Native, TestEnv, std.sys.Host } {
+        only_test_fonts()?
+        let fonts = Fonts.open()?
+        defer fonts.close()
+        assert fonts.use_font(FACE, std.sys.Env.var("BOLTS_TEST_FONT") ?? "", ui.FACE_REGULAR)
+        let texts: Vec<[u8]> = [
+            b"12:34", "A window title, AVAWA fi ffl", "Καλημέρα Привет Grüße", "שלום עולם", "مرحبا", "日本語 and 한국어", "👍 ok"
+            "a\u{301}e\u{308}", b"bad \xff\xfe bytes \xe2\x82", b"\xf0\x9f", b"tab\there"
+        ]
+        let faces = [FACE, ui.FACE_REGULAR, ui.FACE_BOLD, ui.FACE_MONO, FACE + 1]
+        let scales = [120u32, 150, 180, 240]
+        let measured: Vec<f32> = []
+        for in_120ths in scales {
+            for face in faces {
+                for text in texts { measured.push(measure_text(fonts.handle(Scale { in_120ths }), text, 13.0, face.to_u64(), "")) }
+            }
+        }
+
+        // Two at a time, because every window has one.
+        let other = open(Size { width: 600, height: 24 }, Scale {}, true)?
+        defer other.close()
+        assert other.use_font(FACE, "DejaVu Sans Mono", ui.FACE_BOLD)
+        let r = open(Size { width: 600, height: 24 }, Scale {}, true)?
+        defer r.close()
+        let wrong: Vec<str> = []
+        let i: u64 = 0
+        for in_120ths in scales {
+            r.resize(Size { width: 600, height: 24 }, Scale { in_120ths })
+            for face in faces {
+                for text in texts {
+                    let width = measured[i]
+                    i += 1
+                    assert measure_text(fonts.handle(Scale { in_120ths }), text, 13.0, face.to_u64(), "") == width
+                    // Aligned right, the text moves by all of the box that it doesn't need.
+                    let moved = first_column(mut r, 13.0, face, RIGHT, text)? - first_column(mut r, 13.0, face, LEFT, text)?
+                    let expected = (600.0 - width) * in_120ths.to_f32() / 120.0
+                    if !(std.f32.abs(moved.to_f32() - expected) <= 1.0) { wrong.push("${std.text.from_utf8_lossy(text)} face $face scale $in_120ths: $moved, not $expected") }
+                }
+            }
+        }
+        assert wrong == []
+    }
+}
+
+test "a text fits in a box of its measured width, and not in a smaller one" {
+    provide { Native, TestEnv, std.sys.Host } {
+        only_test_fonts()?
+        let fonts = Fonts.open()?
+        defer fonts.close()
+        let r = open(Size { width: 600, height: 24 }, Scale { in_120ths: 150 }, true)?
+        defer r.close()
+        let text = "Workspace number eleven"
+        let width = measure_text(fonts.handle(Scale { in_120ths: 150 }), text, 13.0, 0, "")
+        let boxes: Vec<image.Image> = []
+        for w in [600.0f32, width, width - 1.5] {
+            let s = Scene.new()
+            s.run(0.0, 2.0, w, ui.Rect.zero(), 13.0, ui.FACE_REGULAR, LEFT, text)
+            r.draw(s.frame, s.text)?
+            boxes.push(picture(mut r)?)
+        }
+        assert boxes[1].pixels == boxes[0].pixels
+        assert boxes[2].pixels != boxes[0].pixels
+    }
+}
+
+test "text that is empty, long or can't be measured" {
+    provide { Native, TestEnv, std.sys.Host } {
+        only_test_fonts()?
+        let fonts = Fonts.open()?
+        defer fonts.close()
+        let h = fonts.handle(Scale {})
+        assert measure_text(h, "", 13.0, 0, "") == 0.0
+        assert measure_text(h, "text", 0.0, 0, "") == 0.0
+        assert measure_text(h, "text", std.f32.NAN, 0, "") == 0.0
+        assert measure_text(0, "text", 13.0, 0, "") == 0.0
+        let one = measure_text(h, "m", 13.0, 0, "")
+        let long: Vec<u8> = ['m' for _ in 0..100_000u64]
+        assert std.f32.abs(measure_text(h, long, 13.0, 0, "") / (one * 100_000.0) - 1.0) < 0.001
+        let r = open(Size { width: 600, height: 24 }, Scale {}, true)?
+        defer r.close()
+        let s = Scene.new()
+        s.run(0.0, 2.0, 100.0, ui.Rect.zero(), 13.0, ui.FACE_REGULAR, LEFT, long)
+        r.draw(s.frame, s.text)?
+
+        // A font that isn't found counts as the system's, for both.
+        assert !fonts.use_font(FACE, "No such font", ui.FACE_REGULAR)
+        assert measure_text(h, "text", 13.0, FACE.to_u64(), "") == measure_text(h, "text", 13.0, 0, "")
+        assert fonts.use_font(FACE, "DejaVu Sans Mono", ui.FACE_REGULAR)
+        assert measure_text(h, "text", 13.0, FACE.to_u64(), "") == measure_text(h, "text", 13.0, ui.FACE_MONO.to_u64(), "")
+    }
+}
+
+test "font metrics match what is drawn" {
+    provide { Native, TestEnv, std.sys.Host } {
+        only_test_fonts()?
+        let fonts = Fonts.open()?
+        defer fonts.close()
+        for in_120ths in [120u32, 180, 240] {
+            let m: [f32; 4] = [0.0; 4]
+            assert font_metrics(fonts.handle(Scale { in_120ths }), 40.0, 0, mut m) == 4
+            let r = open(Size { width: 80, height: 70 }, Scale { in_120ths }, true)?
+            defer r.close()
+            let s = Scene.new()
+            s.run(5.0, 5.0, 70.0, ui.Rect.zero(), 40.0, ui.FACE_REGULAR, LEFT, "H")
+            r.draw(s.frame, s.text)?
+            let img = picture(mut r)?
+            let rows: u32 = 0
+            for y in 0..img.h.to_u64() {
+                let empty = true
+                for x in 0..img.w.to_u64() { if img.pixels[(y * img.w.to_u64() + x) * 4 + 3] > 0 { empty = false } }
+                if !empty { rows += 1 }
+            }
+            assert std.f32.abs(rows.to_f32() - m[3] * in_120ths.to_f32() / 120.0) <= 1.5
+            assert m[0] > m[3] && m[1] > 0.0 && m[2] >= 0.0
+        }
+        let short: [f32; 3] = [0.0; 3]
+        assert font_metrics(fonts.handle(Scale {}), 13.0, 0, mut short) == 0
+        let m: [f32; 4] = [0.0; 4]
+        assert font_metrics(0, 13.0, 0, mut m) == 0
+    }
+}
+
+test "a loaded library measures with the program's fonts" {
+    provide { Native, TestEnv, std.sys.Host } {
+        only_test_fonts()?
+        let ran = std.sys.Process.run_status(std.sys.command("pkg/bolts/gfx/load_test/run.sh"))?
+        let fonts = Fonts.open()?
+        defer fonts.close()
+        assert fonts.use_font(FACE, std.sys.Env.var("BOLTS_TEST_FONT") ?? "", ui.FACE_REGULAR)
+        let h = fonts.handle(Scale { in_120ths: 180 })
+        let m: [f32; 4] = [0.0; 4]
+        assert font_metrics(h, 20.0, FACE.to_u64(), mut m) == 4
+        let width = measure_text(h, "Measured by the program", 20.0, FACE.to_u64(), "")
+        assert std.text.from_utf8_lossy(ran.stdout) == "${(width * 64.0).to_u32()} ${((m[0] + m[1] + m[2]) * 64.0).to_u32()}\n"
+    }
+}
