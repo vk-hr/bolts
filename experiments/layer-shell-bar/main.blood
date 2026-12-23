@@ -1,0 +1,138 @@
+namespace layerbar
+
+extern service Gfx {
+    fn create(surface: u64, w: u32, h: u32, scale: f32) -> u64 = "ui_gpu_create";
+    fn render(g: u64, quads: u64, nq: u32, runs: u64, nr: u32, text: [u8], strokes: u64, ns: u32, images: u64, ni: u32, clips: u64, nc: u32, side: f32) -> u64 = "ui_gpu_render";
+    fn destroy(g: u64) = "ui_gpu_destroy";
+}
+
+const BAR_H: u32 = 32
+
+priv fn low32(w: u64) -> u32 { (w & 4294967295).to_u32() }
+priv fn ms(from: u64) -> u64 { (std.perf.now_ns() - from) / 1000000 }
+
+priv fn draw(c: Conn, g: u64, w: u32, clicked: bool, text: str) -> u64 needs { Wl, Gfx, std.Unsafe } {
+    let quad = Wl.calloc(1, 96)
+    put<f32>(quad + 8, w.to_f32())
+    put<f32>(quad + 12, BAR_H.to_f32())
+    put<f32>(quad + 24, 10000.0f32)
+    put<f32>(quad + 28, 10000.0f32)
+    // Half-float linear RGBA: teal before the click, orange after.
+    put<u16>(quad + 56, if clicked { 0x3A00u16 } else { 0x2C00u16 })
+    put<u16>(quad + 58, 0x3400u16)
+    put<u16>(quad + 60, if clicked { 0x2800u16 } else { 0x3600u16 })
+    put<u16>(quad + 62, 0x3C00u16)
+    let run = Wl.calloc(1, 64)
+    put<f32>(run, 12.0f32)
+    put<f32>(run + 4, 4.0f32)
+    put<f32>(run + 8, 600.0f32)
+    put<f32>(run + 12, 24.0f32)
+    put<u32>(run + 36, text.len().to_u32())
+    put<u16>(run + 40, 224u16)
+    put<u32>(run + 44, 4294967295u32)
+    Gfx.render(g, quad, 1, run, 1, text, 0, 0, 0, 0, 0, 0, 0.0f32)
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { std.sys.Host, Wl, Gfx } {
+        let t0 = std.perf.now_ns()
+        let .Some(c) = connect() else { std.sys.Stdio.eprintln("no compositor"); return 2 }
+        let shell_if = make_iface(c"zwlr_layer_shell_v1", 4, [c"no?ous", c"3"], [])
+        let layer_if = make_iface(c"zwlr_layer_surface_v1", 4, [c"uu", c"u", c"i", c"iiii", c"u", c"o", c"u", c"", c"2u"], [c"uuu", c""])
+        let porter_if = make_iface(c"wp_viewporter", 1, [c"", c"no"], [])
+        let port_if = make_iface(c"wp_viewport", 1, [c"", c"ffff", c"ii"], [])
+        let fsm_if = make_iface(c"wp_fractional_scale_manager_v1", 1, [c"", c"no"], [])
+        let fs_if = make_iface(c"wp_fractional_scale_v1", 1, [c""], [c"u"])
+
+        let registry = send(c, c.display, 1, Wl.registry_iface().raw(), 1, [0])
+        let compositor: u64 = 0
+        let seat: u64 = 0
+        let shell: u64 = 0
+        let porter: u64 = 0
+        let fsm: u64 = 0
+        let spins: u64 = 0
+        while (compositor == 0 || seat == 0 || shell == 0 || porter == 0 || fsm == 0) && spins < 50 {
+            if !turn(c, 100) { std.sys.Stdio.eprintln("connection error"); return 3 }
+            for e in drain(c) {
+                if e.target != registry || e.opcode != 0 { continue }
+                let name = c_text(e.text_at)
+                if name == "wl_compositor" { compositor = send(c, registry, 0, Wl.compositor_iface().raw(), 4, [e.a[0], c"wl_compositor".as_ptr(), 4, 0]) }
+                if name == "wl_seat" { seat = send(c, registry, 0, Wl.seat_iface().raw(), 5, [e.a[0], c"wl_seat".as_ptr(), 5, 0]) }
+                if name == "zwlr_layer_shell_v1" { shell = send(c, registry, 0, shell_if, 4, [e.a[0], c"zwlr_layer_shell_v1".as_ptr(), 4, 0]) }
+                if name == "wp_viewporter" { porter = send(c, registry, 0, porter_if, 1, [e.a[0], c"wp_viewporter".as_ptr(), 1, 0]) }
+                if name == "wp_fractional_scale_manager_v1" { fsm = send(c, registry, 0, fsm_if, 1, [e.a[0], c"wp_fractional_scale_manager_v1".as_ptr(), 1, 0]) }
+            }
+            spins += 1
+        }
+        if shell == 0 { std.sys.Stdio.eprintln("no layer shell"); return 4 }
+
+        let surface = send(c, compositor, 0, Wl.surface_iface().raw(), 4, [0])
+        let viewport = send(c, porter, 1, port_if, 1, [0, surface])
+        let fscale = send(c, fsm, 1, fs_if, 1, [0, surface])
+        let layer = send(c, shell, 0, layer_if, 4, [0, surface, 0, 2, c"layerbar".as_ptr()])
+        let _ = send(c, layer, 0, 0, 4, [0, BAR_H.to_u64()])
+        let _ = send(c, layer, 1, 0, 4, [13])
+        let _ = send(c, layer, 2, 0, 4, [BAR_H.to_u64()])
+        let _ = send(c, surface, 6, 0, 4, [])
+
+        let gpu: u64 = 0
+        let width: u32 = 0
+        let scale120: u32 = 120
+        let pointer: u64 = 0
+        let frame: u64 = 0
+        let presented: u64 = 0
+        let clicked = false
+        let over = false
+        let desc = Wl.calloc(1, 32)
+        put<u32>(desc, 1u32)
+        put<u64>(desc + 8, c.display)
+        put<u64>(desc + 16, surface)
+
+        while presented < 2 {
+            if ms(t0) > 20000 { std.sys.Stdio.eprintln("timed out: presented=$presented clicked=$clicked"); return 5 }
+            if !turn(c, 100) { std.sys.Stdio.eprintln("connection error"); return 3 }
+            for e in drain(c) {
+                if e.target == fscale { scale120 = low32(e.a[0]) }
+                if e.target == seat && e.opcode == 0 && (e.a[0] & 1) == 1 && pointer == 0 {
+                    pointer = send(c, seat, 0, Wl.pointer_iface().raw(), 5, [0])
+                }
+                if e.target == layer && e.opcode == 0 {
+                    let _ = send(c, layer, 6, 0, 4, [low32(e.a[0]).to_u64()])
+                    if width == 0 {
+                        width = low32(e.a[1])
+                        let _ = send(c, viewport, 2, 0, 1, [width.to_u64(), BAR_H.to_u64()])
+                        let scale = scale120.to_f32() / 120.0f32
+                        let before = std.perf.now_ns()
+                        gpu = Gfx.create(desc, width, BAR_H, scale)
+                        if gpu == 0 { std.sys.Stdio.eprintln("no renderer"); return 6 }
+                        std.sys.Stdio.eprintln("configured width=$width scale120=$scale120, renderer opened in ${ms(before)} ms")
+                        frame = send(c, surface, 3, Wl.callback_iface().raw(), 4, [0])
+                        let us = draw(c, gpu, width, false, "Bolts prototype: click me")
+                        std.sys.Stdio.eprintln("frame 1 submitted in $us us")
+                    }
+                }
+                if e.target == frame && frame != 0 && e.opcode == 0 {
+                    presented += 1
+                    frame = 0
+                    std.sys.Stdio.eprintln("frame $presented shown by the compositor at ${ms(t0)} ms")
+                }
+                if e.target == pointer && pointer != 0 {
+                    if e.opcode == 0 { over = true; std.sys.Stdio.eprintln("pointer entered") }
+                    if e.opcode == 3 && low32(e.a[3]) == 1 && over && !clicked {
+                        clicked = true
+                        std.sys.Stdio.eprintln("click received, button ${low32(e.a[2])}")
+                        frame = send(c, surface, 3, Wl.callback_iface().raw(), 4, [0])
+                        let us = draw(c, gpu, width, true, "Clicked")
+                        std.sys.Stdio.eprintln("frame 2 submitted in $us us")
+                    }
+                }
+            }
+        }
+        // Stay up briefly so a screenshot can catch the second frame.
+        let hold = std.perf.now_ns()
+        while ms(hold) < 1500 { let _ = turn(c, 100); let _ = drain(c) }
+        Gfx.destroy(gpu)
+        Wl.wl_display_disconnect(c.display)
+        0
+    } }
+}

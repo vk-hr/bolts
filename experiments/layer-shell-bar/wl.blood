@@ -1,0 +1,150 @@
+/// A Wayland client over libwayland with no C source: requests go out through
+/// `wl_proxy_marshal_array_flags`, and one `@c_fn` dispatcher queues every event.
+namespace layerbar
+
+extern service Wl {
+    fn wl_display_connect(name: u64) -> u64 = "wl_display_connect";
+    fn wl_display_disconnect(d: u64) = "wl_display_disconnect";
+    fn wl_display_get_fd(d: u64) -> i32 = "wl_display_get_fd";
+    fn wl_display_get_error(d: u64) -> i32 = "wl_display_get_error";
+    fn wl_display_flush(d: u64) -> i32 = "wl_display_flush";
+    fn wl_display_prepare_read(d: u64) -> i32 = "wl_display_prepare_read";
+    fn wl_display_cancel_read(d: u64) = "wl_display_cancel_read";
+    fn wl_display_read_events(d: u64) -> i32 = "wl_display_read_events";
+    fn wl_display_dispatch_pending(d: u64) -> i32 = "wl_display_dispatch_pending";
+    fn wl_proxy_marshal_array_flags(p: u64, op: u32, iface: u64, version: u32, flags: u32, args: u64) -> u64 = "wl_proxy_marshal_array_flags";
+    fn wl_proxy_add_dispatcher(p: u64, f: std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>, data: u64, user: u64) -> i32 = "wl_proxy_add_dispatcher";
+    fn wl_proxy_get_version(p: u64) -> u32 = "wl_proxy_get_version";
+    @c_symbol("layerbar_dispatch") fn dispatcher() -> std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>;
+    @c_symbol("wl_registry_interface") fn registry_iface() -> std.ffi.Ptr<u64>;
+    @c_symbol("wl_compositor_interface") fn compositor_iface() -> std.ffi.Ptr<u64>;
+    @c_symbol("wl_surface_interface") fn surface_iface() -> std.ffi.Ptr<u64>;
+    @c_symbol("wl_callback_interface") fn callback_iface() -> std.ffi.Ptr<u64>;
+    @c_symbol("wl_seat_interface") fn seat_iface() -> std.ffi.Ptr<u64>;
+    @c_symbol("wl_pointer_interface") fn pointer_iface() -> std.ffi.Ptr<u64>;
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn poll(fds: u64, n: u64, timeout_ms: i32) -> i32 = "poll";
+}
+
+priv fn put<T: std.Copy>(at: u64, move v: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(move v) }
+priv fn load<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
+
+// The queue the dispatcher fills: count at 0, then records of 128 bytes from 64.
+// Record: target, opcode, six argument words, then 64 bytes of the first string.
+const Q_CAP: u64 = 1024
+const Q_REC: u64 = 128
+
+@c_fn("layerbar_dispatch")
+priv fn dispatch(queue: u64, target: u64, opcode: u32, msg: u64, args: u64) -> i32 {
+    provide { std.Unsafe } {
+        let n = load<u64>(queue)
+        if n >= Q_CAP { return 0 }
+        let rec = queue + 64 + n * Q_REC
+        put<u64>(rec, target)
+        put<u64>(rec + 8, opcode.to_u64())
+        let sig = load<u64>(msg + 8)
+        let at: u64 = 0
+        let arg: u64 = 0
+        while arg < 6 {
+            let c = load<u8>(sig + at)
+            if c == 0 { break }
+            at += 1
+            if c == '?' || (c >= '0' && c <= '9') { continue }
+            let word = load<u64>(args + arg * 8)
+            put<u64>(rec + 16 + arg * 8, word)
+            if c == 's' && word != 0 {
+                let i: u64 = 0
+                while i < 63 {
+                    let ch = load<u8>(word + i)
+                    put<u8>(rec + 64 + i, ch)
+                    if ch == 0 { break }
+                    i += 1
+                }
+                put<u8>(rec + 127, 0u8)
+            }
+            arg += 1
+        }
+        put<u64>(queue, n + 1)
+    }
+    0
+}
+
+@derive(Copy)
+struct Event { target: u64, opcode: u64, a: [u64; 6], text_at: u64 }
+
+struct Conn { display: u64, queue: u64, scratch: u64, pollfd: u64 }
+
+priv fn c_text(at: u64) -> str needs { std.Unsafe } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 63 {
+        let ch = load<u8>(at + i)
+        if ch == 0 { break }
+        out.push_byte(ch)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn connect() -> Option<Conn> needs { Wl, std.Unsafe } {
+    let display = Wl.wl_display_connect(0)
+    if display == 0 { return .None }
+    .Some(Conn { display, queue: Wl.calloc(1, 64 + Q_CAP * Q_REC), scratch: Wl.calloc(8, 8), pollfd: Wl.calloc(1, 8) })
+}
+
+/// Sends one request. `iface` is 0 unless the request creates an object, which is then returned
+/// with its events already queued to us.
+priv fn send(c: Conn, proxy: u64, op: u32, iface: u64, version: u32, args: [u64]) -> u64 needs { Wl, std.Unsafe } {
+    let i: u64 = 0
+    while i < args.len() { put<u64>(c.scratch + i * 8, args[i]); i += 1 }
+    let made = Wl.wl_proxy_marshal_array_flags(proxy, op, iface, version, 0, c.scratch)
+    if iface != 0 && made != 0 { let _ = Wl.wl_proxy_add_dispatcher(made, Wl.dispatcher(), c.queue, 0) }
+    made
+}
+
+/// One turn of an event loop we own: libwayland reads the socket, but only when our poll says so.
+priv fn turn(c: Conn, timeout_ms: i32) -> bool needs { Wl, std.Unsafe } {
+    while Wl.wl_display_prepare_read(c.display) != 0 { let _ = Wl.wl_display_dispatch_pending(c.display) }
+    let _ = Wl.wl_display_flush(c.display)
+    put<i32>(c.pollfd, Wl.wl_display_get_fd(c.display))
+    put<u32>(c.pollfd + 4, 1u32)
+    if Wl.poll(c.pollfd, 1, timeout_ms) > 0 { let _ = Wl.wl_display_read_events(c.display) } else { Wl.wl_display_cancel_read(c.display) }
+    let _ = Wl.wl_display_dispatch_pending(c.display)
+    Wl.wl_display_get_error(c.display) == 0
+}
+
+priv fn drain(c: Conn) -> Vec<Event> needs { std.Unsafe } {
+    let out: Vec<Event> = []
+    let n = load<u64>(c.queue)
+    for k in 0..n {
+        let r = c.queue + 64 + k * Q_REC
+        out.push(Event {
+            target: load<u64>(r), opcode: load<u64>(r + 8), text_at: r + 64
+            a: [load<u64>(r + 16), load<u64>(r + 24), load<u64>(r + 32), load<u64>(r + 40), load<u64>(r + 48), load<u64>(r + 56)]
+        })
+    }
+    put<u64>(c.queue, 0)
+    out
+}
+
+/// Builds the `wl_interface` that a generator would emit for a protocol libwayland doesn't know.
+priv fn make_iface(name: std.ffi.CStr, version: i32, methods: [std.ffi.CStr], events: [std.ffi.CStr]) -> u64 needs { Wl, std.Unsafe } {
+    let no_types = Wl.calloc(8, 8)
+    let at = Wl.calloc(1, 40)
+    let table = Wl.calloc(methods.len() + events.len() + 1, 24)
+    let i: u64 = 0
+    while i < methods.len() + events.len() {
+        let sig = if i < methods.len() { methods[i] } else { events[i - methods.len()] }
+        put<u64>(table + i * 24, name.as_ptr())
+        put<u64>(table + i * 24 + 8, sig.as_ptr())
+        put<u64>(table + i * 24 + 16, no_types)
+        i += 1
+    }
+    put<u64>(at, name.as_ptr())
+    put<i32>(at + 8, version)
+    put<i32>(at + 12, methods.len().to_i32())
+    put<u64>(at + 16, table)
+    put<i32>(at + 24, events.len().to_i32())
+    put<u64>(at + 32, table + methods.len() * 24)
+    at
+}

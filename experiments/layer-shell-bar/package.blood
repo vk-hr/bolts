@@ -1,0 +1,13 @@
+Package {
+    name: "layerbar"
+    entry: "layerbar.main"
+    ffi: Ffi {
+        symbols: ["wl_*", "ui_gpu_*", "calloc", "poll", "layerbar_dispatch"]
+        linux: Link {
+            c_sources: ["gfx/linux/wgpu_linux.c", "gfx/linux/text_linux.c"]
+            include_dirs: ["gfx/linux", "gfx/mac", "gfx"]
+            c_flags: ["-std=gnu23"]
+            libs: ["wayland-client", "wgpu_native", "harfbuzz", "freetype", "fontconfig", "m"]
+        }
+    }
+}

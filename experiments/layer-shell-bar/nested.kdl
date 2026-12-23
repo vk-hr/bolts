@@ -1,0 +1,5 @@
+prefer-no-csd
+hotkey-overlay { skip-at-startup; }
+output "winit" { scale 1.5; }
+binds { }
+gestures { hot-corners { off; }; }
