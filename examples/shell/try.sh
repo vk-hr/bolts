@@ -4,7 +4,7 @@
 #   nix shell nixpkgs#{cage,sway-unwrapped,foot,wlrctl,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
 #
 # Parts: use, crashes, popups, popups_away, ends, monitors, services, switches (without arguments all of them, four at a time), and on an idle
-# machine, one at a time: harm, speed, idle. The last three parts and `idle` download programs the first time.
+# machine, one at a time: harm, speed, idle. The parts services, switches, harm and idle download programs the first time.
 # Set BOLTS to a finished program to try that one, such as `result/bin/bolts`.
 # Set SHOTS to a folder to keep screenshots of the popups.
 set -u
@@ -552,6 +552,41 @@ switches() {
   "$bolts" check --config "$config" > "$here/check" 2>&1; grep -q '^settings.toml:2: there is no icon theme' "$here/check" && ok "check finds it too" || fail "check: $(cat "$here/check")"
 }
 
+# during WHAT SECONDS PROGRAM...: how long the shell takes to answer while a program does this. It isn't a limit for
+# slow machines, but nobody should have to wait a second.
+during() {
+  local what=$1 seconds=$2 worst rest before; shift 2; before=$(cpu "$shell")
+  "$programs/bin/stand" ping "$seconds" > "$here/ping" 2>&1 & local ping=$!
+  sleep 0.3; sleep 1000 | "$programs/bin/stand" "$@" > "$here/harm" 2>&1 & local harm=$!
+  wait $ping; kill $harm 2>/dev/null
+  read -r worst rest < "$here/ping"
+  [ "${worst%%[!0-9]*}" -lt 1000 ] || fail "$what: $(cat "$here/ping")"
+  ok "$what: longest $worst ms, 99 % within ${rest% *} ms, mean ${rest#* } ms, $((($(cpu "$shell") - before) / seconds / 10)) % CPU, $(awk '/VmRSS/ { print int($2 / 1024) }' "/proc/$shell/status") MB"
+}
+harm() {
+  local width fx fy shell p; in_services; p=$here/pictures; mkdir "$p" "$here/svg"
+  # All of them decode to 64 MB, and the PNG are small files.
+  magick -size 4096x4096 xc:red "$p/flat.png"; magick -size 4096x4096 xc:'rgba(9,9,9,0.5)' "PNG32:$p/clear.png"
+  magick -size 4096x4096 plasma: -interlace JPEG -quality 80 "$p/large.jpg"
+  # These never end, are too large, or aren't pictures.
+  mkfifo "$p/pipe.png"; ln -s /dev/zero "$p/zero.png"; truncate -s 20M "$p/huge.png"; head -c 100000 "$p/large.jpg" > "$p/cut.jpg"
+  # As much as fits in the 32 KB that an SVG from a program's own folder may have.
+  { echo '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'; for _ in $(seq 650); do echo '<circle r="99" stroke="red" stroke-width="9e3"/>'; done; echo '</svg>'; } > "$here/svg/slow.svg"
+  switch true true; start; bar "the example shows a bar"; until_true 5 owned org.freedesktop.Notifications; sleep 1; shell=$(shell_pid)
+  echo "      load average: $(cut -d' ' -f1-3 /proc/loadavg)"
+  during "nothing" 2 item Quiet none
+  for f in "$p"/*; do during "a picture, ${f##*/}" 2 flood 1 "$f"; done
+  during "a slow icon" 2 item Slow slow "$here/svg"
+  during "a flood of text" 5 flood 1000000
+  during "a flood of pictures" 6 flood 1000000 "$p"/*
+  during "an icon that never stands still" 4 busy
+  during "a message of 15 MB" 2 big 15000000; during "one of 40 MB" 2 big 40000000
+  stand hanging hanging; tray_menu "a program that hangs" $cyan; heard "is asked for its menu" hanging '^AboutToShow'
+  during "nothing, after all that" 2 item Quiet none
+  click 85 16; until_true 5 focused '"web"' && ok "clicks still work" || fail "a dead bar"
+  [ "$(shell_pid)" = "$shell" ] && ok "in the same shell" || fail "another shell"
+}
+
 speed() {
   in_niri; start; bar "the example shows a bar"; sleep 5.5
   local width times=() start took before; width=$(grim - | magick - -format '%[fx:w/1.5]' info:); width=${width%.*}
@@ -576,15 +611,25 @@ memory() { awk '/^(Rss|Pss):/ { printf "%s %s kB, ", $1, $2 }' "/proc/$1/smaps_r
 gpu() { cat "/proc/$1"/fdinfo/* 2>/dev/null | awk '/^drm-client-id:/ { id = $2 } /^drm-total-/ && !/cycles/ { t[id "/" $1] = $2 } END { for (k in t) s += t[k]; print s }'; }
 requests() { grep -c -- ' -> ' "$here/log"; }
 idle() {
+  local width fx fy shell sent a b
   debug=1
-  in_niri; start; bar "the example shows a bar"
+  in_services; switch true true; start; bar "the example shows a bar"; sleep 2
+  shell=$(shell_pid); echo "      memory without programs: shell $(memory "$shell")GPU $(gpu "$shell") kB"
+  # A battery, a player, a tray icon and 20 notifications, each with its own picture.
+  stand upower upower; stand player player demo "First song" "$here/cover.png"; stand item item Item dialog-error
+  for i in $(seq 20); do
+    magick -size 200x200 "gradient:#$(printf %02x $((i * 12)))4080-#80FF40" "$here/$i.png"
+    "$programs/bin/notify-send" -t 1 -i "$here/$i.png" "Number $i" "With a picture"
+  done
+  shows "with all services" 5 $cyan $(in_bar); click $((width - 188)) 16; shot many; click 100 300
   # From just after a new minute, so that the next one is at the end.
   sleep $(((62 - 10#$(date +%S)) % 60))
-  local shell sent a b; shell=$(shell_pid); sent=$(requests); a=$(cpu "$shell"); b=$(cpu "$supervisor")
+  sent=$(requests); a=$(cpu "$shell"); b=$(cpu "$supervisor")
   sleep 56
   [ "$(requests)" = "$sent" ] && ok "says nothing to the compositor within a minute" || fail "not idle: $(tail -n 5 "$here/log")"
   sleep 4
   [ "$(requests)" -gt "$sent" ] && ok "but draws the next one" || fail "a clock that stands still"
+  echo "      load average: $(cut -d' ' -f1-3 /proc/loadavg)"
   echo "      CPU time in 60 s: shell $(($(cpu "$shell") - a)) ms, supervisor $(($(cpu "$supervisor") - b)) ms"
   echo "      memory: shell $(memory "$shell")supervisor $(memory "$supervisor")GPU $(gpu "$shell") kB"
 }
