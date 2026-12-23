@@ -7,7 +7,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "inotify_*", "socketpair", "pipe2", "poll", "read", "recv", "send", "close"
-            "pidfd_open"
+            "pidfd_open", "posix_spawn_file_actions_addchdir_np"
         ]
     }
 }

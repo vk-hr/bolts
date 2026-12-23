@@ -34,7 +34,7 @@ fn Launch.start(l: Launch) -> Process needs { Native, std.sys.Env, std.sys.ProcS
     p
 }
 
-priv fn Launch.spawn(l: Launch, program: str, output: i32) -> i32 needs { std.sys.Env, std.sys.ProcSys } fails { std.sys.IoError } {
+priv fn Launch.spawn(l: Launch, program: str, output: i32) -> i32 needs { Native, std.sys.Env, std.sys.ProcSys } fails { std.sys.IoError } {
     let environment: Vec<str> = ["${v.0}=${v.1}" for v in std.sys.Env.vars()]
     let pid = std.sys.SpawnPid { value: 0 }
     let actions = std.sys.SpawnActions { words: [0; 12] }
@@ -56,7 +56,7 @@ priv fn Launch.spawn(l: Launch, program: str, output: i32) -> i32 needs { std.sy
     let code = if l.stdin is .Some(fd) { std.sys.ProcSys.actions_dup(mut actions, fd, 0) } else { std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", 0, 0) }
     if code == 0 && l.quiet { code = std.sys.ProcSys.actions_dup(mut actions, output, 1) }
     if code == 0 { code = std.sys.ProcSys.actions_dup(mut actions, output, 2) }
-    if code == 0 && l.dir is .Some(dir) { code = std.sys.ProcSys.actions_dir(mut actions, dir) catch { std.os.Errno { code: e } => e } }
+    if code == 0 && l.dir is .Some(dir) { code = Native.actions_chdir(mut actions, c_text(dir)) }
     if code == 0 { code = std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attributes), l.command, environment) catch { std.os.Errno { code: e } => e } }
     if code != 0 { fail std.sys.io_of(code, program) }
     pid.value
