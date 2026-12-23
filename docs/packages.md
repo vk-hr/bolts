@@ -33,7 +33,8 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 | `bolts.host` | The shell process: event loop, windows and the config library | all of the above, `bolts.windows` |
 | `bolts.settings` | Reads `settings.toml` | `toml` |
 | `bolts.windows` | Layer-shell windows, their input and when to draw them | `bolts.gfx`, `wayland.libwayland` |
-| `bolts.supervisor` | Watches and builds the config, and keeps the shell running | None |
+| `bolts.supervisor` | Watches and builds the config, and keeps the shell running | `bolts.control` |
+| `bolts.control` | The messages between the supervisor and the shell. No I/O | None |
 | `bolts.cli` | The `bolts` program: `run`, `check`, `init` and `ctl` | `bolts`, `bolts.supervisor` |
 | `bolts.lock` | The lock screen. Does not depend on `bolts.host` | `bolts.gfx`, `wayland.libwayland`, `xkb`, `pam` |
 

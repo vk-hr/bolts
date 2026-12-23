@@ -27,7 +27,8 @@ pub enum FromShell {
     Loaded { build: u64 }
     /// The library can't be used. The shell shows `message` and keeps what it had.
     Failed { build: u64, message: str }
-    /// Every surface was drawn once with the library, or there are none.
+    /// The library made a frame for every surface, or there are none. The frames needn't be on
+    /// screen yet: a window behind another may wait for that forever.
     Ready { build: u64 }
 }
 

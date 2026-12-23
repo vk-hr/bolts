@@ -59,13 +59,13 @@ pub fn run<P: Packager>(move options: Options, move packager: P) needs { Native,
 }
 
 /// Starts the shell and the first build.
-pub fn Supervisor.open<P: Packager>(move options: Options, move packager: P) -> Supervisor<P> needs { Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn Supervisor.open<P: Packager>(move options: Options, move packager: P) -> Supervisor<P> needs { Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } fails { std.sys.IoError } {
     let cache = options.cache.clone()
     std.sys.Fs.make_dir_all(cache)?
     let watcher = Watcher.open(options.config)?
     let lock = lock_cache(cache) catch { e => { watcher.close(); fail e } }
     let good = read_good(cache)
-    let (rules, commands) = Rules.start(options.timing, good, good ?? 0)
+    let (rules, commands) = Rules.start(std.sys.Clock.now(), options.timing, good, good ?? 0)
     let s = Supervisor { options, packager, rules, lock, watcher, build: .None, shell: .None, events: std.VecDeque.new() }
     try {
         delete_builds(cache) { n => Option.Some(n) != good }?
@@ -235,6 +235,10 @@ priv fn Supervisor.carry_out<P: Packager>(mut s: Supervisor<P>, commands: Vec<Co
             }
             .Rescan => try { let _ = s.watcher.scan()? } catch { std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("bolts: $path: ${kind.message()}") }
             .StartShell => s.start_shell()?
+            .StopShell => if s.shell is .Some(sh) {
+                std.sys.Stdio.eprintln("bolts: the shell hangs")
+                sh.process.stop()
+            }
             .Load { build } => s.tell(.Load { build, library: library(cache, build) })
             .Tell { message } => {
                 match message {

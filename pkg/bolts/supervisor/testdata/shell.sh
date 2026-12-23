@@ -11,6 +11,7 @@ while read -r line; do
       case "$what" in
         refused) echo "{\"Failed\":{\"build\":$build,\"message\":\"no\"}}" >&0; continue ;;
         deaf) exec sleep 60 < /dev/null ;;
+        stuck) log 'stuck here'; exec sleep 60 ;;
         early) echo 'trap: early' >&2; exit 101 ;;
       esac
       echo "{\"Loaded\":{\"build\":$build}}" >&0

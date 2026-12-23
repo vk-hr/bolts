@@ -187,6 +187,26 @@ test "a shell that hangs up but stays is ended and replaced" {
     }
 }
 
+test "a config that hangs is ended, and the fix for it loads" {
+    provide { std.sys.Host, std.sys.ProcSys, bolts.supervisor.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = Place.new(t.path())?
+        let options = p.options()
+        options.timing.answer = 300_000_000
+        let s = bolts.supervisor.Supervisor.open(move options, Extra {})?
+        defer s.close()
+        p.expect(mut s, "drew one")?
+        p.save("stuck")?
+        // Once beside the build that was shown, and once alone.
+        p.expect(mut s, "stuck here")?
+        p.expect(mut s, "stuck here")?
+        p.expect(mut s, "drew one")?
+        p.save("two")?
+        p.expect(mut s, "drew two")?
+    }
+}
+
 test "closing leaves no process and no descriptor behind" {
     provide { std.sys.Host, std.sys.ProcSys, bolts.supervisor.Native } {
         let t = std.r#test.TempDir.with_prefix("bolts")?

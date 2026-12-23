@@ -8,7 +8,7 @@ const CRASH: str = "exit code 101"
 struct World { rules: bolts.supervisor.Rules, out: Vec<bolts.supervisor.Command> }
 
 fn start(good: Option<u64>) -> World {
-    let (rules, out) = bolts.supervisor.Rules.start(bolts.supervisor.Timing {}, good, 10)
+    let (rules, out) = bolts.supervisor.Rules.start(0, bolts.supervisor.Timing {}, good, 10)
     World { rules: move rules, out: move out }
 }
 
@@ -262,4 +262,30 @@ test "a shell that keeps crashing without user code ends the supervisor" {
     assert w.out == [.StartShell, crashed()]
     w.crash(20)?
     assert try { w.crash(30)? } is .Err(_)
+}
+
+test "a shell that hangs while a build loads is ended, and the build is bad" {
+    let w = start(.None)
+    w.on(100, .Built { build: 11 })?
+    assert w.rules.wake_at() == .Some(10100 * MS)
+    w.on(10100, .Time)?
+    assert w.out == [.StopShell]
+    assert w.rules.wake_at() is .None
+    // Too late.
+    w.on(10101, .Shell { message: .Ready { build: 11 } })?
+    assert w.out == []
+    w.crash(10102)?
+    assert w.out == [.MarkBad { build: 11 }, .StartShell, crashed()]
+}
+
+test "if a build was shown when the shell hung, the new one gets another try" {
+    let w = replacing()?
+    w.on(17000, .Time)?
+    assert w.out == [.StopShell]
+    w.crash(17001)?
+    assert w.out == [.StartShell, .Load { build: 12 }, crashed()]
+    w.on(27001, .Time)?
+    assert w.out == [.StopShell]
+    w.crash(27002)?
+    assert w.out == [.MarkBad { build: 12 }, .StartShell, .Load { build: 11 }, crashed()]
 }

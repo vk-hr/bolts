@@ -8,6 +8,8 @@ pub struct Timing {
     pub settle: u64 = 50_000_000
     /// How long a build must run after its first frame to count as good.
     pub trial: u64 = 5_000_000_000
+    /// How long the shell may take to load a build and draw it.
+    pub answer: u64 = 10_000_000_000
     /// [[CRASH_LIMIT]] crashes within this time stop user code.
     pub crash_window: u64 = 30_000_000_000
 }
@@ -41,6 +43,8 @@ pub enum Command {
     Rescan
     /// Start a shell. There is none now.
     StartShell
+    /// End the shell, which hangs. [[Event.ShellExited]] follows.
+    StopShell
     /// Tell the shell to load a build.
     Load { build: u64 }
     /// Tell the shell something else.
@@ -73,8 +77,9 @@ priv enum Shell {
     /// No user code. It shows the last problem.
     Bare
     /// It was told to load `build`, and still shows `before`. `next` was built since, and has to
-    /// wait, so that we know which build a crash belongs to.
-    Loading { build: u64, before: Option<Shown>, next: Option<u64> }
+    /// wait, so that we know which build a crash belongs to. The answer has to come by `until`. If
+    /// that is `.None`, it didn't, and the shell is being ended.
+    Loading { build: u64, before: Option<Shown>, next: Option<u64>, until: Option<u64> }
     Showing { shown: Shown }
 }
 
@@ -95,10 +100,10 @@ pub struct Rules {
 
 /// Starts a shell with the good build from last time, if there is one, and builds the config.
 /// Builds get numbers above `last`.
-pub fn Rules.start(timing: Timing, good: Option<u64>, last: u64) -> (Rules, Vec<Command>) {
+pub fn Rules.start(now: u64, timing: Timing, good: Option<u64>, last: u64) -> (Rules, Vec<Command>) {
     let r = Rules { timing, work: .Idle, settings_at: .None, shell: .Bare, good, crashes: [], last }
     let out: Vec<Command> = [.StartShell]
-    if good is .Some(build) { r.load(build, .None, mut out) }
+    if good is .Some(build) { r.load(now, build, .None, mut out) }
     r.build(mut out)
     (move r, move out)
 }
@@ -107,7 +112,8 @@ pub fn Rules.start(timing: Timing, good: Option<u64>, last: u64) -> (Rules, Vec<
 pub fn Rules.wake_at(r: Rules) -> Option<u64> {
     let settled: Option<u64> = if r.work is .Settling { until } { .Some(until) } else { .None }
     let good: Option<u64> = if r.shown() is .Some(s) { s.good_at } else { .None }
-    earlier(earlier(settled, r.settings_at), good)
+    let answer: Option<u64> = if r.shell is .Loading { until, .. } { until } else { .None }
+    earlier(earlier(settled, r.settings_at), earlier(good, answer))
 }
 
 /// Handles one event. After it fails, the supervisor has to end.
@@ -120,7 +126,7 @@ pub fn Rules.on(mut r: Rules, now: u64, event: Event) -> Vec<Command> fails { Ga
         }
         .SettingsChanged => r.settings_at = .Some(now + r.timing.settle)
         .Time => ()
-        .Built { build } => if r.finished(build) { r.built(build, mut out) }
+        .Built { build } => if r.finished(build) { r.built(now, build, mut out) }
         .BuildFailed { build, output } => if r.finished(build) { out.push(.Tell { message: .BuildFailed { output: output.clone() } }) }
         .Shell { message } => r.answer(now, message, mut out)
         .ShellExited { reason } => r.crashed(now, reason, mut out)?
@@ -142,9 +148,13 @@ priv fn Rules.catch_up(mut r: Rules, now: u64, mut out: Vec<Command>) {
         out.push(.MarkGood { build: s.build })
         let passed = Shown { build: s.build, good_at: .None }
         r.shell = match r.shell {
-            .Loading { build, next, .. } => .Loading { build, before: .Some(passed), next }
+            .Loading { build, next, until, .. } => .Loading { build, before: .Some(passed), next, until }
             _ => .Showing { shown: passed }
         }
+    }
+    if r.shell is .Loading { build, before, next, until: .Some(until) } && until <= now {
+        r.shell = .Loading { build, before, next, until: .None }
+        out.push(.StopShell)
     }
 }
 
@@ -169,31 +179,31 @@ priv fn Rules.finished(mut r: Rules, done: u64) -> bool {
     ours
 }
 
-priv fn Rules.load(mut r: Rules, build: u64, before: Option<Shown>, mut out: Vec<Command>) {
-    r.shell = .Loading { build, before, next: .None }
+priv fn Rules.load(mut r: Rules, now: u64, build: u64, before: Option<Shown>, mut out: Vec<Command>) {
+    r.shell = .Loading { build, before, next: .None, until: .Some(now + r.timing.answer) }
     out.push(.Load { build })
 }
 
-priv fn Rules.built(mut r: Rules, new: u64, mut out: Vec<Command>) {
+priv fn Rules.built(mut r: Rules, now: u64, new: u64, mut out: Vec<Command>) {
     match r.shell {
         .Bare => {
             // The old crashes say nothing about this build.
             r.crashes.clear()
-            r.load(new, .None, mut out)
+            r.load(now, new, .None, mut out)
         }
-        .Loading { build, before, .. } => r.shell = .Loading { build, before, next: .Some(new) }
-        .Showing { shown } => r.load(new, .Some(shown), mut out)
+        .Loading { build, before, until, .. } => r.shell = .Loading { build, before, next: .Some(new), until }
+        .Showing { shown } => r.load(now, new, .Some(shown), mut out)
     }
 }
 
 priv fn Rules.answer(mut r: Rules, now: u64, message: bolts.control.FromShell, mut out: Vec<Command>) {
-    let .Loading { build: asked, before, next } = r.shell else { return }
+    let .Loading { build: asked, before, next, until: .Some(_) } = r.shell else { return }
     let shown: Option<Shown> = match message {
         .Ready { build } if build == asked => .Some(Shown { build, good_at: if r.good == .Some(build) { .None } else { .Some(now + r.timing.trial) } })
         .Failed { build, .. } if build == asked => { r.refuse(build, mut out); before }
         _ => return
     }
-    if next is .Some(build) { r.load(build, shown, mut out) }
+    if next is .Some(build) { r.load(now, build, shown, mut out) }
     else { r.shell = if shown is .Some(s) { .Showing { shown: s } } else { .Bare } }
 }
 
@@ -210,6 +220,8 @@ priv fn Rules.crashed(mut r: Rules, now: u64, reason: str, mut out: Vec<Command>
     let again: Option<u64> = match r.shell {
         .Bare => { if too_many { fail GaveUp { reason: reason.clone() } }; .None }
         .Showing { shown } => .Some(shown.build)
+        // Whether the shown build hung or the new one, nobody knows. So the new one gets a shell of its own.
+        .Loading { build, before: .Some(_), until: .None, .. } => .Some(build)
         .Loading { build, .. } => {
             // A good build that crashes early has worked before, so it may work again.
             if r.good != .Some(build) { r.refuse(build, mut out) }
@@ -219,8 +231,8 @@ priv fn Rules.crashed(mut r: Rules, now: u64, reason: str, mut out: Vec<Command>
     let next: Option<u64> = if r.shell is .Loading { next, .. } { next } else { .None }
     out.push(.StartShell)
     r.shell = .Bare
-    if next is .Some(build) { r.built(build, mut out) }
-    else if again is .Some(build) && !too_many { r.load(build, .None, mut out) }
+    if next is .Some(build) { r.built(now, build, mut out) }
+    else if again is .Some(build) && !too_many { r.load(now, build, .None, mut out) }
     // After `Load`, which would clear it from the screen.
     out.push(.Tell { message: .Crashed { reason: reason.clone() } })
 }

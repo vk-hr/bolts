@@ -9,7 +9,7 @@
 5. Run `blood build` with `--dev --emit cdylib`, writing `shell-<n>.so` with a new number each time. Loading the same path twice would return the old library.
 6. If the sources change during a build, stop it and start again.
 
-Keep the last library that ran successfully. Delete other old ones when the shell starts.
+Keep the last library that ran successfully, and its number on disk, so that the next start shows it while the first build runs. Delete the older ones.
 
 ## Boundary
 
@@ -79,7 +79,9 @@ Most crashes only stop the config. The shell keeps its windows, shows the messag
 |---|---|
 | Crash before the new library drew a frame | Marks that build bad and starts the last good one |
 | Crash later | Starts the same build again |
+| No answer 10 seconds after `Load` | Ends the shell and marks the build bad. If another build was shown, that one may be what hangs, so the new one is first tried in a shell of its own |
 | Three crashes in 30 seconds | Starts without user code and shows the recovery surface |
+| Three crashes in 30 seconds, the last one without user code | Gives up with an error, and systemd starts it again |
 | Config changes after that | Builds and tries again |
 
 Both the log and the screen show Blood's trap message, with its file and line.
@@ -88,13 +90,24 @@ A build is good once it has drawn every surface and run for 5 seconds.
 
 ## Supervisor and shell
 
-They talk over a socket pair with one JSON message per line.
+They talk over a socket pair with one JSON message per line, in the package `bolts.control`. The shell's end is its standard input. When it closes, the supervisor is gone and the shell exits.
 
-| From supervisor | From shell |
+| From supervisor | Meaning |
 |---|---|
-| `load` with a library path | `loaded` or `failed` with a message |
-| `build_failed` with the compiler's output | `ready` after the first frame |
-| `settings_changed` | |
+| `Load` with a build's number and library | Switch to it. The next one is only sent after the answer |
+| `BuildFailed` with the compiler's output | Show it |
+| `Crashed` with a reason | The shell before this one ended. Show why |
+| `SettingsChanged` | A file beside the code changed, such as `settings.toml` |
+
+| From shell | Meaning |
+|---|---|
+| `Loaded` with the number | The library is open and has its state |
+| `Failed` with the number and a message | It can't be used, and the old one stays |
+| `Ready` with the number | It made a frame for every surface |
+
+A shell without a library shows only these messages. That is the recovery surface.
+
+If a config hangs while nothing new is being loaded, nobody notices until the next change. Then the 10 seconds apply.
 
 ## Experiment 1
 
