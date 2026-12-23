@@ -79,6 +79,13 @@ test "settings are read with their scheme, and problems name the file and line" 
         // Without the file everything has its default.
         assert read_settings(dir, old, ON) == Settings { theme: plain.clone() }
 
+        // The icon theme has to be there.
+        std.sys.write_text("$dir/settings.toml", "[theme]\n\nicons = \"No such theme\"\n[services]\ntray_watcher = true")?
+        let named = read_settings(dir, old, ON)
+        assert named.theme.icons == .Some("No such theme") && named.services == bolts.settings.Services { tray_watcher: true } && named.problems.is_empty()
+        named.check_icons(dir)
+        assert named.problems == ["settings.toml:3: there is no icon theme called No such theme"]
+
         std.sys.write_text("$dir/settings.toml", "[theme]\nfont_size = 0\nscheme = \"colors.toml\"\n")?
         let Settings { theme, services, problems } = read_settings(dir, old, ON)
         assert theme.font_size == 20 && services == bolts.settings.Services {}

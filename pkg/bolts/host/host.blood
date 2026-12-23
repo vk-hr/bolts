@@ -6,7 +6,7 @@ namespace bolts.host
 const SUPERVISOR: i32 = 0
 
 /// Everything except the windows and fonts, which have to be closed.
-priv struct Host {
+struct Host {
     config: str
     state: bolts.State
     /// The library doesn't know the newest state yet.
@@ -181,7 +181,7 @@ priv fn Host.heard(mut h: Host, answer: Result<bolts.boundary.Reply, bolts.libra
 }
 
 /// Takes in what an answer has besides what to draw.
-priv fn Host.take(mut h: Host, reply: bolts.boundary.Reply) {
+fn Host.take(mut h: Host, reply: bolts.boundary.Reply) {
     for a in reply.actions { h.actions.push_back(a.clone()) }
     h.surfaces = reply.surfaces.clone()
     h.show_menus(reply.menus)

@@ -43,7 +43,8 @@ fn Loader.load(mut l: Loader, load: bolts.services.Load, theme: bolts.settings.T
             let search = xdg.Search {
                 name: name.clone(), size: load.size, scale: (scale.in_120ths + 119) / 120, theme: theme.icons.clone() ?? ICON_THEME.clone(), first: folders.clone(), shorten: !app
             }
-            let path = l.icons.find(search)?
+            // Adwaita has many icons only in one color, under another name.
+            let path = l.icons.find(search) ?? l.icons.find(xdg.Search { name: "$name-symbolic", shorten: false, ..search.clone() })?
             let theirs = folders.any({ f => path.starts_with(f) })
             let pixels = decoded(path, if theirs && path.ends_with(".svg") { MAX_THEIR_SVG } else { bolts.pictures.MAX_BYTES }, side, true)?
             // These have one color, which is meant to be that of the text.

@@ -3,7 +3,8 @@
 # the screen. Usage, from the repository root:
 #   nix shell nixpkgs#{cage,sway-unwrapped,foot,wlrctl,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
 #
-# Parts: use, crashes, popups, popups_away, ends, monitors (all at the same time without arguments), and on an idle machine, one at a time: speed, idle.
+# Parts: use, crashes, popups, popups_away, ends, monitors, services, switches (without arguments all of them, four at a time), and on an idle
+# machine, one at a time: harm, speed, idle. The last three parts and `idle` download programs the first time.
 # Set BOLTS to a finished program to try that one, such as `result/bin/bolts`.
 # Set SHOTS to a folder to keep screenshots of the popups.
 set -u
@@ -21,7 +22,7 @@ fi
 unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY NIRI_SOCKET SWAYSOCK
 export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1
 
-fail() { echo "FAIL  $1"; echo "bolts said:"; grep -vE '^\[ *[0-9]+\.[0-9]+\]' "$here/log" | tail -n 40; exit 1; }
+fail() { echo "FAIL  $1"; [ -z "${SHOTS:-}" ] || grim "$SHOTS/failed-$(basename "$here").png"; echo "bolts said:"; grep -vE '^\[ *[0-9]+\.[0-9]+\]' "$here/log" | tail -n 40; exit 1; }
 ok() { echo "ok    $1"; }
 # until_true SECONDS COMMAND...
 until_true() {
@@ -378,6 +379,179 @@ monitors() {
   at $background 400 16 && fail "the bar of another config"; ok "and nothing of another config"
 }
 
+# --- Services. The buses are private, and the programs on them are real where that is possible: see programs.nix. ---
+
+# bus NAME: starts `session` or `system`
+bus() {
+  rm -f "$here/$1"
+  dbus-daemon --config-file="$BOLTS_TEST_BUS" --nofork --address="unix:path=$here/$1" 2>> "$here/bus.log" &
+  eval "$1_bus=$!"
+  until_true 5 test -S "$here/$1" || fail "no $1 bus"
+}
+# Every name on the session bus.
+names() { dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames; }
+owned() { names | grep -q "\"$1"; }
+not_owned() { ! owned "$1"; }
+stand() { local out=$1; shift; sleep 1000 | "$programs/bin/stand" "$@" > "$here/$out" 2>&1 & }
+heard() { until_true 5 grep -qE -- "$3" "$here/$2" && ok "$1" || fail "$1: no '$3' in: $(tail -n 5 "$here/$2")"; }
+# Icons of one color each, which can be found on the screen.
+green=00C000 purple=C000C0 orange=FF8000 cyan=00C0C0 cover=F000A0 blue=0000FF accent=7CAFC2
+icon() { mkdir -p "$here/data/icons/hicolor/$2x$2/$3"; magick -size "$2x$2" "xc:#$4" "$here/data/icons/hicolor/$2x$2/$3/$1.png"; }
+# find COLOUR [X Y WIDTH HEIGHT]: the middle of what has it, as `fx` and `fy`
+find() {
+  local area=() at
+  [ $# -gt 1 ] && area=(-g "$2,$3 $4x$5")
+  at=$(grim "${area[@]}" -t ppm - | magick - -alpha off -fuzz 2% -fill black +opaque "#$1" -trim -format '%[fx:page.x<0?-1:round((page.x+w/2)/1.5)] %[fx:round((page.y+h/2)/1.5)]' info: 2>/dev/null)
+  fx=$((${at% *} + ${2:-0})); fy=$((${at#* } + ${3:-0}))
+  [ -n "$at" ] && [ "${at% *}" != -1 ]
+}
+shows() { until_true "${2:-5}" find "${@:3}" && ok "$1" || fail "$1: no ${*:3}"; }
+hides() { until_true "${2:-5}" eval '! find '"${*:3}" && ok "$1" || fail "$1: ${*:3} is there"; }
+right_click() { wlrctl pointer move -5000 -5000; wlrctl pointer move -5000 -5000; wlrctl pointer move "$1" "$2"; wlrctl pointer click right; }
+shot() { sleep 0.3; [ -z "${SHOTS:-}" ] || grim "$SHOTS/$1.png"; }
+# What is right of the clock's left edge has the same place always, and what is left of it moves.
+in_bar() { echo 300 0 $((width - 360)) 32; }
+below() { echo 0 33 "$width" 420; }
+in_services() {
+  bus session; bus system
+  export HOME=$here XDG_DATA_HOME=$here/data XDG_DATA_DIRS=$here/none XDG_CONFIG_HOME=$here GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1 QT_QPA_PLATFORM=wayland GDK_BACKEND=wayland
+  icon mail-read 22 apps $green; icon mail-unread 22 apps $purple; icon application-exit 16 actions $orange; icon dialog-error 22 status $cyan
+  magick -size 300x300 "xc:#$cover" "$here/cover.png"
+  in_niri; config=$here/config
+  "$bolts" init --config "$config" 2>> "$here/log" || fail "init"
+  width=$(grim - | magick - -format '%[fx:w/1.5]' info:); width=${width%.*}
+  # The programs leave when their bus does.
+  trap 'kill -9 ${supervisor:-} 2>/dev/null; pkill -P $compositor; sleep 0.5; kill $(jobs -p) 2>/dev/null' EXIT
+}
+# The value of notifications, then of tray_watcher
+switch() { printf '[theme]\n[services]\nnotifications = %s\ntray_watcher = %s\n' "$1" "$2" > "$config/settings.toml"; }
+tray_menu() { shows "$1" 5 "$2" $(in_bar); right_click "$fx" 16; }
+
+services() {
+  local width fx fy before; in_services
+  switch true true; start; bar "the example shows a bar"
+  until_true 5 owned org.freedesktop.Notifications && until_true 5 owned org.kde.StatusNotifierWatcher && ok "it has both names" || fail "names: $(names)"
+
+  before=$(picture $(in_bar)); stand upower upower
+  until_true 5 different "$before" $(in_bar) && ok "a battery shows" || fail "no battery"
+
+  # The tray, with real programs.
+  "$programs/bin/tray-gtk" > "$here/gtk" 2>&1 & local gtk=$!
+  "$programs/bin/tray-qt" > "$here/qt" 2>&1 & local qt=$!
+  until_true 15 find $green $(in_bar) || fail "no GTK program"
+  shows "a Qt program's icon, from pixels" 15 $blue $(in_bar)
+  click "$fx" 16; heard "a click activates it" qt 'activated Trigger'
+  tray_menu "a GTK program's icon, by its name" $green
+  shows "a right click opens its menu, with an icon" 5 $orange $(below); shot menu
+  local x=$((fx + 20)) y=$fy
+  click $x $((y - 56)); heard "a check in it works" gtk 'chose Notify'
+  hides "and closes it" 5 $orange $(below)
+  tray_menu "again" $green; shows "the menu" 5 $orange $(below)
+  before=$(picture 0 40 "$width" 300); click $x $((y - 28))
+  until_true 5 different "$before" 0 40 "$width" 300 && ok "a submenu opens" || fail "no submenu"; shot submenu
+  # It is right of the menu, and its first entry is beside its button.
+  click $((x + 130)) $y; heard "a choice in it works" gtk 'chose Work'
+  tray_menu "again" $green; shows "the menu" 5 $orange $(below)
+  click $x $((y - 126)); heard "an entry works" gtk 'chose Receive'
+  shows "and the program's icon wants attention" 5 $purple $(in_bar)
+  tray_menu "the menu of the other one" $blue; shows "has its own pixels" 5 FF0000 $(below)
+  click "$fx" "$fy"; heard "and works" qt 'chose Play'
+  shows "its icon changes" 5 008000 $(in_bar)
+  stand item item Item dialog-error
+  tray_menu "a third one" $cyan; heard "hears that its menu opens" item '^Event 0 opened'
+  sleep 0.5; click 100 300; heard "and that a click elsewhere closed it" item '^Event 0 closed'
+  tray_menu "the menu" $purple; shows "again" 5 $orange $(below); click "$fx" "$fy"
+  hides "a program that ends takes its icon along" 5 $purple $(in_bar)
+  "$programs/bin/tray-gtk" > "$here/gtk" 2>&1 & gtk=$!
+  shows "and brings it back" 15 $green $(in_bar)
+
+  # Notifications.
+  "$programs/bin/notify-send" -t 60000 -A yes=Yes "A question" "With a <b>body</b> &amp; more" > "$here/answer" &
+  shows "a toast shows" 5 $accent $(below); shot toasts
+  # Its edge and its button have this color. The button is what is inside.
+  until_true 2 find $accent $((width - 340)) 85 200 30 || fail "no button"
+  click "$fx" "$fy"; heard "a choice reaches the program" answer '^yes$'
+  hides "and closes it" 5 $accent $(below)
+  "$programs/bin/notify-send" -u critical -t 1 -i "$here/cover.png" "Critical" "It stays"
+  shows "a critical one has another edge" 5 $red $(below); shows "and its picture" 5 $cover $(below)
+  "$programs/bin/notify-send" -t 1500 "Short"
+  shows "another one" 5 $accent $(below); hides "goes in time" 5 $accent $(below)
+  shows "and the critical one stays" 1 $red $(below)
+  find $cover $(below); click $((fx + 100)) "$fy"; hides "until a click" 5 $red $(below)
+  click $((width - 188)) 16; shows "the list has the one that went in time" 5 $accent $(below); shot news
+  click 100 300; hides "closes" 5 $accent $(below)
+
+  # Media.
+  stand player player demo "First song" "$here/cover.png"
+  until_true 5 owned org.mpris.MediaPlayer2.demo || fail "no player"
+  before=$(picture $(in_bar)); sleep 0.5
+  find $blue $(in_bar) || find 008000 $(in_bar); local title=$((fx - 60))
+  click $title 16; shows "a player's title opens its cover" 5 $cover $(below); shot media
+  x=$fx y=$fy; click $((x + 145)) $((y + 24)); heard "with a button for the next song" player '^Next'
+  click $((x + 90)) $((y + 24)); heard "and the previous one" player '^Previous'
+  shows "while it stays open" 1 $cover $(below); click 100 300; hides "a click elsewhere closes it" 5 $cover $(below)
+  # Left of a title that is as long as `First song`.
+  click $((title - 101)) 16; heard "a click on the button pauses" player '^PlayPause'
+  "$programs/bin/mpv" --no-config --ao=null --vo=null --loop --force-media-title="mpv" "$here/cover.png" --image-display-duration=inf > "$here/mpv" 2>&1 & local mpv=$!
+  until_true 10 owned org.mpris.MediaPlayer2.mpv && ok "mpv plays too" || fail "no mpv: $(cat "$here/mpv")"
+  # It puts its number in the name.
+  local name; name=$(names | grep -o 'org.mpris.MediaPlayer2.mpv[^"]*')
+  playback() { dbus-send --session --print-reply --dest="$name" /org/mpris/MediaPlayer2 org.freedesktop.DBus.Properties.Get string:org.mpris.MediaPlayer2.Player string:PlaybackStatus | grep -q "$1"; }
+  sleep 0.5; find 008000 $(in_bar); click $((fx - 105)) 16
+  until_true 5 playback Paused && ok "and a click on the button pauses it" || fail "mpv still plays"
+  kill $mpv
+
+  # A reload.
+  mark; edit 's/"Terminal"/"T"/'; expect "after a reload" building; sleep 3
+  shows "the tray is there" 1 $green $(in_bar)
+  click $((width - 150)) 16; shows "and the notifications" 5 $accent $(below); click 100 300
+  edit 's/"T"/"Terminal"/'; sleep 3
+
+  # The bus.
+  kill $session_bus $qt; hides "without its bus the tray is empty" 5 $green $(in_bar)
+  expect "it says so once" 'no connection to the session bus'; sleep 4
+  [ "$(grep -c 'connection to the session bus' "$here/log")" = 1 ] || fail "more than once"
+  bus session
+  until_true 35 owned org.freedesktop.Notifications && ok "when the bus is back, so are the names" || fail "no names"
+  "$programs/bin/tray-gtk" > "$here/gtk" 2>&1 &
+  shows "the tray" 15 $green $(in_bar); "$programs/bin/notify-send" "Again"; shows "and toasts" 5 $accent $(below)
+  before=$(picture $(in_bar)); kill $system_bus
+  until_true 5 different "$before" $(in_bar) && ok "without the other bus there is no battery" || fail "still a battery"
+  bus system; stand upower upower
+  until_true 10 same "$before" $(in_bar) && ok "and it returns" || fail "no battery"
+  grep -q 'ended with' "$here/log" && fail "the shell ended"; ok "all in one shell"
+}
+
+# Switching them on and off, and other programs that want the same names.
+switches() {
+  local width fx fy; in_services
+  start; bar "the example shows a bar"; sleep 1
+  until_true 5 owned :1.0 && not_owned org.freedesktop.Notifications && not_owned org.kde.StatusNotifier && ok "it takes no name by default" || fail "names: $(names)"
+  switch true true
+  until_true 5 owned org.freedesktop.Notifications && until_true 5 owned org.kde.StatusNotifierWatcher && ok "switched on, it has both" || fail "names: $(names)"
+  "$programs/bin/tray-gtk" > "$here/gtk" 2>&1 &
+  shows "the tray shows" 15 $green $(in_bar)
+  "$programs/bin/notify-send" "One"; shows "and a toast" 5 $accent $(below)
+  switch false true
+  until_true 5 not_owned org.freedesktop.Notifications && ok "notifications are switched off" || fail "names: $(names)"
+  hides "without the toast" 5 $accent $(below); shows "and with the tray" 1 $green $(in_bar)
+  stand other notifications; local other=$!; heard "another server gets the name" other '^owns'
+  switch true false
+  hides "without the tray" 5 $green $(in_bar); until_true 5 not_owned org.kde.StatusNotifier && ok "its names are free" || fail "names: $(names)"
+  problem "the other server is a problem"; shot taken
+  "$programs/bin/notify-send" "Two"; heard "which still gets them" other '^Notify'
+  click 300 45; no_problem "a click hides it"
+  mark; edit 's/"Terminal"/"T"/'; expect "after a reload" building; sleep 3; no_problem "it isn't there again"
+  switch false false; sleep 1; switch true true; problem "but it is after switching it off and on"
+  kill $other
+  no_problem "it goes with the other server"
+  "$programs/bin/notify-send" "Three"; shows "and Bolts has the next one" 5 $accent $(below)
+  shows "and the tray again" 5 $green $(in_bar)
+  printf '[theme]\nicons = "No such theme"\n' > "$config/settings.toml"
+  mark; problem "an icon theme that isn't there is reported"; expect "with its line" '^settings.toml:2: there is no icon theme called No such theme' 1
+  "$bolts" check --config "$config" > "$here/check" 2>&1; grep -q '^settings.toml:2: there is no icon theme' "$here/check" && ok "check finds it too" || fail "check: $(cat "$here/check")"
+}
+
 speed() {
   in_niri; start; bar "the example shows a bar"; sleep 5.5
   local width times=() start took before; width=$(grim - | magick - -format '%[fx:w/1.5]' info:); width=${width%.*}
@@ -416,9 +590,14 @@ idle() {
 }
 
 parts=("$@")
-[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors)
+[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors services switches)
+if [[ " ${parts[*]} " =~ \ (services|switches|harm|idle)\  ]]; then
+  programs=$(nix build --no-link --print-out-paths --impure --expr "import $PWD/examples/shell/programs.nix") || exit 1
+fi
 pids=()
 for part in "${parts[@]}"; do
+  # More at once would make their first builds slow, and the results less certain.
+  while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 0.2; done
   mkdir -m 700 "$work/$part"
   (here=$work/$part; export XDG_RUNTIME_DIR=$here
   # Never the user's own buses. Only `services` starts some, and elsewhere there are none.

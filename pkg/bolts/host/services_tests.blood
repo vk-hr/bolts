@@ -1,0 +1,104 @@
+/// The connections and the pictures, without a bus or a window. `examples/shell/try.sh` has the rest.
+namespace bolts.host
+
+test "a bus may be missing, refuse us, and come back" {
+    provide { std.sys.Host, std.os.Libc, Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/bus"
+        let b = Bus.new("session", "unix:path=${t.path()}/none;unix:path=$path")
+        // Twice as long each time, up to 30 seconds.
+        let now: u64 = 0
+        for wait in [1u64, 2, 4, 8, 16, 30, 30] {
+            assert !b.connect(now) && b.wake_at() == .Some(now + wait * SECOND)
+            assert !b.connect(now + wait * SECOND - 1)
+            now += wait * SECOND
+        }
+        let listener = std.sys.Unix.listen(path, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        assert b.connect(now) && b.wake_at() is .None
+        assert b.connection.max_message == MAX_MESSAGE && b.wants_write()
+        b.send()
+        assert !b.wants_write()
+        {
+            let daemon = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move daemon)
+            std.sys.Net.send(daemon, b"REJECTED EXTERNAL\r\n")?
+            let heard = b.hear(now)
+            assert heard.lost && heard.events.is_empty() && b.wake_at() == .Some(now + 30 * SECOND)
+        }
+        now += 30 * SECOND
+        assert b.connect(now)
+        let daemon = std.sys.Unix.accept(listener)?
+        std.sys.Net.close_quiet(move daemon)
+        assert b.hear(now).lost && b.fd == -1
+
+        // Nobody accepts, and there is no more room to wait. That must not make us wait either.
+        let others: Vec<i32> = [connect_socket(path)?]
+        while try { others.push(connect_socket(path)?); true } catch { std.os.Errno { .. } => false } {}
+        assert !b.connect(now + 30 * SECOND) && b.fd == -1
+        for fd in others { let _ = Native.close(fd) }
+    }
+}
+
+test "without an address there is no bus" {
+    provide { std.sys.Host, std.os.Libc, Native } {
+        for address in ["", "tcp:host=example.org,port=1", "nonsense"] {
+            let b = Bus.new("session", address)
+            assert b.wake_at() is .None && !b.connect(SECOND)
+        }
+    }
+}
+
+/// A PNG of one red pixel.
+const RED: [u8; 70] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+const SVG: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 9 9\"><rect width=\"9\" height=\"9\" fill=\"#0000ff\"/></svg>"
+
+test "programs can name pictures, and nothing else" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        for folder in ["icons/hicolor/scalable/apps", "theirs"] { std.sys.Fs.make_dir_all("$dir/$folder")? }
+        std.sys.Fs.write("$dir/red.png", RED.to_vec())?
+        for file in ["drawing.svg", "drawing.png", "icons/hicolor/scalable/apps/mail.svg", "icons/hicolor/scalable/apps/new-symbolic.svg", "theirs/own.svg"] { std.sys.write_text("$dir/$file", SVG)? }
+        std.sys.write_text("$dir/theirs/slow.svg", "$SVG${" ".repeat(MAX_THEIR_SVG)}")?
+        let l = Loader { icons: xdg.Icons.new(["$dir/icons"]) }
+        let theme = bolts.settings.Theme.default()
+        let cases: Vec<(bolts.services.Source, str)> = [
+            (.File { path: "$dir/red.png" }, "1 [255, 0, 0, 255]")
+            (.Icon { name: "$dir/red.png" }, "1 [255, 0, 0, 255]")
+            // An SVG can take long to draw, so only from folders with icons.
+            (.File { path: "$dir/drawing.svg" }, "none"), (.Icon { name: "$dir/drawing.svg" }, "none"), (.File { path: "$dir/drawing.png" }, "none")
+            // Reading these would never end.
+            (.File { path: "/dev/zero" }, "none"), (.File { path: "/dev/tty" }, "none"), (.File { path: dir.clone() }, "none"), (.File { path: "$dir/gone.png" }, "none")
+            (.Icon { name: "mail" }, "30 [0, 0, 255, 255]")
+            // In the color of the text, also when a program asks for the colored one.
+            (.Icon { name: "new-symbolic" }, "30 [216, 216, 216, 255]"), (.Icon { name: "new", app: true }, "30 [216, 216, 216, 255]")
+            // An app's own icon isn't one of another kind.
+            (.Icon { name: "mail-client" }, "30 [0, 0, 255, 255]"), (.Icon { name: "mail-client", app: true }, "none")
+            (.Icon { name: "own", folders: ["$dir/theirs"] }, "30 [0, 0, 255, 255]"), (.Icon { name: "slow", folders: ["$dir/theirs"] }, "none")
+            (.Icon { name: "../../red" }, "none")
+        ]
+        for (source, expected) in cases {
+            let got = if l.load(bolts.services.Load { id: 1, source: source.clone(), size: 20 }, theme, bolts.gfx.Scale { in_120ths: 180 }) is .Some(p) { "${p.width} [${p.rgba[0]}, ${p.rgba[1]}, ${p.rgba[2]}, ${p.rgba[3]}]" } else { "none" }
+            assert got == expected
+        }
+    }
+}
+
+test "a menu that closes is told to its program" {
+    provide { std.sys.Host } {
+        let h = Host {
+            config: "", library: bolts.library.Library.none(), actions: std.VecDeque.new(), link: Link.new(.None), services: Services.new(), inbox: bolts.control.Reader.new()
+            state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+        }
+        h.take(bolts.boundary.Reply { surfaces: [], actions: [.OpenMenu { item: "a" }], menus: ["a"] })
+        h.take(bolts.boundary.Reply { surfaces: [], menus: ["a"] })
+        h.take(bolts.boundary.Reply { surfaces: [], actions: [.OpenMenu { item: "b" }], menus: ["b"] })
+        h.take(bolts.boundary.Reply { surfaces: [] })
+        let asked: Vec<bolts.Action> = []
+        while h.actions.pop_front() is .Some(a) { asked.push(a) }
+        assert asked == [bolts.Action.OpenMenu { item: "a" }, .OpenMenu { item: "b" }, .CloseMenu { item: "a" }, .CloseMenu { item: "b" }]
+    }
+}
