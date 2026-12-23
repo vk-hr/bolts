@@ -1,0 +1,6 @@
+Package {
+    name: "config"
+    entry: "config.cfg_table"
+    deps: [Dep { name: "ui", allow_ffi: true }]
+    ffi: Ffi { symbols: ["cfg_*", "bolts_host_*"] }
+}

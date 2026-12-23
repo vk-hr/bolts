@@ -1,0 +1,221 @@
+/// Owns the window, the renderer and the config's state. The config itself is a library that is
+/// replaced whenever the next numbered file, `out/shell-<n>.so`, appears.
+namespace host
+
+extern service Gfx {
+    fn create(surface: u64, w: u32, h: u32, scale: f32) -> u64 = "ui_gpu_create";
+    fn render(
+        g: u64, tris: u64, nt: u64, quads: u64, nq: u64, runs: u64, nr: u64, text: u64, text_len: u64
+        strokes: u64, ns: u64, images: u64, ni: u64, clips: u64, nc: u64, side: f32
+    ) -> u64 = "ui_gpu_render_scene";
+    fn text_create(scale: f32) -> u64 = "ui_text_create";
+    fn text_measure(t: u64, scale: f32, text: u64, len: u64, size: f32, weight: u32, family: u64, family_len: u64) -> f32 = "ui_text_measure";
+    fn font_metrics(t: u64, size: f32, face: u32, out: u64) -> bool = "ui_text_font_metrics";
+}
+
+extern service Dl {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn access(path: std.ffi.CStr, mode: i32) -> i32 = "access";
+}
+
+/// Blood drops exported functions that nothing refers to. Config libraries look these up by name.
+extern service Keep {
+    @c_symbol("bolts_host_frame") fn frame() -> std.ffi.Ptr<u8>;
+    @c_symbol("blood_ui_measure_text") fn measure() -> std.ffi.Ptr<u8>;
+    @c_symbol("blood_ui_font_metrics") fn metrics() -> std.ffi.Ptr<u8>;
+}
+
+/// The functions a config library exports.
+extern service Cfg {
+    @indirect fn table(fp: u64, which: u32) -> u64;
+    @indirect fn state(fp: u64, old: u64, mut kept: u32) -> u64;
+    @indirect fn open(fp: u64, w: f32, h: f32, gpu: u64, fonts: u64) -> u64;
+    @indirect fn draw(fp: u64, image: u64, state: u64, show: u32) -> u32;
+    @indirect fn input(fp: u64, image: u64, state: u64, kind: u32, x: f32, y: f32);
+    @indirect fn close(fp: u64, image: u64);
+    @indirect fn last_trap(fp: u64) -> i32;
+    @indirect fn trap_msg(fp: u64) -> u64;
+}
+
+/// Called by the config library with its encoded frame.
+@export("bolts_host_frame")
+pub fn host_frame(
+    g: u64, quads: u64, nq: u64, tris: u64, nt: u64, runs: u64, nr: u64, text: u64, text_len: u64
+    strokes: u64, ns: u64, images: u64, ni: u64, clips: u64, nc: u64
+) {
+    provide { Gfx } {
+        let _ = Gfx.render(g, tris, nt, quads, nq, runs, nr, text, text_len, strokes, ns, images, ni, clips, nc, 0.0f32)
+    }
+}
+
+/// `ui` calls these two by name to size text.
+@export("blood_ui_measure_text")
+pub fn host_measure(fonts: u64, text: u64, len: u64, size: f32, face: u64, family: u64, family_len: u64) -> f32 {
+    provide { Gfx } { Gfx.text_measure(fonts, 1.0f32, text, len, size, low32(face), family, family_len) }
+}
+
+@export("blood_ui_font_metrics")
+pub fn host_metrics(fonts: u64, size: f32, face: u64, out: u64, cap: u64) -> u64 {
+    provide { Gfx } { if cap >= 4 && Gfx.font_metrics(fonts, size, low32(face), out) { 4 } else { 0 } }
+}
+
+const BAR_H: u32 = 32
+
+@derive(Copy)
+struct Lib { number: u64, image: u64, state: u64, draw: u64, input: u64, close: u64, trap: u64, trap_msg: u64 }
+
+priv fn low32(w: u64) -> u32 { (w & 4294967295).to_u32() }
+/// Wayland sends positions in 1/256 of a point.
+priv fn fixed(w: u64) -> f32 { low32(w).to_i32().to_f32() / 256.0f32 }
+
+/// Whether the last call into the library crashed. Only a `cdylib` can say so. A crash in a
+/// hot-reload library ends this process instead.
+priv fn crashed(l: Lib) -> bool needs { Cfg, std.sys.Stdio, std.Unsafe } {
+    if l.trap == 0 || Cfg.last_trap(l.trap) == 0 { return false }
+    let msg = std.bytes.Bytes.new()
+    let at = Cfg.trap_msg(l.trap_msg)
+    loop (i: u64 = 0) {
+        let ch = load<u8>(at + i)
+        if ch == 0 || i > 400 { break }
+        msg.push_byte(ch)
+        continue(i + 1)
+    }
+    std.sys.Stdio.eprintln("shell ${l.number}: crashed: ${msg.to_str() ?? ""}")
+    true
+}
+
+/// Loads `out/shell-<n>.so` if it is there, hands it the old state and has it draw one hidden frame.
+priv fn load_next(old: Option<Lib>, old_dead: bool, n: u64, width: u32, gpu: u64, text: u64) -> Option<Lib> needs { Dl, Cfg, std.sys.Stdio, std.Unsafe } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str("out/shell-$n.so") catch { _ => return .None }
+        if Dl.access(path, 4) != 0 { return .None }
+        let lib = Dl.dlopen(path, 2)
+        if lib == 0 { std.sys.Stdio.eprintln("shell $n: could not load"); return .None }
+        let table = Dl.dlsym(lib, c"cfg_table")
+        if table == 0 { std.sys.Stdio.eprintln("shell $n: not a config library"); return .None }
+        let kept: u32 = 0
+        let before = match old { .Some(l) => l.state, .None => 0 }
+        let state = Cfg.state(Cfg.table(table, 0), before, mut kept)
+        let image = Cfg.open(Cfg.table(table, 1), width.to_f32(), BAR_H.to_f32(), gpu, text)
+        let next = Lib { number: n, image, state, draw: Cfg.table(table, 2), input: Cfg.table(table, 3), close: Cfg.table(table, 4), trap: Dl.dlsym(lib, c"blood_cdylib_last_trap"), trap_msg: Dl.dlsym(lib, c"blood_last_trap_msg") }
+        let _ = Cfg.draw(next.draw, image, state, 0)
+        if crashed(next) { return .None }
+        match old { .Some(l) if !old_dead => Cfg.close(l.close, l.image), _ => () }
+        std.sys.Stdio.eprintln("shell $n: loaded, state ${if kept == 1 { "kept" } else { "new" }}")
+        .Some(next)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { std.sys.Host, Wl, Gfx, Dl, Cfg, Keep } {
+        if Keep.frame().is_null() || Keep.measure().is_null() || Keep.metrics().is_null() { return 8 }
+        let .Some(c) = connect() else { std.sys.Stdio.eprintln("no compositor"); return 2 }
+        let shell_if = make_iface(c"zwlr_layer_shell_v1", 4, [c"no?ous", c"3"], [])
+        let layer_if = make_iface(c"zwlr_layer_surface_v1", 4, [c"uu", c"u", c"i", c"iiii", c"u", c"o", c"u", c"", c"2u"], [c"uuu", c""])
+        let porter_if = make_iface(c"wp_viewporter", 1, [c"", c"no"], [])
+        let port_if = make_iface(c"wp_viewport", 1, [c"", c"ffff", c"ii"], [])
+        let fsm_if = make_iface(c"wp_fractional_scale_manager_v1", 1, [c"", c"no"], [])
+        let fs_if = make_iface(c"wp_fractional_scale_v1", 1, [c""], [c"u"])
+
+        let registry = send(c, c.display, 1, Wl.registry_iface().raw(), 1, [0])
+        let compositor: u64 = 0
+        let seat: u64 = 0
+        let shell: u64 = 0
+        let porter: u64 = 0
+        let fsm: u64 = 0
+        let spins: u64 = 0
+        while (compositor == 0 || seat == 0 || shell == 0 || porter == 0 || fsm == 0) && spins < 50 {
+            if !turn(c, 100) { std.sys.Stdio.eprintln("connection error"); return 3 }
+            for e in drain(c) {
+                if e.target != registry || e.opcode != 0 { continue }
+                let name = c_text(e.text_at)
+                if name == "wl_compositor" { compositor = send(c, registry, 0, Wl.compositor_iface().raw(), 4, [e.a[0], c"wl_compositor".as_ptr(), 4, 0]) }
+                if name == "wl_seat" { seat = send(c, registry, 0, Wl.seat_iface().raw(), 5, [e.a[0], c"wl_seat".as_ptr(), 5, 0]) }
+                if name == "zwlr_layer_shell_v1" { shell = send(c, registry, 0, shell_if, 4, [e.a[0], c"zwlr_layer_shell_v1".as_ptr(), 4, 0]) }
+                if name == "wp_viewporter" { porter = send(c, registry, 0, porter_if, 1, [e.a[0], c"wp_viewporter".as_ptr(), 1, 0]) }
+                if name == "wp_fractional_scale_manager_v1" { fsm = send(c, registry, 0, fsm_if, 1, [e.a[0], c"wp_fractional_scale_manager_v1".as_ptr(), 1, 0]) }
+            }
+            spins += 1
+        }
+        if shell == 0 { std.sys.Stdio.eprintln("no layer shell"); return 4 }
+
+        let surface = send(c, compositor, 0, Wl.surface_iface().raw(), 4, [0])
+        let viewport = send(c, porter, 1, port_if, 1, [0, surface])
+        let fscale = send(c, fsm, 1, fs_if, 1, [0, surface])
+        let layer = send(c, shell, 0, layer_if, 4, [0, surface, 0, 2, c"hot-reload".as_ptr()])
+        let _ = send(c, layer, 0, 0, 4, [0, BAR_H.to_u64()])
+        let _ = send(c, layer, 1, 0, 4, [13])
+        let _ = send(c, layer, 2, 0, 4, [BAR_H.to_u64()])
+        let _ = send(c, surface, 6, 0, 4, [])
+
+        let gpu: u64 = 0
+        let text: u64 = 0
+        let width: u32 = 0
+        let configures: u64 = 0
+        let scale120: u32 = 120
+        let pointer: u64 = 0
+        let frame: u64 = 0
+        let x = 0.0f32
+        let y = 0.0f32
+        let dirty = false
+        let current: Option<Lib> = .None
+        // Set after a crash. The window keeps its last frame, and the library isn't called again.
+        let dead = false
+        let desc = Wl.calloc(1, 32)
+        put<u32>(desc, 1u32)
+        put<u64>(desc + 8, c.display)
+        put<u64>(desc + 16, surface)
+
+        // The test script kills the host when it is done.
+        loop {
+            if !turn(c, 50) { std.sys.Stdio.eprintln("connection error"); return 3 }
+            for e in drain(c) {
+                if e.target == fscale { scale120 = low32(e.a[0]) }
+                if e.target == seat && e.opcode == 0 && (e.a[0] & 1) == 1 && pointer == 0 {
+                    pointer = send(c, seat, 0, Wl.pointer_iface().raw(), 5, [0])
+                }
+                if e.target == layer && e.opcode == 0 {
+                    configures += 1
+                    let _ = send(c, layer, 6, 0, 4, [low32(e.a[0]).to_u64()])
+                    if width == 0 {
+                        width = low32(e.a[1])
+                        let _ = send(c, viewport, 2, 0, 1, [width.to_u64(), BAR_H.to_u64()])
+                        gpu = Gfx.create(desc, width, BAR_H, scale120.to_f32() / 120.0f32)
+                        text = Gfx.text_create(1.0f32)
+                        if gpu == 0 || text == 0 { std.sys.Stdio.eprintln("no renderer"); return 6 }
+                        std.sys.Stdio.eprintln("window open")
+                    }
+                }
+                if e.target == layer && e.opcode == 1 { std.sys.Stdio.eprintln("window closed by the compositor"); return 7 }
+                if e.target == frame && frame != 0 && e.opcode == 0 {
+                    frame = 0
+                    if current is .Some(l) { std.sys.Stdio.eprintln("shell ${l.number}: frame shown, configures=$configures") }
+                }
+                if current is .Some(l) && !dead {
+                    if e.target == pointer && pointer != 0 {
+                        let kind: u32 = 9
+                        if e.opcode == 0 { x = fixed(e.a[2]); y = fixed(e.a[3]); kind = 0 }
+                        if e.opcode == 1 { kind = 3 }
+                        if e.opcode == 2 { x = fixed(e.a[1]); y = fixed(e.a[2]); kind = 0 }
+                        if e.opcode == 3 { kind = if low32(e.a[3]) == 1 { 1 } else { 2 } }
+                        if kind != 9 { Cfg.input(l.input, l.image, l.state, kind, x, y); dead = crashed(l); dirty = !dead }
+                    }
+                }
+            }
+            if width == 0 { continue }
+            let n = match current { .Some(l) => l.number + 1, .None => 1 }
+            if load_next(current, dead, n, width, gpu, text) is .Some(l) { current = .Some(l); dirty = true; dead = false }
+            // Draw only after the last frame was shown. Otherwise the driver may wait.
+            if current is .Some(l) {
+                if dirty && frame == 0 {
+                    dirty = false
+                    frame = send(c, surface, 3, Wl.callback_iface().raw(), 4, [0])
+                    let _ = Cfg.draw(l.draw, l.image, l.state, 1)
+                    dead = crashed(l)
+                }
+            }
+        }
+        0
+    } }
+}

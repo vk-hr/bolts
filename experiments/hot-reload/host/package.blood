@@ -1,0 +1,13 @@
+Package {
+    name: "host"
+    entry: "host.main"
+    ffi: Ffi {
+        symbols: ["wl_*", "ui_*", "host_*", "bolts_host_*", "blood_ui_*", "calloc", "poll", "access", "dlopen", "dlsym", "@indirect"]
+        linux: Link {
+            c_sources: ["gfx/linux/wgpu_linux.c", "gfx/linux/text_linux.c"]
+            include_dirs: ["gfx/linux", "gfx/mac", "gfx"]
+            c_flags: ["-std=gnu23"]
+            libs: ["wayland-client", "wgpu_native", "harfbuzz", "freetype", "fontconfig", "m"]
+        }
+    }
+}

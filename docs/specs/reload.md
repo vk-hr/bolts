@@ -13,22 +13,30 @@ Keep the last library that ran successfully. Delete other old ones when the shel
 
 ## Boundary
 
-The library exports these C functions:
+The library exports one C function, `bolts_config`, which returns the addresses of the others. A build only contains what its entry function refers to, so this also keeps them from being dropped.
 
 | Function | Does |
 |---|---|
-| `bolts_abi` | Returns a hash of the boundary's version, the compiler and the `bolts` package |
-| `bolts_open` | Creates the config's state from saved bytes, or from defaults |
-| `bolts_state` | Receives the parts of `bolts.State` that changed |
-| `bolts_input` | Receives input for one surface and returns actions |
-| `bolts_draw` | Returns the list of surfaces, or the frame for one surface |
-| `bolts_save` | Returns the config's state as bytes |
-| `bolts_close` | Frees everything the library holds |
+| `abi` | Returns a hash of the boundary's version, the compiler and the `bolts` package |
+| `open` | Creates the config's state from the old state, or from defaults |
+| `state` | Receives the parts of `bolts.State` that changed |
+| `input` | Receives input for one surface and returns actions |
+| `draw` | Lays out one surface and hands its frame to the host |
+| `save` | Returns the config's state |
+| `close` | Frees everything the library holds |
+
+The host exports these, and the library finds them by name:
+
+| Function | Does |
+|---|---|
+| `bolts_host_frame` | Receives a frame as flat arrays: shapes, text, strokes, images and clips |
+| `blood_ui_measure_text`, `blood_ui_font_metrics` | Size text. `ui` already calls them by these names |
 
 Rules:
 
-- Arguments and results are encoded bytes. The library never keeps a pointer from the host, and the host copies a result before its next call.
-- The host checks `bolts_abi` before calling anything else. If it differs, the library is not used, and the message says to rebuild.
+- Frames are arrays of C-layout structs. Everything else is encoded bytes.
+- Neither side keeps a pointer after the call returns.
+- The host checks `abi` before calling anything else. If it differs, the library is not used, and the message says to rebuild.
 - All calls happen on the main thread.
 - The library starts no threads and does no I/O. It asks for work by returning actions.
 
@@ -36,7 +44,7 @@ Layout and widget state live in the library, because the user's message type exi
 
 ## Switching
 
-1. Load the new library and check `bolts_abi`.
+1. Load the new library and check `abi`.
 2. Save the old state if the state type's hash is the same in both. Blood writes the hash to `shell-<n>.so.state-abi.json`.
 3. Open the new library with that state, then send it the full `bolts.State`.
 4. Draw every surface with it, without showing the result.
@@ -45,17 +53,17 @@ Layout and widget state live in the library, because the user's message type exi
 
 If any step before 5 returns an error, keep the old library and show the message.
 
-**Do not unload old libraries at first.** They register exit and fork handlers, which could be called after the code is gone. Measure how much each reload keeps in memory, and restart the shell when it passes 100 MB.
+**Do not unload old libraries at first.** They register exit and fork handlers, which could be called after the code is gone. Each reload of a small config kept about 1.5 MB. Restart the shell when old libraries pass 100 MB, which is about 65 reloads.
 
 ## State
 
-- `State` is saved as JSON through `std.Json`.
+- With `dylib`, `std.hot` carries the value over. With `cdylib`, `State` is saved as JSON through `std.Json`. See the [open question](../decisions/0004-processes-and-reload.md#open-which-kind-of-library).
 - If its type changed, start from defaults and show "State was reset because its type changed".
 - Saved state isn't written to disk. After a crash it starts from defaults, because it may be what caused the crash.
 
 ## Crashes
 
-A trap in the library ends the shell process, including during step 4.
+This table is for crashes that end the shell. If we choose [`cdylib`](../decisions/0004-processes-and-reload.md#open-which-kind-of-library), most crashes only stop the config: the shell keeps its windows, shows the message and waits for the next build.
 
 | Situation | Supervisor does |
 |---|---|
@@ -80,12 +88,12 @@ They talk over a socket pair with one JSON message per line.
 
 ## Experiment 1
 
-Before building all of this, test the risky part with a config that uses `ui`:
+Done in [`experiments/hot-reload`](../../experiments/hot-reload/README.md):
 
-- [ ] One library returns a frame as bytes and the host draws it
-- [ ] A second build replaces it and the window stays open
-- [ ] State survives, and resets when its type changes
+- [x] A library hands a frame to the host, which draws it
+- [x] A second build replaces it and the window stays open
+- [x] State survives, and resets when its type changes
+- [x] Memory kept after 50 reloads
 - [ ] Time from saving to showing, for the first build and for a one-line edit
-- [ ] Memory kept after 50 reloads
 
-It passes if the one-line edit takes under 1 second.
+The last one waits for an idle machine. It passes if the one-line edit takes under 1 second.

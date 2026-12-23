@@ -8,7 +8,8 @@ Milestones 1 to 3 are prototype quality. Milestone 4 must be production grade be
 |---|---|
 | Design and documents | Written |
 | Experiments 2 and 3 | Passed |
-| Experiment 1 | Next |
+| Experiment 1 | Works. Reload time not measured yet |
+| Which kind of config library | [Open](decisions/0004-processes-and-reload.md#open-which-kind-of-library) |
 
 ## First three experiments
 
@@ -16,13 +17,13 @@ Each answers a question the rest depends on. Each is small. The code stays in `e
 
 | # | Question | Passes when | If it fails |
 |---|---|---|---|
-| 1, next | Can a config library give UI to its host, and be replaced while running? | A one-line edit to a config using `ui` shows on screen within 1 second of saving, with the window still open and state kept | Restart the shell process on each reload |
+| 1, **works, time not measured** | Can a config library give UI to its host, and be replaced while running? | A one-line edit to a config using `ui` shows on screen within 1 second of saving, with the window still open and state kept | Restart the shell process on each reload |
 | 2, **passed** | Can Blood open a layer-shell bar through `libwayland` and let the renderer present to it? | A bar with text shows on niri at scale 1.5 and receives a click | Copy pixels into a shared-memory buffer |
 | 3, **passed** | Does the copied renderer build through Blood on NixOS? | `blood build` links it and the test image has text in it | Build it as a separate library in the flake and link that |
 
 Already known, from tests on 2026-12-23:
 
-- Two builds of a small library loaded into one process, one after the other.
+- Hot reload works with a real `ui` config. Results are in [the experiment](../experiments/hot-reload/README.md#results).
 - One prototype passed experiments 2 and 3, on Blood 0.0.19 only. Results, and what it didn't cover, are in [decision 6](decisions/0006-gpu-rendering.md#the-prototype).
 - The renderer builds through Blood on NixOS when its C files are in our own package. A plain debug build took under 1 second. The compiler needs help to find two headers, described in the [rendering spec](specs/rendering.md#building-on-nixos).
 - The copy fallback works offscreen. Its last step, showing the copied pixels in a window, is untested.

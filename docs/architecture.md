@@ -2,8 +2,6 @@
 
 Bolts runs a desktop that the user wrote in Blood. This page says which process does what, how data moves, and what happens on reload or failure.
 
-Statements marked **Unproven** have not been tested yet. The [roadmap](roadmap.md#first-three-experiments) says which experiment settles each one.
-
 ## Processes
 
 | Process | Command | Runs user code | Job |
@@ -12,7 +10,7 @@ Statements marked **Unproven** have not been tested yet. The [roadmap](roadmap.m
 | Shell | started by the supervisor | Yes, loaded as a library | Owns windows, service connections, input and drawing |
 | Lock screen | `bolts lock` | No | Locks the session and checks the password |
 
-The user's config can crash. In a test on Blood 0.0.19, an out-of-bounds index inside a loaded library ended the whole host process with exit code 101. So the process that runs user code is never the one that recovers from it, and never the one guarding the session.
+The user's config can crash or hang. Depending on [how the library is built](decisions/0004-processes-and-reload.md#open-which-kind-of-library), a crash may end the whole shell, and a hang always stops it. So the process that runs user code is never the one that recovers from it, and never the one guarding the session.
 
 ```text
  config dir ──watch──> supervisor ──build──> shell-<n>.so
@@ -60,9 +58,13 @@ This needs `libwayland`, so Bolts uses that backend of our `wayland` package. Th
 
 ## Config library boundary
 
-The supervisor compiles the config, together with `bolts` and `ui`, into a shared library. The shell loads it and calls a small set of C functions. Everything crossing the boundary is encoded bytes. No Blood pointers or types cross, because two builds may lay them out differently.
+The supervisor compiles the config, together with `bolts` and `ui`, into a shared library. The shell loads it and calls a small set of C functions.
 
-**Unproven:** a test has passed integers between a host and two versions of a library in one process. Passing UI has not been tried. The full contract is in the [reload spec](specs/reload.md).
+- A frame crosses as flat arrays with a fixed C layout, which the renderer reads directly.
+- To size text, the library calls back into the shell. So it contains no font, window or drawing code.
+- No other Blood types cross, because two builds may lay them out differently.
+
+[Experiment 1](../experiments/hot-reload/README.md) showed this working with `ui`. The full contract is in the [reload spec](specs/reload.md).
 
 ## Reload
 
@@ -78,8 +80,6 @@ The supervisor compiles the config, together with `bolts` and `ui`, into a share
 | The user's own state | Kept if its type has not changed. Otherwise reset, with a notice |
 | Scroll position, focus, running animations | Reset |
 | `settings.toml` | Reloads on its own, without compiling |
-
-If experiment 1 fails, the fallback is to restart the shell process on each reload. Windows would then close and reopen briefly.
 
 ## Crashes
 

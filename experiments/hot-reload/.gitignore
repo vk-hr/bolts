@@ -1,0 +1,7 @@
+out/
+live/
+pkg/
+host/gfx/
+.blood/
+package.lock
+workspace.lock

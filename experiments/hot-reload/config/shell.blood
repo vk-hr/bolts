@@ -1,0 +1,20 @@
+/// What a user would write. It uses `ui` directly, because the `bolts` API doesn't exist yet.
+namespace config
+
+pub struct State { clicks: u64 = 0 }
+
+@derive(Copy, Eq)
+pub enum Msg { Click }
+
+pub fn update(mut my: State, msg: Msg) {
+    match msg { .Click => { my.clicks += 1 } }
+}
+
+pub fn shell(my: State, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1E5F74, 1.0)), pad: ui.Insets { left: 12.0, right: 12.0 } })
+    v.row("bar", ui.Box { style: bar, h: ui.Sizing.Fill, align: .Center, gap: 8.0 }, |mut v| {
+        v.label("Version A")
+        v.spacer("gap", .Fill, .Hug)
+        v.button("count", "Clicks: ${my.clicks}", .Click)
+    })
+}
