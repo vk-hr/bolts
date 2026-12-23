@@ -35,24 +35,24 @@ A bar on niri with workspaces, the focused window's title and a clock, from a ho
 - [x] [`wayland`](../pkg/wayland/README.md) API, generator and `libwayland` backend
 - [x] The Blood backend and [`fdio`](../pkg/fdio/README.md), with a fake compositor for tests
 - [x] [`niri`](specs/niri.md) library
-- [x] [`bolts.gfx`](specs/rendering.md). Frame times with layout come with `bolts.host`
+- [x] [`bolts.gfx`](specs/rendering.md). Frame times with layout aren't measured yet
 - [x] `bolts.windows`: bars per monitor, scale and the pointer. The [copy fallback](specs/rendering.md#failures) is still missing
 - [x] [Supervisor](specs/reload.md#crashes): building, crashes and configs that hang
 - [x] [Library boundary](specs/reload.md#boundary) and switching between libraries
 - [x] [`bolts` API](config.md) for bars, text, buttons and workspaces
-- [ ] `bolts.host` and `bolts.cli`, which join it all into a running shell
+- [x] `bolts.host` and `bolts.cli`, which join it all into a running shell. [`examples/shell/try.sh`](../examples/shell/try.sh) uses it from outside
 - [x] `settings.toml` with theme colors, in `bolts.settings`
 - [x] niri, reconnecting and the clock, in `bolts.services`
 
 **Done when:**
 
-- The simple bar in [config.md](config.md) runs, adjusted for whatever syntax we learn is needed.
-- Editing it updates the bar without the window closing. A syntax error shows on screen and the old bar stays.
-- Making the config crash brings back the last working bar.
-- Unplugging and replugging a monitor works.
-- It runs for a full day beside the existing desktop.
-- It uses no CPU between clock ticks when nothing changes.
-- The same small `wayland` example opens a window with each backend.
+- [x] The simple bar in [config.md](config.md) runs, adjusted for whatever syntax we learn is needed.
+- [x] Editing it updates the bar without the window closing. A syntax error shows on screen and the old bar stays.
+- [x] Making the config crash brings back the last working bar.
+- [ ] Unplugging and replugging a monitor works. It does in sway without a screen, but a real one is untested.
+- [ ] It runs for a full day beside the existing desktop.
+- [x] It uses no CPU between clock ticks when nothing changes.
+- [x] The same small `wayland` example opens a window with each backend.
 
 ## Milestone 2: D-Bus
 

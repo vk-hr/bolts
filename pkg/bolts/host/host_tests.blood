@@ -118,23 +118,25 @@ test "niri may be missing, leave, come back and answer" {
         // Not before its time.
         let _ = l.connect(second - 1, mut s)
         assert l.events < 0
-        let _ = l.connect(second, mut s)
-        assert l.events >= 0 && l.wake_at() == .None
 
-        {
-            let niri = std.sys.Unix.accept(listener)?
-            defer std.sys.Net.close_quiet(move niri)
-            let asked = std.bytes.Bytes.new()
-            let _ = std.sys.Net.recv_upto(niri, mut asked, 100)?
-            assert (asked.to_str() ?? "") == "\"EventStream\"\n"
-            std.sys.Net.send(niri, std.bytes.of_str(r#"{"Ok":"Handled"}
+        // The second time after it hung up.
+        for at in [second, 6 * second] {
+            let _ = l.connect(at, mut s)
+            assert l.events >= 0 && l.wake_at() == .None
+            {
+                let niri = std.sys.Unix.accept(listener)?
+                defer std.sys.Net.close_quiet(move niri)
+                let asked = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(niri, mut asked, 100)?
+                assert (asked.to_str() ?? "") == "\"EventStream\"\n"
+                std.sys.Net.send(niri, std.bytes.of_str(r#"{"Ok":"Handled"}
 {"WorkspacesChanged":{"workspaces":[{"id":7,"idx":1,"name":null,"output":"A","is_urgent":false,"is_active":true,"is_focused":true,"active_window_id":null}]}}
 "#))?
-            assert l.hear(second, mut s) && s.workspaces[0].id == 7
+                assert l.hear(at, mut s) && s.workspaces[0].id == 7
+            }
+            assert l.hear(at + 4 * second, mut s) && s.workspaces.is_empty()
+            assert l.wake_at() == .Some(at + 5 * second)
         }
-        // It hung up.
-        assert l.hear(5 * second, mut s) && s.workspaces.is_empty()
-        assert l.wake_at() == .Some(6 * second)
 
         l.ask("request\n")
         l.ask("another\n")

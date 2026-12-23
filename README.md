@@ -4,7 +4,7 @@
 
 A toolkit for building status bars, widgets, lock screens and other desktop components on Wayland, written in [Blood](https://github.com/anomalyco/blood). You write your desktop in Blood, and it reloads when you save.
 
-> **Design stage.** There is no shell to install yet, only [experiments](docs/roadmap.md#first-three-experiments) the first libraries, [`niri`](pkg/niri/README.md) and [`wayland`](pkg/wayland/README.md), and the [renderer](docs/specs/rendering.md). The first milestone is a bar on [niri](https://github.com/YaLTeR/niri).
+> **Prototype.** A bar with workspaces, the window's title, a clock and buttons works on [niri](https://github.com/YaLTeR/niri). It has only been tested without a screen, and nobody has used it for a full day yet. Everything else is [planned](docs/roadmap.md).
 
 Bolts has two goals:
 
@@ -12,6 +12,20 @@ Bolts has two goals:
 2. Exercise the Blood compiler on a real program, and publish libraries other Blood projects can use, starting with `wayland` and `dbus`.
 
 When the two conflict, the second wins.
+
+## Try it
+
+With Nix on x86-64 Linux, inside niri:
+
+```sh
+nix build
+result/bin/bolts init     # writes an example to ~/.config/bolts, unless there is one
+result/bin/bolts run      # shows it, until Ctrl+C
+```
+
+Then edit `~/.config/bolts/shell/shell.blood` and save. The bar changes within a second. If there is a mistake, the bar stays and the message shows below it. `result/bin/bolts check` prints the same message. [Config](docs/config.md) says what works already.
+
+The download is large, because configs are compiled and that needs Clang.
 
 ## Documents
 

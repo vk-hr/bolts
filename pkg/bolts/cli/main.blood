@@ -58,7 +58,9 @@ priv fn start() -> u8 needs {
         bolts.gfx.Error.NoFonts => failed("the system has no fonts")
         bolts.gfx.Error.NotDrawn => failed("the GPU doesn't draw any more")
         wayland.Error.Protocol { interface, code, message } => failed("the compositor refused something: $interface error $code $message")
-        _ => failed("Bolts made a mistake in what it told the compositor or the GPU")
+        wayland.Error.TooOld { request, .. } => failed("the compositor is too old for $request")
+        wayland.Error.Destroyed { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => failed("a mistake in Bolts: a request that makes no sense")
+        bolts.gfx.Error.BadImage | bolts.gfx.Error.NotReadable => failed("a mistake in Bolts: a picture that makes no sense")
     }
 }
 
@@ -132,7 +134,7 @@ priv fn init(config: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
     let example = std.path.join(root()?, "examples/shell")
     let files = [(name.clone(), std.sys.Fs.read(std.path.join(example, name))?) for name in ["package.blood", "shell.blood"]]
     std.sys.Fs.make_dir_all(code)?
-    for (name, bytes) in files { std.sys.Fs.write(std.path.join(code, name), bytes.clone())? }
+    for (name, bytes) in files { std.sys.Fs.write(std.path.join(code, name), bytes)? }
     let settings = std.path.join(config, "settings.toml")
     if !std.sys.Fs.exists(settings)? { std.sys.Fs.write(settings, std.bytes.of_str(SETTINGS))? }
     std.sys.Stdio.eprintln("Wrote an example to $config. `bolts run` shows it.")

@@ -66,5 +66,5 @@ Library:
 
 Bolts:
 
-- [ ] Clicking a workspace focuses it
-- [ ] After a dropped connection, the list comes back
+- [x] Clicking a workspace focuses it
+- [x] After a dropped connection, the list comes back

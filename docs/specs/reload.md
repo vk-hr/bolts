@@ -6,6 +6,7 @@
 2. Wait until nothing has changed for 50 ms.
 3. Copy the sources to `$XDG_CACHE_HOME/bolts/build/`. The original may be read-only, and Blood writes a store and a lock file beside the sources.
 4. Add the sources of `bolts`, because Blood builds nothing from outside the folder. Write `glue.blood`, which has the exported functions and connects them to the user's `shell`, `State`, `Msg` and `update`. `bolts.glue` decides what goes where.
+   The shell process never reads any of this. The supervisor reads Bolts' own sources once, when it starts.
 5. Run `blood build` with `--dev --emit cdylib`, writing `shell-<n>.so` with a new number each time. Loading the same path twice would return the old library.
 6. If the sources change during a build, stop it and start again.
 
@@ -60,7 +61,7 @@ Layout and widget state live in the library, because the user's message type exi
 
 If any step before 5 returns an error, keep the old library and show the message.
 
-**Do not unload old libraries at first.** They register exit and fork handlers, which could be called after the code is gone. Each reload of a small config kept about 1.7 MB. Restart the shell when old libraries pass 100 MB, which is about 60 reloads.
+**Do not unload old libraries.** They register exit and fork handlers, which could be called after the code is gone. Each reload of a small config kept about 1.7 MB. Restarting the shell when old libraries pass 100 MB, about 60 reloads, isn't done yet.
 
 ## State
 
@@ -73,7 +74,7 @@ If any step before 5 returns an error, keep the old library and show the message
 
 ## Crashes
 
-Most crashes only stop the config. The shell keeps its windows, shows the message and waits for the next build. This table is for crashes that end the shell.
+Most crashes only stop the config. The shell keeps its windows, shows the message, and starts the same library again with the user's state from before the crash. At the third crash in 30 seconds it doesn't: the bars stay as they were last drawn, and wait for the next build. The table is for crashes that end the shell.
 
 | Situation | Supervisor does |
 |---|---|
@@ -105,7 +106,11 @@ They talk over a socket pair with one JSON message per line, in the package `bol
 | `Failed` with the number and a message | It can't be used, and the old one stays |
 | `Ready` with the number | It made a frame for every surface |
 
-A shell without a library shows only these messages. That is the recovery surface.
+The shell shows problems in a bar of their own on every monitor, below the config's bars and over other windows. It is drawn without any config, so without a library it is all there is. That is the recovery surface. It shows the first lines of what the compiler said, or the last ones of a crash. It goes with the next build that works, when the settings are right again, or when clicked.
+
+The kernel ends the shell when the supervisor dies (`PR_SET_PDEATHSIG`), because a config that hangs can't notice the closed socket.
+
+Programs that a config starts get a session of their own and none of the shell's descriptors, so they survive reloads and crashes. A systemd service for `bolts run` has to use `KillMode=process`, or stopping it ends them too.
 
 If a config hangs while nothing new is being loaded, nobody notices until the next change. Then the 10 seconds apply.
 
@@ -121,3 +126,16 @@ Done in [`experiments/hot-reload`](../../experiments/hot-reload/README.md):
 - [ ] The same for an edit that changes `State`: 1.03 s, because the compiler starts over
 
 The first build took 1.6 s. See [all times](../../experiments/hot-reload/README.md#reload-time).
+
+## Measured
+
+On 2026-12-23 with [`examples/shell/try.sh`](../../examples/shell/try.sh), in a niri without a screen, on an Intel Arc B390. The machine was nearly idle, with a load of 0.5 to 1.6.
+
+| | |
+|---|---|
+| From saving a one-line edit to the screen, 9 times | Median 0.70 s, at most 0.75 s |
+| CPU time in 60 s with a clock that shows minutes | Shell 20 ms, supervisor under 10 ms |
+| Requests to the compositor between two minutes | None |
+| Resident memory | Shell 103 MB, 61 MB of it not shared. Supervisor 13 MB |
+| GPU memory with one bar | 41 MB |
+| Resident memory of the shell after 10 builds | 125 MB, in a build without optimisation |

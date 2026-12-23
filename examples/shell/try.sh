@@ -227,10 +227,10 @@ speed() {
   in_niri; start; bar "the example shows a bar"; sleep 5.5
   local width times=() start took before; width=$(grim - | magick - -format '%[fx:w/1.5]' info:); width=${width%.*}
   for i in 1 2 3 4 5 6 7 8 9; do
-    before=$(picture $((width - 160)) 8 60 16)
+    before=$(picture $((width - 160)) 8 90 16)
     start=$(date +%s%N)
     edit "s/b.button(\"[A-Za-z0-9]*\"/b.button(\"Try$i\"/"
-    until_true 10 different "$before" $((width - 160)) 8 60 16 || fail "no change"
+    until_true 10 different "$before" $((width - 160)) 8 90 16 || fail "no change"
     took=$((($(date +%s%N) - start) / 1000000)); times+=("$took"); sleep 0.7
   done
   local sorted; sorted=$(printf '%s\n' "${times[@]}" | sort -n | tr '\n' ' ')

@@ -118,15 +118,16 @@ clipboard_history = false
 background = "/path/to/image.png"
 ```
 
-- Settings reload without compiling.
+- Settings reload without compiling. Bolts notices changes of files that are directly in the config folder.
+- A scheme's path starts at the config folder.
 - A wrong value is reported on screen, and the previous value stays in use.
 - Colors use Base16 names: `base00` to `base0F`. Configs read roles, which map to them: `s.theme.fg()`, `bg()`, `muted()`, `accent()` and `urgent()`.
 - The lock screen reads only this file.
 
 ## Errors
 
-A broken config never leaves an empty screen. The last working version keeps running and shows the compiler's message with its file and line. `bolts check` prints the same message in a terminal.
+A broken config never leaves an empty screen. The last working version keeps running and shows the compiler's message with its file and line. A click hides the message. `bolts check` prints the same message in a terminal.
 
 ## Cost to users
 
-Everyone who writes a config needs the Blood compiler and Clang. The Nix package supplies both. Configs are native code with the user's full permissions, so only run ones you trust.
+Everyone who writes a config needs the Blood compiler and Clang. The Nix package supplies both, and is 2.4 GB with everything it needs, most of it Clang. Configs are native code with the user's full permissions, so only run ones you trust.
