@@ -211,12 +211,14 @@ pub fn Windows.use_font(mut w: Windows, face: u8, name: str, weight: u8) needs {
 }
 
 /// Keeps a picture that frames can show from now on by `id`, a number from 1 to 256. It has 4 bytes per
-/// pixel: red, green, blue and alpha, not multiplied. One that already has this number is replaced.
-/// Surfaces that show it need [[Windows.redraw]].
+/// pixel: red, green, blue and alpha, not multiplied, and 1 to 256 pixels per side. One that already has this number is replaced.
+/// Surfaces that show it need [[Windows.redraw]]. Widgets show pictures as squares, so one that isn't
+/// gets empty sides.
 pub fn Windows.put_picture(mut w: Windows, id: u32, size: bolts.gfx.Size, rgba: [u8]) needs { bolts.gfx.Native } fails { bolts.gfx.Error } {
-    if id == 0 || id > bolts.gfx.MAX_IMAGES || !size.fits(rgba) { fail .BadImage }
+    if id == 0 || id > bolts.gfx.MAX_IMAGES || !usable(size, rgba) { fail .BadImage }
     w.remove_picture(id)
-    w.pictures.push(Picture { id, size, rgba: rgba.to_vec() })
+    let (side, pixels) = square(size, rgba)
+    w.pictures.push(Picture { id, size: side, rgba: move pixels })
 }
 
 /// Forgets a picture. Frames that show it have an empty place there.

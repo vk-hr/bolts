@@ -27,7 +27,6 @@ priv struct Host {
     /// Asked for by the config, and not done yet.
     actions: std.VecDeque<bolts.Action>
     problems: Problems = Problems {}
-    numbers: Numbers = Numbers {}
     link: Link
     inbox: bolts.control.Reader
 }
@@ -80,7 +79,6 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
         if h.alive { h.heard(try { h.library.set_state(h.state)? }, fonts) }
         // If it isn't time yet, the clock brings the next news within a second.
         else if h.path != "" && h.retry.due(std.sys.Clock.now()) { h.start_again(fonts) }
-        if h.alive { for id in h.numbers.sweep(h.state) { windows.remove_picture(id) } }
     }
     while h.actions.pop_front() is .Some(action) { h.act(action) }
 

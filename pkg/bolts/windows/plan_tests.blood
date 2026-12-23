@@ -274,3 +274,16 @@ test "the logical size of an output" {
     d.apply(.Scale { factor: -1 })
     assert d.whole_scale() == bolts.gfx.Scale {}
 }
+
+test "a picture that isn't square gets empty sides" {
+    let (wide, high) = (bolts.gfx.Size { width: 3, height: 1 }, bolts.gfx.Size { width: 1, height: 2 })
+    let none: Vec<u8> = [0 for _ in 0..12]
+    let (size, rgba) = square(wide, [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3])
+    assert size == bolts.gfx.Size { width: 3, height: 3 }
+    assert rgba[0..12].to_vec() == none && rgba[12..24].to_vec() == [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3] && rgba[24..36].to_vec() == none
+    assert square(high, [1, 1, 1, 1, 2, 2, 2, 2]).1 == [1, 1, 1, 1, 0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0]
+    assert usable(wide, none) && !usable(high, none) && !usable(bolts.gfx.Size { width: 0, height: 1 }, [])
+    let long: Vec<u8> = [0 for _ in 0..1028u64]
+    assert !usable(bolts.gfx.Size { width: 257, height: 1 }, long)
+    assert square(bolts.gfx.Size { width: 1, height: 1 }, [1, 2, 3, 4]).1 == [1, 2, 3, 4]
+}

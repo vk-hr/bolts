@@ -8,7 +8,6 @@ Package {
         Dep { name: "bolts.control" }
         Dep { name: "bolts.gfx", allow_ffi: true }
         Dep { name: "bolts.library", allow_ffi: true }
-        Dep { name: "bolts.pictures" }
         Dep { name: "bolts.services", allow_ffi: true }
         Dep { name: "bolts.settings" }
         Dep { name: "bolts.windows", allow_ffi: true }
