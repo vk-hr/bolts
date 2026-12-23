@@ -82,8 +82,8 @@ Blood closures can only be passed directly to a call. They can't be kept in a va
 | Call | Opens |
 |---|---|
 | `v.bar(output, edge, size)` | A bar that reserves space |
-| `v.panel(id, anchor)` | A floating panel. Closes on Escape or an outside click |
-| `v.popup(id, parent)` | A menu attached to another element |
+| `b.popup(text)` | A button in a bar, and the popup it opens. A click outside closes it. See [popups](specs/popups.md) |
+| `v.panel(id, output, corner, width)` | A panel that floats in a corner while you describe it, for example for toasts |
 | `v.overlay(id, output)` | A full-output layer, for toasts or an on-screen display |
 | `v.background(output)` | A layer behind windows |
 

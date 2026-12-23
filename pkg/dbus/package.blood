@@ -1,0 +1,6 @@
+/// `dbus`: messages, calls, signals, properties and exported objects. It does no I/O.
+Package {
+    name: "dbus"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
+}

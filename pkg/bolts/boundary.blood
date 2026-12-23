@@ -70,12 +70,20 @@ pub fn abi() -> u64 {
         outputs: [output]
         workspaces: [bolts.Workspace { id: 0, index: 0 }]
         window: .Some(bolts.Window { title: "", app: "" })
+        battery: .Some(bolts.Battery { percent: 0, charge: .Full, minutes: .Some(0) })
+        players: [bolts.Player { id: "", name: "", playback: .Playing }]
+        notifications: [bolts.Notification { id: 0, app: "", title: "", choices: [bolts.Choice { key: "", label: "" }], unix: 0 }]
+        tray: [bolts.TrayItem { id: "", title: "", menu: [bolts.MenuItem { id: 0, label: "", checked: .Some(false) }] }]
         clock: bolts.Clock { unix: 0, offset: 0 }
         theme: bolts.settings.Theme { colors: [bolts.settings.Color { red: 0, green: 0, blue: 0 }] }
     }
     let reply = Reply {
         surfaces: [Surface { id: "", output: "", edge: .Top, size: 0, redraw: false }]
-        actions: [.FocusWorkspace { id: 0 }, .Spawn { command: [] }]
+        actions: [
+            .FocusWorkspace { id: 0 }, .Spawn { command: [] }, .PlayPause { player: "" }, .NextTrack { player: "" }, .PreviousTrack { player: "" }
+            .CloseNotification { id: 0 }, .OpenNotification { id: 0 }, .ChooseNotification { id: 0, key: "" }
+            .ActivateTray { item: "" }, .OpenMenu { item: "" }, .ChooseMenu { item: "", id: 0 }
+        ]
     }
     let input = SurfaceInput { surface: "", input: .Enter { x: 0.0, y: 0.0 } }
     let all = "$VERSION ${std.json.encode(state)} ${std.json.encode(reply)} ${std.json.encode(input)} ${ui.engine.abi_c_header()}"

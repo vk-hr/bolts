@@ -74,7 +74,7 @@ pub fn Niri.lost(mut n: Niri, mut s: bolts.State) -> Lost {
 pub fn niri_request(action: bolts.Action) -> Option<str> {
     match action {
         .FocusWorkspace { id } => .Some(niri.Request.FocusWorkspace { id }.encode())
-        .Spawn { .. } => .None
+        _ => .None
     }
 }
 

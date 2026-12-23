@@ -5,7 +5,7 @@ const FOLDER: str = "pkg/wayland/protocols"
 test "the files here are what wayland.scan writes from xml/" {
     provide { std.sys.Host } {
         let protocols: Vec<wayland.scan.Protocol> = []
-        for name in ["cursor-shape-v1", "fractional-scale-v1", "viewporter", "wayland", "wlr-layer-shell-unstable-v1"] {
+        for name in ["cursor-shape-v1", "fractional-scale-v1", "viewporter", "xdg-shell", "wayland", "wlr-layer-shell-unstable-v1"] {
             protocols.push(wayland.scan.parse(std.sys.Fs.read("$FOLDER/xml/$name.xml")?)?)
         }
         for f in wayland.scan.generate(protocols, "wayland.protocols", [])? {

@@ -130,7 +130,7 @@
         '';
       });
 
-      releaseDependencies = "sha256-KOT3fSmFZ9l9cXLanPK1kuKls8e46yd7OQj9iHfeo7I=";
+      releaseDependencies = "sha256-olqFVEEHyokgsNCRvvP/9CkB+VgJn/V/aVYxe0Whx98=";
 
       # What our packages link.
       libraries = [
@@ -150,11 +150,27 @@
           -DUI_LINUX_HAS_WGPU=1 -DUI_LINUX_HAS_TEXT=1 "$@"
       '';
 
+      # A bus for tests. It starts no services, and everyone may do everything on it.
+      testBus = pkgs.writeText "bolts-test-bus.conf" ''
+        <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+        <busconfig>
+          <listen>unix:tmpdir=/tmp</listen>
+          <auth>EXTERNAL</auth>
+          <policy context="default">
+            <allow send_destination="*" eavesdrop="false"/>
+            <allow receive_sender="*"/>
+            <allow own="*"/>
+            <allow user="*"/>
+          </policy>
+        </busconfig>
+      '';
+
       environment = {
         BLOOD_CC = "${cc}";
         # Tests of drawing use these, so that pictures are the same on every machine.
         BOLTS_TEST_DRIVER = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
         BOLTS_TEST_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
+        BOLTS_TEST_BUS = "${testBus}";
       };
 
       shell =
@@ -166,6 +182,7 @@
               compiler
               clang
               bintools
+              pkgs.dbus
             ];
             buildInputs = libraries;
           }
@@ -234,6 +251,7 @@
               compiler
               clang
               bintools
+              pkgs.dbus
             ];
             buildInputs = libraries;
             env = environment // {
@@ -269,7 +287,7 @@
       checks.${system} = {
         release = check blood releaseDependencies;
         inherit bolts;
-        dev = check blood-dev "sha256-ihAdjGXi6kZxXXoQsqoUmoGpCJ5gjZTRqHA0+DntXJ8=";
+        dev = check blood-dev "sha256-bBhtCIiU+6JbuXWSNyBDdM7ksGvNxTAmOz//s+Kijk8=";
       };
     };
 }

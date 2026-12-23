@@ -314,8 +314,8 @@ pub fn ZwlrLayerSurfaceV1.set_keyboard_interactivity<B: wayland.Backend>(on: Zwl
 ///
 /// See the documentation of xdg_popup for more details about what an
 /// xdg_popup is and how it is used.
-pub fn ZwlrLayerSurfaceV1.get_popup<B: wayland.Backend>(on: ZwlrLayerSurfaceV1, mut conn: B, popup: wayland.ObjectId) fails { wayland.Error } {
-    wayland.Backend.send<B>(mut conn, on.id, 5, [.Object { value: .Some(popup) }])?
+pub fn ZwlrLayerSurfaceV1.get_popup<B: wayland.Backend>(on: ZwlrLayerSurfaceV1, mut conn: B, popup: XdgPopup) fails { wayland.Error } {
+    wayland.Backend.send<B>(mut conn, on.id, 5, [.Object { value: .Some(popup.id) }])?
 }
 
 /// Ack a configure event.

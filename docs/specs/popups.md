@@ -1,0 +1,52 @@
+# Popups, panels and pictures
+
+What a config can show beside bars, from milestone 2.
+
+## In a config
+
+```blood
+v.bar(out, .Top, 32) { mut b =>
+    b.spacer()
+    b.popup(s.clock.format("%H:%M")) { mut p =>     // a button that opens this below itself
+        p.text(s.clock.format("%A, %d %B"))
+        p.row { mut r => r.text("Up since"); r.spacer(); r.text("Monday") }
+        p.separator()
+        p.button("Lock", .Spawn { command: ["loginctl", "lock-session"] })
+    }
+}
+v.panel("toasts", out, .TopRight, 360) { mut p => ... }   // floats while it is described
+```
+
+- **Bolts remembers whether a popup is open**, not the config. So a menu needs no message type. The closure runs each time and only describes.
+- One popup is open at a time, plus its submenus. A click outside, on its button again, or on something in it that does an action closes it. Escape follows with the keyboard in milestone 3.
+- Its identity is the bar and the place in it, like other widgets. After a reload it stays open if it is still there.
+- A panel floats in a corner over windows, takes no room from them, and is there as long as the config describes it. Its id identifies it.
+- Both hold a column of widgets, of type `bolts.Panel`. `row` puts widgets beside each other, with those of a bar. The height comes from the content, and so does a popup's width, up to what fits on the monitor. Text wraps.
+- `overlay` and `background` aren't in this milestone.
+
+## Windows
+
+- A popup is an `xdg_popup` of the bar's layer surface, through `zwlr_layer_surface_v1.get_popup`, with a grab from the press that opened it. The compositor then reports clicks outside.
+- The positioner names the button's rectangle and lets the compositor flip and slide it.
+- A panel is a layer surface with two anchors and no exclusive zone.
+- A submenu is a popup of a popup.
+- The size is known before the surface opens, because the config library measures text. If it changes, a popup is repositioned.
+
+## Pictures
+
+App icons, covers and tray icons are pixels that the config never sees. `bolts.Picture` is a number in the state, and `b.picture(p, size)` shows it.
+
+- The shell process keeps the pixels: 4 bytes per pixel, red, green, blue, alpha, not multiplied. Every window that shows one gets a copy.
+- Numbers go from 1 to 256, which is what the renderer holds, and 0 is no picture. What a number shows never changes while the state has it. New pictures take the next free number in turn, so that one isn't used again at once.
+- A picture has at most 256 pixels per side. Larger ones are made smaller first.
+
+## Icons
+
+The `xdg` library finds icons by name, following the [icon theme specification](https://specifications.freedesktop.org/icon-theme-spec/latest/). It reads folders, so its functions need `Fs`. `bolts.pictures` decodes what it finds: PNG, JPEG and SVG, from files or bytes, and the raw pixels that notifications and tray items send. All of it is untrusted: sizes are limited before decoding, and a picture that can't be read is no picture.
+
+## Done when
+
+- [ ] A click on a bar's button opens a popup, and a click outside closes it, on a real niri
+- [ ] A panel appears and goes with the state
+- [ ] A popup near the edge stays on the monitor, at scale 1.5 too
+- [ ] An icon found by name shows in a bar

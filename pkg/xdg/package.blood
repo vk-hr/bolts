@@ -1,0 +1,6 @@
+/// `xdg`: finds icons by name in the installed icon themes.
+Package {
+    name: "xdg"
+    caps: [.Env, .Fs]
+    test_caps: [.Env, .Fs]
+}

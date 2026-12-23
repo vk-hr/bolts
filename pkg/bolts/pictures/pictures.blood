@@ -1,0 +1,6 @@
+/// Decodes pictures from other programs. All of them are untrusted.
+namespace bolts.pictures
+
+/// Pixels from the top left, 4 bytes each: red, green, blue and alpha, not multiplied.
+@derive(Eq, Show)
+pub struct Pixels { pub width: u32, pub height: u32, pub rgba: Vec<u8> }

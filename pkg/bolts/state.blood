@@ -10,6 +10,14 @@ pub struct State {
     pub workspaces: Vec<Workspace> = []
     /// The window with keyboard focus.
     pub window: Option<Window> = .None
+    /// All batteries together. `None` on a machine without one.
+    pub battery: Option<Battery> = .None
+    /// The one that last started playing is first.
+    pub players: Vec<Player> = []
+    /// Newest first. Only with `services.notifications`.
+    pub notifications: Vec<Notification> = []
+    /// Only with `services.tray_watcher`.
+    pub tray: Vec<TrayItem> = []
     pub clock: Clock
     pub theme: bolts.settings.Theme
 }
@@ -36,6 +44,95 @@ pub struct Workspace {
 @derive(Eq, Show, std.Json)
 pub struct Window { pub title: str, pub app: str }
 
+/// An image that the shell process holds, by number. 0 is none.
+@derive(Eq, Show, Copy, std.Json)
+pub struct Picture { pub id: u32 = 0 }
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum Charge { Charging, Discharging, Full, Waiting }
+
+@derive(Eq, Show, Copy, std.Json)
+pub struct Battery {
+    /// 0 to 100.
+    pub percent: u32
+    pub charge: Charge
+    /// Until it is full or empty, if that is known.
+    pub minutes: Option<u32> = .None
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum Playback { Playing, Paused, Stopped }
+
+/// A program that plays music or video.
+@derive(Eq, Show, std.Json)
+pub struct Player {
+    /// Identifies it.
+    pub id: str
+    pub name: str
+    pub playback: Playback
+    pub title: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub cover: Picture = Picture {}
+    pub can_play: bool = false
+    pub can_next: bool = false
+    pub can_previous: bool = false
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum Urgency { Low, Normal, Critical }
+
+/// The text comes from the program, without markup.
+@derive(Eq, Show, std.Json)
+pub struct Notification {
+    pub id: u32
+    pub app: str
+    pub title: str
+    pub body: str = ""
+    pub icon: Picture = Picture {}
+    pub urgency: Urgency = .Normal
+    pub choices: Vec<Choice> = []
+    /// A click on the notification itself means something to the program.
+    pub clickable: bool = false
+    /// When it came, in seconds since 1970.
+    pub unix: i64
+    /// Its time on screen isn't over yet.
+    pub toast: bool = false
+}
+
+/// A button that the program wants on its notification.
+@derive(Eq, Show, std.Json)
+pub struct Choice { pub key: str, pub label: str }
+
+@derive(Eq, Show, std.Json)
+pub struct TrayItem {
+    /// Identifies it.
+    pub id: str
+    pub title: str
+    pub icon: Picture = Picture {}
+    /// It wants to be looked at.
+    pub urgent: bool = false
+    /// A left click opens the menu too.
+    pub only_menu: bool = false
+    pub has_menu: bool = false
+    /// Empty until the menu was opened. See [[Action.OpenMenu]].
+    pub menu: Vec<MenuItem> = []
+}
+
+/// An entry of a tray item's menu.
+@derive(Eq, Show, std.Json)
+pub struct MenuItem {
+    /// Identifies it within the menu.
+    pub id: i32
+    pub label: str
+    pub enabled: bool = true
+    pub separator: bool = false
+    /// `None` if it can't be checked.
+    pub checked: Option<bool> = .None
+    pub icon: Picture = Picture {}
+    pub children: Vec<MenuItem> = []
+}
+
 /// The time on the wall, to the second.
 @derive(Eq, Show, Copy, std.Json)
 pub struct Clock {
@@ -52,4 +149,20 @@ pub enum Action {
     FocusWorkspace { id: u64 }
     /// Starts a program: its name, then its arguments.
     Spawn { command: Vec<str> }
+    /// By [[Player.id]].
+    PlayPause { player: str }
+    NextTrack { player: str }
+    PreviousTrack { player: str }
+    /// Removes a notification for good, by [[Notification.id]].
+    CloseNotification { id: u32 }
+    /// What a click on the notification itself does.
+    OpenNotification { id: u32 }
+    /// By [[Choice.key]].
+    ChooseNotification { id: u32, key: str }
+    /// What a click on a tray item does, by [[TrayItem.id]].
+    ActivateTray { item: str }
+    /// Has a tray item fill in its menu.
+    OpenMenu { item: str }
+    /// By [[MenuItem.id]].
+    ChooseMenu { item: str, id: i32 }
 }

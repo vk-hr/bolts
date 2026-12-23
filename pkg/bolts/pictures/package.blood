@@ -1,0 +1,6 @@
+/// `bolts.pictures`: turns icons, covers and pixels from other programs into one format.
+Package {
+    name: "bolts.pictures"
+    caps: []
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "svg", source: .Blood }]
+}
