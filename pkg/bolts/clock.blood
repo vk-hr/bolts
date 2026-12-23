@@ -1,0 +1,33 @@
+namespace bolts
+
+/// The local time written as `pattern` says: `s.clock.format("%a %d %b %H:%M")`.
+///
+/// `%H` `%M` `%S` time, `%I` `%p` 12-hour clock, `%d` `%e` day, `%m` `%b` `%B` month, `%y` `%Y`
+/// year, `%a` `%A` weekday, `%R` as `%H:%M`, `%T` as `%H:%M:%S`, `%F` as `%Y-%m-%d`, and `%%`.
+/// Anything else stays as it is.
+pub fn Clock.format(c: Clock, pattern: str) -> str {
+    // A `Timestamp` holds the years 1677 to 2262.
+    let seconds = std.num.clamp(c.unix, -9_000_000_000, 9_000_000_000)
+    let offset = std.num.clamp(c.offset, -86_400, 86_400)
+    let time = std.time.at_offset(std.time.Timestamp { ns: seconds * 1_000_000_000 }, offset)
+    let hour: u64 = time.time.hour.to_u64()
+    // `std` knows all of these except the 12-hour clock and `%R`.
+    let known = std.bytes.Bytes.new()
+    let bytes: [u8] = pattern
+    loop (i: u64 = 0) {
+        if i >= bytes.len() { break }
+        if bytes[i] != '%' || i + 1 == bytes.len() { known.push_byte(bytes[i]); continue(i + 1) }
+        match bytes[i + 1] {
+            'I' => {
+                let h = if hour % 12 == 0 { 12u64 } else { hour % 12 }
+                if h < 10 { known.push_byte('0') }
+                known.push_u64(h)
+            }
+            'p' => known.push_str(if hour < 12 { "AM" } else { "PM" })
+            'R' => known.push_str("%H:%M")
+            other => { known.push_byte('%'); known.push_byte(other) }
+        }
+        continue(i + 2)
+    }
+    std.time.format_civil(time, known.to_str() ?? "")
+}

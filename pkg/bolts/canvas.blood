@@ -1,0 +1,202 @@
+/// Lays out one surface with `ui`. The rest of `bolts` doesn't know about it.
+namespace bolts.boundary
+
+priv const GAP: f32 = 8.0
+priv const SIDE: f32 = 8.0
+/// Beside the text of buttons and workspaces.
+priv const INSIDE: f32 = 8.0
+
+/// What `ui` draws from. A click adds the target of what was hit.
+priv struct Look { items: Vec<Item>, theme: bolts.settings.Theme, hits: Vec<u32> = [] }
+
+/// Encodes a finished frame into flat arrays, as the renderer reads them.
+priv struct Encoder { frame: ui.engine.FrameBuffers }
+
+impl ui.engine.Backend for Encoder {
+    fn present(mut e: Encoder, decl: ui.engine.Decl, shown: ui.engine.Shown, _out: ui.engine.Projected, _kind: ui.engine.FrameKind) {
+        e.frame.ensure_for(decl, shown)
+        // Every colour comes from our styles, so this theme is never seen.
+        ui.engine.encode_gpu(decl, shown, .Dark, mut e.frame)
+    }
+    fn access(mut _e: Encoder, _a: ui.engine.Access) {}
+    fn fullscreen(mut _e: Encoder) {}
+    fn projects_paint() -> bool { false }
+}
+
+/// A surface that is open: its widgets, and what the pointer does on it.
+struct Canvas {
+    priv scene: ui.Scene<u32>
+    priv encoder: Encoder
+    priv look: Look
+    priv width: f32
+    priv height: f32
+    priv sized: bool = false
+    priv x: f32 = -1.0
+    priv y: f32 = -1.0
+    /// Changed since the last time it was drawn.
+    priv changed: bool = true
+}
+
+fn Canvas.open(items: Vec<Item>, theme: bolts.settings.Theme, width: u32, height: u32) -> Canvas {
+    let (w, h) = (width.to_f32(), height.to_f32())
+    let scene = ui.Scene.open<u32>(64, w, h)
+    // Without this, everything that moves would ask for more frames.
+    scene.prefer(.Instant)
+    Canvas { scene, encoder: Encoder { frame: ui.engine.FrameBuffers.empty() }, look: Look { items: items.clone(), theme: theme.clone() }, width: w, height: h }
+}
+
+fn Canvas.show(mut c: Canvas, items: Vec<Item>, theme: bolts.settings.Theme) {
+    if c.look.items == items && c.look.theme == theme { return }
+    c.look = Look { items: items.clone(), theme: theme.clone() }
+    c.scene.invalidate()
+    c.changed = true
+}
+
+/// The size from the description, which counts until the compositor gives one.
+fn Canvas.suggest(mut c: Canvas, width: u32, height: u32) {
+    if !c.sized { c.set_size(width.to_f32(), height.to_f32()) }
+}
+
+priv fn Canvas.set_size(mut c: Canvas, width: f32, height: f32) {
+    if c.width == width && c.height == height { return }
+    c.width = width
+    c.height = height
+    let _ = c.send(.Resize { width, height })
+    // A title may have more or less room now.
+    c.scene.invalidate()
+    c.changed = true
+}
+
+fn Canvas.needs_drawing(c: Canvas) -> bool { c.changed || c.scene.wants_frame_now() }
+
+/// Lays out and encodes what changed.
+priv fn Canvas.update(mut c: Canvas, host: u64) needs { ui.WindowHost } {
+    if !c.scene.wants_frame_now() { return }
+    c.changed = true
+    let cut = Look { items: cut_titles(c.look, host, c.width), theme: c.look.theme.clone() }
+    let _ = c.scene.step_host_text_with(cut, mut c.encoder, ui.engine.HostText { handle: host }, lay_out)
+}
+
+fn Canvas.draw(mut c: Canvas, host: u64, ctx: u64, to: u64) needs { ui.WindowHost, Calls } {
+    c.update(host)
+    c.changed = false
+    let f = c.encoder.frame
+    // `ui` only fills in the frame's own text while something is typed.
+    let text = if f.text.len() > 0 { f.text.view_of() } else { c.scene.slab.v.decl.bytes.view_of() }
+    Calls.frame(to, ctx, f.quads, f.tris, f.runs, text, f.strokes, f.icons, f.images, f.clips)
+}
+
+/// Returns the targets that were clicked.
+fn Canvas.input(mut c: Canvas, host: u64, input: Input) -> Vec<u32> needs { ui.WindowHost } {
+    // The pointer hits what was laid out last, so that has to be up to date.
+    c.update(host)
+    match input {
+        .Enter { x, y } | .Motion { x, y } => {
+            c.x = x
+            c.y = y
+            c.send(.Move { x, y })
+        }
+        .Leave => c.send(.Cancel)
+        .Press { button } => if button is .Left { c.send(.Down { x: c.x, y: c.y }) } else { [] }
+        .Release { button } => if button is .Left { c.send(.Up { x: c.x, y: c.y }) } else { [] }
+        .Scroll { dx, dy } => c.send(.Wheel { x: c.x, y: c.y, dx, dy })
+        .Resize { width, height } => {
+            c.sized = true
+            c.set_size(width.to_f32(), height.to_f32())
+            []
+        }
+    }
+}
+
+priv fn Canvas.send(mut c: Canvas, e: ui.Input) -> Vec<u32> {
+    c.scene.input_with(mut c.look, e, lay_out, on_hit)
+    std.mem.take(mut c.look.hits)
+}
+
+priv fn on_hit(mut l: Look, move target: u32, move cmds: ui.Cmds<u32>) -> ui.Cmds<u32> {
+    l.hits.push(target)
+    cmds
+}
+
+/// A Base16 colour.
+priv fn color(theme: bolts.settings.Theme, base: u64) -> ui.Color {
+    match theme.colors.get_cloned(base) {
+        .Some(c) => ui.Color.srgb(c.red, c.green, c.blue, 1.0)
+        .None => ui.Color.clear()
+    }
+}
+
+priv fn font(theme: bolts.settings.Theme) -> ui.Font {
+    ui.Font.sized(theme.font_size.to_f32(), if theme.font is .Some(_) { THEME_FACE } else { ui.FACE_REGULAR })
+}
+
+priv fn style(kind: Kind, theme: bolts.settings.Theme) -> ui.Style {
+    let plain = ui.Style { font: font(theme), color: .Some(color(theme, 0x5)) }
+    let button = ui.Style {
+        pad: ui.Insets.xy(INSIDE, 2.0), radius: 6.0
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(color(theme, 0x1)), pressed_bg: .Some(color(theme, 0x2))
+        ..plain
+    }
+    match kind {
+        .Text | .Title | .Spacer => plain
+        .Button => button
+        .Workspace { urgent: true, .. } => ui.Style { bg: .Some(color(theme, 0x8)), color: .Some(color(theme, 0x0)), ..button }
+        .Workspace { focused: true, .. } => ui.Style { bg: .Some(color(theme, 0xD)), color: .Some(color(theme, 0x0)), hover_bg: .None, pressed_bg: .None, ..button }
+        .Workspace { active: true, .. } => ui.Style { bg: .Some(color(theme, 0x2)), ..button }
+        .Workspace { .. } => ui.Style { color: .Some(color(theme, 0x4)), ..button }
+    }
+}
+
+priv fn lay_out(l: Look, mut v: ui.View<u32>) {
+    let bar = v.style(ui.Style { bg: .Some(color(l.theme, 0x0)), pad: ui.Insets.xy(SIDE, 0.0) })
+    v.row("bar", ui.Box { style: bar, w: .Fill, h: .Fill, align: .Center, gap: GAP }) { mut v =>
+        for item in l.items {
+            let s = v.style(style(item.kind, l.theme))
+            match item.target {
+                .Some(t) => v.button_styled(item.key, item.text, s, t)
+                .None => if item.kind is .Spacer { v.spacer(item.key, .Fill, .Hug) } else { v.text(item.key, item.text, s) }
+            }
+        }
+    }
+}
+
+/// The items, with titles cut to the room that the others leave. `ui` would wrap them.
+priv fn cut_titles(l: Look, host: u64, width: f32) -> Vec<Item> needs { ui.WindowHost } {
+    let items = l.items.clone()
+    let titles: u64 = 0
+    let room = width - SIDE * 2.0 - GAP * std.num.max(items.len(), 1).to_f32() + GAP
+    for item in items {
+        match item.kind {
+            .Title => titles += 1
+            .Spacer => ()
+            .Text => room -= text_width(item.text, l.theme, host)
+            _ => room -= text_width(item.text, l.theme, host) + INSIDE * 2.0
+        }
+    }
+    for item in mut items {
+        if item.kind is .Title { item.text = cut(item.text, room / titles.to_f32(), l.theme, host) }
+    }
+    items
+}
+
+priv fn text_width(text: str, theme: bolts.settings.Theme, host: u64) -> f32 needs { ui.WindowHost } {
+    if text.is_empty() { return 0.0 }
+    let f = font(theme)
+    ui.WindowHost.measure_text(host, text, f.effective_pt(), f.face.to_u64(), "")
+}
+
+/// The longest start of `text` that fits with `…` after it.
+priv fn cut(text: str, room: f32, theme: bolts.settings.Theme, host: u64) -> str needs { ui.WindowHost } {
+    if text_width(text, theme, host) <= room { return text.clone() }
+    // Between characters as people see them, not in the middle of an emoji.
+    let ends: Vec<u64> = [0]
+    let bytes: [u8] = text
+    while ends[ends.len() - 1] < bytes.len() { ends.push(ui.next_utf8_cluster(bytes, ends[ends.len() - 1], bytes.len())) }
+    let low: u64 = 0
+    let high = ends.len() - 1
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if text_width("${text[0..ends[middle]].trim()}…", theme, host) <= room { low = middle } else { high = middle - 1 }
+    }
+    if low == 0 { "" } else { "${text[0..ends[low]].trim()}…" }
+}
