@@ -1,0 +1,7 @@
+/// `tray-list`: prints the tray and its menus, and chooses from them. Doesn't use Bolts.
+Package {
+    name: "tray_list"
+    entry: "tray_list.main"
+    caps: [.Clock, .Env, .Net, .Stdio]
+    deps: [Dep { name: "dbus" }, Dep { name: "sni" }]
+}
