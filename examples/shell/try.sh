@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+# Runs `bolts` in compositors that nobody can see, and uses it only from outside: it edits files, clicks, and looks at
+# the screen. Usage, from the repository root:
+#   nix shell nixpkgs#{cage,sway-unwrapped,foot,wlrctl,grim,imagemagick} -c nix develop -c examples/shell/try.sh [PART...]
+#
+# Parts: use, crashes, ends, monitors (all four at the same time without arguments), and on an idle machine, one at a time: speed, idle.
+# Set BOLTS to a finished program to try that one, such as `result/bin/bolts`.
+set -u
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+chmod 700 "$work"
+trap 'rm -rf "$work"' EXIT
+if [ -n "${BOLTS:-}" ]; then
+  bolts=$(realpath "$BOLTS")
+else
+  bolts=$work/bolts
+  blood build bolts.cli.main --dev -o "$bolts" || exit 1
+  export BOLTS_ROOT=$PWD
+fi
+unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY NIRI_SOCKET SWAYSOCK DBUS_SESSION_BUS_ADDRESS
+export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1
+
+fail() { echo "FAIL  $1"; echo "bolts said:"; grep -vE '^\[ *[0-9]+\.[0-9]+\]' "$here/log" | tail -n 40; exit 1; }
+ok() { echo "ok    $1"; }
+# until_true SECONDS COMMAND...
+until_true() {
+  local end=$((SECONDS + $1 + 1)); shift
+  while [ $SECONDS -lt $end ]; do "$@" && return; sleep 0.05; done
+  return 1
+}
+socket() { WAYLAND_DISPLAY=$(cd "$here" && ls -d wayland-[0-9] 2>/dev/null | sed -n "$1p"); [ -n "$WAYLAND_DISPLAY" ]; }
+
+in_niri() {
+  cat > "$here/niri.kdl" <<'K'
+hotkey-overlay { skip-at-startup; }
+output "winit" { scale 1.5; }
+layout { background-color "#204060"; }
+gestures { hot-corners { off; }; }
+animations { off; }
+workspace "chat"
+workspace "web"
+K
+  cage -- niri -c "$here/niri.kdl" > "$here/compositor.log" 2>&1 &
+  compositor=$!
+  # cage waits for niri to leave, so end niri first.
+  trap 'kill -9 ${supervisor:-} 2>/dev/null; pkill -P $compositor; sleep 0.5; kill -9 $compositor 2>/dev/null' EXIT
+  until_true 10 socket 2 || { echo "FAIL  niri did not start"; exit 1; }
+  export WAYLAND_DISPLAY
+  NIRI_SOCKET=$(ls "$here"/niri.*.sock); export NIRI_SOCKET
+}
+start() {
+  export XDG_CACHE_HOME=$here/cache
+  config=$here/config
+  [ -d "$config" ] || "$bolts" init --config "$config" 2>> "$here/log" || fail "init"
+  WAYLAND_DEBUG=${debug:-} "$bolts" run --config "$config" >> "$here/log" 2>&1 &
+  supervisor=$!
+}
+shell_pid() { pgrep -P "$supervisor" -f ' shell --config '; }
+
+# Only what bolts says after `mark` counts for `said`.
+mark() { seen=$(wc -l < "$here/log"); }
+said() { tail -n +$((${seen:-0} + 1)) "$here/log" | grep -qE -- "$1"; }
+expect() { until_true "${3:-10}" said "$2" && ok "$1" || fail "$1: nothing like '$2'"; }
+
+# picture X Y WIDTH HEIGHT, in logical pixels
+picture() { grim ${output:+-o "$output"} -g "$1,$2 $3x$4" -t ppm - | cksum; }
+# colour WHAT COLOUR X Y, in logical pixels
+at() { [[ "$(grim -g "$2,$3 1x1" - | magick - -format '%[hex:p{0,0}]' info:)" =~ ^($1) ]]; }
+colour() { until_true "${5:-10}" at "$2" "$3" "$4" && ok "$1" || fail "$1: not $2 but $(grim -g "$3,$4 1x1" - | magick - -format '%[hex:p{0,0}]' info:)"; }
+different() { [ "$(picture "${@:2}")" != "$1" ]; }
+same() { ! different "$@"; }
+click() { wlrctl pointer move -5000 -5000; wlrctl pointer move "$1" "$2"; wlrctl pointer click left; }
+
+# The default theme.
+background=181818 panel=282828 red=AB4642
+bar() { colour "$1" $background 400 16 "${2:-15}"; }
+problem() { colour "$1" $red 1 45; }
+no_problem() { colour "$1" 204060 1 45; }
+edit() { sed -i "$1" "$config/shell/shell.blood"; }
+opened() { grep -c 'get_layer_surface(' "$here/log"; }
+focused() { niri msg --json workspaces | tr '{' '\n' | grep '"is_focused":true' | grep -q "$1"; }
+
+use() {
+  debug=1
+  in_niri; start
+  bar "the example shows a bar"
+  local width; width=$(grim - | magick - -format '%[fx:w/1.5]' info:); width=${width%.*}
+  colour "the focused workspace is marked" 7CAFC2 12 16
+  colour "the rest of the screen is free" 204060 400 200
+  foot -T "A title" sleep 100 2> "$here/foot.log" &
+  local before; before=$(picture 130 0 200 32)
+  until_true 5 different "$before" 130 0 200 32 && ok "a window's title shows" || fail "no title"
+  click 85 16
+  until_true 5 focused '"web"' && ok "a click on a workspace goes there" || fail "still on another workspace"
+  niri msg action focus-workspace chat; until_true 5 focused '"chat"'
+  wlrctl pointer move 0 300; sleep 0.3
+
+  local clock=$((width - 200)); before=$(picture $clock 0 80 32)
+  click $((width - 25)) 16
+  until_true 5 different "$before" $clock 0 80 32 && ok "a click on the clock shows the date" || fail "no date"
+  wlrctl pointer move 0 300; sleep 0.3
+  local date windows; date=$(picture $((width - 100)) 0 100 32); windows=$(opened)
+  mark; edit 's/"Terminal"/"T"/'
+  before=$(picture $clock 0 20 32)
+  until_true 10 said 'attach|commit' && sleep 1.5
+  same "$date" $((width - 100)) 0 100 32 && ok "an edit keeps the state" || fail "the date is gone"
+  edit 's/out, .Top, 32/out, .Top, 40/'
+  colour "an edit shows" $background 400 38
+  [ "$(opened)" = "$windows" ] && ok "in the same window" || fail "opened a window"
+  edit 's/out, .Top, 40/out, .Top, 32/'; no_problem "and back"
+
+  echo 'pub fn oops( {' >> "$config/shell/shell.blood"
+  problem "a mistake shows on screen"; bar "beside the bar"
+  colour "and hides other windows only while it is there" $panel 400 45
+  sed -i '$d' "$config/shell/shell.blood"
+  no_problem "it goes when it is fixed"
+
+  mark; printf '[theme]\nscheme = "colors.toml"\n' > "$config/settings.toml"
+  problem "a missing scheme is reported"
+  expect "with its line" "^settings.toml:2: can't read colors.toml"
+  { echo 'base00 = "#336699"'; for i in 1 2 3 4 5 6 7 9 A B C D E F; do echo "base0$i = \"#ffffff\""; done; echo 'base08 = "#ff0000"'; } > "$config/colors.toml"
+  colour "a scheme changes the colours" 336699 400 16
+  no_problem "without a problem"
+  printf '[theme]\nscheme = "colors.toml"\nfont_size = "big"\n' > "$config/settings.toml"
+  colour "a wrong value is reported" FF0000 1 45
+  expect "with its line" '^settings.toml:3: theme.font_size: must be'
+  said 'bolts: building' && fail "built for a setting"; ok "without a build"
+  click 300 60; no_problem "a click hides it"
+}
+
+crashes() {
+  # Let the first build become a good one.
+  in_niri; start; bar "the example shows a bar"; sleep 5.5
+  local good; good=$(picture 0 0 200 32)
+  mark; edit 's/.ToggleDate => my.show_date = !my.show_date/.ToggleDate => assert my.show_date/'
+  expect "builds" 'building'; sleep 2.5
+  local width; width=$(grim - | magick - -format '%[fx:w/1.5]' info:)
+  click $((${width%.*} - 25)) 16
+  problem "a crash on click shows"; expect "with its line" 'shell/shell.blood:15'
+  wlrctl pointer move 0 300
+  until_true 5 same "$good" 0 0 200 32 && ok "and the bar is still there" || fail "no bar"
+  click 85 16; until_true 5 focused '"web"' && ok "and works" || fail "a dead bar"
+  niri msg action focus-workspace chat; wlrctl pointer move 0 300
+
+  mark; edit 's/^pub fn shell(.*/&\n    assert false/'
+  expect "a config that always crashes is refused" 'is bad'
+  problem "and reported"; until_true 5 same "$good" 0 0 200 32 && ok "and the bar stays" || fail "no bar"
+  mark; edit 's/^    assert false/    while true {}/'
+  expect "one that hangs is ended" "didn't answer" 20
+  expect "twice" 'is bad' 20
+  bar "the last good one returns"; problem "with the reason"
+  until_true 5 same "$good" 0 0 200 32 && ok "as it was" || fail "another bar"
+  edit '/^    while true {}/d'; no_problem "all is well once it is fixed"
+}
+
+# Busy for a while, and not only starting.
+hangs() { for _ in 1 2 3 4 5 6 7 8; do [ "$(ps -o stat= -p "$(shell_pid)" | cut -c1)" = R ] || return 1; sleep 0.1; done; }
+ends() {
+  in_niri
+  config=$here/config; "$bolts" init --config "$config" 2>> "$here/log"
+  # It dies of SIGPIPE if it has our pipe.
+  printf '#!/bin/sh\necho $$ > %s/program\nwhile sleep 0.2; do echo alive; echo alive >&2; done\n' "$here" > "$here/program.sh"
+  chmod +x "$here/program.sh"; edit "s|\"foot\"|\"$here/program.sh\"|"
+  start; bar "the bar shows"
+  local width; width=$(grim - | magick - -format '%[fx:w/1.5]' info:)
+  click $((${width%.*} - 110)) 16
+  until_true 5 test -s "$here/program" && ok "a button starts a program" || fail "no program"
+  local program; program=$(cat "$here/program")
+  mark; edit 's/"Terminal"/"T"/'; expect "a reload" building; sleep 3
+  kill -0 "$program" && ok "the program survives a reload" || fail "the program ended"
+  local shell; shell=$(shell_pid); mark
+  kill -SEGV "$shell"
+  expect "a shell that ends" 'ended with signal 11'
+  problem "is reported"; bar "and replaced"
+  sleep 0.5; kill -0 "$program" && ok "the program survives that too" || fail "the program ended"
+  [ "$(ps -o stat= -p "$program")" != Z ] || fail "a zombie"
+
+  shell=$(shell_pid); kill -9 "$supervisor"
+  until_true 2 eval '! kill -0 '"$shell"' 2>/dev/null' && ok "no shell without a supervisor" || fail "a shell is left"
+  mark; edit 's/^pub fn shell(.*/&\n    while true {}/'; start
+  expect "with a config" 'building'
+  until_true 8 hangs && ok "that hangs" || fail "doesn't hang"
+  shell=$(shell_pid); kill -9 "$supervisor"
+  until_true 2 eval '! kill -0 '"$shell"' 2>/dev/null' && ok "none is left either" || fail "a shell is left"
+  edit '/^    while true {}/d'; mark; start; bar "it starts again"
+  shell=$(shell_pid); mark; edit 's/"T"/"Terminal"/'
+  # In the middle of a build.
+  until_true 5 said building; kill -TERM "$supervisor"
+  wait "$supervisor" && ok "SIGTERM ends it without an error" || fail "ends with an error"
+  kill -0 "$shell" 2>/dev/null && fail "a shell is left"
+  pgrep -f "$here/cache" > "$here/left" && fail "still running: $(cat "$here/left")"; ok "with everything it started"
+  kill -0 "$program" && ok "except the program" || fail "the program ended"
+  kill "$program"
+}
+
+monitors() {
+  cat > "$here/sway.conf" <<'K'
+output HEADLESS-1 resolution 1200x800 position 0,0 scale 1.5
+output HEADLESS-2 resolution 1000x600 position 2000,0
+output * bg #204060 solid_color
+xwayland disable
+K
+  export SWAYSOCK=$here/sway.sock
+  WLR_HEADLESS_OUTPUTS=2 sway -c "$here/sway.conf" > "$here/compositor.log" 2>&1 &
+  compositor=$!
+  trap 'kill -9 ${supervisor:-} 2>/dev/null; kill $compositor' EXIT
+  until_true 10 socket 1 || { echo "FAIL  sway did not start"; exit 1; }
+  export WAYLAND_DISPLAY
+  start
+  bar "a bar without niri"; colour "and one on the other monitor" $background 2400 16
+  for i in 1 2 3; do
+    swaymsg -q output HEADLESS-1 disable; sleep 0.5
+    colour "a monitor leaves ($i)" $background 2400 16
+    swaymsg -q output HEADLESS-1 enable
+    bar "and returns ($i)"
+  done
+  echo 'pub fn oops( {' >> "$config/shell/shell.blood"
+  problem "a mistake shows on one monitor"; colour "and on the other" $red 2001 45
+  swaymsg -q output HEADLESS-1 disable; sleep 0.5; swaymsg -q output HEADLESS-1 enable
+  problem "also after it was away"
+  kill -TERM "$supervisor"; wait "$supervisor"
+  mark; start; expect "with no config that works" 'the build failed'
+  problem "the problem still shows"; colour "on both" $red 2001 45
+}
+
+speed() {
+  in_niri; start; bar "the example shows a bar"; sleep 5.5
+  local width times=() start took before; width=$(grim - | magick - -format '%[fx:w/1.5]' info:); width=${width%.*}
+  for i in 1 2 3 4 5 6 7 8 9; do
+    before=$(picture $((width - 160)) 8 60 16)
+    start=$(date +%s%N)
+    edit "s/b.button(\"[A-Za-z0-9]*\"/b.button(\"Try$i\"/"
+    until_true 10 different "$before" $((width - 160)) 8 60 16 || fail "no change"
+    took=$((($(date +%s%N) - start) / 1000000)); times+=("$took"); sleep 0.7
+  done
+  local sorted; sorted=$(printf '%s\n' "${times[@]}" | sort -n | tr '\n' ' ')
+  echo "      from saving to the screen, in ms: $sorted"
+  echo "      load average: $(cut -d' ' -f1-3 /proc/loadavg)"
+  [ "$(echo "$sorted" | cut -d' ' -f5)" -lt 1000 ] && ok "half of them take less than a second" || fail "too slow"
+  echo "      shell's memory after 10 builds: $(awk '/VmRSS/ { print $2 }' "/proc/$(shell_pid)/status") kB"
+}
+
+# CPU time in ms.
+cpu() { awk -v hz="$(getconf CLK_TCK)" '{ print ($14 + $15) * 1000 / hz }' "/proc/$1/stat"; }
+memory() { awk '/^(Rss|Pss):/ { printf "%s %s kB, ", $1, $2 }' "/proc/$1/smaps_rollup"; }
+# One client of the GPU can have several descriptors, which all report the same.
+gpu() { cat "/proc/$1"/fdinfo/* 2>/dev/null | awk '/^drm-client-id:/ { id = $2 } /^drm-total-/ && !/cycles/ { t[id "/" $1] = $2 } END { for (k in t) s += t[k]; print s }'; }
+requests() { grep -c -- ' -> ' "$here/log"; }
+idle() {
+  debug=1
+  in_niri; start; bar "the example shows a bar"
+  # From just after a new minute, so that the next one is at the end.
+  sleep $(((62 - 10#$(date +%S)) % 60))
+  local shell sent a b; shell=$(shell_pid); sent=$(requests); a=$(cpu "$shell"); b=$(cpu "$supervisor")
+  sleep 56
+  [ "$(requests)" = "$sent" ] && ok "says nothing to the compositor within a minute" || fail "not idle: $(tail -n 5 "$here/log")"
+  sleep 4
+  [ "$(requests)" -gt "$sent" ] && ok "but draws the next one" || fail "a clock that stands still"
+  echo "      CPU time in 60 s: shell $(($(cpu "$shell") - a)) ms, supervisor $(($(cpu "$supervisor") - b)) ms"
+  echo "      memory: shell $(memory "$shell")supervisor $(memory "$supervisor")GPU $(gpu "$shell") kB"
+}
+
+parts=("$@")
+[ $# = 0 ] && parts=(use crashes ends monitors)
+pids=()
+for part in "${parts[@]}"; do
+  mkdir -m 700 "$work/$part"
+  (here=$work/$part; export XDG_RUNTIME_DIR=$here; : > "$here/log"; "$part") > "$work/$part.out" 2>&1 &
+  pids+=($!)
+done
+status=0
+for i in "${!parts[@]}"; do
+  wait "${pids[$i]}" || status=1
+  echo "== ${parts[$i]}"; cat "$work/${parts[$i]}.out"
+done
+grep -q '^FAIL' "$work"/*.out && status=1
+exit $status

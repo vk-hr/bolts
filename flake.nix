@@ -123,7 +123,14 @@
           substituteInPlace src/conv.rs --replace-fail "memory_hints: Default::default()" \
             "memory_hints: wgt::MemoryHints::Manual { suballocated_device_memory_block_size: 4194304..4194304 }"
         '';
+        # It loads Vulkan while running. An environment variable would work too, but every program
+        # that the shell starts would inherit it.
+        postFixup = (old.postFixup or "") + ''
+          ${pkgs.patchelf}/bin/patchelf --add-rpath ${pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ]} $out/lib/libwgpu_native.so
+        '';
       });
+
+      releaseDependencies = "sha256-KOT3fSmFZ9l9cXLanPK1kuKls8e46yd7OQj9iHfeo7I=";
 
       # What our packages link.
       libraries = [
@@ -145,8 +152,6 @@
 
       environment = {
         BLOOD_CC = "${cc}";
-        # The renderer loads Vulkan while running.
-        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ];
         # Tests of drawing use these, so that pictures are the same on every machine.
         BOLTS_TEST_DRIVER = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
         BOLTS_TEST_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
@@ -167,8 +172,8 @@
         );
 
       # The packages in package.lock, because checks have no network. Each compiler fetches its own,
-      # because `dev` refuses a cache that the release made. After changing package.lock, set both
-      # hashes under `checks` to pkgs.lib.fakeHash and copy the hashes that Nix reports.
+      # because `dev` refuses a cache that the release made. After changing package.lock, set
+      # `releaseDependencies` and the hash under `checks` to pkgs.lib.fakeHash and copy the hashes that Nix reports.
       dependencies =
         compiler: hash:
         pkgs.runCommand "bolts-dependencies-${compiler.version}"
@@ -188,6 +193,36 @@
             chmod -R u+w source
             (cd source && blood pkg fetch)
             rm -rf $out/git $out/ffi-symbols
+          '';
+
+      # What a config is built with. Not the wrapper above, because configs contain no C.
+      configCompiler = pkgs.writeShellScript "blood" ''
+        export BLOOD_CC=${clang}/bin/clang
+        exec ${blood}/bin/blood "$@"
+      '';
+
+      bolts =
+        pkgs.runCommandCC "bolts"
+          {
+            nativeBuildInputs = [
+              blood
+              clang
+              bintools
+            ];
+            buildInputs = libraries;
+            env = environment;
+            meta.mainProgram = "bolts";
+          }
+          ''
+            export HOME=$TMPDIR/home BLOOD_PKG_CACHE=$TMPDIR/packages
+            mkdir -p $HOME $out/bin $out/share/bolts/examples
+            cp -r ${dependencies blood releaseDependencies} $BLOOD_PKG_CACHE
+            cp -r ${self} source
+            chmod -R u+w source $BLOOD_PKG_CACHE
+            (cd source && blood build bolts.cli.main --release -o $out/bin/bolts)
+            cp -r source/pkg source/vendor $out/share/bolts/
+            cp -r source/examples/shell $out/share/bolts/examples/
+            ln -s ${configCompiler} $out/share/bolts/blood
           '';
 
       # What `nix flake check` runs, with each compiler.
@@ -222,8 +257,8 @@
     in
     {
       packages.${system} = {
-        inherit blood blood-dev;
-        default = blood;
+        inherit blood blood-dev bolts;
+        default = bolts;
       };
 
       devShells.${system} = {
@@ -232,7 +267,8 @@
       };
 
       checks.${system} = {
-        release = check blood "sha256-KOT3fSmFZ9l9cXLanPK1kuKls8e46yd7OQj9iHfeo7I=";
+        release = check blood releaseDependencies;
+        inherit bolts;
         dev = check blood-dev "sha256-ihAdjGXi6kZxXXoQsqoUmoGpCJ5gjZTRqHA0+DntXJ8=";
       };
     };

@@ -1,0 +1,150 @@
+namespace bolts.host
+
+test "a build error is cut to its first lines" {
+    let text = "[check] rejected\n\n --> shell/shell.blood:3:1\n\tx\u{7}y\n${"more\n".repeat(20)}"
+    let lines = first_lines("Broken.", text)
+    assert lines.len() == 8
+    assert lines[0] == "Broken." && lines[1] == "[check] rejected" && lines[2] == " --> shell/shell.blood:3:1" && lines[3] == " x y"
+    assert lines[7] == "… and 17 more lines"
+    assert first_lines("Broken.", "") == ["Broken."]
+    // Not cut in the middle of a character.
+    assert first_lines("", "é".repeat(10_000))[1] == "é".repeat(200)
+}
+
+test "of a crash the reason and the last lines are shown" {
+    assert last_lines("why\nsaid") == ["why", "said"]
+    let all = ["line $i" for i in 0..30u64]
+    assert last_lines("why\n${std.text.join(all, "\n")}") == ["why", "line 25", "line 26", "line 27", "line 28", "line 29"]
+}
+
+test "a config that keeps crashing isn't started again" {
+    let second: u64 = 1_000_000_000
+    let crashes: Vec<u64> = []
+    assert may_restart(mut crashes, 100 * second)
+    assert may_restart(mut crashes, 101 * second)
+    assert !may_restart(mut crashes, 102 * second)
+    // One now and then is fine.
+    assert may_restart(mut crashes, 200 * second)
+}
+
+test "problems have a surface of their own on every monitor" {
+    let bar = bolts.boundary.Surface { id: "A:top", output: "A", edge: .Top, size: 32, redraw: false }
+    let s = bolts.State {
+        outputs: [bolts.Output { name: "A", width: 100, height: 100 }, bolts.Output { name: "B", width: 100, height: 100 }]
+        clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default()
+    }
+    assert [w.id.clone() for w in wanted([bar.clone()], 0, s)] == ["A:top"]
+    let all = wanted([bar.clone()], 3, s)
+    assert [w.id.clone() for w in all] == ["A:top", "${PANEL}A", "${PANEL}B"]
+    assert all[0].reserve && !all[1].reserve && all[1].size == panel_size(3, s.theme)
+    assert wanted([], 1, s).len() == 2
+}
+
+test "the panel draws every line, inside its height" {
+    let theme = bolts.settings.Theme.default()
+    let lines: Vec<str> = ["one", "zwei", ""]
+    let size = bolts.gfx.Size { width: 300, height: panel_size(3, theme) }
+    let f = panel(lines, theme, size)
+    assert [std.text.from_utf8_lossy(f.text[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]) for r in f.buffers.runs] == lines
+    let last = f.buffers.runs[2].rect.to_array()
+    assert last[1] + last[3] <= size.height.to_f32()
+}
+
+test "settings are read with their scheme, and problems name the file and line" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let plain = bolts.settings.Theme.default()
+        let old = bolts.settings.Theme { font_size: 20, ..plain.clone() }
+        // Without the file everything has its default.
+        assert read_theme(dir, old) == (plain.clone(), [])
+
+        std.sys.write_text("$dir/settings.toml", "[theme]\nfont_size = 0\nscheme = \"colors.toml\"\n")?
+        let (theme, problems) = read_theme(dir, old)
+        assert theme.font_size == 20
+        assert problems.len() == 2 && problems[0].starts_with("settings.toml:2: theme.font_size: must be") && problems[1].starts_with("settings.toml:3: can't read colors.toml: ")
+
+        let good = ["base0$d = \"#010203\"\n" for d in std.text.split("0 1 2 3 4 5 6 7 8 9 A B C D E", " ")]
+        std.sys.write_text("$dir/colors.toml", "${std.text.join(good, "")}base0F = \"red\"\n")?
+        let (colored, wrong) = read_theme(dir, old)
+        assert colored.bg() == bolts.settings.Color { red: 1, green: 2, blue: 3 } && colored.colors[15] == plain.colors[15]
+        assert wrong.len() == 2 && wrong[1].starts_with("colors.toml:16: base0F: must be a color")
+    }
+}
+
+/// Waits up to 10 seconds for a program to finish the file.
+priv fn wait_for(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..1000 {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if text.ends_with("done\n") { return text }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    ""
+}
+
+test "programs get a session of their own and none of our descriptors" {
+    provide { std.sys.Host, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let at = "${t.path()}/said"
+        // Without `forget_children`, which would confuse other tests in this process.
+        let script = r#"
+            for i in 0 1 2; do echo "$i $(readlink /proc/$$/fd/$i)"; done > "$0"
+            for f in /proc/$$/fd/*; do n=${f##*/}; [ -e "$f" ] && [ "$n" -gt 2 ] && [ "$n" -lt 10 ] && echo "extra $n"; done >> "$0"
+            set -- $(cat /proc/$$/stat); [ "$6" = $$ ] && echo "own session" >> "$0"
+            echo done >> "$0""#
+        start(["sh", "-c", script, at.clone()])?
+        assert wait_for(at) == "0 /dev/null\n1 $at\n2 /dev/null\nown session\ndone\n"
+        assert (try { start(["there-is-no-such-program"])?; false } catch { std.sys.IoError { kind, path } => kind is .NotFound && path == "there-is-no-such-program" })
+        assert (try { start([])?; false } catch { std.sys.IoError { .. } => true })
+    }
+}
+
+test "niri may be missing, leave, come back and answer" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/niri"
+        let second: u64 = 1_000_000_000
+        let s = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+        assert Link.new(.None).wake_at() == .None
+
+        let l = Link.new(.Some(path.clone()))
+        assert l.wake_at() == .Some(0)
+        assert !l.connect(0, mut s) && l.wake_at() == .Some(second)
+        let listener = std.sys.Unix.listen(path, 5)?
+        defer std.sys.Net.close_quiet(move listener)
+        // Not before its time.
+        let _ = l.connect(second - 1, mut s)
+        assert l.events < 0
+        let _ = l.connect(second, mut s)
+        assert l.events >= 0 && l.wake_at() == .None
+
+        {
+            let niri = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move niri)
+            let asked = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(niri, mut asked, 100)?
+            assert (asked.to_str() ?? "") == "\"EventStream\"\n"
+            std.sys.Net.send(niri, std.bytes.of_str(r#"{"Ok":"Handled"}
+{"WorkspacesChanged":{"workspaces":[{"id":7,"idx":1,"name":null,"output":"A","is_urgent":false,"is_active":true,"is_focused":true,"active_window_id":null}]}}
+"#))?
+            assert l.hear(second, mut s) && s.workspaces[0].id == 7
+        }
+        // It hung up.
+        assert l.hear(5 * second, mut s) && s.workspaces.is_empty()
+        assert l.wake_at() == .Some(6 * second)
+
+        l.ask("request\n")
+        l.ask("another\n")
+        let one = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move one)
+        std.sys.Net.send(one, b"{\"Ok\":")?
+        l.hear_answers([true, false])
+        assert l.asked.len() == 2
+        std.sys.Net.send(one, b"\"Handled\"}\n")?
+        l.hear_answers([true, false])
+        assert l.asked.len() == 1
+    }
+}

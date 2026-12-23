@@ -1,0 +1,24 @@
+namespace bolts.cli
+
+test "arguments" {
+    assert parse([]) == .None
+    assert parse(["run"]) == .Some(Args { command: "run" })
+    assert parse(["run", "--config", "x"]) == .Some(Args { command: "run", config: .Some("x") })
+    assert parse(["run", "--config"]) == .None
+    assert parse(["run", "x"]) == .None
+}
+
+test "a build has the config, the glue and Bolts' own sources" {
+    provide { std.sys.Host } {
+        // Tests run from the workspace root.
+        let sources = Sources.read(".")?
+        let own = [bolts.supervisor.SourceFile { path: name.clone(), bytes: std.sys.Fs.read("examples/shell/$name")? } for name in ["package.blood", "shell.blood"]]
+        own.push(bolts.supervisor.SourceFile { path: "parts/logo.png", bytes: [0xff] })
+        let made = [f.path.clone() for f in bolts.supervisor.Packager.package(sources, own)?]
+        for path in ["workspace.blood", "glue/glue.blood", "shell/package.blood", "shell/shell.blood", "shell/parts/logo.png", "bolts/shell.blood", "ui/package.blood", "abi/package.blood"] {
+            assert made.any({ p => p == path })
+        }
+        let bad = [bolts.supervisor.SourceFile { path: "shell.blood", bytes: [0xff] }]
+        assert (try { let _ = bolts.supervisor.Packager.package(sources, bad)?; "" } catch { bolts.supervisor.Unusable { message } => message.clone() }) == "shell/shell.blood is not text"
+    }
+}
