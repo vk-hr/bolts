@@ -14,7 +14,13 @@ runtime=$(mktemp -d)
 chmod 700 "$runtime"
 cage_pid=
 cleanup() {
-  [ -n "$cage_pid" ] && kill "$cage_pid" 2>/dev/null && wait "$cage_pid" 2>/dev/null
+  # cage waits for niri to leave, so end niri first.
+  if [ -n "$cage_pid" ]; then
+    pkill -P "$cage_pid" 2>/dev/null
+    kill "$cage_pid" 2>/dev/null
+    for _ in $(seq 20); do kill -0 "$cage_pid" 2>/dev/null || break; sleep 0.1; done
+    kill -9 "$cage_pid" 2>/dev/null
+  fi
   rm -rf "$runtime"
 }
 trap cleanup EXIT

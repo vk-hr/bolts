@@ -13,6 +13,7 @@ The supervisor builds and restarts. The shell loads the config as a shared libra
 | A crash in the config | Ends the shell, and all windows reopen | The shell keeps its windows and shows the error |
 | State after a crash | Lost | Kept from before the crash |
 | A new field in `State`, or one with another type | All state is lost | The field gets its default, the rest is kept |
+| Showing an edited line | About 1.06 s | About 0.4 s, or 1.03 s if it changes `State` |
 | State across reloads | Kept by `std.hot`. The user adds nothing | Written out and read back. The user adds a `derive` to `State` and the types in it |
 
 People will crash their configs often while editing, and add fields to `State` just as often. Quickshell also keeps its windows and [copies state by name](https://github.com/quickshell-mirror/quickshell/blob/9b0f339b19057f4731bf3b48293307d7ef241671/src/core/persistentprops.cpp#L6-L26), so `dylib` would be a step back from it.

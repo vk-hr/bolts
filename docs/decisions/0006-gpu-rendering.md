@@ -21,16 +21,19 @@ The renderer is upstream's own `wgpu_linux.c` (2,254 lines) and `text_linux.c` (
 
 ## The prototype
 
-Tested on 2026-12-23 with Blood 0.0.19, in a nested niri window at scale 1.5, on an Intel Arc B390. About 290 lines of Blood and no C source of our own. It opened a layer-shell bar, drew a frame with text, received a click and drew a second frame. Three timed runs and one traced run passed. The code is in [`experiments/layer-shell-bar`](../../experiments/layer-shell-bar/README.md).
+Tested on 2026-12-23 with Blood 0.0.19, in a nested niri window at scale 1.5, on an Intel Arc B390. About 290 lines of Blood and no C source of our own. It opened a layer-shell bar, drew a frame with text, received a click and drew a second frame. Every run passed. The code is in [`experiments/layer-shell-bar`](../../experiments/layer-shell-bar/README.md).
 
-| Measured | Result |
-|---|---|
-| Opening the renderer | 66–69 ms |
-| Program start to first frame shown | 72–78 ms |
-| Drawing and submitting a frame, as reported by the renderer | 0.87–1.32 ms |
-| Resident memory with one 1416×48 bar | 82 MB |
+Twelve starts on an otherwise idle machine:
 
-The machine's load wasn't recorded for these, so they are provisional and will be measured again. Later, with other programs using most of the CPU, opening the renderer took 135–556 ms and the first frame 163–609 ms. The lock screen will need to be quick in that case too.
+| Measured | Median | Range |
+|---|---|---|
+| Opening the renderer | 67.5 ms | 63–80 ms |
+| Program start to first frame shown | 72.5 ms | 69–86 ms |
+| Drawing and submitting the first frame | 0.93 ms | 0.89–0.99 ms |
+| The same for the second frame | 0.58 ms | 0.53–0.69 ms |
+| Resident memory with one bar | 81 MB | 81–82 MB |
+
+With other programs using most of the CPU, opening the renderer took 135–556 ms and the first frame 163–609 ms. The lock screen will need to be quick in that case too.
 
 The traced run shows the driver sending GPU buffers (`zwp_linux_dmabuf_v1`) and never creating a shared-memory pool.
 

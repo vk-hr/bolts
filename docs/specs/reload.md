@@ -98,6 +98,7 @@ Done in [`experiments/hot-reload`](../../experiments/hot-reload/README.md):
 - [x] A second build replaces it and the window stays open
 - [x] State survives, and fields whose type changed are reset
 - [x] Memory kept after 50 reloads
-- [ ] Time from saving to showing, for the first build and for a one-line edit
+- [x] A one-line edit shows within 1 second: 0.4 s
+- [ ] The same for an edit that changes `State`: 1.03 s, because the compiler starts over
 
-The last one waits for an idle machine. It passes if the one-line edit takes under 1 second.
+The first build took 1.6 s. See [all times](../../experiments/hot-reload/README.md#reload-time).
