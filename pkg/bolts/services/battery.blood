@@ -1,0 +1,63 @@
+/// The battery, from UPower. See docs/specs/services.md.
+namespace bolts.services
+
+const UPOWER: str = "org.freedesktop.UPower"
+
+/// Owns `battery` in [[bolts.State]]. Make a new one on every connection to the system bus.
+pub struct Battery {
+    priv device: dbus.Remote
+    priv shown: Option<bolts.Battery> = .None
+}
+
+/// Follows UPower's display device, which joins all batteries, and asks the bus to start UPower.
+pub fn Battery.new(mut bus: dbus.Connection) -> Battery fails { dbus.Invalid } {
+    let device = dbus.Remote.new(mut bus, UPOWER, "/org/freedesktop/UPower/devices/DisplayDevice", "org.freedesktop.UPower.Device")?
+    let start = bus.call(dbus.Call {
+        to: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus"
+        member: "StartServiceByName", body: [.Str(UPOWER.clone()), .Uint32(0)]
+    })?
+    // The device notices when it runs, and a machine without UPower is fine.
+    bus.forget(start)
+    Battery { device }
+}
+
+/// Takes in an event of the connection. Returns whether [[Battery.fill]] gives something else now.
+pub fn Battery.handle(mut b: Battery, mut bus: dbus.Connection, event: dbus.Event, _now: u64) -> bool {
+    if !b.device.handle(mut bus, event) { return false }
+    // It had the name before the device was there. Now the device speaks.
+    if event is .Signal { .. } && b.device.failure() is .Some(_) { b.device.refresh(mut bus) }
+    let now = read_battery(b.device)
+    if now == b.shown { return false }
+    b.shown = now
+    true
+}
+
+pub fn Battery.fill(b: Battery, mut _pictures: Pictures, mut state: bolts.State) { state.battery = b.shown }
+
+priv fn read_battery(device: dbus.Remote) -> Option<bolts.Battery> {
+    if device.failure() is .Some(_) || device.get("IsPresent")?.bool() != .Some(true) { return .None }
+    let percent = device.get("Percentage")?.f64()?
+    let state = if device.get("State") is .Some(v) { v.u32() ?? 0 } else { 0 }
+    let charge: bolts.Charge = match state {
+        1 => .Charging
+        // 3 is empty. It is still in use.
+        2 | 3 => .Discharging
+        4 => .Full
+        // 5 waits to be charged and 6 to be used. 0 is unknown.
+        _ => .Waiting
+    }
+    let minutes: Option<u32> = match charge {
+        .Charging => minutes_of(device, "TimeToFull")
+        .Discharging => minutes_of(device, "TimeToEmpty")
+        .Full | .Waiting => .None
+    }
+    // Numbers out of range and NaN are converted to the nearest limit or 0.
+    .Some(bolts.Battery { percent: std.num.min(percent.round().to_u32(), 100), charge, minutes })
+}
+
+/// Rounds up, so that 0 never shows. UPower says 0 if it doesn't know.
+priv fn minutes_of(device: dbus.Remote, property: str) -> Option<u32> {
+    let s = device.get(property)?.u64()?
+    let m = s / 60 + (if s % 60 == 0 { 0 } else { 1 })
+    if s == 0 || m > std.u32.MAX.to_u64() { .None } else { .Some(m.to_u32()) }
+}

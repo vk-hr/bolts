@@ -1,0 +1,196 @@
+/// Media players, over MPRIS. See docs/specs/services.md.
+namespace bolts.services
+
+const MPRIS: str = "org.mpris.MediaPlayer2"
+const MPRIS_PLAYER: str = "org.mpris.MediaPlayer2.Player"
+const MPRIS_PATH: str = "/org/mpris/MediaPlayer2"
+/// More than anyone runs. One past this is ignored.
+const MAX_PLAYERS: u64 = 32
+/// In bytes.
+const MAX_MEDIA_TEXT: u64 = 1024
+/// The longest path that Linux opens, in bytes.
+const MAX_COVER_PATH: u64 = 4096
+const COVER_SIZE: u32 = 256
+
+/// Owns `players` in [[bolts.State]]. Make a new one on every connection to the session bus.
+///
+/// A player's id is its bus name without `org.mpris.MediaPlayer2.`, such as `mpv`.
+///
+/// `playerctld` isn't shown, because it only repeats one of the others. A program that has several
+/// names for its one player is shown once, by its shortest name.
+pub struct Media {
+    priv names: dbus.Names
+    /// The one that last started playing is first, and new ones are last.
+    priv players: Vec<Followed> = []
+    priv shown: Vec<Shown> = []
+}
+
+priv struct Followed { id: str, about: dbus.Remote, player: dbus.Remote, playing: bool = false }
+
+/// What the state gets. The cover's number comes later, from [[Pictures]].
+@derive(Eq)
+priv struct Shown { player: bolts.Player, cover: Option<Source> }
+
+pub fn Media.new(mut bus: dbus.Connection) -> Media fails { dbus.Invalid } { Media { names: dbus.Names.new(mut bus, MPRIS)? } }
+
+/// Takes in an event of the connection. Returns whether [[Media.fill]] gives something else now.
+pub fn Media.handle(mut m: Media, mut bus: dbus.Connection, event: dbus.Event, _now: u64) -> bool {
+    let changed = false
+    for change in m.names.handle(event) {
+        match change {
+            .Added { name } => m.add(mut bus, name)
+            .Removed { name } => { m.remove(mut bus, name); changed = true }
+        }
+    }
+    let started: Option<u64> = .None
+    for i in 0..m.players.len() {
+        if m.players[i].about.handle(mut bus, event) { changed = true }
+        if !m.players[i].player.handle(mut bus, event) { continue }
+        changed = true
+        // It had the name before the player was there. Now the player speaks.
+        if event is .Signal { .. } && m.players[i].player.failure() is .Some(_) { m.players[i].player.refresh(mut bus) }
+        let playing = playback_of(m.players[i].player) == .Playing
+        if playing && !m.players[i].playing && !m.is_double(m.players[i]) { started = .Some(i) }
+        m.players[i].playing = playing
+    }
+    if !changed { return false }
+    // To the front, and the order of the others stays.
+    if started is .Some(at) { for i in 0..at { m.players.swap(at - i, at - i - 1) } }
+    let now = m.read()
+    if now == m.shown { return false }
+    m.shown = move now
+    true
+}
+
+pub fn Media.fill(m: Media, mut pictures: Pictures, mut state: bolts.State) {
+    state.players = []
+    for s in m.shown {
+        let p = s.player.clone()
+        if s.cover is .Some(source) { p.cover = pictures.number(source, COVER_SIZE) }
+        state.players.push(move p)
+    }
+}
+
+/// Does `PlayPause`, `NextTrack` and `PreviousTrack`, if that player is there and can. Always
+/// returns false, because the player itself says what became of it.
+pub fn Media.act(mut m: Media, mut bus: dbus.Connection, action: bolts.Action, _now: u64) -> bool {
+    let (id, member) = match action {
+        .PlayPause { player } => (player.clone(), "PlayPause")
+        .NextTrack { player } => (player.clone(), "Next")
+        .PreviousTrack { player } => (player.clone(), "Previous")
+        _ => return false
+    }
+    let shown = m.shown.find_index({ s => s.player.id == id }) ?? { return false }
+    let followed = m.players.find_index({ p => p.id == id }) ?? { return false }
+    let p = m.shown[shown].player
+    let can = match action { .NextTrack { .. } => p.can_next, .PreviousTrack { .. } => p.can_previous, _ => p.can_play }
+    if !can { return false }
+    let remote = m.players[followed].player
+    // PlayPause is an error for one that can't pause, but it can still start.
+    let member = if member == "PlayPause" && !is_true(remote, "CanPause") { "Play" } else { member }
+    let serial = remote.call(mut bus, member, []) catch { dbus.Invalid { .. } => return false }
+    bus.forget(serial)
+    false
+}
+
+priv fn Media.add(mut m: Media, mut bus: dbus.Connection, name: str) {
+    let id = name[MPRIS.len() + 1..].clone()
+    if id == "playerctld" || m.players.len() >= MAX_PLAYERS { return }
+    // The name comes from the bus, so it is valid. `about` is first, so that its answer is too.
+    let about = dbus.Remote.new(mut bus, name, MPRIS_PATH, MPRIS) catch { dbus.Invalid { .. } => return }
+    let player = dbus.Remote.new(mut bus, name, MPRIS_PATH, MPRIS_PLAYER) catch { dbus.Invalid { .. } => return }
+    m.players.push(Followed { id, about, player })
+}
+
+priv fn Media.remove(mut m: Media, mut bus: dbus.Connection, name: str) {
+    let i = m.players.find_index({ p => p.player.name() == name }) ?? { return }
+    let Followed { about, player, .. } = m.players.remove(i) catch { std.NotFound { .. } => return }
+    about.close(mut bus)
+    player.close(mut bus)
+}
+
+priv fn Media.read(m: Media) -> Vec<Shown> {
+    [read_player(p) for p in m.players if p.player.is_ready() && p.player.failure() is .None && !m.is_double(p)]
+}
+
+/// Whether the same program has a shorter name for this player. It has only one, because the path
+/// is always the same.
+priv fn Media.is_double(m: Media, p: Followed) -> bool {
+    m.players.any({ o => o.player.owner() == p.player.owner() && (o.id.len() < p.id.len() || o.id.len() == p.id.len() && o.id < p.id) })
+}
+
+priv fn read_player(p: Followed) -> Shown {
+    let r = p.player
+    let playback = playback_of(r)
+    let identity = if p.about.get("Identity") is .Some(v) { text_of(v) } else { "" }
+    let player = bolts.Player {
+        id: p.id.clone(), playback
+        // Without the instance, as in `vlc.instance7389`.
+        name: if identity == "" { std.text.split(p.id, ".")[0].clone() } else { identity }
+    }
+    // The other abilities should be false without this one. It doesn't matter if it is missing.
+    if !(r.get("CanControl") is .Some(v) && v.bool() == .Some(false)) {
+        player.can_play = is_true(r, if playback == .Playing { "CanPause" } else { "CanPlay" })
+        player.can_next = is_true(r, "CanGoNext")
+        player.can_previous = is_true(r, "CanGoPrevious")
+    }
+    let cover: Option<Source> = .None
+    if r.get("Metadata") is .Some(about) {
+        if about.get("xesam:title") is .Some(v) { player.title = text_of(v) }
+        if about.get("xesam:artist") is .Some(v) { player.artist = text_of(v) }
+        if about.get("xesam:album") is .Some(v) { player.album = text_of(v) }
+        if about.get("mpris:artUrl") is .Some(v) && v.str() is .Some(url) { cover = cover_of(url) }
+    }
+    Shown { player, cover }
+}
+
+priv fn playback_of(r: dbus.Remote) -> bolts.Playback {
+    let status = if r.get("PlaybackStatus") is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    match status { "Playing" => .Playing, "Paused" => .Paused, _ => .Stopped }
+}
+
+priv fn is_true(r: dbus.Remote, name: str) -> bool { r.get(name) is .Some(v) && v.bool() == .Some(true) }
+
+/// A string, or a list of them with commas. Programs mix these up, and leave empty ones in lists.
+/// Line breaks and other control characters become spaces.
+priv fn text_of(v: dbus.Value) -> str {
+    if v.str() is .Some(s) { return tidy(s) }
+    let out = ""
+    for item in v.items() ?? [] {
+        let s = tidy(item.str() ?? "")
+        if s == "" { continue }
+        if out != "" { out.push(", ") }
+        out.push(s)
+        if out.len() >= MAX_MEDIA_TEXT { break }
+    }
+    out[0..out.floor_char_boundary(MAX_MEDIA_TEXT)].clone()
+}
+
+priv fn tidy(s: str) -> str {
+    let out = ""
+    for c: u32 in s[0..s.floor_char_boundary(MAX_MEDIA_TEXT)].chars() {
+        std.text.push_char(mut out, if c < 0x20 || c >= 0x7f && c < 0xa0 || c == 0x2028 || c == 0x2029 { ' ' } else { std.text.Char(c) })
+    }
+    std.text.trim(out).clone()
+}
+
+/// The file that a `file:` address on this machine names. Everything else is no cover, because
+/// Bolts doesn't use the network.
+///
+/// `#` and `?` stay in the path. Players that forget to encode them are common, and a file's
+/// address has no use for them.
+priv fn cover_of(url: str) -> Option<Source> {
+    // Every byte can take three.
+    if url.len() < 5 || url.len() > 3 * MAX_COVER_PATH || !std.bytes.eq_ignore_ascii_case(url, 0, 5, "file:") { return .None }
+    let rest = url[5..].clone()
+    if std.text.starts_with(rest, "//") {
+        let after = rest[2..].clone()
+        let host = std.text.split(after, "/")[0].clone()
+        if host != "" && !std.text.eq_ignore_ascii_case(host, "localhost") { return .None }
+        rest = after[host.len()..].clone()
+    }
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, rest)
+    if !std.text.starts_with(path, "/") || path.len() > MAX_COVER_PATH || path.contains("\0") { return .None }
+    .Some(.File { path })
+}

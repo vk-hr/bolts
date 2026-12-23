@@ -1,0 +1,4 @@
+/// For the tests of battery and media. Only this namespace can make [[Pictures]].
+namespace bolts.services
+
+fn no_pictures() -> Pictures { Pictures {} }

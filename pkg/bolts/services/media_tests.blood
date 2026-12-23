@@ -1,0 +1,264 @@
+/// The buses are in [[bolts.services.battery_tests]].
+namespace bolts.services.media_tests
+
+const PREFIX: str = "org.mpris.MediaPlayer2"
+const PLAYER: str = "org.mpris.MediaPlayer2.Player"
+const AT: str = "/org/mpris/MediaPlayer2"
+
+/// Handles everything there is. Returns whether the players changed.
+fn run(mut f: bolts.services.battery_tests.Fake, mut m: bolts.services.Media) -> bool fails { dbus.Ended, dbus.Invalid } {
+    let changed = false
+    loop {
+        let events = f.events()?
+        if events.is_empty() { return changed }
+        for e in events { if m.handle(mut f.bus, e, 0) { changed = true } }
+    }
+}
+
+/// The players, and the pictures that they want.
+fn shown(m: bolts.services.Media) -> (Vec<bolts.Player>, Vec<bolts.services.Load>) {
+    let s = bolts.services.battery_tests.empty()
+    let pictures = bolts.services.no_pictures()
+    pictures.begin()
+    m.fill(mut pictures, mut s)
+    (s.players.clone(), pictures.end().load)
+}
+
+fn ids(m: bolts.services.Media) -> Vec<str> { [p.id.clone() for p in shown(m).0] }
+
+fn text(s: str) -> dbus.Value { .Str(s.clone()) }
+
+fn able(status: str) -> Vec<(str, dbus.Value)> {
+    [("PlaybackStatus", text(status)), ("CanControl", .Bool(true)), ("CanPlay", .Bool(true)), ("CanPause", .Bool(true)), ("CanGoNext", .Bool(true)), ("CanGoPrevious", .Bool(true))]
+}
+
+/// A program that owns this name after the prefix.
+fn add(mut f: bolts.services.battery_tests.Fake, id: str, owner: str, identity: str, move properties: Vec<(str, dbus.Value)>) {
+    f.owners.push(("$PREFIX.$id", owner.clone()))
+    f.objects.push((owner.clone(), PREFIX.clone(), dbus.dict([("Identity", text(identity))])))
+    f.objects.push((owner.clone(), PLAYER.clone(), dbus.dict(move properties)))
+}
+
+/// What is shown for one player with these properties.
+fn from(move properties: Vec<(str, dbus.Value)>) -> (bolts.Player, Vec<bolts.services.Load>) fails { dbus.Ended, dbus.Invalid } {
+    let f = bolts.services.battery_tests.Fake.new()?
+    add(mut f, "mpv", ":1.5", "mpv", move properties)
+    let m = bolts.services.Media.new(mut f.bus)?
+    assert run(mut f, mut m)?
+    let (players, load) = shown(m)
+    assert players.len() == 1;
+    (players[0].clone(), load)
+}
+
+fn track(move metadata: Vec<(str, dbus.Value)>) -> bolts.Player fails { dbus.Ended, dbus.Invalid } { from([("Metadata", dbus.dict(move metadata))])?.0 }
+
+test "a player as the specification wants it" {
+    let properties = able("Playing")
+    properties.push(("Metadata", dbus.dict([
+        ("mpris:trackid", .Path("/track/1")), ("mpris:length", .Int64(1000)), ("mpris:artUrl", text("file:///music/a%20b.png"))
+        ("xesam:title", text("Rock <b>&amp;</b> Roll")), ("xesam:artist", dbus.strs(["One", "Two"])), ("xesam:album", text("Album"))
+    ])))
+    let (player, load) = from(move properties)?
+    // MPRIS has no markup, so what looks like it is part of the title.
+    assert player == bolts.Player {
+        id: "mpv", name: "mpv", playback: .Playing, title: "Rock <b>&amp;</b> Roll", artist: "One, Two", album: "Album"
+        cover: bolts.Picture { id: 1 }, can_play: true, can_next: true, can_previous: true
+    }
+    assert load == [bolts.services.Load { id: 1, source: .File { path: "/music/a b.png" }, size: 256 }]
+}
+
+test "metadata with other types, or none" {
+    let nothing = bolts.Player { id: "mpv", name: "mpv", playback: .Stopped }
+    assert from([])?.0 == nothing
+    assert from([("Metadata", .Int32(5)), ("PlaybackStatus", .Int32(1)), ("CanPlay", text("yes"))])?.0 == nothing
+    assert from([("PlaybackStatus", text("playing"))])?.0 == nothing
+    assert track([("xesam:title", .Int32(5)), ("xesam:artist", dbus.dict([])), ("xesam:album", .Array { of: "i", items: [.Int32(1)] }), ("mpris:artUrl", .Byte(1))])? == nothing
+    let cases: Vec<(dbus.Value, str)> = [
+        (text("One"), "One"), (dbus.strs([]), ""), (dbus.strs(["", "Two", " ", "Three"]), "Two, Three")
+        (.Array { of: "v", items: [dbus.variant(text("One")), dbus.variant(.Byte(2))] }, "One"), (dbus.variant(dbus.variant(text("One"))), "One")
+        (text(" a\r\nb\tc\u{1}d\u{85}e\u{2028}f "), "a  b c d e f")
+    ]
+    for (sent, expected) in cases {
+        let p = track([("xesam:title", sent.clone()), ("xesam:artist", sent.clone()), ("xesam:album", sent.clone())])?
+        assert p.title == expected && p.artist == expected && p.album == expected
+    }
+    // The length isn't used, so its type can be anything.
+    let lengths: Vec<dbus.Value> = [.Int32(5), .Uint64(std.u64.MAX), .Double(0.5), text("5")]
+    for length in lengths { assert track([("mpris:length", length.clone()), ("xesam:title", text("a"))])?.title == "a" }
+}
+
+test "long text is cut, between characters" {
+    let long = std.text.repeat("ü", 5000)
+    let p = track([("xesam:title", text("a$long")), ("xesam:artist", dbus.strs([long.clone(), long.clone()])), ("xesam:album", dbus.strs(["a", long.clone()]))])?
+    assert p.title.len() == 1023 && p.artist.len() == 1024 && p.album.len() == 1023
+}
+
+test "covers only from files on this machine" {
+    let cases: Vec<(str, str)> = [
+        ("file:///a/b.png", "/a/b.png"), ("file://localhost/a", "/a"), ("FILE:/a", "/a"), ("file:///%C3%BC%2f%23+", "/ü/#+")
+        // Not encoded, or badly.
+        ("file:///100% #1?.jpg", "/100% #1?.jpg"), ("file:///ü", "/ü")
+        ("file://example.org/a", ""), ("file:a", ""), ("file:", ""), ("file://", ""), ("file://localhost", ""), ("file:///a%00b", "")
+        ("/a/b.png", ""), ("", ""), ("üüü", ""), ("fileü", ""), ("http://example.org/a.png", ""), ("https://example.org/file:///a", ""), ("data:image/png;base64,AAAA", "")
+        ("file:///${std.text.repeat("a", 4096)}", ""), ("file:///${std.text.repeat("%61", 5000)}", "")
+    ]
+    for (url, path) in cases {
+        let (player, load) = from([("Metadata", dbus.dict([("mpris:artUrl", text(url))]))])?
+        let files = [match l.source { .File { path } => path.clone(), _ => "?" } for l in load]
+        assert files == (if path == "" { Vec<str>.new() } else { [path.clone()] })
+        assert (player.cover.id != 0) == (path != "")
+    }
+}
+
+test "the one that last started playing is first, and the others keep their order" {
+    let f = bolts.services.battery_tests.Fake.new()?
+    for (id, owner) in [("a", ":1.1"), ("b", ":1.2"), ("c", ":1.3")] { add(mut f, id, owner, id, able("Paused")) }
+    let m = bolts.services.Media.new(mut f.bus)?
+    assert run(mut f, mut m)? && ids(m) == ["a", "b", "c"]
+    let steps: Vec<(str, str, [str; 3])> = [
+        (":1.3", "Playing", ["c", "a", "b"]), (":1.2", "Playing", ["b", "c", "a"]), (":1.2", "Paused", ["b", "c", "a"])
+        (":1.3", "Paused", ["b", "c", "a"]), (":1.3", "Playing", ["c", "b", "a"]), (":1.3", "Stopped", ["c", "b", "a"])
+    ]
+    for (owner, status, order) in steps {
+        f.change(owner, AT, PLAYER, [("PlaybackStatus", text(status))])?
+        assert run(mut f, mut m)? && ids(m) == order
+    }
+    // Nothing that anyone sees.
+    f.change(":1.3", AT, PLAYER, [("PlaybackStatus", text("Stopped")), ("Volume", .Double(0.5))])?
+    assert !run(mut f, mut m)?
+    // A new one that plays goes first, another one last.
+    add(mut f, "d", ":1.4", "d", able("Playing"))
+    add(mut f, "e", ":1.5", "e", able("Stopped"))
+    f.own("$PREFIX.d", ":1.4")?
+    f.own("$PREFIX.e", ":1.5")?
+    assert run(mut f, mut m)? && ids(m) == ["d", "c", "b", "a", "e"]
+    f.own("$PREFIX.c", "")?
+    assert run(mut f, mut m)? && ids(m) == ["d", "b", "a", "e"]
+}
+
+test "a player's name, and one player with two names" {
+    let f = bolts.services.battery_tests.Fake.new()?
+    add(mut f, "vlc.instance7", ":1.1", "", able("Playing"))
+    add(mut f, "playerctld", ":1.2", "Mirror", able("Playing"))
+    add(mut f, "tidy", ":1.3", " My\nPlayer ", able("Paused"))
+    let m = bolts.services.Media.new(mut f.bus)?
+    assert run(mut f, mut m)?
+    assert ["${p.id}=${p.name}" for p in shown(m).0] == ["vlc.instance7=vlc", "tidy=My Player"]
+    // The same program takes a shorter name too.
+    f.own("$PREFIX.vlc", ":1.1")?
+    assert run(mut f, mut m)? && ids(m) == ["vlc", "tidy"]
+    // It is one player that starts, whatever name it has.
+    f.change(":1.3", AT, PLAYER, [("PlaybackStatus", text("Playing"))])?
+    f.change(":1.1", AT, PLAYER, [("PlaybackStatus", text("Paused"))])?
+    assert run(mut f, mut m)? && ids(m) == ["tidy", "vlc"]
+    f.change(":1.1", AT, PLAYER, [("PlaybackStatus", text("Playing"))])?
+    assert run(mut f, mut m)? && ids(m) == ["vlc", "tidy"]
+    f.own("$PREFIX.vlc", "")?
+    assert run(mut f, mut m)? && ids(m).contains("vlc.instance7")
+}
+
+test "a player that has its name before it can answer" {
+    let f = bolts.services.battery_tests.Fake.new()?
+    f.owners.push(("$PREFIX.slow", ":1.1"))
+    let m = bolts.services.Media.new(mut f.bus)?
+    let _ = run(mut f, mut m)?
+    assert ids(m).is_empty()
+    f.objects.push((":1.1", PLAYER.clone(), dbus.dict(able("Playing"))))
+    f.change(":1.1", AT, PLAYER, [("PlaybackStatus", text("Playing"))])?
+    assert run(mut f, mut m)? && ids(m) == ["slow"] && shown(m).0[0].can_next
+}
+
+test "at most 32 players" {
+    let f = bolts.services.battery_tests.Fake.new()?
+    for i in 0..40 { add(mut f, "p$i", ":1.${i + 1}", "", able("Paused")) }
+    let m = bolts.services.Media.new(mut f.bus)?
+    assert run(mut f, mut m)? && ids(m).len() == 32
+}
+
+/// The calls that three actions make for one player with these properties.
+fn calls(move properties: Vec<(str, dbus.Value)>) -> Vec<str> fails { dbus.Ended, dbus.Invalid } {
+    let f = bolts.services.battery_tests.Fake.new()?
+    add(mut f, "mpv", ":1.5", "mpv", move properties)
+    let m = bolts.services.Media.new(mut f.bus)?
+    let _ = run(mut f, mut m)?
+    let actions: Vec<bolts.Action> = [
+        .PlayPause { player: "mpv" }, .NextTrack { player: "mpv" }, .PreviousTrack { player: "mpv" }
+        .PlayPause { player: "vlc" }, .PlayPause { player: "" }, .FocusWorkspace { id: 1 }
+    ]
+    for a in actions { assert !m.act(mut f.bus, a, 0) }
+    assert !run(mut f, mut m)?
+    f.calls.clone()
+}
+
+test "actions, only what the player can" {
+    for status in ["Playing", "Paused", "Stopped"] { assert calls(able(status))? == [":1.5 PlayPause []", ":1.5 Next []", ":1.5 Previous []"] }
+    assert calls([])? == []
+    assert calls([("PlaybackStatus", text("Playing")), ("CanPlay", .Bool(true)), ("CanGoNext", .Bool(true))])? == [":1.5 Next []"]
+    // It can't pause, so it doesn't have to understand PlayPause.
+    assert calls([("PlaybackStatus", text("Stopped")), ("CanPlay", .Bool(true))])? == [":1.5 Play []"]
+    let fixed = able("Playing")
+    fixed[1] = ("CanControl", .Bool(false))
+    assert calls(move fixed)? == []
+}
+
+/// Makes it a player.
+priv fn serve(mut c: bolts.services.battery_tests.Client, id: str, status: str, title: str) fails { dbus.Invalid } {
+    c.bus.export(AT, dbus.Interface { name: PREFIX.clone(), properties: [dbus.Property { name: "Identity", value: text("The $id") }] })?
+    let properties = [dbus.Property { name: name.clone(), value: value.clone() } for (name, value) in able(status)]
+    properties.push(dbus.Property { name: "Metadata", value: dbus.dict([("xesam:title", text(title))]) })
+    c.bus.export(AT, dbus.Interface { name: PLAYER.clone(), methods: [dbus.Method { name: "PlayPause" }, dbus.Method { name: "Next" }], properties })?
+    c.bus.request_name("$PREFIX.$id", dbus.NameOptions {})?
+}
+
+/// Lets both handle everything. Returns whether the players changed. The player does what it is asked.
+priv fn follow(mut shell: bolts.services.battery_tests.Client, mut player: bolts.services.battery_tests.Client, mut m: bolts.services.Media) -> bool
+needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let changed = false
+    // Enough rounds for: what names are there, who is it, and what are its properties.
+    for _ in 0..5 {
+        for e in player.settle()? {
+            if e is .Call { message } {
+                if message.member == "PlayPause" { player.bus.set_property(AT, PLAYER, "PlaybackStatus", text("Playing"))? }
+                else { player.bus.set_property(AT, PLAYER, "Metadata", dbus.dict([("xesam:title", text("next"))]))? }
+                player.bus.reply(message, [])?
+            }
+        }
+        for e in shell.settle()? { if m.handle(mut shell.bus, e, 0) { changed = true } }
+    }
+    changed
+}
+
+fn lines(m: bolts.services.Media) -> Vec<str> { ["${p.id} ${p.name} ${p.playback} ${p.title}" for p in shown(m).0] }
+
+test "a real bus: players come, do what they are asked, end and return, and so does the bus" {
+    provide { std.sys.Host } {
+        // The second time is after the bus restarted.
+        for _ in 0..2 {
+            let d = bolts.services.battery_tests.Daemon.start()?
+            defer d.stop()
+            let one = d.join()?
+            defer one.leave()
+            serve(mut one, "one", "Paused", "first")?
+            let _ = one.settle()?
+            // One was there before the shell, the other comes later.
+            let shell = d.join()?
+            defer shell.leave()
+            let m = bolts.services.Media.new(mut shell.bus)?
+            assert follow(mut shell, mut one, mut m)? && lines(m) == ["one The one Playback.Paused first"]
+            for title in ["a", "b"] {
+                let two = d.join()?
+                defer two.leave()
+                serve(mut two, "two.instance2", "Playing", title)?
+                assert follow(mut shell, mut two, mut m)? && lines(m) == ["two.instance2 The two.instance2 Playback.Playing $title", "one The one Playback.Paused first"]
+                let _ = m.act(mut shell.bus, .NextTrack { player: "two.instance2" }, 0)
+                assert follow(mut shell, mut two, mut m)? && shown(m).0[0].title == "next" && shown(m).0[1].title == "first"
+                assert !follow(mut shell, mut two, mut m)?
+                two.crash()?
+                while shown(m).0.len() > 1 { for e in shell.settle()? { let _ = m.handle(mut shell.bus, e, 0) } }
+                assert ids(m) == ["one"]
+            }
+            let _ = m.act(mut shell.bus, .PlayPause { player: "one" }, 0)
+            assert follow(mut shell, mut one, mut m)? && shown(m).0[0].playback == .Playing
+        }
+    }
+}
