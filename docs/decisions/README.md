@@ -23,7 +23,7 @@ One file per major choice. Add a new file to change a decision, and link the old
 | `wgpu-native`, and the GPU driver under it | `bolts.gfx` | [6](0006-gpu-rendering.md) |
 | `libwayland-client` | `wayland.libwayland`, used by `bolts.host` and `bolts.lock` | [6](0006-gpu-rendering.md) |
 | Upstream's `wgpu_linux.c` and `text_linux.c` | `bolts.gfx` | [6](0006-gpu-rendering.md) |
-| HarfBuzz, FreeType, Fontconfig | `bolts.gfx` | [7](0007-text-and-keyboard-libraries.md) |
+| HarfBuzz, FreeType, Fontconfig, FriBidi | `bolts.gfx` | [7](0007-text-and-keyboard-libraries.md) |
 | `libxkbcommon` | `xkb` | [7](0007-text-and-keyboard-libraries.md) |
 | `libpam` | `pam` | [8](0008-pam.md) |
 

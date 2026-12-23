@@ -2,7 +2,7 @@
 
 **Decided 2026-12-23.**
 
-HarfBuzz shapes text, FreeType draws glyphs, Fontconfig finds fonts and xkbcommon interprets keymaps.
+HarfBuzz shapes text, FreeType draws glyphs, Fontconfig finds fonts, FriBidi orders text that runs in both directions and xkbcommon interprets keymaps.
 
 **Why:** they carry decades of rules for scripts, fonts and layouts. A rewrite would take months and fail for many languages.
 
