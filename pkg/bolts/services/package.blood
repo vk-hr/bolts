@@ -3,6 +3,7 @@
 Package {
     name: "bolts.services"
     caps: []
+    test_caps: [.Fs]
     deps: [Dep { name: "bolts", allow_ffi: true }, Dep { name: "bolts.settings" }, Dep { name: "niri" }]
     ffi: Ffi {}
 }
