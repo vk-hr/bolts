@@ -1,0 +1,132 @@
+/// The two sides of the config library: what crosses between it and the shell process, as in
+/// docs/specs/reload.md. Generated code and `bolts.library` use this. Configs don't.
+namespace bolts.boundary
+
+/// Goes up when the functions below change in a way that [[abi]] can't see.
+priv const VERSION: u64 = 1
+
+/// The face number that `State.theme.font` is registered under, with the renderer and for
+/// measuring. Without a font in the theme, text uses face 0.
+pub const THEME_FACE: u8 = ui.FACE_USER
+
+/// The functions of a library, by the number that `bolts_config` takes.
+pub const ABI: u32 = 0
+pub const OPEN: u32 = 1
+pub const STATE: u32 = 2
+pub const INPUT: u32 = 3
+pub const DRAW: u32 = 4
+pub const SAVE: u32 = 5
+pub const CLOSE: u32 = 6
+
+/// A window the config wants open. `id` stays the same across redraws and reloads.
+@derive(Eq, Show, std.Json)
+pub struct Surface {
+    pub id: str
+    pub output: str
+    pub edge: bolts.Edge
+    /// In logical pixels, away from the edge.
+    pub size: u32
+    /// It looks different from when it was last drawn.
+    pub redraw: bool
+}
+
+/// The library's answer to `open`, `state` and `input`.
+@derive(Eq, Show, std.Json)
+pub struct Reply {
+    /// All of them. Close those that aren't here.
+    pub surfaces: Vec<Surface>
+    pub actions: Vec<bolts.Action> = []
+    /// After `open`: the fields of the user's `State` that didn't fit and got their defaults.
+    pub reset: Vec<str> = []
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum MouseButton { Left, Middle, Right }
+
+/// Positions and sizes are in logical pixels, from the surface's top left.
+@derive(Eq, Show, Copy, std.Json)
+pub enum Input {
+    Enter { x: f32, y: f32 }
+    Motion { x: f32, y: f32 }
+    Leave
+    /// Where the pointer last was.
+    Press { button: MouseButton }
+    Release { button: MouseButton }
+    /// Positive scrolls down and right.
+    Scroll { dx: f32, dy: f32 }
+    /// The size that the compositor gave it. Before that, bars are as long as their monitor.
+    /// `fonts` is a `bolts.gfx.Fonts.handle` for the surface's scale, since text is a little wider or
+    /// narrower on another one.
+    Resize { width: u32, height: u32, fonts: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SurfaceInput { pub surface: str, pub input: Input }
+
+/// A hash of everything that crosses. Both sides compute it, and it must be the same.
+pub fn abi() -> u64 {
+    let output = bolts.Output { name: "", width: 0, height: 0 }
+    let state = bolts.State {
+        outputs: [output]
+        workspaces: [bolts.Workspace { id: 0, index: 0 }]
+        window: .Some(bolts.Window { title: "", app: "" })
+        clock: bolts.Clock { unix: 0, offset: 0 }
+        theme: bolts.settings.Theme { colors: [bolts.settings.Color { red: 0, green: 0, blue: 0 }] }
+    }
+    let reply = Reply {
+        surfaces: [Surface { id: "", output: "", edge: .Top, size: 0, redraw: false }]
+        actions: [.FocusWorkspace { id: 0 }, .Spawn { command: [] }]
+    }
+    let input = SurfaceInput { surface: "", input: .Enter { x: 0.0, y: 0.0 } }
+    let all = "$VERSION ${std.json.encode(state)} ${std.json.encode(reply)} ${std.json.encode(input)} ${ui.engine.abi_c_header()}"
+    let hash: u64 = 0xCBF2_9CE4_8422_2325
+    for b in std.bytes.of_str(all) { hash = (hash ^ b.to_u64()).wrapping_mul(0x0000_0100_0000_01B3) }
+    hash
+}
+
+/// The addresses of the shell process's functions, and what to give to those that measure. `open`
+/// gets them. `fonts` changes with the surface that is laid out.
+@derive(Copy)
+priv struct Host { reply: u64, frame: u64, measure: u64, metrics: u64, first_fonts: u64, fonts: u64 }
+
+/// Calls into the shell process. The generated code provides it.
+pub extern service Calls {
+    @indirect priv fn reply(f: u64, ctx: u64, bytes: [u8])
+    @indirect priv fn frame(
+        f: u64, ctx: u64, quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], runs: [ui.engine.TextRun], text: [u8]
+        strokes: [ui.engine.StrokeInst], icons: [ui.engine.IconRun], images: [ui.engine.ImageInst], clips: [ui.engine.ClipRect]
+    )
+    @indirect priv fn measure(f: u64, fonts: u64, text: [u8], size: f32, face: u64, family: [u8]) -> f32
+    @indirect priv fn metrics(f: u64, fonts: u64, size: f32, face: u64, mut out: [f32]) -> u64
+}
+
+/// `ui` measures text by calling `blood_ui_measure_text`. The generated code defines that function
+/// with this one, which asks the shell process. `host` is a handle to a [[Host]].
+pub fn measure(host: u64, text: [u8], size: f32, face: u64, family: [u8]) -> f32 needs { Calls } {
+    let h = std.hot.with_box<Host, Host>(host, |h| h)
+    Calls.measure(h.measure, h.fonts, text, size, face, family)
+}
+
+/// The same for `blood_ui_font_metrics`.
+pub fn metrics(host: u64, size: f32, face: u64, mut out: [f32]) -> u64 needs { Calls } {
+    let h = std.hot.with_box<Host, Host>(host, |h| h)
+    Calls.metrics(h.metrics, h.fonts, size, face, mut out)
+}
+
+/// What a click does.
+pub enum Target<Msg> { Run(bolts.Action), Send(Msg) }
+
+@derive(Eq, Show, Copy)
+pub enum Kind { Text, Title, Spacer, Button, Workspace { active: bool, focused: bool, urgent: bool } }
+
+/// One widget. `target` is its place in [[Drawn]]'s targets.
+@derive(Eq, Show)
+pub struct Item { pub key: str, pub text: str, pub kind: Kind, pub target: Option<u32> }
+
+/// A bar as the config described it.
+pub struct Drawn<Msg> {
+    pub surface: Surface
+    pub length: u32
+    pub items: Vec<Item>
+    pub targets: Vec<Target<Msg>>
+}

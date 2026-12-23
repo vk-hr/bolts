@@ -1,0 +1,151 @@
+/// A config that was built into a library. Its crashes come back as errors, and the program goes
+/// on. Libraries stay in memory after they are closed: see docs/specs/reload.md.
+namespace bolts.library
+
+/// Why a library can't be used, or not any more.
+@derive(Eq, Show)
+pub enum Error {
+    /// The file can't be loaded, or it isn't a config.
+    NotLoaded { reason: str }
+    /// It was built for another version of Bolts. Building it again helps.
+    WrongAbi
+    /// The config crashed. `message` is Blood's, with the file and line. From then on only
+    /// [[Library.save]] and [[Library.close]] work.
+    Crashed { message: str }
+    /// The library sent something that isn't an answer.
+    BadReply
+}
+
+/// The error as a sentence for the user.
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .NotLoaded { reason } => "The config could not be loaded: $reason"
+        .WrongAbi => "The config was built for another version of Bolts. Build it again."
+        .Crashed { message } => "The config crashed: $message"
+        .BadReply => "The config sent an answer that makes no sense."
+    }
+}
+
+/// A picture of one surface, ready for `Renderer.draw(frame.buffers, frame.text)`.
+pub struct Frame { pub buffers: ui.engine.FrameBuffers, pub text: Vec<u8> }
+
+/// A surface and the last `Resize` that it got.
+priv struct Sized { surface: bolts.boundary.Surface, size: bolts.boundary.Input }
+
+/// A loaded config.
+pub struct Library {
+    priv functions: Vec<u64>
+    priv crashed: u64
+    priv crash: u64
+    /// Passed to the functions that measure text.
+    priv fonts: u64
+    /// What `open` returned.
+    priv handle: u64 = 0
+    priv broken: Option<Error> = .None
+    priv surfaces: Vec<bolts.boundary.Surface> = []
+    priv sizes: Vec<Sized> = []
+}
+
+/// Stands for a config before there is one. Everything it is asked fails, and [[switch]] replaces it.
+pub fn Library.none() -> Library {
+    Library { functions: [], crashed: 0, crash: 0, fonts: 0, broken: .Some(.NotLoaded { reason: "there is none yet" }) }
+}
+
+/// Loads the file at `path`. Use a new name for each build, because loading the same one again
+/// returns what is already in memory. `fonts` is a `bolts.gfx.Fonts.handle`, for surfaces
+/// that had no `Resize` yet.
+pub fn load(path: str, fonts: u64) -> Library needs { Native } fails { Error } {
+    if path.contains("\0") { fail .NotLoaded { reason: "the path has a zero byte" } }
+    // RTLD_NOW and RTLD_LOCAL: every library has functions of the same names.
+    let library = Native.dlopen("$path\0", 2)
+    if library == 0 { fail .NotLoaded { reason: copy_text(Native.dlerror()) } }
+    let table = Native.dlsym(library, c"bolts_config")
+    let crashed = Native.dlsym(library, c"blood_cdylib_last_trap")
+    let crash = Native.dlsym(library, c"blood_last_trap_msg")
+    if table == 0 || crashed == 0 || crash == 0 { fail .NotLoaded { reason: "$path is not a config" } }
+    let abi = Native.table(table, bolts.boundary.ABI)
+    if abi == 0 || Native.abi(abi) != bolts.boundary.abi() { fail .WrongAbi }
+    let functions = [Native.table(table, which) for which in 0..bolts.boundary.CLOSE + 1]
+    Library { functions, crashed, crash, fonts }
+}
+
+/// Starts the config. `saved` is what [[Library.save]] of the previous one returned. If it is
+/// empty, the config starts from its defaults.
+pub fn Library.open(mut l: Library, saved: [u8], state: bolts.State) -> bolts.boundary.Reply needs { Native } fails { Error } {
+    if l.functions.is_empty() { fail .NotLoaded { reason: "there is none yet" } }
+    let host = [Native.on_reply().raw(), Native.on_frame().raw(), Native.on_measure().raw(), Native.on_metrics().raw(), l.fonts]
+    let text = std.json.encode(state)
+    let f = l.functions[bolts.boundary.OPEN.to_u64()]
+    // A crash loses the handle, and with it everything that this one kept.
+    l.broken = .None
+    l.handle = 0
+    let handle: u64 = 0
+    let in = l.call(|ctx| { handle = Native.open(f, host, ctx, saved, text) }) catch { Crash { message } => fail .Crashed { message } }
+    l.handle = handle
+    l.reply(in.reply)?
+}
+
+/// Sends a new state.
+pub fn Library.set_state(mut l: Library, state: bolts.State) -> bolts.boundary.Reply needs { Native } fails { Error } {
+    let in = l.send(bolts.boundary.STATE, std.json.encode(state))?
+    l.reply(in.reply)?
+}
+
+/// Sends what the user did on a surface, or its new size.
+pub fn Library.input(mut l: Library, surface: str, input: bolts.boundary.Input) -> bolts.boundary.Reply needs { Native } fails { Error } {
+    if input is .Resize { l.remember(surface, input) }
+    let in = l.send(bolts.boundary.INPUT, std.json.encode(bolts.boundary.SurfaceInput { surface: surface.clone(), input }))?
+    l.reply(in.reply)?
+}
+
+/// Draws a surface. Without a surface of that name the frame is empty.
+pub fn Library.draw(mut l: Library, surface: str) -> Frame needs { Native } fails { Error } {
+    let in = l.send(bolts.boundary.DRAW, surface)?
+    move in.frame
+}
+
+/// The user's state as JSON, from the last time that everything worked. Empty if there is none.
+pub fn Library.save(l: Library) -> Vec<u8> needs { Native } {
+    if l.handle == 0 { return [] }
+    let f = l.functions[bolts.boundary.SAVE.to_u64()]
+    let in = l.call(|ctx| Native.save(f, l.handle, ctx)) catch { Crash { .. } => return [] }
+    move in.reply
+}
+
+/// Frees what the config holds. Its code stays in memory.
+pub fn Library.close(move l: Library) needs { Native } {
+    if l.handle != 0 { Native.close(l.functions[bolts.boundary.CLOSE.to_u64()], l.handle) }
+}
+
+priv fn Library.send(mut l: Library, which: u32, bytes: [u8]) -> Inbox needs { Native } fails { Error } {
+    if l.broken is .Some(e) { fail e.clone() }
+    let f = l.functions[which.to_u64()]
+    l.call(|ctx| Native.send(f, l.handle, ctx, bytes)) catch { Crash { message } => {
+        let e = Error.Crashed { message }
+        l.broken = .Some(e.clone())
+        fail e
+    } }
+}
+
+priv struct Crash { message: str }
+
+/// Calls the library, and returns what it sent back meanwhile.
+priv fn Library.call(l: Library, f: |u64| -> ()) -> Inbox needs { Native } fails { Crash } {
+    let ctx = std.hot.box_new<Inbox>(Inbox { frame: Frame { buffers: ui.engine.FrameBuffers.empty(), text: [] } })
+    f(ctx)
+    let in = std.hot.box_into_inner<Inbox>(ctx)
+    if Native.crashed(l.crashed) != 0 { fail Crash { message: copy_text(Native.crash(l.crash)) } }
+    in
+}
+
+priv fn Library.reply(mut l: Library, bytes: [u8]) -> bolts.boundary.Reply fails { Error } {
+    let r = std.json.decode_bytes<bolts.boundary.Reply>(bytes) catch { std.json.Bad { .. } => fail .BadReply }
+    l.surfaces = r.surfaces.clone()
+    l.sizes = [s.clone() for s in l.sizes if l.surfaces.any({ o => o.id == s.surface.id })]
+    r
+}
+
+priv fn Library.remember(mut l: Library, id: str, size: bolts.boundary.Input) {
+    l.sizes = [s.clone() for s in l.sizes if s.surface.id != id]
+    for s in l.surfaces { if s.id == id { l.sizes.push(Sized { surface: s.clone(), size }) } }
+}

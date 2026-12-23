@@ -1,0 +1,167 @@
+/// A config while it runs, inside its library. The generated code holds one and passes it the
+/// user's functions, because closures can't be kept.
+namespace bolts.boundary
+
+/// What `open` returns a handle to. The two are apart so that a crash, which loses what it was
+/// working on, doesn't lose the copy.
+@derive(Copy)
+priv struct Handles { host: u64, config: u64, kept: u64 }
+
+priv struct Config<My, Msg> {
+    state: bolts.State
+    my: My
+    bars: Vec<Drawn<Msg>>
+    canvases: Vec<Canvas>
+}
+
+/// The `State` of a config that has none.
+@derive(Copy, std.Json)
+pub struct Nothing {}
+
+/// Starts a config with the state that `saved` holds as JSON, or from `fresh` if it is empty.
+pub fn open<My: std.Json + std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
+    host: [u64], ctx: u64, saved: [u8], state: [u8], move fresh: My
+    draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()
+) -> u64 needs { Calls } {
+    assert host.len() == 5
+    let h = Host { reply: host[0], frame: host[1], measure: host[2], metrics: host[3], first_fonts: host[4], fonts: host[4] }
+    let reset: Vec<str> = []
+    let my = if saved.is_empty() { move fresh } else { restore(saved, move fresh, mut reset) }
+    let c = Config<My, Msg> { state: read_state(state), my: move my, bars: [], canvases: [] }
+    c.refresh(draw)
+    c.answer(h, ctx, [], move reset)
+    let kept = std.hot.box_new<My>(c.my.clone())
+    std.hot.box_new<Handles>(Handles { host: std.hot.box_new<Host>(h), config: std.hot.box_new<Config<My, Msg>>(move c), kept })
+}
+
+/// Has a new `bolts.State`.
+pub fn set_state<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(handle: u64, ctx: u64, state: [u8], draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) needs { Calls } {
+    let at = handles(handle)
+    let c = std.hot.box_take<Config<My, Msg>>(at.config)
+    c.state = read_state(state)
+    c.refresh(draw)
+    c.answer(host_of(at), ctx, [], [])
+    std.hot.box_put<Config<My, Msg>>(at.config, move c)
+}
+
+pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
+    handle: u64, ctx: u64, bytes: [u8]
+    draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()
+    update: |mut My, move Msg, mut bolts.Cmds<Msg>| -> ()
+) needs { Calls, ui.WindowHost } {
+    let at = handles(handle)
+    let e = std.json.decode_bytes<SurfaceInput>(bytes) catch { std.json.Bad { .. } => broken() }
+    let c = std.hot.box_take<Config<My, Msg>>(at.config)
+    let cmds = bolts.Cmds.new<Msg>()
+    let sent = false
+    // The surface may have closed while this was on its way.
+    for i in 0..c.bars.len() {
+        if c.bars[i].surface.id != e.surface { continue }
+        for hit in c.canvases[i].input(at.host, e.input) {
+            match c.bars[i].targets[hit.to_u64()] {
+                .Run(action) => cmds.run(action.clone())
+                .Send(msg) => {
+                    update(mut c.my, msg.clone(), mut cmds)
+                    sent = true
+                }
+            }
+        }
+        break
+    }
+    if sent { c.refresh(draw) }
+    c.answer(host_of(at), ctx, cmds.into_actions(), [])
+    // Only a state that could be shown is worth keeping.
+    if sent { std.hot.with_box_mut<My, ()>(at.kept, |mut kept| { kept = c.my.clone() }) }
+    std.hot.box_put<Config<My, Msg>>(at.config, move c)
+}
+
+/// Sends the frame of the surface `id` to the shell process.
+pub fn draw<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(handle: u64, ctx: u64, id: [u8]) needs { Calls, ui.WindowHost } {
+    let at = handles(handle)
+    let c = std.hot.box_take<Config<My, Msg>>(at.config)
+    for i in 0..c.bars.len() {
+        if std.bytes.eq(c.bars[i].surface.id, id) { c.canvases[i].draw(at.host, ctx, host_of(at).frame) }
+    }
+    std.hot.box_put<Config<My, Msg>>(at.config, move c)
+}
+
+/// Sends the user's state as JSON. This works after a crash too.
+pub fn save<My: std.Json + std.Clone + std.Storable>(handle: u64, ctx: u64) needs { Calls } {
+    let at = handles(handle)
+    let text = std.hot.with_box<My, str>(at.kept, |my| std.json.encode<My>(my))
+    Calls.reply(host_of(at).reply, ctx, text)
+}
+
+/// Frees everything, except what a crash left behind.
+pub fn close<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(handle: u64) {
+    let at = handles(handle)
+    let _ = std.hot.try_box_drop<Config<My, Msg>>(at.config)
+    std.hot.box_drop<My>(at.kept)
+    std.hot.box_drop<Host>(at.host)
+    std.hot.box_drop<Handles>(handle)
+}
+
+priv fn handles(handle: u64) -> Handles { std.hot.with_box<Handles, Handles>(handle, |h| h) }
+priv fn host_of(at: Handles) -> Host { std.hot.with_box<Host, Host>(at.host, |h| h) }
+
+/// Both sides have the same types if `abi` is the same, so this never happens. If it does, the
+/// shell process sees it as a crash.
+priv fn read_state(bytes: [u8]) -> bolts.State { std.json.decode_bytes<bolts.State>(bytes) catch { std.json.Bad { .. } => broken() } }
+priv fn broken<T>() -> T {
+    assert false
+    broken<T>()
+}
+
+/// Runs the user's `shell`, and matches the result with what is open.
+priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) {
+    let shell = bolts.Shell.new<Msg>(c.state)
+    // Copies, because Blood would take what comes back for a view of what it was given.
+    draw(c.state.clone(), c.my.clone(), mut shell)
+    let bars = shell.into_bars()
+    let old = std.mem.take(mut c.canvases)
+    let ids = [b.surface.id.clone() for b in c.bars]
+    for b in bars {
+        let upright = b.surface.edge is .Left | .Right
+        let (width, height) = if upright { (b.surface.size, b.length) } else { (b.length, b.surface.size) }
+        let found = for i in 0..ids.len() { if ids[i] == b.surface.id { break Option.Some(i) } } else { Option<u64>.None }
+        match found {
+            .Some(i) => {
+                let _ = ids.remove(i) catch { NotFound => broken<str>() }
+                let canvas = old.remove(i) catch { NotFound => broken<Canvas>() }
+                canvas.show(b.items, c.state.theme)
+                canvas.suggest(width, height)
+                c.canvases.push(move canvas)
+            }
+            .None => c.canvases.push(Canvas.open(b.items, c.state.theme, upright, width, height))
+        }
+    }
+    c.bars = move bars
+}
+
+priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move actions: Vec<bolts.Action>, move reset: Vec<str>) needs { Calls } {
+    let surfaces: Vec<Surface> = []
+    for i in 0..c.bars.len() { surfaces.push(Surface { redraw: c.canvases[i].needs_drawing(), ..c.bars[i].surface.clone() }) }
+    Calls.reply(host.reply, ctx, std.json.encode(Reply { surfaces, actions: move actions, reset: move reset }))
+}
+
+/// Reads what the previous build saved. New fields get their defaults and unknown ones are left
+/// out. If it doesn't fit, each top-level field is tried on its own.
+priv fn restore<My: std.Json>(saved: [u8], move fresh: My, mut reset: Vec<str>) -> My {
+    let whole = try { Option.Some(std.json.decode_bytes<My>(saved)?) } catch { std.json.Bad { .. } => Option<My>.None }
+    if whole is .Some(my) { return my }
+    let good = std.json.object()
+    match std.json.decode_bytes<std.json.Value>(saved) catch { std.json.Bad { .. } => std.json.Value.Null } {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let one = std.json.object()
+                one.push(keys[i], values[i].clone())
+                let text = std.json.encode<std.json.Value>(one.finish())
+                if try { let _ = std.json.decode<My>(text)?; true } catch { std.json.Bad { .. } => false } {
+                    good.push(keys[i], values[i].clone())
+                } else { reset.push(keys[i].clone()) }
+            }
+        }
+        _ => ()
+    }
+    std.json.decode<My>(std.json.encode<std.json.Value>(good.finish())) catch { std.json.Bad { .. } => fresh }
+}

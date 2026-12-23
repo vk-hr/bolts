@@ -1,0 +1,35 @@
+namespace bolts
+
+priv fn state(name: str) -> State {
+    State { outputs: [Output { name: name.clone(), width: 100, height: 50 }], clock: Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+}
+
+test "every bar has an id of its own" {
+    let s = state("eDP-1")
+    let v = Shell.new<()>(s)
+    v.bar(s.primary(), .Top, 32) { mut _b => () }
+    v.bar(s.primary(), .Top, 20) { mut _b => () }
+    v.bar(s.primary(), .Left, 20) { mut _b => () }
+    let bars = v.into_bars()
+    assert [b.surface.id.clone() for b in bars] == ["eDP-1:top", "eDP-1:top:2", "eDP-1:left"]
+    assert [b.length for b in bars] == [100, 100, 50]
+}
+
+test "without a monitor there is no bar" {
+    let s = State { outputs: [], ..state("") }
+    let v = Shell.new<()>(s)
+    v.bar(s.primary(), .Top, 32) { mut _b => () }
+    assert v.into_bars().is_empty()
+}
+
+test "text from other programs stays on one line and is not endless" {
+    let s = State { window: .Some(Window { title: "one\ntwo\t\u{7f}three", app: "" }), ..state("eDP-1") }
+    let v = Shell.new<()>(s)
+    v.bar(s.primary(), .Top, 32) { mut b =>
+        b.title()
+        b.text("é".repeat(100_000))
+    }
+    let bars = v.into_bars()
+    assert bars[0].items[0].text == "one two  three"
+    assert bars[0].items[1].text.len() == 1024
+}

@@ -3,5 +3,5 @@ Package {
     name: "bolts"
     caps: []
     deps: [Dep { name: "ui", allow_ffi: true }, Dep { name: "bolts.settings" }]
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["@indirect"] }
 }

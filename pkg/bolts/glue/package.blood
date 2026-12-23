@@ -1,0 +1,6 @@
+/// `bolts.glue`: writes the code that turns a user's config into a library. It does no I/O.
+Package {
+    name: "bolts.glue"
+    caps: []
+    deps: []
+}

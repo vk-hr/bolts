@@ -1,0 +1,6 @@
+/// The `shell` folder of a config: a bar with workspaces, the window's title and a clock.
+Package {
+    name: "shell"
+    caps: []
+    deps: [Dep { name: "bolts", allow_ffi: true }]
+}

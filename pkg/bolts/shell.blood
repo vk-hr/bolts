@@ -1,0 +1,119 @@
+/// What a config writes with: a [[Shell]] with bars in it, and widgets in the bars.
+namespace bolts
+
+/// The side of a monitor.
+@derive(Eq, Show, Copy, std.Json)
+pub enum Edge { Top, Bottom, Left, Right }
+
+/// Describes the whole desktop. `Msg` is the config's own message type, if it has one.
+pub struct Shell<Msg = ()> {
+    priv state: State
+    priv bars: Vec<bolts.boundary.Drawn<Msg>>
+}
+
+/// What a bar shows, from left to right.
+pub struct Bar<Msg = ()> {
+    priv state: State
+    priv items: Vec<bolts.boundary.Item>
+    priv targets: Vec<bolts.boundary.Target<Msg>>
+}
+
+/// Collects what `update` asks for.
+pub struct Cmds<Msg = ()> {
+    priv actions: Vec<Action>
+    // Keeps `Msg` in the type, for commands that answer with a message.
+    priv messages: Vec<Msg>
+}
+
+/// Has Bolts do something, after `update` returns.
+pub fn Cmds.run<Msg>(mut c: Cmds<Msg>, move action: Action) { c.actions.push(move action) }
+
+/// The first monitor. If none is connected it has no name, and nothing opens on it.
+pub fn State.primary(s: State) -> Output {
+    if s.outputs.is_empty() { Output { name: "", width: 0, height: 0 } } else { s.outputs[0].clone() }
+}
+
+/// A bar along `edge` that keeps windows off its `size` logical pixels.
+pub fn Shell.bar<Msg>(mut v: Shell<Msg>, output: Output, edge: Edge, size: u32, body: |mut Bar<Msg>| -> ()) {
+    if output.name.is_empty() { return }
+    let bar = Bar<Msg> { state: v.state.clone(), items: [], targets: [] }
+    body(mut bar)
+    // Two bars may share an edge.
+    let side = match edge { .Top => "top", .Bottom => "bottom", .Left => "left", .Right => "right" }
+    let place = "${output.name}:$side"
+    let same: u64 = 0
+    for b in v.bars { if b.surface.output == output.name && b.surface.edge == edge { same += 1 } }
+    let id = if same == 0 { place } else { "$place:${same + 1}" }
+    let length = if edge is .Top | .Bottom { output.width } else { output.height }
+    v.bars.push(bolts.boundary.Drawn<Msg> {
+        surface: bolts.boundary.Surface { id, output: output.name.clone(), edge, size, redraw: true }
+        length, items: move bar.items, targets: move bar.targets
+    })
+}
+
+priv fn Bar.add<Msg>(mut b: Bar<Msg>, key: str, text: str, kind: bolts.boundary.Kind) {
+    b.items.push(bolts.boundary.Item { key: key.clone(), text: one_line(text), kind, target: .None })
+}
+
+priv fn Bar.press<Msg>(mut b: Bar<Msg>, key: str, text: str, kind: bolts.boundary.Kind, move target: bolts.boundary.Target<Msg>) {
+    let at = b.targets.len()
+    b.targets.push(move target)
+    b.items.push(bolts.boundary.Item { key: key.clone(), text: one_line(text), kind, target: .Some(at.to_u32()) })
+}
+
+/// Text on one line.
+pub fn Bar.text<Msg>(mut b: Bar<Msg>, text: str) { b.add("${b.items.len()}", text, .Text) }
+
+/// Text that has `action` done when clicked.
+pub fn Bar.button<Msg>(mut b: Bar<Msg>, text: str, move action: Action) {
+    b.press("${b.items.len()}", text, .Button, .Run(move action))
+}
+
+/// Text that sends `msg` to the config's `update` when clicked.
+pub fn Bar.send<Msg>(mut b: Bar<Msg>, text: str, move msg: Msg) {
+    b.press("${b.items.len()}", text, .Button, .Send(move msg))
+}
+
+/// Empty room that pushes what is around it apart. Several share the room.
+pub fn Bar.spacer<Msg>(mut b: Bar<Msg>) { b.add("${b.items.len()}", "", .Spacer) }
+
+/// The workspaces of `output`. A click goes to one.
+pub fn Bar.workspaces<Msg>(mut b: Bar<Msg>, output: Output) {
+    let place = b.items.len()
+    let found: Vec<Workspace> = []
+    for w in b.state.workspaces {
+        if w.output is .Some(name) && name == output.name { found.push(w.clone()) }
+    }
+    for w in found {
+        let label = w.name ?? "${w.index}"
+        let kind = bolts.boundary.Kind.Workspace { active: w.active, focused: w.focused, urgent: w.urgent }
+        // Named by id, so a press stays on its workspace when others come and go.
+        b.press("$place.${w.id}", label, kind, .Run(.FocusWorkspace { id: w.id }))
+    }
+}
+
+/// The title of the focused window. It is cut off where the bar has no more room.
+pub fn Bar.title<Msg>(mut b: Bar<Msg>) {
+    let title = match b.state.window { .Some(w) => w.title.clone(), .None => "" }
+    b.add("${b.items.len()}", title, .Title)
+}
+
+/// No bar can show more, and measuring a title of megabytes would take a while.
+priv const LONGEST: u64 = 1024
+
+/// Titles come from other programs: line breaks and other control characters become spaces.
+priv fn one_line(text: str) -> str {
+    let end = text.floor_char_boundary(std.num.min(text.len(), LONGEST))
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let b = text.byte(i)
+        out.push_byte(if b < 32 || b == 127 { ' ' } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+/// For the generated code: a shell for `state` to describe.
+fn Shell.new<Msg>(state: State) -> Shell<Msg> { Shell<Msg> { state: state.clone(), bars: [] } }
+fn Shell.into_bars<Msg>(move v: Shell<Msg>) -> Vec<bolts.boundary.Drawn<Msg>> { move v.bars }
+fn Cmds.new<Msg>() -> Cmds<Msg> { Cmds<Msg> { actions: [], messages: [] } }
+fn Cmds.into_actions<Msg>(move c: Cmds<Msg>) -> Vec<Action> { move c.actions }
