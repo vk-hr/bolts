@@ -3,6 +3,8 @@ namespace bolts.host
 
 /// More bytes than one message may have. An image in a notification is the largest thing we want.
 const MAX_MESSAGE: u64 = 16_777_216
+/// More than the largest menu needs, and read in some 25 ms.
+const MAX_VALUES: u64 = 100_000
 /// The longest time between two tries, in seconds.
 const MAX_WAIT: u64 = 30
 
@@ -54,6 +56,7 @@ fn Bus.connect(mut b: Bus, now: u64) -> bool needs { Native, std.os.Libc, std.sy
     if b.fd < 0 { b.fail_with(now, std.sys.io_of(why, "").kind.message()); return false }
     b.connection = dbus.Connection.new()
     b.connection.max_message = MAX_MESSAGE
+    b.connection.max_values = MAX_VALUES
     true
 }
 

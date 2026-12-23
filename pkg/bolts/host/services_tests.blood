@@ -17,7 +17,7 @@ test "a bus may be missing, refuse us, and come back" {
         let listener = std.sys.Unix.listen(path, 0)?
         defer std.sys.Net.close_quiet(move listener)
         assert b.connect(now) && b.wake_at() is .None
-        assert b.connection.max_message == MAX_MESSAGE && b.wants_write()
+        assert b.connection.max_message == MAX_MESSAGE && b.connection.max_values == MAX_VALUES && b.wants_write()
         b.send()
         assert !b.wants_write()
         {

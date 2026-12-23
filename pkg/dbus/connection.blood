@@ -8,8 +8,11 @@ namespace dbus
 /// and says `Hello` by itself. You can make calls right away, and they are sent after that.
 pub struct Connection {
     /// The longest message to accept, in bytes. A longer one is skipped, since any program can
-    /// send us one. If it was an answer, it never comes. Decoded values can take 40 times as much memory as the message.
+    /// send us one. If it was an answer, it never comes.
     pub max_message: u64 = MAX_MESSAGE
+    /// A message with more values than this is skipped too. An item of a list, a field and a
+    /// variant are values; all the bytes of an `ay` are one. Each takes some 400 bytes of memory.
+    pub max_values: u64 = 1_000_000
     priv arrived: std.bytes.Bytes
     /// Where in `arrived` the unread part starts.
     priv at: u64 = 0
@@ -192,7 +195,7 @@ priv fn Connection.receive(mut c: Connection) -> Received fails { Invalid } {
         return .Skipped
     }
     if bytes.len() < size { return .Nothing }
-    let m = Message.decode(bytes[..size])?
+    let m = Message.decode_some(bytes[..size], c.max_values)?
     c.at += size
     if move m is .Some(message) { .Arrived(message) } else { .Skipped }
 }
