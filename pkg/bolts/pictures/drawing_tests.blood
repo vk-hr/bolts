@@ -1,0 +1,81 @@
+namespace bolts.pictures.drawing_tests
+
+priv const NS: str = "xmlns=\"http://www.w3.org/2000/svg\""
+
+priv fn draw(inside: str, size: u32) -> bolts.pictures.Pixels fails { bolts.pictures.Error } {
+    bolts.pictures.decode("<svg $NS viewBox=\"0 0 10 10\">$inside</svg>", size)?
+}
+
+/// The middle pixel of a drawing.
+priv fn middle(inside: str) -> [u8; 4] fails { bolts.pictures.Error } {
+    bolts.pictures.pictures_tests.at(draw(inside, 10)?, 5, 5)
+}
+
+test "an svg is drawn at the size asked for, in its own shape" {
+    for (box, size, width, height) in [
+        ("0 0 10 10", 64u32, 64u32, 64u32), ("0 0 20 10", 64, 64, 32), ("0 0 10 20", 64, 32, 64)
+        ("0 0 1 100000", 64, 1, 64), ("0 0 100000 1", 64, 64, 1), ("0 0 10 10", 9999, 256, 256), ("0 0 10 10", 0, 1, 1)
+    ] {
+        let p = bolts.pictures.decode("<svg $NS viewBox=\"$box\"/>", size)?
+        assert (p.width, p.height) == (width, height)
+        assert p.rgba.len() == (width * height * 4).to_u64()
+    }
+}
+
+test "a class colors an icon, as in Breeze and Papirus" {
+    let sheet = "<style type=\"text/css\">/* .Text{color:red} */ .Text { color:#dfdfdf; } .Accent, .b { fill:#0000ff; x:y }</style>"
+    let shape = "d=\"M0 0h10v10H0z\""
+    assert middle("$sheet<path style=\"fill:currentColor\" class=\"ColorScheme Text\" $shape/>")? == [0xdf, 0xdf, 0xdf, 255]
+    // A class goes before an attribute, and a style before both.
+    assert middle("$sheet<path class=\"b\" fill=\"red\" $shape/>")? == [0, 0, 255, 255]
+    assert middle("$sheet<path class=\"b\" style=\"fill:#00ff00\" $shape></path>")? == [0, 255, 0, 255]
+    assert middle("$sheet<path class=\"unknown\" $shape/>")? == [0, 0, 0, 255]
+    assert middle("<style><![CDATA[.a{fill:#00ff00}]]></style><g class=\"a\"><path $shape/></g>")? == [0, 255, 0, 255]
+}
+
+test "a radial gradient keeps its colors" {
+    let p = middle("<radialGradient id=\"a\"><stop stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#ff0000\"/></radialGradient><circle cx=\"5\" cy=\"5\" r=\"5\" fill=\"url(#a)\"/>")?
+    assert p == [255, 0, 0, 255]
+}
+
+test "damaged svg" {
+    for text in ["<svg><path", "<svg><path d=\"M0\"", "<svg><a b=c/></svg>", "<svg>&#0;<", "<svg><a b=\"<\"/></svg>"] {
+        assert try { bolts.pictures.decode(text, 64)? } is .Err(bolts.pictures.Error.Damaged)
+    }
+    // These are fine as XML, so what makes sense of them is drawn.
+    for inside in [
+        "<path d=\"M nan 1e999 L\"/>", "<path d=\"zzz\" fill=\"url(#\"/>", "<use href=\"#\"/>", "<style>}{ .{ } .a{</style><g class=\"a\"/>"
+        "<rect width=\"-1\" height=\"1e308\"/>", "<g transform=\"scale(1e308) scale(1e308)\"><path stroke=\"red\" d=\"M0 0h9\"/></g>", "</g></g>"
+    ] { assert draw(inside, 16)?.width == 16 }
+    for box in ["0 0 0 0", "0 0 -1 5", "nan", "0 0 1e308 1e-308"] {
+        let _ = try { bolts.pictures.decode("<svg $NS viewBox=\"$box\"/>", 16)?.width } catch { bolts.pictures.Error.Unsupported | bolts.pictures.Error.Damaged | bolts.pictures.Error.TooLarge => 0u32 }
+    }
+}
+
+test "more drawing than an icon needs is refused, also through use" {
+    let nested = "<path id=\"a0\" d=\"M0 0h9v9z\"/>"
+    for i in 1..12 {
+        let below = i - 1
+        nested.push("<g id=\"a$i\">")
+        for _ in 0..10 { nested.push("<use href=\"#a$below\"/>") }
+        nested.push("</g>")
+    }
+    assert try { draw(nested, 16)? } is .Err(bolts.pictures.Error.TooLarge)
+
+    let many = ""
+    for _ in 0..3000 { many.push("<g/>") }
+    assert try { draw(many, 16)? } is .Err(bolts.pictures.Error.TooLarge)
+
+    let long = "<!--"
+    for _ in 0..60000 { long.push("0123456789") }
+    assert try { draw("$long-->", 16)? } is .Err(bolts.pictures.Error.TooLarge)
+
+    // One that draws itself again is only strange.
+    assert draw("<g id=\"a\"><use href=\"#a\"/><path d=\"M0 0h10v10H0z\"/></g>", 16)?.width == 16
+}
+
+test "a class can't bring in anything but looks" {
+    // Were the `href` written into the tag, the count of what there is to draw would miss it.
+    let p = middle("<style>.a{href:#b;id:b;transform:scale(0)}</style><path id=\"b\" class=\"a\" d=\"M0 0h10v10H0z\"/>")?
+    assert p == [0, 0, 0, 255]
+}

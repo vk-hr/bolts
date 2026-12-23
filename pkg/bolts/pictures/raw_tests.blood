@@ -1,0 +1,54 @@
+namespace bolts.pictures.raw_tests
+
+/// A square of one color.
+priv fn square(side: i32, argb: [u8; 4]) -> bolts.pictures.Pixmap {
+    let bytes: Vec<u8> = []
+    for _ in 0..side * side { for b in argb { bytes.push(b) } }
+    bolts.pictures.Pixmap { width: side, height: side, argb: bytes }
+}
+
+test "the smallest pixmap that is large enough, else the largest" {
+    let all = [square(16, [255, 16, 0, 0]), square(64, [255, 64, 0, 0]), square(32, [128, 32, 1, 2]), square(22, [255, 22, 0, 0])]
+    for (size, side, red) in [(16u32, 16u32, 16u8), (20, 20, 22), (22, 22, 22), (24, 24, 32), (48, 48, 64), (200, 64, 64)] {
+        let p = bolts.pictures.from_pixmaps(all, size)?
+        assert (p.width, p.height) == (side, side)
+        assert p.rgba[0] == red
+    }
+    assert bolts.pictures.from_pixmaps(all, 32)?.rgba[0..4] == [32, 1, 2, 128]
+}
+
+test "pixmaps whose bytes don't match are skipped" {
+    let good = square(4, [255, 1, 2, 3])
+    let bad = [
+        bolts.pictures.Pixmap { width: 0, height: 0, argb: [] }
+        bolts.pictures.Pixmap { width: 5, height: 5, argb: [1, 2, 3] }
+        bolts.pictures.Pixmap { width: -1, height: -1, argb: [1, 2, 3, 4] }
+        bolts.pictures.Pixmap { width: 2147483647, height: 2147483647, argb: [1, 2, 3, 4] }
+    ]
+    assert try { bolts.pictures.from_pixmaps(bad, 5)? } is .Err(bolts.pictures.Error.Damaged)
+    assert try { bolts.pictures.from_pixmaps([], 5)? } is .Err(bolts.pictures.Error.Damaged)
+    assert bolts.pictures.from_pixmaps([bad[1].clone(), good], 5)?.width == 4
+}
+
+priv fn image(width: i32, height: i32, rowstride: i32, has_alpha: bool, data: Vec<u8>) -> bolts.pictures.ImageData {
+    bolts.pictures.ImageData { width, height, rowstride, has_alpha, bits_per_sample: 8, channels: if has_alpha { 4 } else { 3 }, data: data.clone() }
+}
+
+test "image-data with and without alpha, and with padding" {
+    assert bolts.pictures.from_image_data(image(1, 2, 4, true, [1, 2, 3, 4, 5, 6, 7, 8]), 64)?.rgba == [1, 2, 3, 4, 5, 6, 7, 8]
+    // Rows of 8 bytes, of which 6 are pixels. The last one ends early, as GdkPixbuf's do.
+    let p = bolts.pictures.from_image_data(image(2, 2, 8, false, [1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12]), 64)?
+    assert (p.width, p.height) == (2, 2)
+    assert p.rgba == [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
+}
+
+test "image-data that contradicts itself" {
+    let most: i32 = 2147483647
+    for bad in [
+        image(2, 2, 6, false, [1, 2, 3]), image(2, 1, 3, false, [1, 2, 3, 4, 5, 6]), image(0, 1, 3, false, [1, 2, 3])
+        image(1, -1, 3, false, [1, 2, 3]), image(most, most, most, true, [1, 2, 3, 4]), image(1, most, most, true, [1, 2, 3, 4])
+    ] { assert try { bolts.pictures.from_image_data(bad, 64)? } is .Err(bolts.pictures.Error.Damaged) }
+    let deep = bolts.pictures.ImageData { bits_per_sample: 16, ..image(1, 1, 3, false, [1, 2, 3]) }
+    let odd = bolts.pictures.ImageData { channels: 4, ..image(1, 1, 3, false, [1, 2, 3]) }
+    for bad in [deep, odd] { assert try { bolts.pictures.from_image_data(bad, 64)? } is .Err(bolts.pictures.Error.Unsupported) }
+}
