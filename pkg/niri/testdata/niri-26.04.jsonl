@@ -1,0 +1,32 @@
+{"Ok":"Handled"}
+{"WorkspacesChanged":{"workspaces":[{"id":2,"idx":2,"name":"chat","output":"winit","is_urgent":false,"is_active":false,"is_focused":false,"active_window_id":null},{"id":1,"idx":1,"name":"web","output":"winit","is_urgent":false,"is_active":true,"is_focused":true,"active_window_id":2},{"id":3,"idx":3,"name":null,"output":"winit","is_urgent":false,"is_active":false,"is_focused":false,"active_window_id":null}]}}
+{"WindowsChanged":{"windows":[{"id":2,"title":"First window","app_id":"first","pid":1765280,"workspace_id":1,"is_focused":true,"is_floating":false,"is_urgent":false,"layout":{"pos_in_scrolling_layout":[1,1],"tile_size":[612.0,656.0],"window_size":[612,656],"tile_pos_in_workspace_view":[16.0,16.0],"window_offset_in_tile":[0.0,0.0]},"focus_timestamp":{"secs":583818,"nanos":238537555}}]}}
+{"KeyboardLayoutsChanged":{"keyboard_layouts":{"names":["English (US)"],"current_idx":0}}}
+{"OverviewOpenedOrClosed":{"is_open":false}}
+{"ConfigLoaded":{"failed":false}}
+{"CastsChanged":{"casts":[]}}
+{"TouchpadToggled":{"on":true}}
+{"WorkspaceActiveWindowChanged":{"workspace_id":1,"active_window_id":3}}
+{"WindowOpenedOrChanged":{"window":{"id":3,"title":"Ünïcode \"quoted\" 🦀","app_id":"second","pid":1765307,"workspace_id":1,"is_focused":true,"is_floating":false,"is_urgent":false,"layout":{"pos_in_scrolling_layout":[2,1],"tile_size":[612.0,656.0],"window_size":[612,656],"tile_pos_in_workspace_view":[644.0,16.0],"window_offset_in_tile":[0.0,0.0]},"focus_timestamp":{"secs":583819,"nanos":729009185}}}}
+{"WorkspaceActiveWindowChanged":{"workspace_id":1,"active_window_id":2}}
+{"WindowFocusChanged":{"id":2}}
+{"WorkspaceActivated":{"id":2,"focused":true}}
+{"WindowFocusChanged":{"id":null}}
+{"WindowFocusTimestampChanged":{"id":2,"focus_timestamp":{"secs":583820,"nanos":711242222}}}
+{"WorkspaceActivated":{"id":1,"focused":true}}
+{"WindowFocusChanged":{"id":2}}
+{"WorkspacesChanged":{"workspaces":[{"id":1,"idx":1,"name":"work","output":"winit","is_urgent":false,"is_active":true,"is_focused":true,"active_window_id":2},{"id":2,"idx":2,"name":"chat","output":"winit","is_urgent":false,"is_active":false,"is_focused":false,"active_window_id":null},{"id":3,"idx":3,"name":null,"output":"winit","is_urgent":false,"is_active":false,"is_focused":false,"active_window_id":null}]}}
+{"WindowFocusTimestampChanged":{"id":2,"focus_timestamp":{"secs":583821,"nanos":536749816}}}
+{"WorkspaceActiveWindowChanged":{"workspace_id":1,"active_window_id":3}}
+{"WindowFocusChanged":{"id":3}}
+{"WindowFocusChanged":{"id":null}}
+{"OverviewOpenedOrClosed":{"is_open":true}}
+{"WindowFocusTimestampChanged":{"id":3,"focus_timestamp":{"secs":583822,"nanos":363015892}}}
+{"WindowFocusChanged":{"id":3}}
+{"OverviewOpenedOrClosed":{"is_open":false}}
+{"WorkspaceActiveWindowChanged":{"workspace_id":1,"active_window_id":2}}
+{"WindowFocusChanged":{"id":2}}
+{"WindowClosed":{"id":3}}
+{"WorkspaceActivated":{"id":2,"focused":true}}
+{"WindowFocusChanged":{"id":null}}
+{"WindowFocusTimestampChanged":{"id":2,"focus_timestamp":{"secs":583823,"nanos":605019239}}}

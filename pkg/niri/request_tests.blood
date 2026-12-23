@@ -1,0 +1,19 @@
+namespace niri.request_tests
+
+test "requests are one line of JSON" {
+    assert niri.Request.EventStream.encode() == "\"EventStream\"\n"
+    assert niri.Request.FocusWorkspace { id: 5 }.encode() == "{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Id\":5}}}}\n"
+}
+
+// These replies came from niri 26.04.
+test "replies" {
+    assert niri.Reply.decode(r#"{"Ok":"Handled"}"#)? == .Handled
+    assert niri.Reply.decode(r#"{"Err":"error parsing request"}"#)? == .Refused { message: "error parsing request" }
+    assert niri.Reply.decode(r#"{"Ok":{"Version":"26.04 (c8c137d)"}}"#)? == .Data { json: r#"{"Version":"26.04 (c8c137d)"}"# }
+}
+
+test "something else is not a reply" {
+    for line in ["{}", "[]", "", "\"Handled\""] {
+        assert (try { let _ = niri.Reply.decode(line)?; false } catch { std.json.Bad { .. } => true })
+    }
+}

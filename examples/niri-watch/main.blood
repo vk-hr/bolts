@@ -1,0 +1,66 @@
+/// Prints niri's workspaces and the focused window whenever they change, or focuses a workspace.
+///
+///     niri-watch
+///     niri-watch focus ID
+namespace niri_watch
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(path) = std.sys.Env.var("NIRI_SOCKET") else {
+        std.sys.Stdio.eprintln("NIRI_SOCKET is not set. Is niri running?")
+        return 1
+    }
+    let socket = std.sys.Unix.connect(path)?
+    defer { std.sys.Net.close(move socket) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not close the socket") } }
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "focus" {
+        let id = std.num.parse_u64(args[1]) catch { std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("not an id: ${args[1]}"); return 2 } }
+        return focus(socket, id)?
+    }
+    watch(socket)?
+}
+
+fn focus(socket: std.os.Fd, id: u64) -> u8 needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Net.send(socket, niri.Request.FocusWorkspace { id }.encode())?
+    let answer = std.bytes.Bytes.new()
+    while answer.is_empty() || answer.view_of()[answer.len() - 1] != '\n' {
+        if std.sys.Net.recv_upto(socket, mut answer, 4096)? == 0 { break }
+    }
+    match niri.Reply.decode(answer.view_of()) catch { b => .Refused { message: b.format() } } {
+        .Refused { message } => { std.sys.Stdio.eprintln("niri: $message"); 1 }
+        _ => 0
+    }
+}
+
+fn watch(socket: std.os.Fd) -> u8 needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Net.send(socket, niri.Request.EventStream.encode())?
+    let reader = niri.EventReader.new()
+    let state = niri.State {}
+    let shown = ""
+    loop {
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(socket, mut bytes, 65536)? == 0 { return 0 }
+        reader.feed(bytes.view_of())
+        while reader.next() is .Some(m) {
+            match m {
+                .Event { event } => state.apply(event.clone())
+                .Refused { message } => { std.sys.Stdio.eprintln("niri: $message"); return 1 }
+                .Invalid { reason, .. } => std.sys.Stdio.eprintln("skipped a line: $reason")
+                .Started | .Unknown => ()
+            }
+        }
+        let now = line(state)
+        if now != shown { std.sys.Stdio.write_out("$now\n")?; shown = now }
+    }
+}
+
+/// `[1 web] 2 chat 3 | Window title`, with the focused workspace in brackets.
+fn line(s: niri.State) -> str {
+    let out = ""
+    for w in s.workspaces {
+        let label = if w.name is .Some(n) { "${w.idx} $n" } else { "${w.idx}" }
+        out.push(if w.is_focused { "[$label] " } else { "$label " })
+    }
+    out.push("| ")
+    if s.focused_window() is .Some(w) { out.push(w.title ?? "") }
+    out
+}

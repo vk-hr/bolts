@@ -1,0 +1,78 @@
+/// Turns the bytes of an event stream into messages, in whatever pieces they arrive.
+namespace niri
+
+/// One line of an event stream.
+@derive(Eq, Show)
+pub enum Message {
+    /// Niri accepted the request. Its full state follows.
+    Started
+    /// Niri refused to send events.
+    Refused { message: str }
+    Event { event: Event }
+    /// An event this library doesn't know. Niri adds them between versions, so this is normal.
+    Unknown
+    /// Not a line niri should send. Log it and go on: the next line is read on its own.
+    Invalid { line: str, reason: str }
+}
+
+/// Reads one connection. Make a new one after reconnecting.
+pub struct EventReader {
+    priv buffer: std.bytes.Bytes
+    /// Where in `buffer` the unread part starts.
+    priv at: u64
+    /// Everything before this has been searched for a newline.
+    priv searched: u64
+    priv started: bool
+}
+
+pub fn EventReader.new() -> EventReader {
+    EventReader { buffer: std.bytes.Bytes.new(), at: 0, searched: 0, started: false }
+}
+
+/// Adds bytes from the socket. Then call [[EventReader.next]] until it returns `.None`.
+pub fn EventReader.feed(mut r: EventReader, bytes: [u8]) {
+    if r.at > 0 {
+        r.buffer.consume(r.at)
+        r.searched -= r.at
+        r.at = 0
+    }
+    r.buffer.push_bytes(bytes)
+}
+
+/// The next complete message, or `.None` until more bytes arrive.
+pub fn EventReader.next(mut r: EventReader) -> Option<Message> {
+    let bytes = r.buffer.view_of()
+    let end = std.bytes.find_byte(bytes, r.searched, bytes.len(), '\n')
+    if end == bytes.len() { r.searched = end; return .None }
+    let line = bytes[r.at..end]
+    let message = if r.started { read_event(line) } else { read_start(line) }
+    r.started = true
+    r.at = end + 1
+    r.searched = r.at
+    .Some(message)
+}
+
+/// The first line is the reply to the request.
+priv fn read_start(line: [u8]) -> Message {
+    let reply = Reply.decode(line) catch { b => return invalid(line, b) }
+    match move reply {
+        .Refused { message } => .Refused { message: move message }
+        _ => .Started
+    }
+}
+
+priv fn read_event(line: [u8]) -> Message {
+    try { .Event { event: std.json.decode_bytes<Event>(line)? } } catch { b => {
+        // An unknown name is refused before anything inside it, so no field is named.
+        if b.field is .None && b.expected == "Event" && b.found is .Str && is_json(line) { .Unknown } else { invalid(line, b) }
+    } }
+}
+
+priv fn is_json(line: [u8]) -> bool {
+    let c = std.json.Cursor.new(line)
+    try { c.skip_value()?; c.at_end() } catch { std.json.Bad { .. } => false }
+}
+
+priv fn invalid(line: [u8], b: std.json.Bad) -> Message {
+    .Invalid { line: std.text.from_utf8_lossy(line), reason: b.format() }
+}

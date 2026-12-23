@@ -1,0 +1,51 @@
+/// What niri says about workspaces and windows. The names and rules follow niri's own `niri-ipc`
+/// crate at 26.04. Fields that aren't listed here are skipped when reading.
+namespace niri
+
+/// A workspace. `id` stays the same for its whole life. `idx` is its place on its output and
+/// changes when workspaces move.
+@derive(std.Json, Eq, Show)
+pub struct Workspace {
+    pub id: u64
+    pub idx: u64
+    pub name: Option<str>
+    /// `.None` while no output is connected.
+    pub output: Option<str>
+    pub is_urgent: bool = false
+    /// Shown on its output. Each output has one active workspace.
+    pub is_active: bool
+    /// Has the focus. At most one workspace does.
+    pub is_focused: bool
+    pub active_window_id: Option<u64>
+}
+
+/// A window. `title` and `app_id` come from the program, so treat them as untrusted text.
+@derive(std.Json, Eq, Show)
+pub struct Window {
+    pub id: u64
+    pub title: Option<str>
+    pub app_id: Option<str>
+    pub pid: Option<i64>
+    pub workspace_id: Option<u64>
+    /// At most one window has the focus. None does while, say, a launcher has it.
+    pub is_focused: bool
+    pub is_floating: bool = false
+    pub is_urgent: bool = false
+}
+
+/// A change that niri reports. [[State]].apply follows them.
+@derive(std.Json, Eq, Show)
+pub enum Event {
+    /// Replaces all workspaces.
+    WorkspacesChanged { workspaces: Vec<Workspace> }
+    WorkspaceUrgencyChanged { id: u64, urgent: bool }
+    /// `id` is now the active workspace on its output, and the focused one if `focused`.
+    WorkspaceActivated { id: u64, focused: bool }
+    WorkspaceActiveWindowChanged { workspace_id: u64, active_window_id: Option<u64> }
+    /// Replaces all windows.
+    WindowsChanged { windows: Vec<Window> }
+    WindowOpenedOrChanged { window: Window }
+    WindowClosed { id: u64 }
+    WindowFocusChanged { id: Option<u64> }
+    WindowUrgencyChanged { id: u64, urgent: bool }
+}

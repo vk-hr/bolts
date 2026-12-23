@@ -1,0 +1,61 @@
+namespace niri.reader_tests
+
+/// The stream in `testdata/`, recorded from niri 26.04. Tests run from the workspace root.
+pub fn recording() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("pkg/niri/testdata/niri-26.04.jsonl")?
+}
+
+/// All messages in `text`, fed in pieces of `size` bytes.
+fn read_all(text: [u8], size: u64) -> Vec<niri.Message> {
+    let r = niri.EventReader.new()
+    let out: Vec<niri.Message> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + size, text.len())
+        r.feed(text[at..end])
+        while r.next() is .Some(m) { out.push(m.clone()) }
+        at = end
+    }
+    out
+}
+
+test "a recorded stream gives the same messages however it is cut" {
+    let text = provide { std.sys.Host } { recording()? }
+    let whole = read_all(text, text.len())
+    assert whole.len() == 32
+    assert whole[0] == .Started
+    for m in whole { assert !(m is .Invalid | .Refused) }
+    // One each of keyboard layouts, config, casts and touchpad, three overview, four focus times.
+    let unknown: u64 = 0
+    for m in whole { if m is .Unknown { unknown += 1 } }
+    assert unknown == 11
+    for size in [1u64, 7, 1000] { assert read_all(text, size) == whole }
+}
+
+test "a refused stream" {
+    assert read_all("{\"Err\":\"no\"}\n", 100) == [.Refused { message: "no" }]
+}
+
+test "an incomplete line waits for the rest" {
+    let r = niri.EventReader.new()
+    r.feed("{\"Ok\":\"Handled\"}\n{\"WindowClosed\"")
+    assert r.next() == .Some(.Started)
+    assert r.next() is .None
+    r.feed(":{\"id\":3}}\n")
+    assert r.next() == .Some(.Event { event: .WindowClosed { id: 3 } })
+    assert r.next() is .None
+}
+
+test "fields this library doesn't know are skipped" {
+    let m = read_all("{\"Ok\":\"Handled\"}\n{\"WindowClosed\":{\"id\":3,\"why\":{\"new\":[1]}}}\n", 100)
+    assert m[1] == .Event { event: .WindowClosed { id: 3 } }
+}
+
+test "a broken line is reported and the next one still read" {
+    for line in ["nope", "", "{\"New\":", "{\"WindowClosed\":{\"id\":\"x\"}}", "{\"WindowClosed\":{}}", "{\"New\":1} 2"] {
+        let m = read_all("{\"Ok\":\"Handled\"}\n$line\n{\"WindowClosed\":{\"id\":3}}\n", 100)
+        assert m.len() == 3
+        assert m[1] is .Invalid
+        assert m[2] == .Event { event: .WindowClosed { id: 3 } }
+    }
+}

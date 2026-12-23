@@ -1,0 +1,7 @@
+/// `niri-watch`: prints niri's workspaces and the focused window whenever they change.
+Package {
+    name: "niri_watch"
+    entry: "niri_watch.main"
+    caps: [.Env, .Net, .Stdio]
+    deps: [Dep { name: "niri" }]
+}

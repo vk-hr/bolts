@@ -1,0 +1,6 @@
+/// `niri`: typed events, state and requests for the niri compositor. It does no I/O.
+Package {
+    name: "niri"
+    caps: []
+    test_caps: [.Fs]
+}

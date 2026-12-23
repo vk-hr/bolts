@@ -1,0 +1,46 @@
+/// Requests to niri. Send one on its own connection and read one reply line, or send
+/// `.EventStream` and hand everything that follows to an [[EventReader]].
+namespace niri
+
+@derive(Copy, Eq, Show)
+pub enum Request {
+    /// Start sending events. Niri first sends its full state, so nothing has to be asked for before.
+    EventStream
+    /// Focus the workspace with this `id`, not `idx`.
+    FocusWorkspace { id: u64 }
+}
+
+/// The bytes to send, with the newline that ends a request.
+pub fn Request.encode(r: Request) -> str {
+    match r {
+        .EventStream => "\"EventStream\"\n"
+        .FocusWorkspace { id } => "{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Id\":$id}}}}\n"
+    }
+}
+
+/// Niri's answer to a request.
+@derive(Eq, Show)
+pub enum Reply {
+    Handled
+    /// Niri refused, and says why.
+    Refused { message: str }
+    /// An answer that carries data, as its JSON text. None of our requests ask for one.
+    Data { json: str }
+}
+
+@derive(std.Json)
+struct Envelope {
+    @std.Json(rename: "Ok") ok: Option<std.json.Value>
+    @std.Json(rename: "Err") err: Option<str>
+}
+
+/// Reads one reply line.
+pub fn Reply.decode(line: [u8]) -> Reply fails { std.json.Bad } {
+    match std.json.decode_bytes<Envelope>(line)? {
+        Envelope { err: .Some(message), .. } => .Refused { message: message.clone() }
+        Envelope { ok: .Some(v), .. } => {
+            if v is .Str { value } && value == "Handled" { .Handled } else { .Data { json: std.json.encode<std.json.Value>(v) } }
+        }
+        _ => fail std.json.Bad { at: 0, expected: "Reply", found: .Missing }
+    }
+}

@@ -1,0 +1,4 @@
+/// The packages a bare `blood check` or `blood test` covers. `experiments/` stays out on purpose.
+Workspace {
+    members: ["pkg/*", "examples/*"]
+}

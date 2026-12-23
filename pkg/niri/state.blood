@@ -1,0 +1,57 @@
+/// Workspaces and windows, kept up to date from events.
+namespace niri
+
+/// Start with an empty one, also after the connection was lost: niri sends its full state again.
+@derive(Eq, Show, Default)
+pub struct State {
+    /// By output, then by place on it.
+    pub workspaces: Vec<Workspace> = []
+    /// In no particular order.
+    pub windows: Vec<Window> = []
+}
+
+pub fn State.focused_window(s: State) -> Option<view Window> {
+    for i in 0..s.windows.len() { if s.windows[i].is_focused { return s.windows.get_view(i) } }
+    .None
+}
+
+/// Follows one event. An event about a workspace or window that isn't there changes nothing: niri
+/// says its events may briefly disagree with each other.
+pub fn State.apply(mut s: State, move event: Event) {
+    match move event {
+        .WorkspacesChanged { workspaces } => {
+            s.workspaces = move workspaces
+            s.workspaces.sort_by(by_place)
+        }
+        .WorkspaceUrgencyChanged { id, urgent } => {
+            for w in mut s.workspaces { if w.id == id { w.is_urgent = urgent } }
+        }
+        .WorkspaceActivated { id, focused } => {
+            let .Some(i) = s.workspaces.find_index({ w => w.id == id }) else { return }
+            let output = s.workspaces[i].output.clone()
+            for w in mut s.workspaces {
+                if w.output == output { w.is_active = w.id == id }
+                if focused { w.is_focused = w.id == id }
+            }
+        }
+        .WorkspaceActiveWindowChanged { workspace_id, active_window_id } => {
+            for w in mut s.workspaces { if w.id == workspace_id { w.active_window_id = active_window_id } }
+        }
+        .WindowsChanged { windows } => { s.windows = move windows }
+        .WindowOpenedOrChanged { window } => {
+            if window.is_focused { for w in mut s.windows { w.is_focused = false } }
+            if s.windows.find_index({ w => w.id == window.id }) is .Some(i) { s.windows[i] = move window } else { s.windows.push(move window) }
+        }
+        .WindowClosed { id } => { s.windows.retain { w => w.id != id } }
+        .WindowFocusChanged { id } => {
+            for w in mut s.windows { w.is_focused = id == .Some(w.id) }
+        }
+        .WindowUrgencyChanged { id, urgent } => {
+            for w in mut s.windows { if w.id == id { w.is_urgent = urgent } }
+        }
+    }
+}
+
+priv fn by_place(a: Workspace, b: Workspace) -> Ordering {
+    match Ord.cmp(a.output, b.output) { .Equal => a.idx.cmp(b.idx), other => other }
+}

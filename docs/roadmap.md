@@ -31,10 +31,10 @@ Already known, from tests on 2026-12-23:
 
 A bar on niri with workspaces, the focused window's title and a clock, from a hot-reloaded config.
 
-- [ ] Workspace, tests and two Nix shells: pinned release and pinned `dev` commit
+- [x] Workspace, tests and two Nix shells: pinned release and pinned `dev` commit
 - [ ] [`wayland`](specs/wayland.md) API, generator and `libwayland` backend
 - [ ] The Blood backend and `fdio`. The bar doesn't wait for these
-- [ ] [`niri`](specs/niri.md)
+- [x] [`niri`](specs/niri.md) library. Reconnecting comes with `bolts.services`
 - [ ] [`bolts.gfx`](specs/rendering.md)
 - [ ] [Supervisor, library boundary and reload](specs/reload.md)
 - [ ] `bolts` API for bars, text, buttons and workspaces
@@ -95,7 +95,7 @@ X11, other architectures, other compositors, portal backends and a graphical set
 | Before merging | The real shell in a niri without a screen, with a private D-Bus |
 | Milestone 4 | Lock and Polkit in a NixOS virtual machine |
 
-Everything runs on both compilers. A failure only on `dev` is a possible Blood regression and gets a draft in [upstream](upstream/README.md).
+`nix flake check` checks, tests and lints everything with both compilers. A failure only on `dev` is a possible Blood regression and gets a draft in [upstream](upstream/README.md).
 
 Tests never open windows on the live desktop or move its pointer. They run niri inside `cage` with `WLR_BACKENDS=headless`, in a private `XDG_RUNTIME_DIR`, so the live session can't be reached by accident. [`try.sh`](../experiments/layer-shell-bar/try.sh) shows how. It still draws on the real GPU.
 

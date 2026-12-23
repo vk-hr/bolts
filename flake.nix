@@ -4,7 +4,7 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
-    { nixpkgs, ... }:
+    { self, nixpkgs, ... }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
@@ -71,20 +71,100 @@
           mainProgram = "blood";
         };
       });
-    in
-    {
-      packages.${system} = {
-        inherit blood;
-        default = blood;
-      };
 
-      devShells.${system}.default = pkgs.mkShell {
-        packages = [
+      # A commit from Blood's `dev` branch, built with the release above. We run every test on both,
+      # to notice breaking changes early. See docs/decisions/0010-blood-versions.md.
+      blood-dev = pkgs.stdenv.mkDerivation (finalAttrs: {
+        pname = "blood-dev";
+        version = "0.0.19-dev-2026-12-23";
+
+        src = pkgs.fetchFromGitHub {
+          owner = "anomalyco";
+          repo = "blood";
+          rev = "bfc2f66955e0c993fa6899611be3b1d3cf1331ec";
+          hash = "sha256-j1XXbpDtHnrEQOywiwodLtW9W43hKV1rN8aLiIB11l4=";
+        };
+
+        nativeBuildInputs = [
           blood
           clang
           bintools
         ];
-        BLOOD_CC = "${clang}/bin/clang";
+        env.BLOOD_CC = "${clang}/bin/clang";
+
+        # As above: std-store is sealed to the compiler's bytes, so nothing may change them.
+        dontStrip = true;
+        dontPatchELF = true;
+        buildPhase = ''
+          runHook preBuild
+          export HOME=$TMPDIR/home
+          mkdir -p $HOME out
+          blood build --dev blood.drive.main -o out/blood
+          out/blood build --std-store out/std-store
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          mkdir -p $out/libexec/blood $out/bin
+          cp -r out/blood out/std-store $out/libexec/blood/
+          ln -s ../libexec/blood/blood $out/bin/
+          runHook postInstall
+        '';
+
+        meta = blood.meta // {
+          description = "Blood compiler from the dev branch";
+        };
+      });
+
+      shell =
+        compiler:
+        pkgs.mkShell {
+          packages = [
+            compiler
+            clang
+            bintools
+          ];
+          BLOOD_CC = "${clang}/bin/clang";
+        };
+
+      # What `nix flake check` runs, with each compiler.
+      check =
+        compiler:
+        pkgs.runCommandCC "bolts-check-${compiler.version}"
+          {
+            nativeBuildInputs = [
+              compiler
+              clang
+              bintools
+            ];
+            env.BLOOD_CC = "${clang}/bin/clang";
+          }
+          ''
+            export HOME=$TMPDIR/home
+            mkdir -p $HOME
+            cp -r ${self} source
+            chmod -R u+w source
+            cd source
+            blood check
+            blood test
+            blood lint
+            touch $out
+          '';
+    in
+    {
+      packages.${system} = {
+        inherit blood blood-dev;
+        default = blood;
+      };
+
+      devShells.${system} = {
+        default = shell blood;
+        dev = shell blood-dev;
+      };
+
+      checks.${system} = {
+        release = check blood;
+        dev = check blood-dev;
       };
     };
 }

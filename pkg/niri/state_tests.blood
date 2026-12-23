@@ -1,0 +1,90 @@
+namespace niri.state_tests
+
+fn workspace(id: u64, idx: u64, output: str) -> niri.Workspace {
+    niri.Workspace { id, idx, name: .None, output: .Some(output.clone()), is_active: idx == 1, is_focused: id == 1, active_window_id: .None }
+}
+
+fn window(id: u64, focused: bool) -> niri.Window {
+    niri.Window { id, title: .Some("w$id"), app_id: .None, pid: .None, workspace_id: .Some(1), is_focused: focused }
+}
+
+/// Two outputs with two workspaces each, given out of order, and two windows.
+fn two_outputs() -> niri.State {
+    let s = niri.State {}
+    s.apply(.WorkspacesChanged { workspaces: [workspace(4, 2, "B"), workspace(2, 2, "A"), workspace(3, 1, "B"), workspace(1, 1, "A")] })
+    s.apply(.WindowsChanged { windows: [window(1, true), window(2, false)] })
+    s
+}
+
+fn active(s: niri.State) -> Vec<u64> { [w.id for w in s.workspaces if w.is_active] }
+fn focused(s: niri.State) -> Vec<u64> { [w.id for w in s.workspaces if w.is_focused] }
+
+test "workspaces are sorted by output and place" {
+    assert [w.id for w in two_outputs().workspaces] == [1, 2, 3, 4]
+}
+
+test "activating a workspace only changes its own output" {
+    let s = two_outputs()
+    s.apply(.WorkspaceActivated { id: 4, focused: false })
+    assert active(s) == [1, 4]
+    assert focused(s) == [1]
+    s.apply(.WorkspaceActivated { id: 4, focused: true })
+    assert active(s) == [1, 4]
+    assert focused(s) == [4]
+}
+
+test "a focused window that opens takes the focus" {
+    let s = two_outputs()
+    s.apply(.WindowOpenedOrChanged { window: window(3, true) })
+    assert s.windows.len() == 3
+    assert [w.id for w in s.windows if w.is_focused] == [3]
+}
+
+test "a window that changes is replaced, not added" {
+    let s = two_outputs()
+    let changed = window(2, false)
+    changed.title = .Some("new")
+    s.apply(.WindowOpenedOrChanged { window: changed })
+    assert s.windows.len() == 2
+    assert s.windows[1].title == .Some("new")
+    assert s.focused_window() is .Some(w) && w.id == 1
+}
+
+test "focus can go nowhere" {
+    let s = two_outputs()
+    s.apply(.WindowFocusChanged { id: .None })
+    assert s.focused_window() is .None
+}
+
+test "urgency" {
+    let s = two_outputs()
+    s.apply(.WorkspaceUrgencyChanged { id: 2, urgent: true })
+    s.apply(.WindowUrgencyChanged { id: 2, urgent: true })
+    assert [w.id for w in s.workspaces if w.is_urgent] == [2]
+    assert [w.id for w in s.windows if w.is_urgent] == [2]
+}
+
+test "events about things that aren't there change nothing" {
+    let s = two_outputs()
+    s.apply(.WorkspaceActivated { id: 99, focused: true })
+    s.apply(.WorkspaceUrgencyChanged { id: 99, urgent: true })
+    s.apply(.WorkspaceActiveWindowChanged { workspace_id: 99, active_window_id: .Some(1) })
+    s.apply(.WindowClosed { id: 99 })
+    s.apply(.WindowUrgencyChanged { id: 99, urgent: true })
+    assert s == two_outputs()
+}
+
+test "a recorded stream ends in the state niri was in" {
+    let r = niri.EventReader.new()
+    let text = provide { std.sys.Host } { niri.reader_tests.recording()? }
+    r.feed(text)
+    let s = niri.State {}
+    while r.next() is .Some(m) { if m is .Event { event } { s.apply(event.clone()) } }
+    // The second window was closed, "web" was renamed to "work", and "chat" was focused last.
+    assert [w.name.clone() ?? "" for w in s.workspaces] == ["work", "chat", ""]
+    assert focused(s) == [2]
+    assert active(s) == [2]
+    assert s.workspaces[0].active_window_id == .Some(2)
+    assert [w.title.clone() ?? "" for w in s.windows] == ["First window"]
+    assert s.focused_window() is .None
+}

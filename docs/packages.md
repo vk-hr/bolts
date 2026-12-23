@@ -1,6 +1,6 @@
 # Packages
 
-One repository, one Blood workspace. Folders are `pkg/<name>`. Prototypes live in `experiments/`, outside the workspace.
+One repository, one Blood workspace. Folders are `pkg/<name>`, with small example programs in `examples/`. Prototypes live in `experiments/`, outside the workspace.
 
 **The rule:** a library never depends on `bolts` or any `bolts.*` package. Others can then use it through a Git dependency with a `path`.
 
@@ -13,7 +13,7 @@ One repository, one Blood workspace. Folders are `pkg/<name>`. Prototypes live i
 | `wayland.libwayland` | The optional second backend for the same API. Lets a GPU driver draw to the window | `wayland`, C: `libwayland-client` | 1 |
 | `wayland.scan` | Turns protocol XML into Blood code | `xml` | 1 |
 | `wayland.protocols` | Generated code for the protocols we use | `wayland` | 1 |
-| `niri` | Typed niri requests and events | `std.json` | 1 |
+| [`niri`](../pkg/niri/README.md) | Typed niri requests, events and state | `std.json` | 1 |
 | `dbus` | D-Bus messages, authentication, calls, signals, properties and exported objects | `std` | 2 |
 | `sni` | Tray items and their menus, as a client and as a watcher | `dbus` | 2 |
 | `xkb` | Keymaps and key input, over xkbcommon | C: `libxkbcommon` | 3 |
