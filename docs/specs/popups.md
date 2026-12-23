@@ -18,7 +18,10 @@ v.panel("toasts", out, .TopRight, 360) { mut p => ... }   // floats while it is 
 ```
 
 - **Bolts remembers whether a popup is open**, not the config. So a menu needs no message type. The closure runs each time and only describes.
-- One popup is open at a time, plus its submenus. A click outside, on its button again, or on something in it that does an action closes it. Escape follows with the keyboard in milestone 3.
+- One popup is open at a time, plus its submenus. A click outside or on its button again closes it. So does a button in it, except for what is often done again, such as the next track. `send` leaves it open. Escape follows with the keyboard in milestone 3.
+- A popup with nothing in it has no window. It opens once it has something, so a menu can be asked for when it opens.
+- The closures of closed popups run too. A crash in one stops the whole config.
+- What doesn't fit on the monitor scrolls.
 - Its identity is the bar and the place in it, like other widgets. After a reload it stays open if it is still there.
 - A panel floats in a corner over windows, takes no room from them, and is there as long as the config describes it. Its id identifies it.
 - Both hold a column of widgets, of type `bolts.Panel`. `row` puts widgets beside each other, with those of a bar. The height comes from the content, and so does a popup's width, up to what fits on the monitor. Text wraps.
@@ -28,6 +31,9 @@ v.panel("toasts", out, .TopRight, 360) { mut p => ... }   // floats while it is 
 
 - A popup is an `xdg_popup` of the bar's layer surface, through `zwlr_layer_surface_v1.get_popup`, with a grab from the press that opened it. The compositor then reports clicks outside.
 - The positioner names the button's rectangle and lets the compositor flip and slide it.
+- The compositor only reports clicks outside our own surfaces. For those, Bolts closes what comes after the clicked surface.
+- Popups close in the reverse of the order they opened in. One opens after its parent was drawn.
+- Problems are on the overlay layer, above popups.
 - A panel is a layer surface with two anchors and no exclusive zone.
 - A submenu is a popup of a popup.
 - The size is known before the surface opens, because the config library measures text. If it changes, a popup is repositioned.
@@ -52,7 +58,7 @@ The `xdg` library finds icons by name, following the [icon theme specification](
 
 ## Done when
 
-- [ ] A click on a bar's button opens a popup, and a click outside closes it, on a real niri
-- [ ] A panel appears and goes with the state
-- [ ] A popup near the edge stays on the monitor, at scale 1.5 too
+- [x] A click on a bar's button opens a popup, and a click outside closes it, on a real niri
+- [x] A panel appears and goes with the state
+- [x] A popup near the edge stays on the monitor, at scale 1.5 too
 - [ ] An icon found by name shows in a bar

@@ -1,6 +1,6 @@
 # Config
 
-This is what users write, or will. Bars, text, buttons, workspaces, the window's title, the clock and your own state work: see [`examples/shell`](../examples/shell/shell.blood). **Audio, panels, popups and the other surfaces don't exist yet**, so examples that use them don't compile.
+This is what users write, or will. Bars, popups, panels, pictures, buttons, workspaces, the window's title, the clock and your own state work: see [`examples/shell`](../examples/shell/shell.blood). **Audio, `overlay`, `background` and a calendar don't exist yet**, so examples that use them don't compile.
 
 ## Goals
 
@@ -66,7 +66,7 @@ pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
         b.send(s.clock.format("%H:%M"), .ToggleCalendar)
     }
     if my.calendar_open {
-        v.panel("calendar", .TopRight) { mut p => p.calendar(s.clock.today) }
+        v.panel("calendar", s.primary(), .TopRight, 300) { mut p => p.calendar(s.clock.today) }
     }
 }
 ```
@@ -82,7 +82,8 @@ Blood closures can only be passed directly to a call. They can't be kept in a va
 | Call | Opens |
 |---|---|
 | `v.bar(output, edge, size)` | A bar that reserves space |
-| `b.popup(text)` | A button in a bar, and the popup it opens. A click outside closes it. See [popups](specs/popups.md) |
+| `b.popup(label)` | A button, and the popup it opens. In a popup, a submenu. See [popups](specs/popups.md) |
+| `b.menu(label, click, opened)` | The same for the right button, with an action done each time it opens |
 | `v.panel(id, output, corner, width)` | A panel that floats in a corner while you describe it, for example for toasts |
 | `v.overlay(id, output)` | A full-output layer, for toasts or an on-screen display |
 | `v.background(output)` | A layer behind windows |

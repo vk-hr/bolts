@@ -11,7 +11,7 @@ pub fn Renderer.open(target: Target, size: Size, scale: Scale, transparent: bool
 pub fn Renderer.resize(mut r: Renderer, size: Size, scale: Scale)
 pub fn Renderer.draw(mut r: Renderer, frame: ui.engine.FrameBuffers, text: [u8]) fails { Error }
 pub fn Renderer.use_font(mut r: Renderer, face: u8, name: str, weight: u8) -> bool
-pub fn Renderer.add_image(mut r: Renderer, size: Size, rgba: [u8]) -> ui.ImageId fails { Error }
+pub fn Renderer.put_image(mut r: Renderer, image: ui.ImageId, size: Size, rgba: [u8]) fails { Error }   // the caller chooses a number from 1 to 256
 pub fn Renderer.remove_image(mut r: Renderer, image: ui.ImageId)
 pub fn Renderer.read_pixels(mut r: Renderer, mut into: [u8]) fails { Error }   // offscreen only
 pub fn Renderer.close(move r: Renderer)

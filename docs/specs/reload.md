@@ -19,14 +19,14 @@ The library exports one C function, `bolts_config`, which returns the addresses 
 | Function | Does |
 |---|---|
 | `abi` | Returns a hash of the boundary's version and of the types that cross |
-| `open` | Gets the host's functions. Creates the config's state from the old state, or from defaults |
+| `open` | Gets the host's functions. Creates the config's state from the old state, or from defaults. Also gets the ids of the popups that were open, as a JSON list, which is empty after a crash |
 | `state` | Receives a new `bolts.State` |
 | `input` | Receives input for one surface, or its new size |
 | `draw` | Lays out one surface and hands its frame to the host |
 | `save` | Returns the last good copy of the user's state as JSON |
 | `close` | Frees everything the library holds |
 
-`open`, `state` and `input` answer with the surfaces the config wants, whether each needs drawing, and the actions to do.
+`open`, `state` and `input` answer with the surfaces the config wants, whether each needs drawing, and the actions to do. `input` can also say that the compositor closed a popup.
 
 `open` gets the addresses of these functions of the host:
 
