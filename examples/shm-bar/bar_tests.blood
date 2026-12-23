@@ -1,0 +1,9 @@
+namespace shm_bar
+
+test "bar.blood is the same as in wayland-bar, which uses libwayland" {
+    provide { std.sys.Host } {
+        // A copy, because depending on that package would link libwayland.
+        let theirs = std.sys.Fs.read_text("examples/wayland-bar/bar.blood")?
+        assert std.sys.Fs.read_text("examples/shm-bar/bar.blood")? == std.text.replace(theirs, "namespace wayland_bar\n", "namespace shm_bar\n")
+    }
+}

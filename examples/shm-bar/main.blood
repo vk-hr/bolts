@@ -1,0 +1,59 @@
+/// Connects without `libwayland`, and runs the bar until it's closed or clicked `LIMIT` times.
+namespace shm_bar
+
+const LIMIT: u64 = 3
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { wayland.Error, Missing, std.os.Errno } {
+    provide { fdio.Native, std.os.Libc } {
+        let socket = fdio.connect_wayland()?
+        defer socket.close()
+        let client = wayland.Client.new()
+        // Close what's left even if the bar fails.
+        defer fdio.close_all(client.close())
+        run(mut client, mut socket)?
+    }
+}
+
+priv fn run(mut client: wayland.Client, mut socket: fdio.Socket) needs { std.sys.Stdio, fdio.Native, std.os.Libc } fails { wayland.Error, Missing, std.os.Errno } {
+    let display: wayland.protocols.WlDisplay = client.display()
+    let registry = display.get_registry(mut client)?
+    // `done` arrives after every global that exists now.
+    let ready = display.sync(mut client)?
+    let globals = Globals { found: [] }
+    let waiting = true
+    while waiting {
+        exchange(mut client, mut socket)?
+        while client.next()? is .Some(e) {
+            if registry.event(e) is .Some(.Global { name, interface, version }) { globals.found.push((interface.clone(), name, version)) }
+            if ready.event(e).is_some() { waiting = false }
+        }
+    }
+    let shm = globals.bind<wayland.Client, wayland.protocols.WlShm>(registry, mut client)?
+    let pool = shm.create_pool(mut client, image_file()?, IMAGES.len().to_i32())?
+    let bar = Bar.open(pool, registry, globals, mut client)?
+    while !bar.closed && bar.clicks < LIMIT {
+        exchange(mut client, mut socket)?
+        while client.next()? is .Some(e) {
+            if bar.handle(mut client, e)? is .Some(line) { std.sys.Stdio.eprintln(line) }
+        }
+    }
+}
+
+/// Sends what waits, then waits for something to arrive.
+priv fn exchange(mut client: wayland.Client, mut socket: fdio.Socket) needs { fdio.Native, std.os.Libc } fails { wayland.Error, std.os.Errno } {
+    let wayland.Output { bytes, fds, unused } = client.take_output()
+    fdio.close_all(move unused)
+    socket.send(bytes, move fds)?
+    socket.wait(-1)?
+    let fdio.Received { bytes: arrived, fds: with, ended } = socket.receive()?
+    client.feed(arrived, move with)?
+    if ended { fail .Closed { reason: "the compositor left" } }
+}
+
+/// The pixels, in memory that the compositor can read. The client sends and closes the file.
+priv fn image_file() -> std.os.Fd needs { fdio.Native, std.os.Libc } fails { std.os.Errno } {
+    let memory = fdio.SharedMemory.create(IMAGES.len())?
+    defer memory.close()
+    memory.write(0, IMAGES)?
+    memory.share()?
+}
