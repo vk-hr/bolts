@@ -61,10 +61,15 @@ fn Client.settle(mut c: Client) -> Vec<dbus.Event> needs { std.sys.Net } fails {
             c.bus.sent(n)
             continue
         }
-        let bytes = std.bytes.Bytes.new()
-        if std.sys.Net.recv_upto(c.socket, mut bytes, 65536)? == 0 { fail std.sys.io(.Invalid, "the bus closed the connection") }
-        c.bus.feed(bytes.view_of())
+        c.receive()?
     }
+}
+
+/// Waits until something arrives.
+fn Client.receive(mut c: Client) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(c.socket, mut bytes, 65536)? == 0 { fail std.sys.io(.Invalid, "the bus closed the connection") }
+    c.bus.feed(bytes.view_of())
 }
 
 /// Lets the service handle what arrived, and sends its answers.
@@ -179,12 +184,7 @@ test "the name is never taken from another program" {
         assert titles(mut n) == []
 
         other.crash()?
-        // The bus may need a moment to see that.
-        for _ in 0..100 {
-            shell.serve(mut n)?
-            if n.problem() is .None { break }
-            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
-        }
+        while n.problem() is .Some(_) { shell.receive()?; shell.serve(mut n)? }
         assert n.problem() is .None
         let _ = a.notify("for us")?
         shell.serve(mut n)?
