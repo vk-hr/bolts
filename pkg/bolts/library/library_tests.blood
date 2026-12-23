@@ -16,10 +16,11 @@ pub fn font_metrics(_fonts: u64, size: f32, _face: u64, mut out: [f32]) -> u64 {
     4
 }
 
-/// Builds `sources` in `folder` and returns the library's path.
-priv fn build(folder: str, name: str, sources: Vec<bolts.glue.File>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, bolts.glue.Error } {
+/// Builds `sources` and returns the library's path. All builds use the same folder, because the
+/// first one in a folder takes much longer than the others.
+priv fn build(name: str, sources: Vec<bolts.glue.File>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, bolts.glue.Error } {
     let b = bolts.glue.prepare(sources, ".")?
-    let at = "out/library/$folder"
+    let at = "out/library/config"
     for c in b.copies {
         let to = "$at/${c.to}"
         std.sys.Fs.make_dir_all(std.path.parent(to) ?? at)?
@@ -95,55 +96,54 @@ pub fn shell(s: bolts.State, mut v: bolts.Shell) {
 }
 "#
 
-test "a simple bar draws, answers clicks, and is quiet when nothing changes" {
-    provide { std.Unsafe } { provide { Native, std.sys.Host } {
-        let l = load(build("simple", "bar", file(SIMPLE))?, 0)?
-        let s = state()
-        let opened = l.open([], s)?
-        let top = bolts.boundary.Surface { id: "eDP-1:top", output: "eDP-1", edge: .Top, size: 32, redraw: true }
-        assert opened.surfaces == [top.clone()]
-        let f = l.draw(top.id)?
-        assert f.words() == ["1", "web", "Sound", "13:05"]
-        // The bar itself covers everything, in the theme's background.
-        let all = f.buffers.quads[0].rect.to_array()
-        assert all[2] == 1000.0 && all[3] == 32.0
-        // The spacer pushes the clock to the right.
-        assert f.buffers.runs[3].rect.to_array()[0] > 900.0
+/// Draws, answers clicks, and is quiet when nothing changes.
+priv fn simple_bar() needs { Native, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, bolts.glue.Error } {
+    let l = load(build("bar", file(SIMPLE))?, 0)?
+    let s = state()
+    let opened = l.open([], s)?
+    let top = bolts.boundary.Surface { id: "eDP-1:top", output: "eDP-1", edge: .Top, size: 32, redraw: true }
+    assert opened.surfaces == [top.clone()]
+    let f = l.draw(top.id)?
+    assert f.words() == ["1", "web", "Sound", "13:05"]
+    // The bar itself covers everything, in the theme's background.
+    let all = f.buffers.quads[0].rect.to_array()
+    assert all[2] == 1000.0 && all[3] == 32.0
+    // The spacer pushes the clock to the right.
+    assert f.buffers.runs[3].rect.to_array()[0] > 900.0
 
-        // Nothing changed, so there is nothing to draw.
-        assert l.set_state(s)?.surfaces[0].redraw == false
-        s.window = .None
-        assert l.set_state(s)?.surfaces[0].redraw == false
-        // A new minute is a new frame.
-        s.clock.unix += 60
-        assert l.set_state(s)?.surfaces[0].redraw
-        assert l.draw(top.id)?.words()[3] == "13:06"
+    // Nothing changed, so there is nothing to draw.
+    assert l.set_state(s)?.surfaces[0].redraw == false
+    s.window = .None
+    assert l.set_state(s)?.surfaces[0].redraw == false
+    // A new minute is a new frame.
+    s.clock.unix += 60
+    assert l.set_state(s)?.surfaces[0].redraw
+    assert l.draw(top.id)?.words()[3] == "13:06"
 
-        // Moving over the empty part changes nothing. Moving onto a button does.
-        assert l.input(top.id, .Enter { x: 500.0, y: 16.0 })?.surfaces[0].redraw == false
-        assert l.input(top.id, .Motion { x: 510.0, y: 16.0 })?.surfaces[0].redraw == false
-        let button = l.draw(top.id)?.buffers.runs[2].rect.to_array()
-        assert l.input(top.id, .Motion { x: button[0] + 2.0, y: 16.0 })?.surfaces[0].redraw
-        let _ = l.draw(top.id)?
-        assert l.input(top.id, .Motion { x: button[0] + 3.0, y: 16.0 })?.surfaces[0].redraw == false
-        assert l.input(top.id, .Leave)?.surfaces[0].redraw
+    // Moving over the empty part changes nothing. Moving onto a button does.
+    assert l.input(top.id, .Enter { x: 500.0, y: 16.0 })?.surfaces[0].redraw == false
+    assert l.input(top.id, .Motion { x: 510.0, y: 16.0 })?.surfaces[0].redraw == false
+    let button = l.draw(top.id)?.buffers.runs[2].rect.to_array()
+    assert l.input(top.id, .Motion { x: button[0] + 2.0, y: 16.0 })?.surfaces[0].redraw
+    let _ = l.draw(top.id)?
+    assert l.input(top.id, .Motion { x: button[0] + 3.0, y: 16.0 })?.surfaces[0].redraw == false
+    assert l.input(top.id, .Leave)?.surfaces[0].redraw
 
-        assert l.click(top.id, "Sound")?.actions == [.Spawn { command: ["pavucontrol"] }]
-        assert l.click(top.id, "web")?.actions == [.FocusWorkspace { id: 12 }]
-        assert l.input(top.id, .Press { button: .Right })?.actions == []
+    assert l.click(top.id, "Sound")?.actions == [.Spawn { command: ["pavucontrol"] }]
+    assert l.click(top.id, "web")?.actions == [.FocusWorkspace { id: 12 }]
+    assert l.input(top.id, .Press { button: .Right })?.actions == []
 
-        // A new size moves the clock.
-        assert l.input(top.id, .Resize { width: 500, height: 32 })?.surfaces[0].redraw
-        let x = l.draw(top.id)?.buffers.runs[3].rect.to_array()[0]
-        assert x > 400.0 && x < 500.0
+    // A new size moves the clock.
+    assert l.input(top.id, .Resize { width: 500, height: 32 })?.surfaces[0].redraw
+    let x = l.draw(top.id)?.buffers.runs[3].rect.to_array()[0]
+    assert x > 400.0 && x < 500.0
 
-        // Events for a surface that is gone are ignored, and it draws nothing.
-        assert l.input("gone", .Leave)?.actions == []
-        assert l.draw("gone")?.words() == []
-        s.outputs = []
-        assert l.set_state(s)?.surfaces == []
-        l.close()
-    } }
+    // Events for a surface that is gone are ignored, and it draws nothing.
+    assert l.input("gone", .Leave)?.actions == []
+    assert l.draw("gone")?.words() == []
+    s.outputs = []
+    assert l.set_state(s)?.surfaces == []
+    l.close()
 }
 
 /// The second example of docs/config.md, without the panel, and with more to remember.
@@ -212,7 +212,11 @@ pub fn update(mut my: State, move _msg: Msg, mut _cmds: bolts.Cmds<Msg>) { my.ca
 
 pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
     assert !my.calendar_open
-    v.bar(s.primary(), .Top, 32) { mut b => b.send("open", .Open) }
+    v.bar(s.primary(), .Left, 60) { mut b =>
+        b.send("open", .Open)
+        b.spacer()
+        b.text("end")
+    }
 }
 "#
 
@@ -221,61 +225,82 @@ const NEVER: str = r#"namespace shell
 pub fn shell(_s: bolts.State, mut _v: bolts.Shell) { assert false }
 "#
 
-test "a config is replaced with its state, and a crash only stops the config" {
+/// A config is replaced with its state, and a crash only stops the config.
+priv fn replacing() needs { Native, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, bolts.glue.Error } {
+    let s = state()
+    let current = Library.none()
+    let path = build("first", file(FIRST))?
+    let first = switch(mut current, path, 0, s)?
+    assert first.surfaces.len() == 1 && first.surfaces[0].surface.id == "eDP-1:top"
+    assert first.surfaces[0].frame.words() == ["A window", "clock", "false 0"]
+
+    // A long title gives way to everything else, and is cut between characters.
+    s.window = .Some(bolts.Window { title: "é\n".repeat(5000), app: "" })
+    assert current.set_state(s)?.surfaces[0].redraw
+    let cut = current.draw("eDP-1:top")?.words()
+    assert cut.len() == 3 && cut[0].starts_with("é é") && cut[0].ends_with("é…")
+    // With 7 pixels for each byte, this is all that fits.
+    assert cut[0].len() > 90 && cut[0].len() <= 130
+
+    // A click reaches `update`, whose command comes back, and the bar shows the new state.
+    let clicked = current.click("eDP-1:top", "clock")?
+    assert clicked.actions == [.FocusWorkspace { id: 1 }] && clicked.surfaces[0].redraw
+    assert current.draw("eDP-1:top")?.words()[2] == "true 1"
+
+    // The next one keeps the size and the state.
+    let _ = current.input("eDP-1:top", .Resize { width: 600, height: 32 })?
+    let same = switch(mut current, path, 0, s)?
+    assert same.reset == [] && same.surfaces[0].frame.buffers.quads[0].rect.to_array()[2] == 600.0
+    assert same.surfaces[0].frame.words()[2] == "true 1"
+
+    // What still fits is kept.
+    let second = switch(mut current, build("second", file(SECOND))?, 0, s)?
+    assert second.reset == ["clicks"] && !second.from_defaults
+    assert second.surfaces[0].surface.id == "eDP-1:bottom" && second.surfaces[0].frame.words() == ["true none 7", "crash"]
+
+    let crash = try { let _ = current.click("eDP-1:bottom", "crash")?; "" } catch { Error.Crashed { message } => message.clone(), _ => ? }
+    assert crash.contains("at shell/shell.blood:13: index 1 out of bounds")
+    // It stays that way, but the state from before the crash is still there.
+    let again = try { let _ = current.set_state(s)?; "" } catch { Error.Crashed { message } => message.clone(), _ => ? }
+    assert again == crash
+    assert std.text.from_utf8_lossy(current.save()) == "{\"calendar_open\":true,\"clicks\":\"none\",\"more\":7}"
+
+    // A config that never works leaves the old one in place.
+    let never = try { let _ = switch(mut current, build("never", file(NEVER))?, 0, s)?; "" } catch { Error.Crashed { message } => message.clone(), _ => ? }
+    assert never.contains("shell.blood:3")
+    assert current.save().len() > 0
+
+    // One that can't handle the old state starts from its defaults.
+    let third = switch(mut current, build("third", file(THIRD))?, 0, s)?
+    assert third.from_defaults && third.surfaces[0].frame.words() == ["open", "end"]
+    // A bar on the side goes from top to bottom.
+    let all = third.surfaces[0].frame.buffers.quads[0].rect.to_array()
+    assert all[2] == 60.0 && all[3] == 800.0
+    assert third.surfaces[0].frame.buffers.runs[1].rect.to_array()[1] > 700.0
+}
+
+/// The config in `examples/shell`.
+priv fn example() needs { Native, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, bolts.glue.Error } {
+    let config = [bolts.glue.File { path: name.clone(), text: std.sys.Fs.read_text("examples/shell/$name")? } for name in ["package.blood", "shell.blood"]]
+    let l = load(build("shell", config)?, 0)?
+    let _ = l.open([], state())?
+    assert l.draw("eDP-1:top")?.words() == ["1", "web", "A window", "Terminal", "13:05"]
+    assert l.click("eDP-1:top", "13:05")?.surfaces[0].redraw
+    assert l.draw("eDP-1:top")?.words()[4] == "Thursday 01 January"
+}
+
+// One test, for the sake of the build folder. With the unoptimised compiler from Blood's `dev`
+// branch it takes minutes.
+@timeout(secs: 900)
+test "configs are built, used and replaced" {
     provide { std.Unsafe } { provide { Native, std.sys.Host } {
-        let s = state()
-        let current = Library.none()
-        let first = switch(mut current, build("own", "first", file(FIRST))?, 0, s)?
-        assert first.surfaces.len() == 1 && first.surfaces[0].surface.id == "eDP-1:top"
-        assert first.surfaces[0].frame.words() == ["A window", "clock", "false 0"]
-
-        // A long title gives way to everything else, and is cut between characters.
-        s.window = .Some(bolts.Window { title: "é\n".repeat(5000), app: "" })
-        assert current.set_state(s)?.surfaces[0].redraw
-        let cut = current.draw("eDP-1:top")?.words()
-        assert cut.len() == 3 && cut[0].starts_with("é é") && cut[0].ends_with("é…")
-        // With 7 pixels for each byte, this is all that fits.
-        assert cut[0].len() > 90 && cut[0].len() <= 130
-
-        // A click reaches `update`, whose command comes back, and the bar shows the new state.
-        let clicked = current.click("eDP-1:top", "clock")?
-        assert clicked.actions == [.FocusWorkspace { id: 1 }] && clicked.surfaces[0].redraw
-        assert current.draw("eDP-1:top")?.words()[2] == "true 1"
-
-        // What still fits is kept.
-        let second = switch(mut current, build("own", "second", file(SECOND))?, 0, s)?
-        assert second.reset == ["clicks"] && !second.from_defaults
-        assert second.surfaces[0].surface.id == "eDP-1:bottom" && second.surfaces[0].frame.words() == ["true none 7", "crash"]
-
-        let crash = try { let _ = current.click("eDP-1:bottom", "crash")?; "" } catch { Error.Crashed { message } => message.clone(), _ => ? }
-        assert crash.contains("at shell/shell.blood:13: index 1 out of bounds")
-        // It stays that way, but the state from before the crash is still there.
-        let again = try { let _ = current.set_state(s)?; "" } catch { Error.Crashed { message } => message.clone(), _ => ? }
-        assert again == crash
-        assert std.text.from_utf8_lossy(current.save()) == "{\"calendar_open\":true,\"clicks\":\"none\",\"more\":7}"
-
-        // A config that never works leaves the old one in place.
-        let never = try { let _ = switch(mut current, build("own", "never", file(NEVER))?, 0, s)?; "" } catch { Error.Crashed { message } => message.clone(), _ => ? }
-        assert never.contains("shell.blood:3")
-        assert current.save().len() > 0
-
-        // One that can't handle the old state starts from its defaults.
-        let third = switch(mut current, build("own", "third", file(THIRD))?, 0, s)?
-        assert third.from_defaults && third.surfaces[0].frame.words() == ["open"]
+        simple_bar()?
+        example()?
+        replacing()?
     } }
 }
 
-test "the example works" {
-    provide { std.Unsafe } { provide { Native, std.sys.Host } {
-        let config = [bolts.glue.File { path: name.clone(), text: std.sys.Fs.read_text("examples/shell/$name")? } for name in ["package.blood", "shell.blood"]]
-        let l = load(build("example", "shell", config)?, 0)?
-        let _ = l.open([], state())?
-        assert l.draw("eDP-1:top")?.words() == ["1", "web", "A window", "Terminal", "13:05"]
-        assert l.click("eDP-1:top", "13:05")?.surfaces[0].redraw
-        assert l.draw("eDP-1:top")?.words()[4] == "Thursday 01 January"
-    } }
-}
-
+@timeout(secs: 300)
 test "a library of another version, or something else, is refused" {
     provide { std.Unsafe } { provide { Native, std.sys.Host } {
         let at = "out/library/other"
