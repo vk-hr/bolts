@@ -166,11 +166,26 @@ test "calls that aren't allowed" {
     assert c.call(call("a.b"))? == 2
 }
 
-test "a message that is too long, and damage" {
-    let c = open()?
-    c.max_message = 1000
-    c.feed(from([dbus.Message { kind: .Signal, serial: 5, sender: ":1.2", path: "/a", interface: "a.b", member: "S", body: [.Bytes(Vec.zeroed_u8(2000))] }])?)
-    assert std.text.starts_with(ends(mut c), "the bus sent a message of 2")
+test "a message that is too long is skipped, however it arrives" {
+    let long = dbus.Message { kind: .Signal, serial: 5, sender: ":1.2", path: "/a", interface: "a.b", member: "Long", body: [.Bytes(Vec.zeroed_u8(2000))] }
+    let short = dbus.Message { kind: .Signal, serial: 6, sender: ":1.2", path: "/a", interface: "a.b", member: "Short" }
+    let bytes = from([long.clone(), short.clone(), long, short])?
+    for piece in [1u64, 7, 1000, bytes.len()] {
+        let c = open()?
+        c.max_message = 1000
+        let seen: Vec<str> = []
+        let at: u64 = 0
+        while at < bytes.len() {
+            let to = std.num.min(at + piece, bytes.len())
+            c.feed(bytes[at..to])
+            at = to
+            while c.next()? is .Some(e) { if e is .Signal { message } { seen.push(message.member.clone()) } }
+        }
+        assert seen == ["Short", "Short"]
+    }
+}
+
+test "damage ends the connection" {
     let d = open()?
     let bytes = from([dbus.Message { kind: .Signal, serial: 5, sender: ":1.2", path: "/a", interface: "a.b", member: "S" }])?
     bytes[3] = 2

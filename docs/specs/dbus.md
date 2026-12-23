@@ -23,7 +23,7 @@ let serial = bus.call(dbus.Call { to: "org.freedesktop.UPower", path, interface,
 | Addresses | Reads `$DBUS_SESSION_BUS_ADDRESS` and finds the system bus's socket |
 
 - **Authentication** is `EXTERNAL`. We don't ask to pass descriptors. The login manager's inhibitors need that in milestone 4, so leave room for it.
-- **Limits.** The specification's limits hold: 128 MiB for a message, 64 MiB for an array, 32 levels of arrays and of structs in a signature, and 64 levels of anything in a message. The caller can set a lower limit for a message. Bolts uses 16 MiB.
+- **Limits.** The specification's limits hold: 128 MiB for a message, 64 MiB for an array, 32 levels of arrays and of structs in a signature, and 64 levels of anything in a message. The caller can set a lower limit for a message. Bolts uses 16 MiB. A longer one is skipped, or any program could cut us off from the bus.
 - **A message that breaks the format ends the connection**, as the specification demands, and is an error. One that is only unexpected is skipped. Input never traps.
 - **A call without an answer** is the caller's to time out, because the library has no clock. A reply after that is ignored.
 

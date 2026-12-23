@@ -152,26 +152,18 @@ priv fn playback_of(r: dbus.Remote) -> bolts.Playback {
 priv fn is_true(r: dbus.Remote, name: str) -> bool { r.get(name) is .Some(v) && v.bool() == .Some(true) }
 
 /// A string, or a list of them with commas. Programs mix these up, and leave empty ones in lists.
-/// Line breaks and other control characters become spaces.
+/// See [[plain_line]] for what happens to control characters.
 priv fn text_of(v: dbus.Value) -> str {
-    if v.str() is .Some(s) { return tidy(s) }
+    if v.str() is .Some(s) { return plain_line(s) }
     let out = ""
     for item in v.items() ?? [] {
-        let s = tidy(item.str() ?? "")
+        let s = plain_line(item.str() ?? "")
         if s == "" { continue }
         if out != "" { out.push(", ") }
         out.push(s)
         if out.len() >= MAX_MEDIA_TEXT { break }
     }
     out[0..out.floor_char_boundary(MAX_MEDIA_TEXT)].clone()
-}
-
-priv fn tidy(s: str) -> str {
-    let out = ""
-    for c: u32 in s[0..s.floor_char_boundary(MAX_MEDIA_TEXT)].chars() {
-        std.text.push_char(mut out, if c < 0x20 || c >= 0x7f && c < 0xa0 || c == 0x2028 || c == 0x2029 { ' ' } else { std.text.Char(c) })
-    }
-    std.text.trim(out).clone()
 }
 
 /// The file that a `file:` address on this machine names. Everything else is no cover, because

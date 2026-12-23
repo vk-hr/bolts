@@ -90,7 +90,7 @@ bus.set_property("/org/example/Thing", "org.example.Thing", "Total", .Int32(3))?
 
 - **When `next()` fails,** the connection is over. Make a new one, and new `Remote`s, `Names` and exports. It can't see that the socket closed, so handle that the same way.
 - **Everything from other programs is untrusted.** The library checks the format, never the meaning. Text can be long or contain line breaks.
-- **Memory:** a message can be 128 MiB, and many small values take up to 40 times their size. Set `bus.max_message` to less if you can.
+- **Memory:** a message can be 128 MiB, and many small values take up to 40 times their size. Set `bus.max_message` to less if you can. Longer messages are skipped, and an answer that is too long never comes.
 - **Not covered:** passing file descriptors, sockets that aren't files (TCP and abstract ones, since `std` can't connect to them), other authentication than `EXTERNAL`, properties that others may set, `ObjectManager`, and `GetMachineId`.
 
 ## Tests

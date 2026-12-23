@@ -64,7 +64,11 @@ Off unless `services.notifications` is on. Bolts is then `org.freedesktop.Notifi
 - `toast` is true until the time is up, 5 seconds unless the sender says otherwise. A critical one stays until it is closed. After that the notification stays in the state, unless it is `transient`.
 - The state holds 100. The oldest go first.
 - `replaces_id` changes the notification in place. Numbers are never used twice and never 0.
-- `NotificationClosed` and `ActionInvoked` go only to the program that sent the notification.
+- Anyone may replace or close a notification, because `notify-send -r` does so from a new connection. Signals go to the one that sent it last. A sender may choose its number, and ours go on after it.
+- The end of a toast sends no signal, since the notification is still there. `CloseNotification` for one that is gone is no error.
+- Only known, well-formed tags with both halves are removed from the body. Titles and labels are plain text. At most 8 choices.
+- Changes from other programs redraw at most 20 times a second.
+- Raising a program's window after a click needs `xdg_activation_v1`, which isn't there yet.
 - They are lost when the shell process ends. Writing them to disk follows if someone misses it.
 
 ## Failures

@@ -271,12 +271,12 @@ test "markup goes, and everything else stays" {
         ("\n a\tb\u{1b}[31m\u{7f}\u{9b}&#7; \n", "a b[31m")
     ]
     for (raw, text) in cases { assert bolts.services.notification_body(raw) == text }
-    assert bolts.services.notification_line(" a\r\nb <b>&amp;\u{1}") == "a b <b>&amp;"
+    assert bolts.services.plain_line(" a\r\nb <b>&amp;\u{1}") == "a b <b>&amp;"
 }
 
 test "text is cut between characters, and markup of any size is quick" {
-    assert bolts.services.notification_line(std.text.repeat("ü", 5000)) == std.text.repeat("ü", 512)
-    assert bolts.services.notification_line("a${std.text.repeat("ü", 5000)}").len() == 1023
+    assert bolts.services.plain_line(std.text.repeat("ü", 5000)) == std.text.repeat("ü", 512)
+    assert bolts.services.plain_line("a${std.text.repeat("ü", 5000)}").len() == 1023
     // The limit is for what is shown.
     assert bolts.services.notification_body(std.text.repeat("<b>x</b>", 1000)) == std.text.repeat("x", 1000)
     for part in ["<b>", "</b>", "<b ", "<a x=\"", "<a x='<a x=\"", "&", "&#", "<b><i></b></i>"] {
@@ -290,11 +290,11 @@ test "any text is safe" (seed: u64) {
     for _ in 0..200 {
         let raw = ""
         for _ in 0..r.below(40) { raw.push(parts[r.below(parts.len())]) }
-        for text in [bolts.services.notification_body(raw), bolts.services.notification_line(raw)] {
+        for text in [bolts.services.notification_body(raw), bolts.services.plain_line(raw)] {
             assert std.text.trim(text) == text
             assert !text.contains("\r") && !text.contains("\u{1}") && !text.contains("\u{85}")
         }
-        assert !bolts.services.notification_line(raw).contains("\n")
+        assert !bolts.services.plain_line(raw).contains("\n")
     }
 }
 

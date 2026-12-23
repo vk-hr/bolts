@@ -87,7 +87,7 @@ pub fn Notifications.handle(mut n: Notifications, mut bus: dbus.Connection, even
             false
         }
         .NameRefused { name, failure } if name == SERVER => {
-            n.problem = .Some("The session bus doesn't let Bolts show notifications: ${notification_line(failure.message)}")
+            n.problem = .Some("The session bus doesn't let Bolts show notifications: ${plain_line(failure.message)}")
             false
         }
         .NameLost { name } if name == SERVER => {
@@ -199,7 +199,7 @@ priv fn Notifications.notify(mut n: Notifications, mut bus: dbus.Connection, m: 
     let (choices, clickable) = read_actions(m.body[5])
     let new = Held {
         note: bolts.Notification {
-            id, app: notification_line(m.body[0].str() ?? ""), title: notification_line(m.body[3].str() ?? "")
+            id, app: plain_line(m.body[0].str() ?? ""), title: plain_line(m.body[3].str() ?? "")
             body: notification_body(m.body[4].str() ?? ""), urgency, choices, clickable, unix: 0, toast: true
         }
         sender: m.sender.clone(), picture: find_picture(m.body[2].str() ?? "", hints), until
@@ -275,12 +275,12 @@ priv fn read_actions(actions: dbus.Value) -> (Vec<bolts.Choice>, bool) {
     let i: u64 = 0
     while i + 1 < items.len() {
         let key = (items[i].str() ?? "").to_owned()
-        let label = notification_line(items[i + 1].str() ?? "")
+        let label = plain_line(items[i + 1].str() ?? "")
         i += 2
         if key == DEFAULT { clickable = true; continue }
         // The sender wouldn't know half a key.
         if choices.len() == MAX_CHOICES || key.len() > MAX_NOTE_TEXT || choices.any({ c => c.key == key }) { continue }
-        if label == "" { label = notification_line(key) }
+        if label == "" { label = plain_line(key) }
         choices.push(bolts.Choice { key, label })
     }
     (choices, clickable)
@@ -332,7 +332,3 @@ priv fn file_path(address: str) -> Option<str> {
     std.enc.push_percent_decode(mut path, rest) catch { std.Malformed { .. } => return .None }
     if path.contains("\0") { .None } else { .Some(path) }
 }
-
-/// None yet. It belongs in pictures.blood: other packages can't write `Pictures {}`, because its
-/// fields are private.
-pub fn Pictures.new() -> Pictures { Pictures {} }

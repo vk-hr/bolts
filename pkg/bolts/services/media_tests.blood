@@ -76,7 +76,7 @@ test "metadata with other types, or none" {
     let cases: Vec<(dbus.Value, str)> = [
         (text("One"), "One"), (dbus.strs([]), ""), (dbus.strs(["", "Two", " ", "Three"]), "Two, Three")
         (.Array { of: "v", items: [dbus.variant(text("One")), dbus.variant(.Byte(2))] }, "One"), (dbus.variant(dbus.variant(text("One"))), "One")
-        (text(" a\r\nb\tc\u{1}d\u{85}e\u{2028}f "), "a  b c d e f")
+        (text(" a\r\nb\tc\u{1}d\u{85}e\u{2028}f "), "a b cd e f")
     ]
     for (sent, expected) in cases {
         let p = track([("xesam:title", sent.clone()), ("xesam:artist", sent.clone()), ("xesam:album", sent.clone())])?

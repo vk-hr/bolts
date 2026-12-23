@@ -34,8 +34,8 @@ fn notification_body(raw: str) -> str {
     tidy(out, true)
 }
 
-/// A title, a name or a label. These have no markup, and get one line.
-fn notification_line(raw: str) -> str { tidy(head(raw, MAX_NOTE_RAW), false) }
+/// Text of another program that has no markup, such as a title or a name, on one line.
+fn plain_line(raw: str) -> str { tidy(head(raw, MAX_NOTE_RAW), false) }
 
 priv fn head(text: str, len: u64) -> str { text[0..text.floor_char_boundary(len)].clone() }
 

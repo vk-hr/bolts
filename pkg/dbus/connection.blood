@@ -7,12 +7,14 @@ namespace dbus
 /// [[Connection.feed]]. Then call [[Connection.next]] until it returns `.None`. It authenticates
 /// and says `Hello` by itself. You can make calls right away, and they are sent after that.
 pub struct Connection {
-    /// The longest message to accept, in bytes. A longer one ends the connection. Decoded values
-    /// can take 40 times as much memory as the message.
+    /// The longest message to accept, in bytes. A longer one is skipped, since any program can
+    /// send us one. If it was an answer, it never comes. Decoded values can take 40 times as much memory as the message.
     pub max_message: u64 = MAX_MESSAGE
     priv arrived: std.bytes.Bytes
     /// Where in `arrived` the unread part starts.
     priv at: u64 = 0
+    /// How many of the next bytes belong to a message that is too long.
+    priv skipping: u64 = 0
     priv out: std.bytes.Bytes
     /// Messages that wait until we are authenticated.
     priv held: std.bytes.Bytes
@@ -177,9 +179,18 @@ pub fn Connection.next(mut c: Connection) -> Option<Event> fails { Ended } {
 priv enum Received { Nothing, Skipped, Arrived { message: Message } }
 
 priv fn Connection.receive(mut c: Connection) -> Received fails { Invalid } {
+    if c.skipping > 0 {
+        let some = std.num.min(c.skipping, c.arrived.len() - c.at)
+        c.at += some
+        c.skipping -= some
+        if c.skipping > 0 { return .Nothing }
+    }
     let bytes = c.arrived.view_of()[c.at..]
     let size = Message.size(bytes)? ?? { return .Nothing }
-    if size > c.max_message { fail Invalid { reason: "a message of $size bytes, which is more than we allow" } }
+    if size > c.max_message {
+        c.skipping = size
+        return .Skipped
+    }
     if bytes.len() < size { return .Nothing }
     let m = Message.decode(bytes[..size])?
     c.at += size
