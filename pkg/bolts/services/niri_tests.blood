@@ -1,0 +1,129 @@
+namespace bolts.services.niri_tests
+
+fn empty() -> bolts.State {
+    bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+}
+
+/// The recording that `pkg/niri` uses, line by line.
+fn recording() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("pkg/niri/testdata/niri-26.04.jsonl")?.lines()
+}
+
+const STARTED: str = "{\"Ok\":\"Handled\"}\n"
+
+fn window_event(title: str) -> str {
+    "{\"WindowOpenedOrChanged\":{\"window\":{\"id\":1,\"title\":${std.json.encode(title.clone())},\"app_id\":null,\"pid\":null,\"workspace_id\":null,\"is_focused\":true}}}\n"
+}
+
+test "a recorded stream shows workspaces and the focused window" {
+    let lines = provide { std.sys.Host } { recording()? }
+    let n = bolts.services.Niri.new()
+    let s = empty()
+    let titles: Vec<str> = []
+    let changes: u64 = 0
+    for line in lines {
+        let r = n.receive("$line\n", mut s)
+        assert r.log == [] && !r.refused
+        if r.changed { changes += 1; titles.push(if s.window is .Some(w) { w.title.clone() } else { "-" }) }
+    }
+    assert [w.index for w in s.workspaces] == [1, 2, 3]
+    assert [w.name.clone() ?? "" for w in s.workspaces] == ["work", "chat", ""]
+    assert [w.id for w in s.workspaces if w.focused && w.active] == [2]
+    assert s.workspaces[0].output == .Some("winit")
+    assert s.window is .None
+    assert titles.contains("First window") && titles.contains("Ünïcode \"quoted\" 🦀")
+    // Most lines are about things that no config sees.
+    assert changes < lines.len() / 2
+}
+
+test "how the stream is cut doesn't matter" {
+    let text = "${std.text.join(provide { std.sys.Host } { recording()? }, "\n")}\n"
+    let bytes: [u8] = text
+    let whole = empty()
+    let n = bolts.services.Niri.new()
+    assert n.receive(bytes, mut whole).changed
+    for size in [1u64, 7, 1000] {
+        let s = empty()
+        let n = bolts.services.Niri.new()
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = std.num.min(at + size, bytes.len())
+            let _ = n.receive(bytes[at..end], mut s)
+            at = end
+        }
+        assert s == whole
+    }
+}
+
+test "after a lost connection the list comes back" {
+    let lines = provide { std.sys.Host } { recording()? }
+    let start = "${lines[0]}\n${lines[1]}\n${lines[2]}\n"
+    let n = bolts.services.Niri.new()
+    let s = empty()
+    assert n.receive(start, mut s).changed
+    let before = s.clone()
+    assert s.workspaces.len() == 3 && s.window is .Some
+    // Half a line is left over, and must not end up in front of the next stream.
+    let _ = n.receive("{\"Window", mut s)
+    assert n.lost(mut s) == bolts.services.Lost { changed: true, retry_after: 1 }
+    assert s == empty()
+    assert n.receive(start, mut s) == bolts.services.Received { changed: true }
+    assert s == before
+}
+
+test "waits longer after each failure, until niri sends events" {
+    let n = bolts.services.Niri.new()
+    let s = empty()
+    assert [n.lost(mut s).retry_after for _ in 0..7u64] == [1, 2, 4, 8, 16, 30, 30]
+    let _ = n.receive(STARTED, mut s)
+    assert n.lost(mut s) == bolts.services.Lost { changed: false, retry_after: 30 }
+    let _ = n.receive("$STARTED{\"WindowFocusChanged\":{\"id\":null}}\n", mut s)
+    assert n.lost(mut s).retry_after == 1
+}
+
+test "a refused stream" {
+    let n = bolts.services.Niri.new()
+    let s = empty()
+    let r = n.receive("{\"Err\":\"no\"}\n", mut s)
+    assert r == bolts.services.Received { refused: true, log: ["niri refused to send events: no"] }
+}
+
+test "a broken line is logged, cut short, and the next one still read" {
+    let n = bolts.services.Niri.new()
+    let s = empty()
+    let junk = "x".repeat(100000)
+    let r = n.receive("$STARTED$junk\n${window_event("a")}", mut s)
+    assert r.changed && !r.refused
+    assert r.log.len() == 1 && r.log[0].len() < 1000
+    assert s.window == .Some(bolts.Window { title: "a", app: "" })
+}
+
+test "a long title is cut between characters, and changes past that don't count" {
+    let n = bolts.services.Niri.new()
+    let s = empty()
+    let long = "x${"é".repeat(100000)}"
+    assert n.receive("$STARTED${window_event(long)}", mut s).changed
+    let .Some(w) = s.window else { assert false; return }
+    assert w.title.len() == 511
+    assert long.starts_with(w.title)
+    assert !n.receive(window_event("${long}more"), mut s).changed
+}
+
+test "workspaces are ordered by output, then index" {
+    let n = bolts.services.Niri.new()
+    let s = empty()
+    let text = STARTED.clone()
+    text.push("{\"WorkspacesChanged\":{\"workspaces\":[")
+    let parts: Vec<str> = []
+    for (id, idx, output) in [(1u64, 2u64, "B"), (2, 1, "B"), (3, 2, "A"), (4, 1, "A")] {
+        parts.push("{\"id\":$id,\"idx\":$idx,\"name\":null,\"output\":\"$output\",\"is_active\":false,\"is_focused\":false,\"active_window_id\":null}")
+    }
+    text.push("${std.text.join(parts, ",")}]}}\n")
+    assert n.receive(text, mut s).changed
+    assert [w.id for w in s.workspaces] == [4, 3, 2, 1]
+}
+
+test "actions for niri" {
+    assert bolts.services.niri_request(.FocusWorkspace { id: 5 }) == .Some("{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Id\":5}}}}\n")
+    assert bolts.services.niri_request(.Spawn { command: ["foot"] }) is .None
+}
