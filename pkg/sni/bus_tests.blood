@@ -521,3 +521,44 @@ test "an item that is registered before it is there" {
         assert t.host.item(t.host.ids()[0]) is .Some(i) && !i.has_menu && i.icon == sni.Icon {}
     }
 }
+
+test "a tray that closes lets go of its names, its items and their menus" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let c = d.join()?
+        defer c.leave()
+        let watcher = sni.Watcher.new(mut c.bus, sni.host_name(1))?
+        let host = sni.Host.new(mut c.bus, 1)?
+        for e in c.settle()? { watcher.handle(mut c.bus, e); let _ = host.handle(mut c.bus, e, 0) }
+        // The other one waits until the first is gone.
+        let other = Tray.start(d, 2, true)?
+        defer other.c.leave()
+        let a = App.start(d, "a", "/StatusNotifierItem", true)?
+        defer a.c.leave()
+        a.register("/StatusNotifierItem")?
+        for round in 0..8 {
+            if round == 5 { host.open_menu(mut c.bus, host.ids()[0], 0) }
+            for _ in 0..4 { for e in c.settle()? { watcher.handle(mut c.bus, e); let _ = host.handle(mut c.bus, e, 0) } }
+            a.run()?
+        }
+        talk(mut other, mut a)?
+        assert watcher.is_active() && other.labels() == ["a"]
+        let _ = a.take()
+
+        host.close(mut c.bus)
+        watcher.close(mut c.bus)
+        let _ = c.settle()?
+        a.run()?
+        assert a.take().any { h => h.starts_with("Event 0 closed") }
+        other.run()?
+        if other.watcher is .Some(w) { assert w.is_active() }
+        assert other.labels() == []
+        // Its connection goes on, and hears nothing more about the item.
+        a.register("/StatusNotifierItem")?
+        a.set("/StatusNotifierItem", "Title", .Str("new"), "NewTitle")?
+        talk(mut other, mut a)?
+        assert other.labels() == ["new"]
+        assert !c.settle()?.any { e => e is .Signal { message } && message.path == "/StatusNotifierItem" }
+    }
+}

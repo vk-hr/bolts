@@ -118,6 +118,16 @@ pub fn Host.new(mut bus: dbus.Connection, pid: u32) -> Host fails { dbus.Invalid
     Host { name, watcher: dbus.Remote.new(mut bus, WATCHER, WATCHER_PATH, WATCHER)? }
 }
 
+/// Stops following, while the connection goes on. Programs hear that their menus closed.
+pub fn Host.close(move h: Host, mut bus: dbus.Connection) {
+    for id in [o.id.clone() for o in h.open] { h.close_menu(mut bus, id) }
+    let Host { name, watcher, items, waiting, .. } = move h
+    for w in waiting { bus.forget(w.serial) }
+    for t in move items { let Tracked { remote, .. } = move t; remote.close(mut bus) }
+    watcher.close(mut bus)
+    bus.release_name(name) ?? ()
+}
+
 /// The ids of all items whose programs are there and answered, the oldest first.
 pub fn Host.ids(h: Host) -> Vec<str> { [t.id.clone() for t in h.items if t.is_there()] }
 

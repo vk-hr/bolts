@@ -53,6 +53,14 @@ pub fn Watcher.new(mut bus: dbus.Connection, own_host: str) -> Watcher fails { d
     Watcher { own_host: own_host.clone() }
 }
 
+/// Gives up the name, while the connection goes on. Programs then wait for the next watcher.
+pub fn Watcher.close(move w: Watcher, mut bus: dbus.Connection) {
+    for k in w.known { forget(mut bus, k) }
+    bus.remove_match(leaving(WATCHER)) ?? ()
+    bus.unexport(WATCHER_PATH, WATCHER)
+    bus.release_name(WATCHER) ?? ()
+}
+
 /// Whether we are the watcher now, and not another program.
 pub fn Watcher.is_active(w: Watcher) -> bool { w.active }
 
