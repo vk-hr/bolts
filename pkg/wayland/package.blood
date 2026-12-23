@@ -1,5 +1,6 @@
-/// `wayland`: what every Wayland client shares: objects, requests, events and the trait that a
-/// connection implements. The protocols are in `wayland.protocols`. It does no I/O.
+/// `wayland`: what every Wayland client shares, which is objects, requests, events and the trait
+/// that a connection implements, and a connection in pure Blood. The protocols are in
+/// `wayland.protocols`. It does no I/O.
 Package {
     name: "wayland"
     caps: []

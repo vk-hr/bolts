@@ -1,0 +1,160 @@
+/// Messages as bytes. For [[Client]], and for whatever plays the compositor in a test.
+///
+/// A message is the object's number, a word with the size in its upper half and the opcode in its
+/// lower half, and the arguments, all in words of 4 bytes in the machine's order. Blood only
+/// supports little-endian machines. Descriptors travel beside the bytes, in the same order.
+namespace wayland
+
+/// The start of a message.
+@derive(Copy, Eq, Show)
+pub struct Header { pub object: u32, pub opcode: u32, pub size: u64 }
+
+const HEADER_SIZE: u64 = 8
+
+/// The most that may wait for [[Inbox.take]], or in a [[Client]] to be sent.
+const MAX_WAITING: u64 = 16777216
+const MAX_WAITING_FDS: u64 = 1024
+
+/// Bytes and descriptors that have arrived. It owns the descriptors until they are taken.
+pub struct Inbox {
+    priv bytes: std.bytes.Bytes
+    /// Where in `bytes` the next message starts.
+    priv at: u64
+    priv fds: std.VecDeque<i32>
+}
+
+pub fn Inbox.new() -> Inbox { Inbox { bytes: std.bytes.Bytes.new(), at: 0, fds: std.VecDeque.new() } }
+
+/// Fails if too much waits. The inbox keeps the descriptors even then.
+pub fn Inbox.feed(mut i: Inbox, bytes: [u8], move fds: Vec<std.os.Fd>) fails { Error } {
+    for fd in move fds { i.fds.push_back(std.os.into_raw(move fd)) }
+    i.bytes.consume(i.at)
+    i.at = 0
+    if bytes.len() > MAX_WAITING - i.bytes.len() || i.fds.len() > MAX_WAITING_FDS { fail broken("too much at once") }
+    i.bytes.push_bytes(bytes)
+}
+
+/// The start of the next message, once all of its bytes are here.
+pub fn Inbox.peek(i: Inbox) -> Option<Header> fails { Error } {
+    let r = std.bytes.Reader.new(i.bytes.view_of()[i.at..])
+    let object = r.u32_le() ?? { return .None }
+    let word = r.u32_le() ?? { return .None }
+    let size = (word >> 16).to_u64()
+    if size < HEADER_SIZE || size % 4 != 0 { fail broken("a message of $size bytes") }
+    if r.remaining() < size - HEADER_SIZE { return .None }
+    .Some(Header { object, opcode: word & 0xffff, size })
+}
+
+/// Takes the message that [[Inbox.peek]] found. New objects are `Arg.Object` too, and objects
+/// have the numbers from the message. If it fails, the message and its descriptors stay.
+pub fn Inbox.take(mut i: Inbox, header: Header, kinds: [Kind]) -> Vec<Arg> fails { Error } {
+    let r = std.bytes.Reader.new(i.bytes.view_of()[i.at + HEADER_SIZE..i.at + header.size])
+    let args: Vec<Arg> = []
+    let used: u64 = 0
+    for kind in kinds {
+        if kind is .Fd {
+            if i.fds.get(used) is .Some(raw) { args.push(.Fd { raw: raw.to_owned() }) } else { fail broken("a descriptor is missing") }
+            used += 1
+            continue
+        }
+        let word = r.u32_le() ?? { fail broken("a message is too short") }
+        args.push(match kind {
+            .Int => .Int { value: word.to_i32() }
+            .Uint | .Fd => .Uint { value: word }
+            .Fixed => .Fixed { value: Fixed { raw: word.to_i32() } }
+            .Object { nullable } => {
+                if word == 0 && !nullable { fail broken("an object is missing") }
+                .Object { value: if word == 0 { .None } else { .Some(ObjectId { raw: word.to_u64() }) } }
+            }
+            .New { .. } => {
+                if word == 0 { fail broken("an object is missing") }
+                .Object { value: .Some(ObjectId { raw: word.to_u64() }) }
+            }
+            .Array => .Array { value: padded(mut r, word)? }
+            .Str { nullable } => {
+                if word == 0 {
+                    if !nullable { fail broken("text is missing") }
+                    .Str { value: .None }
+                } else {
+                    let raw = padded(mut r, word)?
+                    if raw[raw.len() - 1] != 0 { fail broken("text without an end") }
+                    // To C programs, text ends at its first NUL.
+                    let end = std.bytes.find_byte(raw, 0, raw.len(), 0)
+                    .Str { value: .Some(std.text.from_utf8_lossy(raw[..end])) }
+                }
+            }
+        })
+    }
+    for _ in 0..used { let _ = i.fds.pop_front() }
+    i.at += header.size
+    args
+}
+
+/// Bytes with their padding, without returning the padding.
+priv fn padded(mut r: std.bytes.Reader, len: u32) -> Vec<u8> fails { Error } {
+    // The size of a message is a multiple of 4, so the padding is there if the bytes are.
+    let all = r.take((len.to_u64() + 3) / 4 * 4) ?? { fail broken("a message is too short") }
+    all[..len.to_u64()].to_vec()
+}
+
+priv fn broken(what: str) -> Error { .Closed { reason: "received something that isn't Wayland: $what" } }
+
+/// Gives up the descriptors that nobody took.
+pub fn Inbox.close(move i: Inbox) -> Vec<std.os.Fd> {
+    let fds: Vec<i32> = []
+    while i.fds.pop_front() is .Some(raw) { fds.push(raw) }
+    own(fds)
+}
+
+/// Writes a message, and adds its descriptors to `fds`. `new` is the number of the object it
+/// creates, if any. The arguments must have passed [[check_request]].
+pub fn encode(mut out: std.bytes.Bytes, mut fds: Vec<i32>, object: u32, opcode: u32, args: [Arg], new: u32) {
+    let size = HEADER_SIZE
+    for a in args { size += wire_size(a) }
+    out.push_u32_le(object)
+    out.push_u32_le(size.to_u32() << 16 | opcode)
+    for a in args {
+        match a {
+            .Int { value } => out.push_u32_le(value.to_u32())
+            .Uint { value } => out.push_u32_le(value)
+            .Fixed { value } => out.push_u32_le(value.raw.to_u32())
+            .Str { value: .None } | .Object { value: .None } => out.push_u32_le(0)
+            .Str { value: .Some(text) } => {
+                out.push_u32_le((text.len() + 1).to_u32())
+                out.push_str(text)
+                for _ in 0..4 - text.len() % 4 { out.push_byte(0) }
+            }
+            .Object { value: .Some(id) } => out.push_u32_le(id.wire())
+            .New => out.push_u32_le(new)
+            .Array { value } => {
+                out.push_u32_le(value.len().to_u32())
+                out.push_bytes(value)
+                for _ in 0..(4 - value.len() % 4) % 4 { out.push_byte(0) }
+            }
+            .Fd { raw } => fds.push(raw)
+        }
+    }
+}
+
+/// The number of an object in messages. [[Client]] keeps it in the lower half.
+fn ObjectId.wire(id: ObjectId) -> u32 { (id.raw & 0xffffffff).to_u32() }
+
+/// Bytes and descriptors on their way out.
+pub struct Output {
+    pub bytes: Vec<u8>
+    /// Send these with `bytes`, no later than the first of them. Then close them.
+    pub fds: Vec<std.os.Fd>
+    /// Nobody needs these any more. Close them.
+    pub unused: Vec<std.os.Fd>
+}
+
+/// Takes over descriptors that were kept as numbers.
+pub fn Output.from_raw(move bytes: Vec<u8>, fds: [i32], unused: [i32]) -> Output {
+    Output { bytes: move bytes, fds: own(fds), unused: own(unused) }
+}
+
+fn own(raw: [i32]) -> Vec<std.os.Fd> {
+    let out = Vec.new_linear<std.os.Fd>()
+    for fd in raw { out.push_linear(std.os.from_raw(fd)) }
+    out
+}
