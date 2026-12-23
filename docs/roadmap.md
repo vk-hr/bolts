@@ -35,7 +35,7 @@ A bar on niri with workspaces, the focused window's title and a clock, from a ho
 - [x] [`wayland`](../pkg/wayland/README.md) API, generator and `libwayland` backend
 - [ ] The Blood backend and `fdio`. The bar doesn't wait for these
 - [x] [`niri`](specs/niri.md) library
-- [x] [`bolts.gfx`](specs/rendering.md). Icons, and frame times with layout, come with `bolts.host`
+- [x] [`bolts.gfx`](specs/rendering.md). Frame times with layout come with `bolts.host`
 - [x] `bolts.windows`: bars per monitor, scale and the pointer. The [copy fallback](specs/rendering.md#failures) is still missing
 - [ ] [Supervisor, library boundary and reload](specs/reload.md)
 - [ ] `bolts` API for bars, text, buttons and workspaces

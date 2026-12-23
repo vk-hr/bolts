@@ -33,6 +33,12 @@ The host exports these, and the library finds them by name:
 | `bolts_host_frame` | Receives a frame as flat arrays: shapes, text, strokes, images and clips |
 | `blood_ui_measure_text`, `blood_ui_font_metrics` | Size text. `ui` already calls them by these names |
 
+Three things make that work:
+
+- The shell is built with `blood build --export-rt`. Otherwise an executable hides its functions from libraries.
+- The library is linked with `-Wl,-z,undefs`, because these functions are missing until it is loaded. Blood has no option for it, so a wrapper around the C compiler adds it.
+- All names are looked up when the library loads. If it uses any other host function, it doesn't load.
+
 Rules:
 
 - Frames are arrays of C-layout structs. Everything else is encoded bytes.

@@ -21,7 +21,9 @@ All of them need `bolts.gfx.Native`. The compiler rejects a program that forgets
 
 `Target` is either a window, given as the raw display and surface from the `libwayland` backend, or offscreen. Tests and the fallback use offscreen.
 
-A frame is what `ui` encodes: shapes, strokes, text runs, images and clips. Its icons aren't drawn yet, because upstream does that in the window code we left out.
+A frame is what `ui` encodes: shapes, strokes, text runs, images and clips. Icons are drawn as characters of the system font, as upstream does on Linux. Arrows and a few others look fine, but a bell is `!` and a clock is `o`, so real bars should use an icon font or images.
+
+Layout has to know how wide text is before anything is drawn. `bolts.gfx.Fonts` measures it without a window or a GPU, and gives the widths that the renderer draws. A theme's font has to be set in both.
 
 The copied renderer provides this through `ui_gpu_create`, `ui_gpu_render` or `ui_gpu_render_scene`, and `ui_gpu_read_pixels`.
 
