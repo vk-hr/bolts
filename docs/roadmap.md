@@ -9,7 +9,7 @@ Milestones 1 to 3 are prototype quality. Milestone 4 must be production grade be
 | Design and documents | Written |
 | Experiments 2 and 3 | Passed |
 | Experiment 1 | Works. Reload time not measured yet |
-| Which kind of config library | [Open](decisions/0004-processes-and-reload.md#open-which-kind-of-library) |
+| Which kind of config library | [`cdylib`](decisions/0004-processes-and-reload.md) |
 
 ## First three experiments
 

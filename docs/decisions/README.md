@@ -7,7 +7,7 @@ One file per major choice. Add a new file to change a decision, and link the old
 | [1](0001-blood-first.md) | Write it in Blood unless there is a recorded reason not to | Accepted |
 | [2](0002-ui-foundation.md) | Build on the Blood part of `ui`, hidden behind our own API | Accepted |
 | [3](0003-config-in-blood.md) | Configs are Blood, settings are TOML | Accepted |
-| [4](0004-processes-and-reload.md) | Supervisor, shell and lock screen are separate processes | Accepted, experiment passed. The kind of library is open |
+| [4](0004-processes-and-reload.md) | Supervisor, shell and lock screen are separate processes | Accepted, experiment passed |
 | [5](0005-protocols-without-io.md) | Protocol libraries do no I/O | Accepted, with one exception |
 | [6](0006-gpu-rendering.md) | Draw on the GPU from the start | Accepted, prototype passed |
 | [7](0007-text-and-keyboard-libraries.md) | C for text and keyboard | Accepted |

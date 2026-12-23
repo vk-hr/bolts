@@ -1,0 +1,60 @@
+/// Carries state over as JSON, for `--emit cdylib`. Each build has its own runtime, so a handle
+/// from another build means nothing here. `State` must have `@derive(std.Json)`.
+namespace config
+
+/// Reads what fits. Each top-level field is tried on its own, and one that fails gets its default.
+/// Blood names only the innermost field that failed, which isn't enough to find it in the text.
+priv fn read_what_fits(saved: [u8], mut lost: u64) -> State fails { std.json.Bad } {
+    let good = std.json.object()
+    match std.json.decode_bytes<std.json.Value>(saved)? {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let one = std.json.object()
+                one.push(keys[i], values[i].clone())
+                let text = std.json.encode<std.json.Value>(one.finish())
+                let fits = try { let _ = std.json.decode<State>(text)?; true } catch { _ => false }
+                if fits { good.push(keys[i], values[i].clone()) } else { lost += 1 }
+            }
+        }
+        _ => ()
+    }
+    std.json.decode<State>(std.json.encode<std.json.Value>(good.finish()))?
+}
+
+/// Reads what the previous build saved. Fields it doesn't know are skipped and new fields get
+/// their defaults. `kept` is 0 for a new state, 1 for a full one, 2 if some fields didn't fit.
+@export("cfg_state")
+pub fn cfg_state(_old: u64, saved: [u8], mut kept: u32) -> u64 {
+    kept = 0
+    if saved.len() == 0 { return std.hot.box_new<State>(State {}) }
+    let lost: u64 = 0
+    let s = try {
+        let s = std.json.decode_bytes<State>(saved) catch { _ => read_what_fits(saved, mut lost)? }
+        kept = if lost == 0 { 1 } else { 2 }
+        s
+    } catch { _ => State {} }
+    std.hot.box_new<State>(move s)
+}
+
+/// Copies the state, replacing the copy from last time. The copy outlives a crash, and making it
+/// is far cheaper than writing JSON.
+@export("cfg_keep")
+pub fn cfg_keep(state: u64, copy: u64) -> u64 {
+    if copy != 0 { std.hot.box_drop<State>(copy) }
+    let s = std.hot.box_take<State>(state)
+    let new = std.hot.box_new<State>(s.clone())
+    std.hot.box_put<State>(state, move s)
+    new
+}
+
+/// Writes the copy to `out` and returns its length. Writes nothing if `out` is too short.
+@export("cfg_save")
+pub fn cfg_save(copy: u64, mut out: [u8]) -> u64 {
+    let s = std.hot.box_take<State>(copy)
+    let text = std.json.encode<State>(s)
+    std.hot.box_put<State>(copy, move s)
+    let bytes: [u8] = text
+    let n = bytes.len()
+    if n <= out.len() { for i in 0..n { out[i] = bytes[i] } }
+    n
+}

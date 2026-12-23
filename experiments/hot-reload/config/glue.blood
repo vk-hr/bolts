@@ -1,4 +1,5 @@
 /// What Bolts would generate next to a config: the C functions the host calls.
+/// `cfg_state`, `cfg_keep` and `cfg_save` come from one of the two files in `carry/`.
 namespace config
 
 /// The host's side of the boundary. The library finds this function in the program that loads it.
@@ -17,6 +18,8 @@ extern service Table {
     @c_symbol("cfg_draw") fn draw() -> std.ffi.Ptr<u8>;
     @c_symbol("cfg_input") fn input() -> std.ffi.Ptr<u8>;
     @c_symbol("cfg_close") fn close() -> std.ffi.Ptr<u8>;
+    @c_symbol("cfg_save") fn save() -> std.ffi.Ptr<u8>;
+    @c_symbol("cfg_keep") fn keep() -> std.ffi.Ptr<u8>;
 }
 
 /// The library's entry, and the only name the host looks up. A build contains just what its entry
@@ -30,6 +33,8 @@ pub fn cfg_table(which: u32) -> u64 {
             2 => Table.draw().raw()
             3 => Table.input().raw()
             4 => Table.close().raw()
+            5 => Table.save().raw()
+            6 => Table.keep().raw()
             _ => 0
         }
     }
@@ -54,14 +59,6 @@ struct Image { scene: ui.Scene<Msg>, out: Capture, text: ui.engine.HostText, gpu
 
 priv fn draw(s: State, mut v: ui.View<Msg>) { shell(s, mut v) }
 priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { update(mut s, msg); cmds }
-
-/// Takes over the state box of the previous build, or makes a new one. `std.hot` refuses the old
-/// box if the layout of `State` changed, so a new layout starts from its defaults.
-@export("cfg_state")
-pub fn cfg_state(old: u64, mut kept: u32) -> u64 {
-    kept = if std.hot.try_with_box<State, bool>(old, |_s| true) is .Some(_) { 1 } else { 0 }
-    if kept == 1 { old } else { std.hot.box_new<State>(State {}) }
-}
 
 @export("cfg_open")
 pub fn cfg_open(w: f32, h: f32, gpu: u64, fonts: u64) -> u64 {

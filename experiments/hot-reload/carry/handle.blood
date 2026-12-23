@@ -1,0 +1,16 @@
+/// Carries state over by handle, for `--emit dylib`. All builds share the host's runtime, so the
+/// value stays where it is and the next build takes it over.
+namespace config
+
+/// `std.hot` refuses the old value if the layout of `State` changed. Then a new one is made.
+@export("cfg_state")
+pub fn cfg_state(old: u64, _saved: [u8], mut kept: u32) -> u64 {
+    kept = if std.hot.try_with_box<State, bool>(old, |_s| true) is .Some(_) { 1 } else { 0 }
+    if kept == 1 { old } else { std.hot.box_new<State>(State {}) }
+}
+
+/// No copy is needed, and there is nothing to save.
+@export("cfg_keep")
+pub fn cfg_keep(_state: u64, _copy: u64) -> u64 { 0 }
+@export("cfg_save")
+pub fn cfg_save(_copy: u64, mut _out: [u8]) -> u64 { 0 }

@@ -29,7 +29,9 @@ extern service Keep {
 /// The functions a config library exports.
 extern service Cfg {
     @indirect fn table(fp: u64, which: u32) -> u64;
-    @indirect fn state(fp: u64, old: u64, mut kept: u32) -> u64;
+    @indirect fn state(fp: u64, old: u64, saved: [u8], mut kept: u32) -> u64;
+    @indirect fn keep(fp: u64, state: u64, copy: u64) -> u64;
+    @indirect fn save(fp: u64, copy: u64, mut out: [u8]) -> u64;
     @indirect fn open(fp: u64, w: f32, h: f32, gpu: u64, fonts: u64) -> u64;
     @indirect fn draw(fp: u64, image: u64, state: u64, show: u32) -> u32;
     @indirect fn input(fp: u64, image: u64, state: u64, kind: u32, x: f32, y: f32);
@@ -63,7 +65,7 @@ pub fn host_metrics(fonts: u64, size: f32, face: u64, out: u64, cap: u64) -> u64
 const BAR_H: u32 = 32
 
 @derive(Copy)
-struct Lib { number: u64, image: u64, state: u64, draw: u64, input: u64, close: u64, trap: u64, trap_msg: u64 }
+struct Lib { number: u64, image: u64, state: u64, draw: u64, input: u64, close: u64, save: u64, keep: u64, trap: u64, trap_msg: u64 }
 
 priv fn low32(w: u64) -> u32 { (w & 4294967295).to_u32() }
 /// Wayland sends positions in 1/256 of a point.
@@ -85,8 +87,17 @@ priv fn crashed(l: Lib) -> bool needs { Cfg, std.sys.Stdio, std.Unsafe } {
     true
 }
 
+/// The library's last copy of its state, as bytes. This works after a crash too. A hot-reload
+/// library has none to give, because its state is carried over by handle.
+priv fn saved_state(l: Lib, copy: u64) -> Vec<u8> needs { Cfg } {
+    let saved: Vec<u8> = []
+    saved.resize_u8(Cfg.save(l.save, copy, mut saved), 0)
+    let _ = Cfg.save(l.save, copy, mut saved)
+    saved
+}
+
 /// Loads `out/shell-<n>.so` if it is there, hands it the old state and has it draw one hidden frame.
-priv fn load_next(old: Option<Lib>, old_dead: bool, n: u64, width: u32, gpu: u64, text: u64) -> Option<Lib> needs { Dl, Cfg, std.sys.Stdio, std.Unsafe } {
+priv fn load_next(old: Option<Lib>, old_dead: bool, copy: u64, bare: bool, mut refused: bool, n: u64, width: u32, gpu: u64, text: u64) -> Option<Lib> needs { Dl, Cfg, std.sys.Stdio, std.Unsafe } {
     provide { std.mem.Arena } {
         let path = std.ffi.CStr.from_str("out/shell-$n.so") catch { _ => return .None }
         if Dl.access(path, 4) != 0 { return .None }
@@ -96,13 +107,14 @@ priv fn load_next(old: Option<Lib>, old_dead: bool, n: u64, width: u32, gpu: u64
         if table == 0 { std.sys.Stdio.eprintln("shell $n: not a config library"); return .None }
         let kept: u32 = 0
         let before = match old { .Some(l) => l.state, .None => 0 }
-        let state = Cfg.state(Cfg.table(table, 0), before, mut kept)
+        let saved = match old { .Some(l) if !bare => saved_state(l, copy), _ => [] }
+        let state = Cfg.state(Cfg.table(table, 0), before, saved, mut kept)
         let image = Cfg.open(Cfg.table(table, 1), width.to_f32(), BAR_H.to_f32(), gpu, text)
-        let next = Lib { number: n, image, state, draw: Cfg.table(table, 2), input: Cfg.table(table, 3), close: Cfg.table(table, 4), trap: Dl.dlsym(lib, c"blood_cdylib_last_trap"), trap_msg: Dl.dlsym(lib, c"blood_last_trap_msg") }
+        let next = Lib { number: n, image, state, draw: Cfg.table(table, 2), input: Cfg.table(table, 3), close: Cfg.table(table, 4), save: Cfg.table(table, 5), keep: Cfg.table(table, 6), trap: Dl.dlsym(lib, c"blood_cdylib_last_trap"), trap_msg: Dl.dlsym(lib, c"blood_last_trap_msg") }
         let _ = Cfg.draw(next.draw, image, state, 0)
-        if crashed(next) { return .None }
+        if crashed(next) { refused = true; return .None }
         match old { .Some(l) if !old_dead => Cfg.close(l.close, l.image), _ => () }
-        std.sys.Stdio.eprintln("shell $n: loaded, state ${if kept == 1 { "kept" } else { "new" }}")
+        std.sys.Stdio.eprintln("shell $n: loaded, state ${match kept { 0 => "new", 1 => "kept", _ => "partly kept" }} ${std.text.from_utf8_lossy(saved)}")
         .Some(next)
     }
 }
@@ -162,6 +174,10 @@ pub fn main() -> u8 {
         let current: Option<Lib> = .None
         // Set after a crash. The window keeps its last frame, and the library isn't called again.
         let dead = false
+        // The library's copy of its state after the last click that didn't crash.
+        let copy: u64 = 0
+        let next: u64 = 1
+        let bare = false
         let desc = Wl.calloc(1, 32)
         put<u32>(desc, 1u32)
         put<u64>(desc + 8, c.display)
@@ -199,13 +215,21 @@ pub fn main() -> u8 {
                         if e.opcode == 1 { kind = 3 }
                         if e.opcode == 2 { x = fixed(e.a[1]); y = fixed(e.a[2]); kind = 0 }
                         if e.opcode == 3 { kind = if low32(e.a[3]) == 1 { 1 } else { 2 } }
-                        if kind != 9 { Cfg.input(l.input, l.image, l.state, kind, x, y); dead = crashed(l); dirty = !dead }
+                        if kind != 9 {
+                            Cfg.input(l.input, l.image, l.state, kind, x, y); dead = crashed(l); dirty = !dead
+                            if !dead && kind == 2 { copy = Cfg.keep(l.keep, l.state, copy) }
+                        }
                     }
                 }
             }
             if width == 0 { continue }
-            let n = match current { .Some(l) => l.number + 1, .None => 1 }
-            if load_next(current, dead, n, width, gpu, text) is .Some(l) { current = .Some(l); dirty = true; dead = false }
+            let refused = false
+            if load_next(current, dead, copy, bare, mut refused, next, width, gpu, text) is .Some(l) {
+                current = .Some(l); dirty = true; dead = false; next += 1; bare = false
+                copy = Cfg.keep(l.keep, l.state, 0)
+            }
+            // The first frame crashed. Maybe the saved state did it, so try once more without it.
+            if refused { if bare { next += 1 }; bare = !bare }
             // Draw only after the last frame was shown. Otherwise the driver may wait.
             if current is .Some(l) {
                 if dirty && frame == 0 {

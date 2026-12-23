@@ -10,7 +10,7 @@ Bolts runs a desktop that the user wrote in Blood. This page says which process 
 | Shell | started by the supervisor | Yes, loaded as a library | Owns windows, service connections, input and drawing |
 | Lock screen | `bolts lock` | No | Locks the session and checks the password |
 
-The user's config can crash or hang. Depending on [how the library is built](decisions/0004-processes-and-reload.md#open-which-kind-of-library), a crash may end the whole shell, and a hang always stops it. So the process that runs user code is never the one that recovers from it, and never the one guarding the session.
+The user's config can crash or hang. The shell [survives most crashes](decisions/0004-processes-and-reload.md), but not a hang or a fault in C code. So the process that runs user code is never the one that recovers from it, and never the one guarding the session.
 
 ```text
  config dir ──watch──> supervisor ──build──> shell-<n>.so

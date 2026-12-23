@@ -6,6 +6,7 @@ cd "$(dirname "$0")"
 rm -rf out live
 mkdir out
 cp -r config live   # the script edits this copy
+cp carry/handle.blood live/carry.blood
 blood build host.main --dev --export-rt -o out/host || exit 1
 . ./session.sh
 
