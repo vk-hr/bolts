@@ -1,4 +1,4 @@
-/// Windows that stick to the edge of a monitor, such as bars.
+/// Windows that stick to a monitor, such as bars, panels in a corner, and popups on them.
 ///
 /// Say with [[Windows.want]] which surfaces should exist, then repeat this:
 ///
@@ -19,6 +19,10 @@ pub enum Event {
     OutputsChanged
     /// What the pointer did at one moment, in order.
     Pointer { inputs: Vec<Input> }
+    /// The compositor closed this popup, because the user clicked on something that isn't ours, or the
+    /// surface it was on is gone. Leave it out of the next [[Windows.want]]. To open it again, want it
+    /// after that. A click on one of our own surfaces closes nothing.
+    Dismissed { id: str }
 }
 
 /// The compositor's globals, for windows.
@@ -28,6 +32,7 @@ priv struct Globals {
     compositor: wayland.protocols.WlCompositor
     shell: wayland.protocols.ZwlrLayerShellV1
     seat: wayland.protocols.WlSeat
+    popups: wayland.protocols.XdgWmBase
     outputs: Option<ZxdgOutputManagerV1>
     /// Both or neither. Without them, scales are whole numbers.
     fractional: Option<(wayland.protocols.WpFractionalScaleManagerV1, wayland.protocols.WpViewporter)>
@@ -44,19 +49,31 @@ priv struct Mouse {
     serial: Option<u32>
 }
 
+/// What makes a surface a window.
+@derive(Copy)
+priv enum Role {
+    Layer { layer: wayland.protocols.ZwlrLayerSurfaceV1 }
+    /// `size` is what the compositor said last, which counts from the next `configure` of `xdg`.
+    Popup { xdg: wayland.protocols.XdgSurface, popup: wayland.protocols.XdgPopup, size: bolts.gfx.Size, grabs: bool }
+}
+
+/// A picture for frames to show, by its number.
+priv struct Picture { id: u32, size: bolts.gfx.Size, rgba: Vec<u8> }
+
 /// The Wayland side of a [[Shown]] with the same key.
 @derive(Copy)
 priv struct Window {
     key: u64
     global: u32
     surface: wayland.protocols.WlSurface
-    layer: wayland.protocols.ZwlrLayerSurfaceV1
+    role: Role
     fractional: Option<(wayland.protocols.WpFractionalScaleV1, wayland.protocols.WpViewport)>
     /// Answered when the surface may be drawn again.
     frame: Option<wayland.protocols.WlCallback>
 }
 
-priv linear struct Drawing { key: u64, transparent: bool, renderer: bolts.gfx.Renderer }
+/// `pictures` are the numbers of those that its renderer has.
+priv linear struct Drawing { key: u64, transparent: bool, pictures: Vec<u32>, renderer: bolts.gfx.Renderer }
 
 @derive(Eq, Show)
 priv struct Font { face: u8, name: str, weight: u8 }
@@ -72,10 +89,15 @@ pub linear struct Windows {
     /// Renderers of the windows that were drawn. They use the window's surface, so they go first.
     priv drawings: Vec<Drawing>
     priv fonts: Vec<Font>
+    priv pictures: Vec<Picture>
     priv pointer: Pointer
     /// The window that `pointer` is over.
     priv over: Option<u64>
     priv mouse: Option<Mouse>
+    /// Of the last press on one of our surfaces. A popup needs it for its grab.
+    priv pressed: Option<u32>
+    /// Counts the times that a popup was moved.
+    priv moves: u32
     priv cursor: Cursor
     priv events: std.VecDeque<Event>
     /// Between `prepare` and `finish`.
@@ -95,8 +117,8 @@ fn Windows.start(move conn: wayland.libwayland.Connection, name: str) -> Windows
         e => { conn.close(); fail e }
     }
     let w = Windows {
-        conn: move conn, namespace_: name.clone(), globals, screens: [], plan: Plan {}, windows: [], drawings: Vec.new_linear<Drawing>(), fonts: []
-        pointer: Pointer {}, over: .None, mouse: .None, cursor: .Arrow, events: std.VecDeque.new(), reading: false
+        conn: move conn, namespace_: name.clone(), globals, screens: [], plan: Plan {}, windows: [], drawings: Vec.new_linear<Drawing>(), fonts: [], pictures: []
+        pointer: Pointer {}, over: .None, mouse: .None, pressed: .None, moves: 0, cursor: .Arrow, events: std.VecDeque.new(), reading: false
     }
     errdefer w.close()
     for (interface, global, version) in found { if interface == "wl_output" { w.add_screen(global, version)? } }
@@ -131,6 +153,7 @@ priv fn connect(mut conn: wayland.libwayland.Connection, registry: wayland.proto
         compositor: require(bind(mut conn, registry, found)?)?
         shell: require(bind(mut conn, registry, found)?)?
         seat: require(bind(mut conn, registry, found)?)?
+        popups: require(bind(mut conn, registry, found)?)?
         outputs: bind(mut conn, registry, found)?
         fractional: if scales is .Some(s) && viewports is .Some(v) { .Some((s, v)) } else { .None }
         cursors: bind(mut conn, registry, found)?
@@ -187,6 +210,29 @@ pub fn Windows.use_font(mut w: Windows, face: u8, name: str, weight: u8) needs {
     for s in mut w.plan.shown { s.changed = true }
 }
 
+/// Keeps a picture that frames can show from now on by `id`, a number from 1 to 256. It has 4 bytes per
+/// pixel: red, green, blue and alpha, not multiplied. One that already has this number is replaced.
+/// Surfaces that show it need [[Windows.redraw]].
+pub fn Windows.put_picture(mut w: Windows, id: u32, size: bolts.gfx.Size, rgba: [u8]) needs { bolts.gfx.Native } fails { bolts.gfx.Error } {
+    if id == 0 || id > bolts.gfx.MAX_IMAGES || !size.fits(rgba) { fail .BadImage }
+    w.remove_picture(id)
+    w.pictures.push(Picture { id, size, rgba: rgba.to_vec() })
+}
+
+/// Forgets a picture. Frames that show it have an empty place there.
+pub fn Windows.remove_picture(mut w: Windows, id: u32) needs { bolts.gfx.Native } {
+    w.pictures.retain { p => p.id != id }
+    for i in 0..w.drawings.len_linear() {
+        if !w.drawings[i].pictures.any({ p => p == id }) { continue }
+        w.drawings[i].forget(id)
+    }
+}
+
+priv fn Drawing.forget(mut d: Drawing, id: u32) needs { bolts.gfx.Native } {
+    d.renderer.remove_image(ui.ImageId { raw: id })
+    d.pictures.retain { p => p != id }
+}
+
 /// Sets the pointer's shape, if the compositor lets programs choose one by name.
 pub fn Windows.set_cursor(mut w: Windows, cursor: Cursor) fails { wayland.Error } {
     if w.cursor == cursor { return }
@@ -217,8 +263,14 @@ pub fn Windows.prepare(mut w: Windows) -> bool needs { wayland.libwayland.Native
             .Change { key, surface } => {
                 if w.windows.find_index({ x => x.key == key }) is .Some(i) {
                     let window = w.windows[i]
-                    window.layout(mut w.conn, surface)?
-                    window.surface.commit(mut w.conn)?
+                    match window.role {
+                        .Layer { layer } => {
+                            lay_out(layer, mut w.conn, surface)?
+                            // Popups are placed on what the compositor knows, so this comes first.
+                            window.surface.commit(mut w.conn)?
+                        }
+                        .Popup { popup, .. } => w.move_popup(popup, surface.place)?
+                    }
                 }
             }
             .Close { key } => w.close_window(key)?
@@ -287,7 +339,16 @@ priv fn Windows.present(mut w: Windows, i: u64, r: Ready, transparent: bool, fra
         let target = bolts.gfx.Target.Window { display: w.conn.raw_display(), surface: w.conn.raw_object(window.surface.id)? }
         let renderer = bolts.gfx.Renderer.open(target, r.size, r.scale, transparent) catch { e => return .Some(e) }
         for f in w.fonts { let _ = renderer.use_font(f.face, f.name, f.weight) }
-        w.drawings.push_linear(Drawing { key: window.key, transparent, renderer: move renderer })
+        w.drawings.push_linear(Drawing { key: window.key, transparent, pictures: [], renderer: move renderer })
+    }
+    // Each renderer has a copy of what it shows, and of nothing else.
+    if w.drawing(window.key) is .Some(d) {
+        for shown in frame.images {
+            if w.drawings[d].pictures.any({ p => p == shown.image }) { continue }
+            let .Some(p) = w.pictures.find_index({ p => p.id == shown.image }) else { continue }
+            w.drawings[d].renderer.put_image(ui.ImageId { raw: shown.image }, w.pictures[p].size, w.pictures[p].rgba) catch { e => return .Some(e) }
+            w.drawings[d].pictures.push(shown.image)
+        }
     }
     w.windows[i].frame = .Some(window.begin(mut w.conn, r)?)
     w.conn.submit()?
@@ -325,32 +386,98 @@ priv fn Windows.open_window(mut w: Windows, key: u64, global: u32, wanted: Surfa
     let .Some(s) = w.screens.find_index({ s => s.global == global }) else { return }
     let output = w.screens[s].output
     let surface = w.globals.compositor.create_surface(mut w.conn)?
-    let layer = w.globals.shell.get_layer_surface(mut w.conn, surface, .Some(output), .Top, w.namespace_)?
-    let window = Window { key, global, surface, layer, fractional: .None, frame: .None }
+    let role = if wanted.place is .Popup { parent, .. } { w.open_popup(surface, parent, wanted.place)? ?? { surface.destroy(mut w.conn)?; return } } else {
+        let layer = w.globals.shell.get_layer_surface(mut w.conn, surface, .Some(output), if wanted.above { .Overlay } else { .Top }, w.namespace_)?
+        lay_out(layer, mut w.conn, wanted)?
+        Role.Layer { layer }
+    }
+    let window = Window { key, global, surface, role, fractional: .None, frame: .None }
     if w.globals.fractional is .Some((scales, viewports)) {
         window.fractional = .Some((scales.get_fractional_scale(mut w.conn, surface)?, viewports.get_viewport(mut w.conn, surface)?))
     } else {
         w.plan.rescale(key, w.screens[s].details.whole_scale())
     }
-    window.layout(mut w.conn, wanted)?
     // Nothing may be drawn before the compositor answers this with `configure`.
     surface.commit(mut w.conn)?
     w.windows.push(window)
 }
 
 /// Takes effect with the next commit.
-priv fn Window.layout(window: Window, mut conn: wayland.libwayland.Connection, s: Surface) fails { wayland.Error } {
+priv fn lay_out(layer: wayland.protocols.ZwlrLayerSurfaceV1, mut conn: wayland.libwayland.Connection, s: Surface) fails { wayland.Error } {
     let (top, bottom) = (wayland.protocols.ZwlrLayerSurfaceV1.Anchor.TOP, wayland.protocols.ZwlrLayerSurfaceV1.Anchor.BOTTOM)
     let (left, right) = (wayland.protocols.ZwlrLayerSurfaceV1.Anchor.LEFT, wayland.protocols.ZwlrLayerSurfaceV1.Anchor.RIGHT)
-    let (anchor, width, height) = match s.edge {
-        .Top => (top.with(left).with(right), 0u32, s.size)
-        .Bottom => (bottom.with(left).with(right), 0u32, s.size)
-        .Left => (left.with(top).with(bottom), s.size, 0u32)
-        .Right => (right.with(top).with(bottom), s.size, 0u32)
+    // The compositor chooses a length of 0.
+    let (anchor, width, height, zone, margin) = match s.place {
+        .Bar { edge, size, reserve } => {
+            let (anchor, width, height) = match edge {
+                .Top => (top.with(left).with(right), 0u32, size)
+                .Bottom => (bottom.with(left).with(right), 0u32, size)
+                .Left => (left.with(top).with(bottom), size, 0u32)
+                .Right => (right.with(top).with(bottom), size, 0u32)
+            }
+            (anchor, width, height, if reserve { size.to_i32() } else { 0 }, 0i32)
+        }
+        .Corner { corner, width, height, margin } => {
+            let anchor = match corner { .TopLeft => top.with(left), .TopRight => top.with(right), .BottomLeft => bottom.with(left), .BottomRight => bottom.with(right) }
+            (anchor, width, height, 0i32, margin.to_i32())
+        }
+        .Popup { .. } => return
     }
-    window.layer.set_anchor(mut conn, anchor)?
-    window.layer.set_size(mut conn, width, height)?
-    window.layer.set_exclusive_zone(mut conn, if s.reserve { s.size.to_i32() } else { 0 })?
+    layer.set_anchor(mut conn, anchor)?
+    layer.set_size(mut conn, width, height)?
+    layer.set_exclusive_zone(mut conn, zone)?
+    layer.set_margin(mut conn, margin, margin, margin, margin)?
+}
+
+/// Makes `surface` a popup, or returns `None` if its parent has gone.
+priv fn Windows.open_popup(mut w: Windows, surface: wayland.protocols.WlSurface, parent: str, place: Place) -> Option<Role> fails { wayland.Error } {
+    let .Some(s) = w.plan.shown.find_index({ s => s.surface.id == parent && !s.closed }) else { return .None }
+    let on = w.plan.shown[s].key
+    let .Some(i) = w.windows.find_index({ x => x.key == on }) else { return .None }
+    let under = w.windows[i].role
+    let positioner = w.position(place)?
+    let xdg = w.globals.popups.get_xdg_surface(mut w.conn, surface)?
+    let popup = xdg.get_popup(mut w.conn, if under is .Popup { xdg: outer, .. } { .Some(outer) } else { .None }, positioner)?
+    if under is .Layer { layer } { layer.get_popup(mut w.conn, popup)? }
+    positioner.destroy(mut w.conn)?
+    // A popup may only take the grab from one that has it.
+    let grabs = !(under is .Popup { grabs: false, .. })
+    if grabs && w.pressed is .Some(serial) { popup.grab(mut w.conn, w.globals.seat, serial)? } else { grabs = false }
+    .Some(.Popup { xdg, popup, size: bolts.gfx.Size { width: 0, height: 0 }, grabs })
+}
+
+/// Tells the compositor about a new place or size. Its answer brings the size to draw. Before version 3
+/// it can't be told, so the popup stays as it is.
+priv fn Windows.move_popup(mut w: Windows, popup: wayland.protocols.XdgPopup, place: Place) fails { wayland.Error } {
+    if (wayland.Backend.version(w.conn, popup.id) ?? 0) < 3 { return }
+    let positioner = w.position(place)?
+    w.moves = w.moves.wrapping_add(1)
+    popup.reposition(mut w.conn, positioner, w.moves)?
+    positioner.destroy(mut w.conn)?
+}
+
+/// Describes where a popup goes. At the edge of the monitor it moves along its button, and to the
+/// other side of it.
+priv fn Windows.position(mut w: Windows, place: Place) -> wayland.protocols.XdgPositioner fails { wayland.Error } {
+    let p = w.globals.popups.create_positioner(mut w.conn)?
+    let .Popup { at, side, width, height, gap, .. } = place else { return p }
+    let (slide_x, slide_y) = (wayland.protocols.XdgPositioner.ConstraintAdjustment.SLIDE_X, wayland.protocols.XdgPositioner.ConstraintAdjustment.SLIDE_Y)
+    let (flip_x, flip_y) = (wayland.protocols.XdgPositioner.ConstraintAdjustment.FLIP_X, wayland.protocols.XdgPositioner.ConstraintAdjustment.FLIP_Y)
+    let away = gap.to_i32()
+    // Its first edge is in line with that of the button.
+    let (anchor, gravity, adjust, x, y): (wayland.protocols.XdgPositioner.Anchor, wayland.protocols.XdgPositioner.Gravity, wayland.protocols.XdgPositioner.ConstraintAdjustment, i32, i32) = match side {
+        .Bottom => (.BottomLeft, .BottomRight, slide_x.with(flip_y), 0, away)
+        .Top => (.TopLeft, .TopRight, slide_x.with(flip_y), 0, -away)
+        .Right => (.TopRight, .BottomRight, slide_y.with(flip_x), away, 0)
+        .Left => (.TopLeft, .BottomLeft, slide_y.with(flip_x), -away, 0)
+    }
+    p.set_size(mut w.conn, width.to_i32(), height.to_i32())?
+    p.set_anchor_rect(mut w.conn, at.x.to_i32(), at.y.to_i32(), at.width.to_i32(), at.height.to_i32())?
+    p.set_anchor(mut w.conn, anchor)?
+    p.set_gravity(mut w.conn, gravity)?
+    p.set_constraint_adjustment(mut w.conn, adjust)?
+    p.set_offset(mut w.conn, x, y)?
+    p
 }
 
 priv fn Windows.close_window(mut w: Windows, key: u64) needs { bolts.gfx.Native } fails { wayland.Error } {
@@ -363,7 +490,13 @@ priv fn Windows.close_window(mut w: Windows, key: u64) needs { bolts.gfx.Native 
         scaler.destroy(mut w.conn)?
         viewport.destroy(mut w.conn)?
     }
-    window.layer.destroy(mut w.conn)?
+    match window.role {
+        .Layer { layer } => layer.destroy(mut w.conn)?
+        .Popup { xdg, popup, .. } => {
+            popup.destroy(mut w.conn)?
+            xdg.destroy(mut w.conn)?
+        }
+    }
     window.surface.destroy(mut w.conn)?
 }
 
@@ -377,6 +510,7 @@ priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Nativ
         }
         return
     }
+    if w.globals.popups.event(e) is .Some(.Ping { serial }) { w.globals.popups.pong(mut w.conn, serial)?; return }
     if w.globals.seat.event(e) is .Some(.Capabilities { capabilities }) {
         w.use_pointer(capabilities.has(wayland.protocols.WlSeat.Capability.POINTER))?
         return
@@ -384,18 +518,33 @@ priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Nativ
     if w.mouse is .Some(mouse) && mouse.pointer.event(e) is .Some(event) { w.handle_pointer(mouse, event)?; return }
     for i in 0..w.windows.len() {
         let window = w.windows[i]
-        if window.layer.event(e) is .Some(event) {
-            match event {
-                .Configure { serial, width, height } => {
-                    window.layer.ack_configure(mut w.conn, serial)?
-                    w.plan.configure(window.key, width, height)
+        match window.role {
+            .Layer { layer } => if layer.event(e) is .Some(event) {
+                match event {
+                    .Configure { serial, width, height } => {
+                        layer.ack_configure(mut w.conn, serial)?
+                        w.plan.configure(window.key, width, height)
+                    }
+                    .Closed => w.closed(window.key)?
                 }
-                .Closed => {
-                    w.plan.closed(window.key)
-                    w.close_window(window.key)?
+                return
+            }
+            .Popup { xdg, popup, size, grabs } => {
+                if popup.event(e) is .Some(event) {
+                    match event {
+                        .Configure { width, height, .. } => w.windows[i].role = .Popup { xdg, popup, size: bolts.gfx.Size { width: positive(width), height: positive(height) }, grabs }
+                        .PopupDone => w.closed(window.key)?
+                        .Repositioned { .. } => ()
+                    }
+                    return
+                }
+                if xdg.event(e) is .Some(.Configure { serial }) {
+                    xdg.ack_configure(mut w.conn, serial)?
+                    w.plan.configure(window.key, size.width, size.height)
+                    w.plan.moved(window.key)
+                    return
                 }
             }
-            return
         }
         if window.fractional is .Some((scaler, _)) && scaler.event(e) is .Some(.PreferredScale { scale }) {
             w.plan.rescale(window.key, bolts.gfx.Scale { in_120ths: scale })
@@ -421,6 +570,14 @@ priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Nativ
             }
             return
         }
+    }
+}
+
+/// The compositor closed a surface, and its popups go with it.
+priv fn Windows.closed(mut w: Windows, key: u64) needs { bolts.gfx.Native } fails { wayland.Error } {
+    for k in w.plan.closed(key) {
+        for s in w.plan.shown { if s.key == k && s.surface.place is .Popup { .. } { w.events.push_back(.Dismissed { id: s.surface.id.clone() }) } }
+        w.close_window(k)?
     }
 }
 
@@ -490,7 +647,10 @@ priv fn Windows.handle_pointer(mut w: Windows, mouse: Mouse, event: wayland.prot
             w.mouse = .Some(Mouse { serial: .None, ..mouse })
         }
         .Motion { surface_x, surface_y, .. } => w.pointer.move_to(surface_x, surface_y)
-        .Button { button, state, .. } => w.pointer.button(button, state)
+        .Button { serial, button, state, .. } => {
+            if state is .Pressed { w.pressed = .Some(serial) }
+            w.pointer.button(button, state)
+        }
         .Axis { axis, value, .. } => w.pointer.scroll(axis, value)
         _ => ()
     }

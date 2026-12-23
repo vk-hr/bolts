@@ -40,5 +40,6 @@ test "a compositor without a global we need is an error that names it" {
         assert missing([])? == "wl_compositor"
         assert missing(["wl_compositor", "wl_seat"])? == "zwlr_layer_shell_v1"
         assert missing(["wl_compositor", "zwlr_layer_shell_v1"])? == "wl_seat"
+        assert missing(["wl_compositor", "zwlr_layer_shell_v1", "wl_seat"])? == "xdg_wm_base"
     }
 }

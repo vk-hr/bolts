@@ -58,7 +58,7 @@ quit_demo() {
   wait "$demo" && echo "ok    ends without an error" || fail "ends with an error"
 }
 
-in_niri() {
+start_niri() {
   cat > "$XDG_RUNTIME_DIR/niri.kdl" <<'K'
 hotkey-overlay { skip-at-startup; }
 output "winit" { scale 1.5; }
@@ -72,7 +72,10 @@ K
   socket 2
   NIRI_SOCKET=$(ls "$XDG_RUNTIME_DIR"/niri.*.sock); export NIRI_SOCKET
   start_demo '^outputs: winit [0-9]+x[0-9]+$'
+}
 
+in_niri() {
+  start_niri
   tell "show top winit top 32 clear"
   expect "draws at scale 1.5" '^drew top [0-9]+x32 as [0-9]+x48 '
   tell "show side winit left 40"
@@ -127,6 +130,58 @@ K
   echo "      $early"; echo "      $late"
   set -- $(echo "$early $late" | grep -oE '[0-9]+')
   [ $(($4 - $1)) -lt 5000 ] && [ "$5" = "$2" ] && [ "$6" = "$3" ] && echo "ok    without using more" || fail "uses more"
+  quit_demo
+}
+
+# In logical pixels.
+# To the corner first, because wlrctl only moves from where it is. Twice, because niri doesn't move the pointer for the
+# first motion after a client closed its popup.
+click() { wlrctl pointer move -5000 -5000; wlrctl pointer move -5000 -5000; wlrctl pointer move "$1" "$2"; wlrctl pointer click left; }
+silent() { sleep 0.4; fresh | grep -qE "$2" && fail "$1: $2"; echo "ok    $1"; }
+popups() {
+  start_niri
+  tell "show top winit top 32"; expect "a bar" '^drew top '
+  local width; width=$(sed -nE 's/^drew top ([0-9]+)x.*/\1/p' "$XDG_RUNTIME_DIR/log" | head -1)
+  tell "popup menu top 100 0 40 32 bottom 201 121"
+  expect "a popup opens without a press" '^drew menu 201x121 as (301|302)x(181|182) '
+  tell "hide menu"; tell "popup menu nothing 100 0 40 32 bottom 200 120"
+  silent "one without a parent doesn't" '^drew menu'
+  tell "hide menu"; click 110 16; expect "a press" 'Action.Release'
+  tell "popup menu top 100 0 40 32 bottom 200 120"
+  expect "a popup opens" '^drew menu 200x120 as 300x180 '
+  grep -q 'xdg_popup#.*grab(' "$XDG_RUNTIME_DIR/requests" && echo "ok    with a grab" || fail "no grab"
+  colour "below its button" 3366FF 155 100
+  colour "with a gap" 204060 155 51
+  tell "popup sub menu 0 40 200 20 right 90 60"; expect "a submenu opens" '^drew sub 90x60 '
+  colour "beside its entry" 3366FF 460 120
+  tell "popup menu top 100 0 40 32 bottom 200 160"; expect "a popup changes its size" '^drew menu 200x160 '
+  colour "on screen" 3366FF 155 280
+  mark; click 300 16; expect "a click on our bar" 'pointer top .*Action.Release'
+  silent "closes nothing" dismissed
+  mark; click 600 400; expect "a click outside closes the popup" '^dismissed menu'
+  [ "$(fresh | grep dismissed | tr '\n' ' ')" = "dismissed sub dismissed menu " ] && echo "ok    after its submenu" || fail "another order"
+  colour "both are gone" 204060 155 100
+
+  click $((width - 20)) 16
+  tell "popup menu top $((width - 30)) 0 20 32 bottom 200 120"; expect "at the edge" '^drew menu '
+  colour "a popup stays on the monitor" 3366FF $(((width - 190) * 3 / 2)) 100
+  tell "popup sub menu 0 40 200 20 right 90 60"; expect "and its submenu" '^drew sub '
+  colour "goes to the other side" 3366FF $(((width - 290) * 3 / 2)) 120
+  tell "hide top"; tell "hide sub"; tell "redraw top"; colour "they go with the bar" 204060 $(((width - 190) * 3 / 2)) 100
+
+  tell "show top winit top 32"; tell "corner toast winit top-right 200 60"
+  expect "a panel opens" '^drew toast 200x60 '
+  colour "in its corner" 3366FF $(((width - 200) * 3 / 2)) 130
+  colour "with a margin" 204060 $(((width - 4) * 3 / 2)) 80
+  tell "picture 256 red"; tell "image toast 256"
+  colour "a picture shows" FF0000 $(((width - 200) * 3 / 2)) 62
+  tell "image top 256"; colour "on another surface too" FF0000 6 4
+  tell "picture 256 green"; tell "redraw toast"; colour "it is replaced" 00FF00 $(((width - 200) * 3 / 2)) 62
+  tell "corner new winit bottom-left 100 50"; tell "image new 256"; expect "a surface that opens later" '^drew new '
+  local height; height=$(sed -nE 's/^outputs: winit [0-9]+x([0-9]+)$/\1/p' "$XDG_RUNTIME_DIR/log" | head -1)
+  colour "has it as well" 00FF00 18 $(((height - 56) * 3 / 2))
+  tell "picture 256 none"; tell "redraw top"; colour "it is forgotten" 3366FF 6 4
+  tell "picture 257 red"; expect "a wrong number" 'BadImage|refused'
   quit_demo
 }
 
@@ -214,7 +269,7 @@ in_poorer_sway() {
 }
 
 # At the same time, because they mostly wait.
-parts=(in_niri in_sway in_poorer_sway)
+parts=(in_niri popups in_sway in_poorer_sway)
 pids=()
 for part in "${parts[@]}"; do
   mkdir -m 700 "$work/$part"
