@@ -1,0 +1,30 @@
+/// A bar on every monitor. Click the clock to see the date.
+namespace shell
+
+/// What this config remembers. Bolts keeps it when the config changes.
+@derive(Copy, std.Json)
+pub struct State { show_date: bool = false }
+
+/// What a click can mean here.
+@derive(Copy)
+pub enum Msg { ToggleDate }
+
+/// Handles a click.
+pub fn update(mut my: State, move msg: Msg, mut _cmds: bolts.Cmds<Msg>) {
+    match msg {
+        .ToggleDate => my.show_date = !my.show_date
+    }
+}
+
+/// Describes the desktop. It runs again whenever something changes.
+pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
+    for out in s.outputs {
+        v.bar(out, .Top, 32) { mut b =>
+            b.workspaces(out)
+            b.title()
+            b.spacer()
+            b.button("Terminal", .Spawn { command: ["foot"] })
+            b.send(s.clock.format(if my.show_date { "%A %d %B" } else { "%H:%M" }), .ToggleDate)
+        }
+    }
+}

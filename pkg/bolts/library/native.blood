@@ -1,0 +1,63 @@
+/// The C side: loading, calling functions by address, and what the library calls.
+namespace bolts.library
+
+/// Provide it in `main`, inside `std.Unsafe` because it calls functions by their address:
+/// `provide { std.Unsafe } { provide { bolts.library.Native } { ... } }`.
+pub extern service Native {
+    priv fn dlopen(@ptr path: [u8], flags: i32) -> u64 = "dlopen"
+    priv fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    priv fn dlerror() -> u64 = "dlerror"
+    priv fn strlen(text: u64) -> u64 = "strlen"
+    priv fn read_bytes(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
+    // The functions of a library.
+    @indirect priv fn table(f: u64, which: u32) -> u64
+    @indirect priv fn abi(f: u64) -> u64
+    @indirect priv fn open(f: u64, host: [u64], ctx: u64, saved: [u8], state: [u8]) -> u64
+    @indirect priv fn send(f: u64, handle: u64, ctx: u64, bytes: [u8])
+    @indirect priv fn save(f: u64, handle: u64, ctx: u64)
+    @indirect priv fn close(f: u64, handle: u64)
+    @indirect priv fn crashed(f: u64) -> i32
+    @indirect priv fn crash(f: u64) -> u64
+    // The addresses of our own functions.
+    @c_symbol("bolts_host_reply") priv fn on_reply() -> std.ffi.Ptr<u8>
+    @c_symbol("bolts_host_frame") priv fn on_frame() -> std.ffi.Ptr<u8>
+    @c_symbol("blood_ui_measure_text") priv fn on_measure() -> std.ffi.Ptr<u8>
+    @c_symbol("blood_ui_font_metrics") priv fn on_metrics() -> std.ffi.Ptr<u8>
+}
+
+/// Copies text from C memory.
+priv fn copy_text(at: u64) -> str needs { Native } {
+    if at == 0 { return "" }
+    let len = Native.strlen(at)
+    let out: Vec<u8> = [0 for _ in 0..len]
+    let _ = Native.read_bytes(mut out, at, len)
+    std.text.from_utf8_lossy(out)
+}
+
+/// What the library sent during one call. It is in a box that `ctx` names.
+priv struct Inbox { reply: Vec<u8> = [], frame: Frame }
+
+/// Receives a [[bolts.boundary.Reply]] or the saved state, as JSON.
+@export("bolts_host_reply")
+pub fn on_reply(ctx: u64, bytes: [u8]) {
+    let _ = std.hot.try_with_box_mut<Inbox, ()>(ctx) { mut in => in.reply = bytes.to_vec() }
+}
+
+/// Receives a frame.
+@export("bolts_host_frame")
+pub fn on_frame(
+    ctx: u64, quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], runs: [ui.engine.TextRun], text: [u8]
+    strokes: [ui.engine.StrokeInst], icons: [ui.engine.IconRun], images: [ui.engine.ImageInst], clips: [ui.engine.ClipRect]
+) {
+    let _ = std.hot.try_with_box_mut<Inbox, ()>(ctx) { mut in =>
+        let b = ui.engine.FrameBuffers.empty()
+        b.quads = quads.to_vec()
+        b.tris = tris.to_vec()
+        b.runs = runs.to_vec()
+        b.strokes = strokes.to_vec()
+        b.icons = icons.to_vec()
+        b.images = images.to_vec()
+        b.clips = clips.to_vec()
+        in.frame = Frame { buffers: move b, text: text.to_vec() }
+    }
+}

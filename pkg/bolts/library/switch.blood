@@ -1,0 +1,52 @@
+/// Replacing one config with the next, without anyone seeing it half done.
+namespace bolts.library
+
+/// A surface and its first frame.
+pub struct Drawn { pub surface: bolts.boundary.Surface, pub frame: Frame }
+
+/// What to show after a [[switch]].
+pub struct Switched {
+    /// Every surface that the new config wants. Open those whose `id` is new, show the frames, and
+    /// close what isn't here.
+    pub surfaces: Vec<Drawn>
+    /// The fields of the user's `State` that didn't fit any more, and got their defaults.
+    pub reset: Vec<str>
+    /// The new config crashed with the old state, so all of it was reset.
+    pub from_defaults: bool
+}
+
+/// Loads the library at `path` and puts it in the place of `current`, with the user's state. If
+/// that fails, `current` is as before. Start with [[Library.none]]. `fonts` is as for [[load]].
+pub fn switch(mut current: Library, path: str, fonts: u64, state: bolts.State) -> Switched needs { Native } fails { Error } {
+    let next = load(path, fonts)?
+    let saved = current.save()
+    let sizes = current.sizes.clone()
+    let done = next.start(saved, sizes, state) catch {
+        Error.Crashed { message } => {
+            if saved.is_empty() { fail .Crashed { message } }
+            // The state may be what it can't handle.
+            let again = next.start([], sizes, state)?
+            again.from_defaults = true
+            again
+        }
+        e => fail e
+    }
+    let old = std.mem.replace(mut current, move next)
+    old.close()
+    done
+}
+
+/// Opens the config and draws everything once.
+priv fn Library.start(mut l: Library, saved: [u8], sizes: Vec<Sized>, state: bolts.State) -> Switched needs { Native } fails { Error } {
+    let reply = l.open(saved, state)?
+    let out = Switched { surfaces: [], reset: reply.reset.clone(), from_defaults: false }
+    for s in reply.surfaces {
+        for old in sizes {
+            // The compositor sends a new size if the bar asks for one.
+            let same = old.surface.id == s.id && old.surface.edge == s.edge && old.surface.size == s.size
+            if same { let _ = l.input(s.id, .Resize { width: old.width, height: old.height })? }
+        }
+        out.surfaces.push(Drawn { frame: l.draw(s.id)?, surface: bolts.boundary.Surface { redraw: false, ..s.clone() } })
+    }
+    out
+}
