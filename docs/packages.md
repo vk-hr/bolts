@@ -32,8 +32,8 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 | `bolts.library` | Loads such a library, calls it, survives its crashes and replaces it with the next | `bolts`, `bolts.gfx`, `ui` |
 | `bolts.gfx` | Draws a frame to a window, or returns its pixels | `ui`, C: see [decision 6](decisions/0006-gpu-rendering.md) |
 | `bolts.pictures` | Decodes icons, covers and pixels from other programs to one format and size. No I/O | `image`, `svg`, `xml` |
-| `bolts.services` | Turns protocol messages into `State`, and `Action` into requests | `dbus`, `niri`, `sni`, `pipewire` |
-| `bolts.host` | The shell process: event loop, windows, the config library, and the bar that shows problems | all of the above, `bolts.windows`, `bolts.control` |
+| `bolts.services` | Turns protocol messages into `State`, and `Action` into requests | `bolts.pictures`, `dbus`, `niri`, `sni`, later `pipewire` |
+| `bolts.host` | The shell process: event loop, windows, both buses, loading pictures, the config library, and the bar that shows problems | all of the above, `bolts.windows`, `bolts.control`, `xdg` |
 | `bolts.settings` | Reads `settings.toml` | `toml` |
 | `bolts.windows` | Layer-shell windows, their input and when to draw them | `bolts.gfx`, `wayland.libwayland` |
 | `bolts.supervisor` | Watches and builds the config, and keeps the shell running | `bolts.control` |

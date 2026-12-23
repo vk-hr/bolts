@@ -37,6 +37,7 @@ fn show_tray(socket: std.os.Fd) needs { std.sys.Clock, std.sys.Net, std.sys.Stdi
 - **Pass every event to the watcher first,** then to the host.
 - **After every call, send the connection's `output()`.** Nothing here waits for an answer. What programs answer comes later as a `Change`.
 - **Also wait for `host.wake_at()`,** and call `host.wake(mut bus, now)` then. Programs that never answer are given up there, after 5 seconds. The example above leaves this out.
+- **To stop while the connection goes on,** call `watcher.close(mut bus)` and `host.close(mut bus)`. Another program can then have the watcher's name.
 - **When the connection ends,** make a new `Watcher` and `Host` on the next one.
 
 **Only make a `Watcher` if the user wants your tray.** It takes a name that another desktop may look for. It never takes it from another program. The host works without it, with whichever watcher there is, and changes over when that one goes.

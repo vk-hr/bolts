@@ -26,7 +26,7 @@ The library exports one C function, `bolts_config`, which returns the addresses 
 | `save` | Returns the last good copy of the user's state as JSON |
 | `close` | Frees everything the library holds |
 
-`open`, `state` and `input` answer with the surfaces the config wants, whether each needs drawing, and the actions to do. `input` can also say that the compositor closed a popup.
+`open`, `state` and `input` answer with the surfaces the config wants, whether each needs drawing, and the actions to do. They also name the tray menus that are open, so that the host can tell a program when its menu closes, even if the config with it is gone. `input` can also say that the compositor closed a popup.
 
 `open` gets the addresses of these functions of the host:
 

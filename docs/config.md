@@ -1,6 +1,6 @@
 # Config
 
-This is what users write, or will. Bars, popups, panels, pictures, buttons, workspaces, the window's title, the clock and your own state work: see [`examples/shell`](../examples/shell/shell.blood). **Audio, `overlay`, `background` and a calendar don't exist yet**, so examples that use them don't compile.
+This is what users write, or will. Bars, popups, panels, pictures, buttons, workspaces, the window's title, the clock, battery, media, the tray, notifications and your own state work: see [`examples/shell`](../examples/shell/shell.blood). **Audio, `overlay`, `background` and a calendar don't exist yet**, so examples that use them don't compile.
 
 ## Goals
 
@@ -82,13 +82,40 @@ Blood closures can only be passed directly to a call. They can't be kept in a va
 | Call | Opens |
 |---|---|
 | `v.bar(output, edge, size)` | A bar that reserves space |
-| `b.popup(label)` | A button, and the popup it opens. In a popup, a submenu. See [popups](specs/popups.md) |
+| `b.popup(id, label)` | A button, and the popup it opens. In a popup, a submenu. See [popups](specs/popups.md) |
 | `b.menu(label, click, opened)` | The same for the right button, with an action done each time it opens |
-| `v.panel(id, output, corner, width)` | A panel that floats in a corner while you describe it, for example for toasts |
-| `v.overlay(id, output)` | A full-output layer, for toasts or an on-screen display |
+| `b.tray()` | The tray, with a menu for each item |
+| `v.panel(id, output, corner, width)` | A panel that floats in a corner while you describe it |
+| `v.toasts(output, corner)` | The newest notifications, until their time is up |
+| `v.overlay(id, output)` | A full-output layer, for an on-screen display |
 | `v.background(output)` | A layer behind windows |
 
 A surface's id is its identity. Keep it stable across redraws and reloads.
+
+## Battery, media, tray and notifications
+
+Each is a part of the state, and is empty while there is nothing to show: `s.battery`, `s.players`, `s.tray` and `s.notifications`. The last two also need a [setting](#settings).
+
+```blood
+if s.battery is .Some(power) { b.text("${power.percent}%") }
+b.tray()
+b.popup("news", "✉ ${s.notifications.len()}") { mut p =>
+    for n in s.notifications { p.notification(n) }
+}
+```
+
+`b.tray()` and `v.toasts()` are made from parts that you can use too, to get something else:
+
+| Call | Shows |
+|---|---|
+| `b.menu(...) { mut p => p.entries(item.id, item.menu) }` | One tray item's menu, with its submenus and check marks |
+| `p.notification(n)` | One notification: a card with its picture, text and buttons |
+| `p.card(id, tone, click)` | A frame with an edge in the color of `tone`, and what you put in it |
+| `s.toasts()` | The notifications whose time isn't up |
+| `bolts.Label { text, tone, picture, size, enabled, checked }` | More than plain text on a button |
+| `bolts.short(text, most)` | The start of a text that may be long |
+
+A tray menu needs `b.menu` with `.OpenMenu`: programs only send a menu when it opens. When it closes, Bolts tells the program.
 
 ## Actions
 
@@ -108,10 +135,11 @@ There is no unlock action.
 scheme = "colors.toml"       # any Base16 file, for example from Stylix or plywood
 font = "Ioskeley Mono"
 font_size = 14
+icons = "Papirus-Dark"        # the icon theme. Adwaita if it isn't set
 
 [services]                    # opt-in: these replace other programs
-notifications = true
-tray_watcher = true
+notifications = true          # instead of mako, dunst or swaync
+tray_watcher = true           # instead of the tray of waybar or another bar
 polkit_agent = false
 clipboard_history = false
 
@@ -119,6 +147,8 @@ clipboard_history = false
 background = "/path/to/image.png"
 ```
 
+- `polkit_agent`, `clipboard_history` and `[lock]` don't work yet.
+- A service that is switched off gives its name on the bus back at once, so another program can take over. If another program has the name of the notifications, Bolts says so on screen and waits for it.
 - Settings reload without compiling. Bolts notices changes of files that are directly in the config folder.
 - A scheme's path starts at the config folder.
 - A wrong value is reported on screen, and the previous value stays in use.

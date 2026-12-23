@@ -4,7 +4,7 @@
 
 A toolkit for building status bars, widgets, lock screens and other desktop components on Wayland, written in [Blood](https://github.com/anomalyco/blood). You write your desktop in Blood, and it reloads when you save.
 
-> **Prototype.** A bar with workspaces, the window's title, a clock and buttons works on [niri](https://github.com/YaLTeR/niri). It has only been tested without a screen, and nobody has used it for a full day yet. Everything else is [planned](docs/roadmap.md).
+> **Prototype.** A bar with workspaces, the window's title, a clock, popups, battery, media, the tray and notifications works on [niri](https://github.com/YaLTeR/niri). It has only been tested without a screen, and nobody has used it for a full day yet. Everything else is [planned](docs/roadmap.md).
 
 Bolts has two goals:
 

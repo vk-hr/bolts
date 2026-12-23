@@ -56,11 +56,11 @@ A bar on niri with workspaces, the focused window's title and a clock, from a ho
 
 ## Milestone 2: D-Bus
 
-- [ ] `dbus`, with a private bus for tests
-- [ ] Battery and media
-- [ ] Popups, then `sni` and the tray menu
-- [ ] Notification server and toasts
-- [ ] Recovery when a service restarts
+- [x] `dbus`, with a private bus for tests
+- [x] Battery and media
+- [x] Popups, then `sni` and the tray menu
+- [x] Notification server and toasts
+- [x] Recovery when a service restarts
 
 **Done when:** all four work in the author's bar for a week, and `dbus` has a README and an example that doesn't use Bolts.
 
