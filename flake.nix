@@ -166,18 +166,20 @@
           }
         );
 
-      # The packages in package.lock, because checks have no network. After changing package.lock,
-      # set outputHash to pkgs.lib.fakeHash and copy the hash that Nix reports.
+      # The packages in package.lock, because checks have no network. Each compiler fetches its own,
+      # because `dev` refuses a cache that the release made. After changing package.lock, set both
+      # hashes under `checks` to pkgs.lib.fakeHash and copy the hashes that Nix reports.
       dependencies =
-        pkgs.runCommand "bolts-dependencies"
+        compiler: hash:
+        pkgs.runCommand "bolts-dependencies-${compiler.version}"
           {
             nativeBuildInputs = [
-              blood
+              compiler
               pkgs.git
               pkgs.cacert
             ];
             outputHashMode = "recursive";
-            outputHash = "sha256-KOT3fSmFZ9l9cXLanPK1kuKls8e46yd7OQj9iHfeo7I=";
+            outputHash = hash;
           }
           ''
             export HOME=$TMPDIR/home BLOOD_PKG_CACHE=$out
@@ -190,7 +192,7 @@
 
       # What `nix flake check` runs, with each compiler.
       check =
-        compiler:
+        compiler: hash:
         pkgs.runCommandCC "bolts-check-${compiler.version}"
           {
             nativeBuildInputs = [
@@ -207,7 +209,7 @@
           ''
             export HOME=$TMPDIR/home BLOOD_PKG_CACHE=$TMPDIR/packages
             mkdir -p $HOME
-            cp -r ${dependencies} $BLOOD_PKG_CACHE
+            cp -r ${dependencies compiler hash} $BLOOD_PKG_CACHE
             cp -r ${self} source
             chmod -R u+w source $BLOOD_PKG_CACHE
             cd source
@@ -230,8 +232,8 @@
       };
 
       checks.${system} = {
-        release = check blood;
-        dev = check blood-dev;
+        release = check blood "sha256-KOT3fSmFZ9l9cXLanPK1kuKls8e46yd7OQj9iHfeo7I=";
+        dev = check blood-dev "sha256-ihAdjGXi6kZxXXoQsqoUmoGpCJ5gjZTRqHA0+DntXJ8=";
       };
     };
 }
