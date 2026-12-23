@@ -24,6 +24,10 @@ pub enum Error {
 
 /// Decodes a PNG, JPEG or SVG file, told apart by its bytes. The result is at most `size` on each
 /// side, and never more than [[MAX_SIDE]]. An SVG is drawn to fill that. Others only get smaller.
+///
+/// Icons take well under a millisecond, and the largest JPEG allowed 0.2 seconds. But an SVG made to
+/// be slow, with 1700 circles and huge strokes, took 16 seconds at 256 and 0.4 at 24. So ask for the
+/// size you show, and don't let files from strangers hold up an event loop.
 pub fn decode(bytes: [u8], size: u32) -> Pixels fails { Error } {
     if bytes.len() > MAX_BYTES { fail .TooLarge }
     let side = std.num.clamp(size, 1, MAX_SIDE)
