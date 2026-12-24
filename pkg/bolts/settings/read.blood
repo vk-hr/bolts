@@ -16,6 +16,8 @@ pub struct Problem { pub line: u64, pub column: u64, pub message: str }
 pub struct Reading {
     pub theme: Theme
     pub services: Services = Services {}
+    pub lock: LockConfig = LockConfig {}
+    pub idle: IdleConfig = IdleConfig {}
     /// The scheme file that the settings name, as written there. Read it and pass its text to
     /// [[read_scheme]] with this `theme`, which has the old colors until then.
     pub scheme: Option<str> = .None
@@ -29,10 +31,12 @@ pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
     let (root, found) = try { open(text)? } catch { p => return Reading { theme: current.clone(), services: running, problems: [p.clone()] } }
     let theme = Theme.default()
     let services = Services {}
+    let lock = LockConfig {}
+    let idle = IdleConfig {}
     let scheme: Option<str> = .None
     for section in root {
         let name = section.key
-        if !(name == "theme" || name == "services" || name == "lock") {
+        if !(name == "theme" || name == "services" || name == "lock" || name == "idle") {
             found.unknown([name.clone()])
             continue
         }
@@ -73,16 +77,33 @@ pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
                 "services.notifications" => services.notifications = found.yes_or_no(path, e.value, running.notifications)
                 "services.tray_watcher" => services.tray_watcher = found.yes_or_no(path, e.value, running.tray_watcher)
                 "services.clipboard_history" => services.clipboard_history = found.yes_or_no(path, e.value, running.clipboard_history)
-                // Nothing uses this yet, but docs/config.md has it, so it isn't a mistake.
-                "services.polkit_agent" => { let _ = found.yes_or_no(path, e.value, false) }
+                "services.polkit_agent" => services.polkit_agent = found.yes_or_no(path, e.value, running.polkit_agent)
                 "lock.background" => {
-                    if plain_text(e.value) is .None { found.report(path, "must be the path of a file") }
+                    lock.background = plain_text(e.value)
+                    if lock.background is .None { found.report(path, "must be the path of a file") }
                 }
+                "lock.pam_service" => {
+                    if plain_text(e.value) is .Some(svc) && !svc.contains("/") && !svc.contains("..") {
+                        lock.pam_service = svc
+                    } else {
+                        found.report(path, "must be a PAM service name")
+                    }
+                }
+                "idle.lock_seconds" => {
+                    if e.value is .Int { v } && v >= 0 && v <= 86_400 { idle.lock_seconds = v.to_u32() }
+                    else { found.report(path, "must be a whole number from 0 to 86400") }
+                }
+                "idle.dim_seconds" => {
+                    if e.value is .Int { v } && v >= 0 && v <= 86_400 { idle.dim_seconds = v.to_u32() }
+                    else { found.report(path, "must be a whole number from 0 to 86400") }
+                }
+                "idle.lock_on_sleep" => idle.lock_on_sleep = found.yes_or_no(path, e.value, true)
+                "idle.lock_on_lid" => idle.lock_on_lid = found.yes_or_no(path, e.value, false)
                 _ => found.unknown(path)
             }
         }
     }
-    Reading { theme, services, scheme, problems: found.finish(text) }
+    Reading { theme, services, lock, idle, scheme, problems: found.finish(text) }
 }
 
 /// The line that sets `key` in the table `section` of `settings.toml`, or 1 without one. For problems
