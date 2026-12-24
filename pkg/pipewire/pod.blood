@@ -1,0 +1,515 @@
+/// SPA POD (Plain Old Data) binary encoder and decoder for PipeWire's native protocol.
+namespace pipewire
+
+/// Error returned when a SPA POD or PipeWire native frame is malformed or exceeds safety limits.
+@derive(Eq, Show)
+pub struct Invalid {
+    pub reason: str
+}
+
+/// SPA basic POD type identifiers (`spa/utils/type.h`).
+pub const SPA_TYPE_NONE: u32 = 1
+pub const SPA_TYPE_BOOL: u32 = 2
+pub const SPA_TYPE_ID: u32 = 3
+pub const SPA_TYPE_INT: u32 = 4
+pub const SPA_TYPE_LONG: u32 = 5
+pub const SPA_TYPE_FLOAT: u32 = 6
+pub const SPA_TYPE_DOUBLE: u32 = 7
+pub const SPA_TYPE_STRING: u32 = 8
+pub const SPA_TYPE_BYTES: u32 = 9
+pub const SPA_TYPE_RECTANGLE: u32 = 10
+pub const SPA_TYPE_FRACTION: u32 = 11
+pub const SPA_TYPE_BITMAP: u32 = 12
+pub const SPA_TYPE_ARRAY: u32 = 13
+pub const SPA_TYPE_STRUCT: u32 = 14
+pub const SPA_TYPE_OBJECT: u32 = 15
+pub const SPA_TYPE_SEQUENCE: u32 = 16
+pub const SPA_TYPE_POINTER: u32 = 17
+pub const SPA_TYPE_FD: u32 = 18
+pub const SPA_TYPE_CHOICE: u32 = 19
+pub const SPA_TYPE_POD: u32 = 20
+
+/// SPA object type identifiers (`spa/utils/type.h`).
+pub const SPA_TYPE_OBJECT_PROP_INFO: u32 = 0x40001
+pub const SPA_TYPE_OBJECT_PROPS: u32 = 0x40002
+
+/// SPA parameter identifiers (`spa/param/param.h`).
+pub const SPA_PARAM_PROP_INFO: u32 = 1
+pub const SPA_PARAM_PROPS: u32 = 2
+
+/// SPA audio property keys (`spa/param/props.h`).
+pub const SPA_PROP_VOLUME: u32 = 0x10003
+pub const SPA_PROP_MUTE: u32 = 0x10004
+pub const SPA_PROP_CHANNEL_VOLUMES: u32 = 0x10008
+pub const SPA_PROP_SOFT_MUTE: u32 = 0x1000e
+pub const SPA_PROP_SOFT_VOLUMES: u32 = 0x1000f
+
+/// Safety limits for decoding untrusted PODs.
+pub const MAX_POD_SIZE: u64 = 1048576
+pub const MAX_POD_DEPTH: u32 = 32
+pub const MAX_CONTAINER_ITEMS: u64 = 4096
+
+/// A property entry inside a `Pod.Object`.
+@derive(Eq, Show)
+pub struct PodProp {
+    pub key: u32
+    pub flags: u32
+    pub value: Pod
+}
+
+/// A decoded SPA POD value.
+@derive(Eq, Show)
+pub enum Pod {
+    None
+    Bool(bool)
+    Id(u32)
+    Int(i32)
+    Long(i64)
+    Float(f32)
+    Double(f64)
+    String(str)
+    Bytes(Vec<u8>)
+    Rectangle { width: u32, height: u32 }
+    Fraction { num: u32, denom: u32 }
+    Bitmap(Vec<u8>)
+    Fd(i64)
+    Array { child_type: u32, child_size: u32, raw: Vec<u8> }
+    Choice { choice_type: u32, flags: u32, child_type: u32, child_size: u32, raw: Vec<u8> }
+    Struct(Vec<Pod>)
+    Object { object_type: u32, object_id: u32, props: Vec<PodProp> }
+    Sequence { unit: u32, raw: Vec<u8> }
+    Other { pod_type: u32, raw: Vec<u8> }
+}
+
+/// Builds a `Pod.Array` of `f32` values (used for `SPA_PROP_channelVolumes`).
+pub fn Pod.float_array(values: Vec<f32>) -> Pod {
+    let b = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for v in values {
+        b.push_u32_le(std.f32.to_bits(v))
+    }
+    .Array { child_type: SPA_TYPE_FLOAT, child_size: 4, raw: b.into_vec() }
+}
+
+/// Builds a `Pod.Array` of `u32` SPA IDs (used for `Node.SubscribeParams`).
+pub fn Pod.id_array(ids: Vec<u32>) -> Pod {
+    let b = std.bytes.Bytes.with_capacity(ids.len() * 4)
+    for id in ids {
+        b.push_u32_le(id)
+    }
+    .Array { child_type: SPA_TYPE_ID, child_size: 4, raw: b.into_vec() }
+}
+
+/// Extracts `f32` values from a `Pod.Array` of `SPA_TYPE_FLOAT`.
+pub fn Pod.as_f32_array(p: Pod) -> Option<Vec<f32>> {
+    match p {
+        .Array { child_type, child_size, raw } => {
+            if child_type != SPA_TYPE_FLOAT || child_size != 4 { return .None }
+            if raw.len() % 4 != 0 { return .None }
+            let count = raw.len() / 4
+            let out = Vec.with_capacity<f32>(count)
+            for i in 0..count {
+                let off = i * 4
+                let bits = read_u32_le_unchecked(raw.view_of(), off)
+                out.push(std.f32.from_bits(bits))
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+/// Extracts a `bool` from `Pod.Bool`.
+pub fn Pod.as_bool(p: Pod) -> Option<bool> {
+    if p is .Bool(v) { .Some(v) } else { .None }
+}
+
+/// Extracts an `i32` from `Pod.Int`.
+pub fn Pod.as_i32(p: Pod) -> Option<i32> {
+    if p is .Int(v) { .Some(v) } else { .None }
+}
+
+/// Extracts a `u32` from `Pod.Id` or non-negative `Pod.Int`.
+pub fn Pod.as_u32(p: Pod) -> Option<u32> {
+    match p {
+        .Id(v) => .Some(v)
+        .Int(v) if v >= 0 => .Some(v.to_u32())
+        _ => .None
+    }
+}
+
+/// Extracts an `i64` from `Pod.Long` or `Pod.Int`.
+pub fn Pod.as_i64(p: Pod) -> Option<i64> {
+    match p {
+        .Long(v) => .Some(v)
+        .Int(v) => .Some(v.to_i64())
+        _ => .None
+    }
+}
+
+/// Extracts an `f32` from `Pod.Float`.
+pub fn Pod.as_f32(p: Pod) -> Option<f32> {
+    if p is .Float(v) { .Some(v) } else { .None }
+}
+
+/// Extracts a `str` from `Pod.String`.
+pub fn Pod.as_str(p: Pod) -> Option<str> {
+    if p is .String(s) { .Some(s.clone()) } else { .None }
+}
+
+/// Aligns `n` up to the next 8-byte boundary.
+pub fn align8(n: u64) -> u64 {
+    let rem = n % 8
+    if rem == 0 { n } else { n + (8 - rem) }
+}
+
+/// Encodes a single `Pod` (including trailing 8-byte alignment padding) into `out`.
+pub fn encode_pod(p: Pod, mut out: std.bytes.Bytes) {
+    match p {
+        .None => {
+            out.push_u32_le(0)
+            out.push_u32_le(SPA_TYPE_NONE)
+        }
+        .Bool(v) => {
+            out.push_u32_le(4)
+            out.push_u32_le(SPA_TYPE_BOOL)
+            out.push_u32_le(if v { 1 } else { 0 })
+            out.push_u32_le(0)
+        }
+        .Id(v) => {
+            out.push_u32_le(4)
+            out.push_u32_le(SPA_TYPE_ID)
+            out.push_u32_le(v)
+            out.push_u32_le(0)
+        }
+        .Int(v) => {
+            out.push_u32_le(4)
+            out.push_u32_le(SPA_TYPE_INT)
+            out.push_u32_le(v.to_u32())
+            out.push_u32_le(0)
+        }
+        .Long(v) => {
+            out.push_u32_le(8)
+            out.push_u32_le(SPA_TYPE_LONG)
+            out.push_u64_le(v.to_u64())
+        }
+        .Float(v) => {
+            out.push_u32_le(4)
+            out.push_u32_le(SPA_TYPE_FLOAT)
+            out.push_u32_le(std.f32.to_bits(v))
+            out.push_u32_le(0)
+        }
+        .Double(v) => {
+            out.push_u32_le(8)
+            out.push_u32_le(SPA_TYPE_DOUBLE)
+            out.push_u64_le(std.f64.to_bits(v))
+        }
+        .String(s) => {
+            let body_size = s.len() + 1
+            out.push_u32_le(body_size.to_u32())
+            out.push_u32_le(SPA_TYPE_STRING)
+            out.push_str(s)
+            out.push_byte(0)
+            push_pad8(mut out, body_size)
+        }
+        .Bytes(bs) => {
+            out.push_u32_le(bs.len().to_u32())
+            out.push_u32_le(SPA_TYPE_BYTES)
+            out.push_bytes(bs.view_of())
+            push_pad8(mut out, bs.len())
+        }
+        .Rectangle { width, height } => {
+            out.push_u32_le(8)
+            out.push_u32_le(SPA_TYPE_RECTANGLE)
+            out.push_u32_le(width)
+            out.push_u32_le(height)
+        }
+        .Fraction { num, denom } => {
+            out.push_u32_le(8)
+            out.push_u32_le(SPA_TYPE_FRACTION)
+            out.push_u32_le(num)
+            out.push_u32_le(denom)
+        }
+        .Bitmap(bs) => {
+            out.push_u32_le(bs.len().to_u32())
+            out.push_u32_le(SPA_TYPE_BITMAP)
+            out.push_bytes(bs.view_of())
+            push_pad8(mut out, bs.len())
+        }
+        .Fd(v) => {
+            out.push_u32_le(8)
+            out.push_u32_le(SPA_TYPE_FD)
+            out.push_u64_le(v.to_u64())
+        }
+        .Array { child_type, child_size, raw } => {
+            let body_size = 8 + raw.len()
+            out.push_u32_le(body_size.to_u32())
+            out.push_u32_le(SPA_TYPE_ARRAY)
+            out.push_u32_le(child_size)
+            out.push_u32_le(child_type)
+            out.push_bytes(raw.view_of())
+            push_pad8(mut out, body_size)
+        }
+        .Choice { choice_type, flags, child_type, child_size, raw } => {
+            let body_size = 16 + raw.len()
+            out.push_u32_le(body_size.to_u32())
+            out.push_u32_le(SPA_TYPE_CHOICE)
+            out.push_u32_le(choice_type)
+            out.push_u32_le(flags)
+            out.push_u32_le(child_size)
+            out.push_u32_le(child_type)
+            out.push_bytes(raw.view_of())
+            push_pad8(mut out, body_size)
+        }
+        .Struct(items) => {
+            let header_at = out.len()
+            out.push_u32_le(0)
+            out.push_u32_le(SPA_TYPE_STRUCT)
+            let body_start = out.len()
+            for item in items {
+                encode_pod(item, mut out)
+            }
+            let body_size = out.len() - body_start
+            out.put_u32_le(header_at, body_size.to_u32())
+        }
+        .Object { object_type, object_id, props } => {
+            let header_at = out.len()
+            out.push_u32_le(0)
+            out.push_u32_le(SPA_TYPE_OBJECT)
+            let body_start = out.len()
+            out.push_u32_le(object_type)
+            out.push_u32_le(object_id)
+            for prop in props {
+                out.push_u32_le(prop.key)
+                out.push_u32_le(prop.flags)
+                encode_pod(prop.value, mut out)
+            }
+            let body_size = out.len() - body_start
+            out.put_u32_le(header_at, body_size.to_u32())
+        }
+        .Sequence { unit, raw } => {
+            let body_size = 8 + raw.len()
+            out.push_u32_le(body_size.to_u32())
+            out.push_u32_le(SPA_TYPE_SEQUENCE)
+            out.push_u32_le(unit)
+            out.push_u32_le(0)
+            out.push_bytes(raw.view_of())
+            push_pad8(mut out, body_size)
+        }
+        .Other { pod_type, raw } => {
+            out.push_u32_le(raw.len().to_u32())
+            out.push_u32_le(pod_type)
+            out.push_bytes(raw.view_of())
+            push_pad8(mut out, raw.len())
+        }
+    }
+}
+
+/// Encodes a `Pod` into a newly allocated `Vec<u8>`.
+pub fn Pod.encode(p: Pod) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    encode_pod(p, mut b)
+    b.into_vec()
+}
+
+/// Decodes a single `Pod` starting at `offset` in `data`, returning `(pod, next_offset)`.
+/// `next_offset` is aligned to 8 bytes (clamped to `data.len()` if trailing padding was omitted).
+pub fn decode_pod_at(data: [u8], offset: u64) -> (Pod, u64) fails { Invalid } {
+    decode_pod_depth(data, offset, 0)?
+}
+
+/// Decodes a single `Pod` from the start of `data`.
+pub fn Pod.decode(data: [u8]) -> Pod fails { Invalid } {
+    let (pod, _) = decode_pod_depth(data, 0, 0)?
+    pod
+}
+
+priv fn decode_pod_depth(data: [u8], offset: u64, depth: u32) -> (Pod, u64) fails { Invalid } {
+    if depth > MAX_POD_DEPTH { fail Invalid { reason: "POD nesting depth exceeded" } }
+    if offset > data.len() || data.len() - offset < 8 {
+        fail Invalid { reason: "truncated POD header" }
+    }
+    let body_size = read_u32_le_unchecked(data, offset).to_u64()
+    let pod_type = read_u32_le_unchecked(data, offset + 4)
+    if body_size > MAX_POD_SIZE {
+        fail Invalid { reason: "POD body size exceeds limit" }
+    }
+    let body_start = offset + 8
+    if data.len() - body_start < body_size {
+        fail Invalid { reason: "truncated POD body" }
+    }
+    let body_end = body_start + body_size
+    let padded_end = align8(body_end)
+    let next_offset = if padded_end <= data.len() { padded_end } else { body_end }
+
+    let pod: Pod = match pod_type {
+        SPA_TYPE_NONE => {
+            if body_size != 0 { fail Invalid { reason: "None POD must have zero body size" } }
+            .None
+        }
+        SPA_TYPE_BOOL => {
+            if body_size < 4 { fail Invalid { reason: "Bool POD too small" } }
+            .Bool(read_u32_le_unchecked(data, body_start) != 0)
+        }
+        SPA_TYPE_ID => {
+            if body_size < 4 { fail Invalid { reason: "Id POD too small" } }
+            .Id(read_u32_le_unchecked(data, body_start))
+        }
+        SPA_TYPE_INT => {
+            if body_size < 4 { fail Invalid { reason: "Int POD too small" } }
+            .Int(read_u32_le_unchecked(data, body_start).to_i32())
+        }
+        SPA_TYPE_LONG => {
+            if body_size < 8 { fail Invalid { reason: "Long POD too small" } }
+            .Long(read_u64_le_unchecked(data, body_start).to_i64())
+        }
+        SPA_TYPE_FLOAT => {
+            if body_size < 4 { fail Invalid { reason: "Float POD too small" } }
+            .Float(std.f32.from_bits(read_u32_le_unchecked(data, body_start)))
+        }
+        SPA_TYPE_DOUBLE => {
+            if body_size < 8 { fail Invalid { reason: "Double POD too small" } }
+            .Double(std.f64.from_bits(read_u64_le_unchecked(data, body_start)))
+        }
+        SPA_TYPE_STRING => {
+            if body_size == 0 {
+                .String("")
+            } else {
+                // SPA strings are NUL-terminated; strip the trailing NUL if present.
+                let str_end = if data[body_end - 1] == 0 { body_end - 1 } else { body_end }
+                let s = std.text.from_utf8_slice(data[body_start..str_end]) catch {
+                    std.Malformed { .. } => fail Invalid { reason: "invalid UTF-8 in String POD" }
+                }
+                .String(s)
+            }
+        }
+        SPA_TYPE_BYTES => .Bytes(slice_to_vec(data, body_start, body_end))
+        SPA_TYPE_RECTANGLE => {
+            if body_size < 8 { fail Invalid { reason: "Rectangle POD too small" } }
+            .Rectangle {
+                width: read_u32_le_unchecked(data, body_start)
+                height: read_u32_le_unchecked(data, body_start + 4)
+            }
+        }
+        SPA_TYPE_FRACTION => {
+            if body_size < 8 { fail Invalid { reason: "Fraction POD too small" } }
+            .Fraction {
+                num: read_u32_le_unchecked(data, body_start)
+                denom: read_u32_le_unchecked(data, body_start + 4)
+            }
+        }
+        SPA_TYPE_BITMAP => .Bitmap(slice_to_vec(data, body_start, body_end))
+        SPA_TYPE_FD => {
+            if body_size < 8 { fail Invalid { reason: "Fd POD too small" } }
+            .Fd(read_u64_le_unchecked(data, body_start).to_i64())
+        }
+        SPA_TYPE_ARRAY => {
+            if body_size < 8 { fail Invalid { reason: "Array POD missing child header" } }
+            let child_size = read_u32_le_unchecked(data, body_start)
+            let child_type = read_u32_le_unchecked(data, body_start + 4)
+            let elems_size = body_size - 8
+            if child_size == 0 && elems_size > 0 {
+                fail Invalid { reason: "Array POD has zero child_size with non-empty body" }
+            }
+            if child_size > 0 && elems_size % child_size.to_u64() != 0 {
+                fail Invalid { reason: "Array POD body size not a multiple of child_size" }
+            }
+            .Array {
+                child_type
+                child_size
+                raw: slice_to_vec(data, body_start + 8, body_end)
+            }
+        }
+        SPA_TYPE_CHOICE => {
+            if body_size < 16 { fail Invalid { reason: "Choice POD missing choice header" } }
+            let choice_type = read_u32_le_unchecked(data, body_start)
+            let flags = read_u32_le_unchecked(data, body_start + 4)
+            let child_size = read_u32_le_unchecked(data, body_start + 8)
+            let child_type = read_u32_le_unchecked(data, body_start + 12)
+            let elems_size = body_size - 16
+            if child_size == 0 && elems_size > 0 {
+                fail Invalid { reason: "Choice POD has zero child_size with non-empty body" }
+            }
+            .Choice {
+                choice_type
+                flags
+                child_type
+                child_size
+                raw: slice_to_vec(data, body_start + 16, body_end)
+            }
+        }
+        SPA_TYPE_STRUCT => {
+            let items: Vec<Pod> = []
+            let pos = body_start
+            let slice = data[0..body_end]
+            while pos < body_end {
+                if items.len() >= MAX_CONTAINER_ITEMS {
+                    fail Invalid { reason: "Struct POD exceeds maximum item count" }
+                }
+                let (item, next_pos) = decode_pod_depth(slice, pos, depth + 1)?
+                if next_pos <= pos { fail Invalid { reason: "non-advancing Struct POD item" } }
+                items.push(move item)
+                pos = next_pos
+            }
+            .Struct(items)
+        }
+        SPA_TYPE_OBJECT => {
+            if body_size < 8 { fail Invalid { reason: "Object POD missing header" } }
+            let object_type = read_u32_le_unchecked(data, body_start)
+            let object_id = read_u32_le_unchecked(data, body_start + 4)
+            let props: Vec<PodProp> = []
+            let pos = body_start + 8
+            let slice = data[0..body_end]
+            while pos < body_end {
+                if props.len() >= MAX_CONTAINER_ITEMS {
+                    fail Invalid { reason: "Object POD exceeds maximum property count" }
+                }
+                if body_end - pos < 16 {
+                    fail Invalid { reason: "truncated Object POD property header" }
+                }
+                let key = read_u32_le_unchecked(slice, pos)
+                let flags = read_u32_le_unchecked(slice, pos + 4)
+                let (value, next_pos) = decode_pod_depth(slice, pos + 8, depth + 1)?
+                if next_pos <= pos + 8 { fail Invalid { reason: "non-advancing Object POD property" } }
+                props.push(PodProp { key, flags, value })
+                pos = next_pos
+            }
+            .Object { object_type, object_id, props }
+        }
+        SPA_TYPE_SEQUENCE => {
+            if body_size < 8 { fail Invalid { reason: "Sequence POD missing header" } }
+            let unit = read_u32_le_unchecked(data, body_start)
+            .Sequence { unit, raw: slice_to_vec(data, body_start + 8, body_end) }
+        }
+        _ => .Other { pod_type, raw: slice_to_vec(data, body_start, body_end) }
+    }
+    (pod, next_offset)
+}
+
+priv fn push_pad8(mut out: std.bytes.Bytes, size: u64) {
+    let rem = size % 8
+    if rem != 0 {
+        for _ in 0..(8 - rem) {
+            out.push_byte(0)
+        }
+    }
+}
+
+priv fn slice_to_vec(data: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(to - from)
+    for i in from..to {
+        out.push(data[i])
+    }
+    out
+}
+
+priv fn read_u32_le_unchecked(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le_unchecked(data: [u8], at: u64) -> u64 {
+    read_u32_le_unchecked(data, at).to_u64()
+        | (read_u32_le_unchecked(data, at + 4).to_u64() << 32)
+}

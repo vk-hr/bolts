@@ -1,0 +1,207 @@
+/// Unit tests for SPA POD codec, PipeWire native framing, and client state machine.
+namespace pipewire.tests
+
+test "pod roundtrip primitives" {
+    let cases: Vec<pipewire.Pod> = [
+        .None
+        .Bool(true)
+        .Bool(false)
+        .Id(42)
+        .Int(-12345)
+        .Long(9876543210123)
+        .Float(0.125)
+        .Double(3.141592653589793)
+        .String("")
+        .String("Audio/Sink")
+        .String("hello world!")
+        .Bytes([1, 2, 3, 4, 5])
+        .Rectangle { width: 1920, height: 1080 }
+        .Fraction { num: 48000, denom: 1 }
+        .Fd(7)
+        pipewire.Pod.float_array([0.125, 0.25, 1.0])
+    ]
+    for p in cases {
+        let encoded = p.encode()
+        assert encoded.len() % 8 == 0
+        let decoded = pipewire.Pod.decode(encoded.view_of())?
+        assert decoded == p
+    }
+}
+
+test "pod roundtrip struct and object" {
+    let obj = pipewire.Pod.Object {
+        object_type: pipewire.SPA_TYPE_OBJECT_PROPS
+        object_id: pipewire.SPA_PARAM_PROPS
+        props: [
+            pipewire.PodProp { key: pipewire.SPA_PROP_MUTE, flags: 0, value: .Bool(true) }
+            pipewire.PodProp { key: pipewire.SPA_PROP_CHANNEL_VOLUMES, flags: 0, value: pipewire.Pod.float_array([0.125, 0.125]) }
+        ]
+    }
+    let st = pipewire.Pod.Struct([.Id(pipewire.SPA_PARAM_PROPS), .Int(0), obj])
+    let bytes = st.encode()
+    let decoded = pipewire.Pod.decode(bytes.view_of())?
+    assert decoded == st
+}
+
+test "pod rejects malformed and oversized" {
+    // Truncated header
+    assert (try { let _ = pipewire.Pod.decode([1, 2, 3])?; true } catch { pipewire.Invalid { .. } => false }) == false
+    // Oversized body (> MAX_POD_SIZE)
+    let huge = std.bytes.Bytes.new()
+    huge.push_u32_le(2000000)
+    huge.push_u32_le(pipewire.SPA_TYPE_BYTES)
+    assert (try { let _ = pipewire.Pod.decode(huge.view_of())?; true } catch { pipewire.Invalid { .. } => false }) == false
+    // Truncated body
+    let trunc = std.bytes.Bytes.new()
+    trunc.push_u32_le(16)
+    trunc.push_u32_le(pipewire.SPA_TYPE_BYTES)
+    trunc.push_u32_le(0)
+    assert (try { let _ = pipewire.Pod.decode(trunc.view_of())?; true } catch { pipewire.Invalid { .. } => false }) == false
+    // Invalid UTF-8 in String POD
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_u32_le(3)
+    bad_utf8.push_u32_le(pipewire.SPA_TYPE_STRING)
+    bad_utf8.push_bytes([0xff, 0xfe, 0, 0, 0, 0, 0, 0])
+    assert (try { let _ = pipewire.Pod.decode(bad_utf8.view_of())?; true } catch { pipewire.Invalid { .. } => false }) == false
+    // Array with zero child_size and non-empty body
+    let bad_arr = std.bytes.Bytes.new()
+    bad_arr.push_u32_le(12)
+    bad_arr.push_u32_le(pipewire.SPA_TYPE_ARRAY)
+    bad_arr.push_u32_le(0)
+    bad_arr.push_u32_le(pipewire.SPA_TYPE_FLOAT)
+    bad_arr.push_u32_le(0)
+    bad_arr.push_u32_le(0)
+    assert (try { let _ = pipewire.Pod.decode(bad_arr.view_of())?; true } catch { pipewire.Invalid { .. } => false }) == false
+    // Deeply nested Struct exceeding MAX_POD_DEPTH
+    let nested: pipewire.Pod = .None
+    for _ in 0..40 {
+        nested = .Struct([nested])
+    }
+    let nested_bytes = nested.encode()
+    assert (try { let _ = pipewire.Pod.decode(nested_bytes.view_of())?; true } catch { pipewire.Invalid { .. } => false }) == false
+}
+
+test "frame reader rejects oversized" {
+    let reader = pipewire.FrameReader.new()
+    reader.max_frame = 64
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_u32_le(0)
+    hdr.push_u32_le(128)
+    hdr.push_u32_le(1)
+    hdr.push_u32_le(0)
+    reader.feed(hdr.view_of())
+    assert (try { let _ = reader.next()?; true } catch { pipewire.Invalid { .. } => false }) == false
+}
+
+test "cubic volume scale matches wpctl" {
+    assert pipewire.linear_to_volume(pipewire.volume_to_linear(0)) == 0
+    assert pipewire.linear_to_volume(pipewire.volume_to_linear(25)) == 25
+    assert pipewire.linear_to_volume(pipewire.volume_to_linear(50)) == 50
+    assert pipewire.linear_to_volume(pipewire.volume_to_linear(75)) == 75
+    assert pipewire.linear_to_volume(pipewire.volume_to_linear(100)) == 100
+    assert pipewire.linear_to_volume(pipewire.volume_to_linear(125)) == 125
+    assert pipewire.linear_to_volume(pipewire.volume_to_linear(150)) == 150
+    // Clamping & NaN safety
+    assert pipewire.linear_to_volume(pipewire.volume_to_linear(200)) == 150
+    assert pipewire.linear_to_volume(-1.0) == 0
+    assert pipewire.linear_to_volume(std.f32.NAN) == 0
+    // 50% cubic = 0.5^3 = 0.125 linear
+    let half = pipewire.volume_to_linear(50)
+    assert half > 0.124 && half < 0.126
+}
+
+test "socket path resolution" {
+    assert pipewire.socket_path(.Some("/run/user/1000"), .None, .None) == .Some("/run/user/1000/pipewire-0")
+    assert pipewire.socket_path(.Some("/run/user/1000"), .Some("/tmp/pw"), .None) == .Some("/tmp/pw/pipewire-0")
+    assert pipewire.socket_path(.Some("/run/user/1000"), .None, .Some("pipewire-1")) == .Some("/run/user/1000/pipewire-1")
+    assert pipewire.socket_path(.None, .None, .Some("/custom/sock")) == .Some("/custom/sock")
+    assert pipewire.socket_path(.None, .None, .None) == .None
+}
+
+test "connection protocol flow" {
+    let conn = pipewire.Connection.new("test-app")
+    // Initial handshake queued 4 frames: Hello, UpdateProperties, GetRegistry, Sync
+    let out_reader = pipewire.FrameReader.new()
+    out_reader.feed(conn.output().view_of())
+    conn.sent(conn.output().len())
+    assert conn.output().is_empty()
+
+    let f1 = out_reader.next()?
+    assert f1 is .Some(pipewire.Frame { id: 0, opcode: 1, .. })
+    let f2 = out_reader.next()?
+    assert f2 is .Some(pipewire.Frame { id: 1, opcode: 2, .. })
+    let f3 = out_reader.next()?
+    assert f3 is .Some(pipewire.Frame { id: 0, opcode: 5, .. })
+    let f4 = out_reader.next()?
+    assert f4 is .Some(pipewire.Frame { id: 0, opcode: 2, .. })
+
+    // Simulate server sending Core.Info, Core.Ping, Registry.Global (Sink + Metadata), Node.Param, Metadata.Property, Core.Done
+    let srv = std.bytes.Bytes.new()
+    pipewire.encode_frame(pipewire.ID_CORE, pipewire.CORE_EVENT_INFO, 1, .Struct([
+        .Int(0), .Int(999), .String("user"), .String("host"), .String("1.6.12"), .String("pipewire-0"), .Long(0), pipewire.encode_dict([])
+    ]), mut srv)
+    pipewire.encode_frame(pipewire.ID_CORE, pipewire.CORE_EVENT_PING, 2, .Struct([.Int(0), .Int(77)]), mut srv)
+    pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL, 3, .Struct([
+        .Int(51), .Int(0x1f8), .String(pipewire.INTERFACE_NODE.clone()), .Int(3),
+        pipewire.encode_dict([
+            ("media.class", "Audio/Sink")
+            ("node.name", "test-sink")
+            ("node.description", "Test Sink")
+        ])
+    ]), mut srv)
+    pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL, 4, .Struct([
+        .Int(38), .Int(0x1f8), .String(pipewire.INTERFACE_METADATA.clone()), .Int(3),
+        pipewire.encode_dict([("metadata.name", "default")])
+    ]), mut srv)
+    // Node proxy is 3, Metadata proxy is 4
+    pipewire.encode_frame(3, pipewire.NODE_EVENT_PARAM, 5, .Struct([
+        .Int(0), .Id(pipewire.SPA_PARAM_PROPS), .Int(0), .Int(1),
+        pipewire.Pod.Object {
+            object_type: pipewire.SPA_TYPE_OBJECT_PROPS
+            object_id: pipewire.SPA_PARAM_PROPS
+            props: [
+                pipewire.PodProp { key: pipewire.SPA_PROP_MUTE, flags: 0, value: .Bool(true) }
+                pipewire.PodProp { key: pipewire.SPA_PROP_CHANNEL_VOLUMES, flags: 0, value: pipewire.Pod.float_array([0.125, 0.125]) }
+            ]
+        }
+    ]), mut srv)
+    pipewire.encode_frame(4, pipewire.METADATA_EVENT_PROPERTY, 6, .Struct([
+        .Int(0), .String("default.audio.sink"), .String("Spa:String:JSON"), .String("{\"name\":\"test-sink\"}")
+    ]), mut srv)
+    pipewire.encode_frame(pipewire.ID_CORE, pipewire.CORE_EVENT_DONE, 7, .Struct([.Int(0), .Int(4)]), mut srv)
+
+    conn.feed(srv.view_of())
+    let events: Vec<pipewire.Event> = []
+    while conn.next()? is .Some(ev) {
+        events.push(move ev)
+    }
+
+    assert conn.is_synced()
+    assert conn.sinks().len() == 1
+    let .Some(sink) = conn.default_sink() else { assert false; return }
+    assert sink.id == 51
+    assert sink.name == "test-sink"
+    assert sink.description == "Test Sink"
+    assert sink.volume == 50
+    assert sink.muted == true
+    assert sink.channels == 2
+
+    // Verify Pong + Bind + SubscribeParams + EnumParams + Metadata Bind were queued
+    assert !conn.output().is_empty()
+    conn.sent(conn.output().len())
+
+    // Test set_volume, set_mute, set_default_sink
+    assert conn.set_volume(51, 75)
+    assert conn.set_mute(51, false)
+    assert conn.set_default_sink(51)
+    assert !conn.output().is_empty()
+    conn.sent(conn.output().len())
+
+    // Simulate GlobalRemove
+    let rm = std.bytes.Bytes.new()
+    pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL_REMOVE, 8, .Struct([.Int(51)]), mut rm)
+    conn.feed(rm.view_of())
+    let ev = conn.next()?
+    assert ev == .Some(.NodeRemoved { id: 51 })
+    assert conn.sinks().is_empty()
+}

@@ -1,0 +1,7 @@
+/// `pw-list`: lists PipeWire sinks, sources and streams, watches changes, sets volume/mute and switches defaults.
+Package {
+    name: "pw_list"
+    entry: "pw_list.main"
+    caps: [.Clock, .Env, .Net, .Stdio]
+    deps: [Dep { name: "pipewire" }]
+}

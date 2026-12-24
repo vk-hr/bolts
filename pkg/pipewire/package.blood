@@ -1,0 +1,6 @@
+/// `pipewire`: PipeWire native binary protocol (SPA PODs, Core, Registry, Node, Metadata).
+/// It does no I/O.
+Package {
+    name: "pipewire"
+    caps: []
+}

@@ -1,0 +1,679 @@
+/// Pure-state PipeWire native protocol client (no I/O, no clock).
+///
+/// Feed incoming socket bytes with [[Connection.feed]], drain outgoing bytes with
+/// [[Connection.output]] / [[Connection.sent]], and consume decoded events with
+/// [[Connection.next]].
+namespace pipewire
+
+/// Classification of tracked audio nodes.
+@derive(Eq, Show, Copy)
+pub enum NodeKind {
+    Sink
+    Source
+    Stream
+}
+
+/// A tracked PipeWire audio node (sink, source, or playback stream).
+@derive(Eq, Show)
+pub struct Node {
+    /// Global PipeWire object ID.
+    pub id: u32
+    pub kind: NodeKind
+    /// `node.name` property (used for `default.audio.sink` / `default.audio.source`).
+    pub name: str
+    /// Human-readable label (`node.description`, falling back to `node.nick` / `node.name`).
+    pub description: str
+    /// Application name (`application.name`, falling back to `node.name`).
+    pub app: str
+    /// Volume on the cubic scale (0..=150, 100 = unity), matching `wpctl`.
+    pub volume: u32
+    pub muted: bool
+    /// Number of audio channels observed in `SPA_PROP_channelVolumes` (0 if not yet received).
+    pub channels: u32
+}
+
+/// High-level events produced by [[Connection.next]].
+@derive(Eq, Show)
+pub enum Event {
+    /// Received `Core.Info` from the server.
+    Connected { name: str, version: str }
+    /// A `Core.Sync` roundtrip completed.
+    Synced { seq: u32 }
+    /// A tracked node was added or updated (properties, volume, or mute).
+    NodeChanged { id: u32 }
+    /// A tracked node was removed.
+    NodeRemoved { id: u32 }
+    /// The default sink or source changed.
+    DefaultChanged
+    /// The server reported a protocol error on an object.
+    Error { id: u32, seq: i32, code: i32, message: str }
+}
+
+@derive(std.Json)
+priv struct DefaultName {
+    pub name: str
+}
+
+/// Converts a cubic percentage (0..=150, 100 = unity) to a linear PipeWire volume float.
+pub fn volume_to_linear(percent: u32) -> f32 {
+    let clamped = if percent > 150 { 150 } else { percent }
+    let p = clamped.to_f32() / 100.0
+    p * p * p
+}
+
+/// Converts a linear PipeWire volume float to a cubic percentage (0..=150, 100 = unity).
+pub fn linear_to_volume(linear: f32) -> u32 {
+    if std.f32.is_nan(linear) || linear <= 0.0 { return 0 }
+    let c = std.f32.cbrt(linear) * 100.0
+    let rounded = std.f32.round(c)
+    if rounded <= 0.0 { 0 }
+    else if rounded >= 150.0 { 150 }
+    else { rounded.to_u32() }
+}
+
+/// Computes the PipeWire Unix socket path from environment values without performing I/O.
+pub fn socket_path(runtime_dir: Option<str>, pw_runtime_dir: Option<str>, remote: Option<str>) -> Option<str> {
+    let name = match remote {
+        .Some(r) if !r.is_empty() => r
+        _ => "pipewire-0"
+    }
+    if name.starts_with("/") { return .Some(name.clone()) }
+    let dir = match pw_runtime_dir {
+        .Some(d) if !d.is_empty() => d
+        _ => match runtime_dir {
+            .Some(d) if !d.is_empty() => d
+            _ => return .None
+        }
+    }
+    .Some(std.path.join(dir, name))
+}
+
+/// Pure-state PipeWire native protocol connection.
+pub struct Connection {
+    reader: FrameReader
+    out: std.bytes.Bytes
+    next_seq: u32
+    next_proxy_id: u32
+    registry_id: u32
+    initial_sync_seq: u32
+    synced: bool
+    nodes: Map<u32, Node>
+    proxy_to_global: Map<u32, u32>
+    global_to_proxy: Map<u32, u32>
+    metadata_global_id: Option<u32>
+    metadata_proxy_id: Option<u32>
+    default_sink_name: Option<str>
+    default_source_name: Option<str>
+    configured_sink_name: Option<str>
+    configured_source_name: Option<str>
+}
+
+/// Creates a new connection and queues the initial PipeWire handshake
+/// (`Core.Hello`, `Client.UpdateProperties`, `Core.GetRegistry`, `Core.Sync`).
+pub fn Connection.new(app_name: str) -> Connection {
+    let c = Connection {
+        reader: FrameReader.new()
+        out: std.bytes.Bytes.new()
+        next_seq: 1
+        next_proxy_id: 3
+        registry_id: 2
+        initial_sync_seq: 0
+        synced: false
+        nodes: Map.new()
+        proxy_to_global: Map.new()
+        global_to_proxy: Map.new()
+        metadata_global_id: .None
+        metadata_proxy_id: .None
+        default_sink_name: .None
+        default_source_name: .None
+        configured_sink_name: .None
+        configured_source_name: .None
+    }
+    // 1. Core.Hello(version)
+    c.send_frame(ID_CORE, CORE_METHOD_HELLO, .Struct([.Int(VERSION_CORE.to_i32())]))
+    // 2. Client.UpdateProperties(props)
+    let props = encode_dict([("application.name", app_name.clone())])
+    c.send_frame(ID_CLIENT, CLIENT_METHOD_UPDATE_PROPERTIES, .Struct([props]))
+    // 3. Core.GetRegistry(version, new_id)
+    c.send_frame(ID_CORE, CORE_METHOD_GET_REGISTRY, .Struct([
+        .Int(VERSION_REGISTRY.to_i32())
+        .Int(c.registry_id.to_i32())
+    ]))
+    // 4. Core.Sync(id=0, seq)
+    c.initial_sync_seq = c.sync()
+    c
+}
+
+/// Sets the maximum frame payload size accepted by the frame reader.
+pub fn Connection.set_max_frame(mut c: Connection, max_bytes: u64) {
+    c.reader.max_frame = max_bytes
+}
+
+/// Feeds raw bytes read from the PipeWire Unix socket.
+pub fn Connection.feed(mut c: Connection, bytes: [u8]) {
+    c.reader.feed(bytes)
+}
+
+/// Returns pending outgoing bytes to write to the PipeWire Unix socket.
+pub fn Connection.output(c: Connection) -> view std.bytes.Bytes {
+    c.out
+}
+
+/// Marks `count` leading bytes of [[Connection.output]] as written to the socket.
+pub fn Connection.sent(mut c: Connection, count: u64) {
+    if count >= c.out.len() {
+        c.out.clear()
+    } else {
+        c.out.consume(count)
+    }
+}
+
+/// Whether the initial `Core.Sync` roundtrip has completed.
+pub fn Connection.is_synced(c: Connection) -> bool {
+    c.synced
+}
+
+/// Queues a `Core.Sync` request and returns its sequence number.
+pub fn Connection.sync(mut c: Connection) -> u32 {
+    let seq = c.next_seq
+    c.send_frame(ID_CORE, CORE_METHOD_SYNC, .Struct([.Int(ID_CORE.to_i32()), .Int(seq.to_i32())]))
+    seq
+}
+
+/// Processes the next complete frame from the input buffer, returning a high-level event if one
+/// was produced. Call in a loop until `.None`.
+pub fn Connection.next(mut c: Connection) -> Option<Event> fails { Invalid } {
+    loop {
+        let .Some(frame) = c.reader.next()? else { return .None }
+        if c.dispatch(frame)? is .Some(ev) {
+            return .Some(ev)
+        }
+    }
+}
+
+/// Returns a snapshot of all tracked audio sinks, ordered by global ID.
+pub fn Connection.sinks(c: Connection) -> Vec<Node> {
+    c.nodes_of_kind(.Sink)
+}
+
+/// Returns a snapshot of all tracked audio sources, ordered by global ID.
+pub fn Connection.sources(c: Connection) -> Vec<Node> {
+    c.nodes_of_kind(.Source)
+}
+
+/// Returns a snapshot of all tracked playback streams, ordered by global ID.
+pub fn Connection.streams(c: Connection) -> Vec<Node> {
+    c.nodes_of_kind(.Stream)
+}
+
+/// Looks up a tracked node by its global ID.
+pub fn Connection.node(c: Connection, id: u32) -> Option<Node> {
+    c.nodes.lookup(id)
+}
+
+/// Returns the active default audio sink, if known and present in the registry.
+pub fn Connection.default_sink(c: Connection) -> Option<Node> {
+    let .Some(target) = c.default_sink_name() else { return .None }
+    c.find_node_by_name(.Sink, target)
+}
+
+/// Returns the active default audio source, if known and present in the registry.
+pub fn Connection.default_source(c: Connection) -> Option<Node> {
+    let .Some(target) = c.default_source_name() else { return .None }
+    c.find_node_by_name(.Source, target)
+}
+
+/// Returns the raw `default.audio.sink` node name from metadata, if set.
+pub fn Connection.default_sink_name(c: Connection) -> Option<str> {
+    if c.default_sink_name is .Some(s) { .Some(s.clone()) } else { c.configured_sink_name.clone() }
+}
+
+/// Returns the raw `default.audio.source` node name from metadata, if set.
+pub fn Connection.default_source_name(c: Connection) -> Option<str> {
+    if c.default_source_name is .Some(s) { .Some(s.clone()) } else { c.configured_source_name.clone() }
+}
+
+/// Queues a `Node.SetParam(SPA_PARAM_Props)` request to set volume (`0..=150`, cubic scale) on `id`.
+/// Returns `false` if `id` is not a currently bound node.
+pub fn Connection.set_volume(mut c: Connection, id: u32, percent: u32) -> bool {
+    let .Some(proxy_id) = c.global_to_proxy.lookup(id) else { return false }
+    let linear = volume_to_linear(percent)
+    let channels = match c.nodes.lookup(id) {
+        .Some(n) if n.channels > 0 => n.channels
+        _ => 2
+    }
+    let vols = Vec.with_capacity<f32>(channels.to_u64())
+    for _ in 0..channels.to_u64() {
+        vols.push(linear)
+    }
+    let props_obj = Pod.Object {
+        object_type: SPA_TYPE_OBJECT_PROPS
+        object_id: SPA_PARAM_PROPS
+        props: [
+            PodProp { key: SPA_PROP_CHANNEL_VOLUMES, flags: 0, value: Pod.float_array(vols) }
+        ]
+    }
+    c.send_frame(proxy_id, NODE_METHOD_SET_PARAM, .Struct([
+        .Id(SPA_PARAM_PROPS)
+        .Int(0)
+        props_obj
+    ]))
+    true
+}
+
+/// Queues a `Node.SetParam(SPA_PARAM_Props)` request to set mute on `id`.
+/// Returns `false` if `id` is not a currently bound node.
+pub fn Connection.set_mute(mut c: Connection, id: u32, muted: bool) -> bool {
+    let .Some(proxy_id) = c.global_to_proxy.lookup(id) else { return false }
+    let props_obj = Pod.Object {
+        object_type: SPA_TYPE_OBJECT_PROPS
+        object_id: SPA_PARAM_PROPS
+        props: [
+            PodProp { key: SPA_PROP_MUTE, flags: 0, value: .Bool(muted) }
+        ]
+    }
+    c.send_frame(proxy_id, NODE_METHOD_SET_PARAM, .Struct([
+        .Id(SPA_PARAM_PROPS)
+        .Int(0)
+        props_obj
+    ]))
+    true
+}
+
+/// Queues a `Metadata.SetProperty` request to switch the default audio sink to node `id`.
+/// Returns `false` if the `default` metadata object or node `id` is not bound.
+pub fn Connection.set_default_sink(mut c: Connection, id: u32) -> bool {
+    c.set_default_key("default.configured.audio.sink", id)
+}
+
+/// Queues a `Metadata.SetProperty` request to switch the default audio source to node `id`.
+/// Returns `false` if the `default` metadata object or node `id` is not bound.
+pub fn Connection.set_default_source(mut c: Connection, id: u32) -> bool {
+    c.set_default_key("default.configured.audio.source", id)
+}
+
+priv fn Connection.set_default_key(mut c: Connection, key: str, id: u32) -> bool {
+    let .Some(meta_proxy) = c.metadata_proxy_id else { return false }
+    let .Some(node) = c.nodes.lookup(id) else { return false }
+    if node.name.is_empty() { return false }
+    let json_val = std.json.encode(DefaultName { name: node.name })
+    c.send_frame(meta_proxy, METADATA_METHOD_SET_PROPERTY, .Struct([
+        .Int(0)
+        .String(key.clone())
+        .String("Spa:String:JSON")
+        .String(json_val)
+    ]))
+    true
+}
+
+priv fn Connection.send_frame(mut c: Connection, id: u32, opcode: u8, body: Pod) {
+    let seq = c.next_seq
+    c.next_seq += 1
+    encode_frame(id, opcode, seq, body, mut c.out)
+}
+
+priv fn Connection.alloc_proxy(mut c: Connection) -> u32 {
+    let id = c.next_proxy_id
+    c.next_proxy_id += 1
+    id
+}
+
+priv fn Connection.dispatch(mut c: Connection, frame: Frame) -> Option<Event> fails { Invalid } {
+    if frame.id == ID_CORE {
+        return c.handle_core(frame)?
+    }
+    if frame.id == c.registry_id {
+        return c.handle_registry(frame)?
+    }
+    if c.metadata_proxy_id is .Some(mid) && frame.id == mid {
+        return c.handle_metadata(frame)?
+    }
+    if c.proxy_to_global.lookup(frame.id) is .Some(global_id) {
+        return c.handle_node(global_id, frame)?
+    }
+    .None
+}
+
+priv fn Connection.handle_core(mut c: Connection, frame: Frame) -> Option<Event> fails { Invalid } {
+    let items = decode_frame_struct(frame.payload.view_of())?
+    match frame.opcode {
+        CORE_EVENT_INFO => {
+            let version = if items.len() > 4 { items[4].as_str() ?? "" } else { "" }
+            let name = if items.len() > 5 { items[5].as_str() ?? "" } else { "" }
+            .Some(.Connected { name, version })
+        }
+        CORE_EVENT_DONE => {
+            let seq_i = if items.len() > 1 { items[1].as_i32() ?? 0 } else { 0 }
+            let seq = if seq_i >= 0 { seq_i.to_u32() } else { 0 }
+            if seq == c.initial_sync_seq {
+                c.synced = true
+            }
+            .Some(.Synced { seq })
+        }
+        CORE_EVENT_PING => {
+            if items.len() >= 2 {
+                let id = items[0].as_i32() ?? 0
+                let seq = items[1].as_i32() ?? 0
+                c.send_frame(ID_CORE, CORE_METHOD_PONG, .Struct([.Int(id), .Int(seq)]))
+            }
+            .None
+        }
+        CORE_EVENT_ERROR => {
+            let id = if items.len() > 0 { items[0].as_u32() ?? 0 } else { 0 }
+            let seq = if items.len() > 1 { items[1].as_i32() ?? 0 } else { 0 }
+            let code = if items.len() > 2 { items[2].as_i32() ?? 0 } else { 0 }
+            let message = if items.len() > 3 { items[3].as_str() ?? "" } else { "" }
+            .Some(.Error { id, seq, code, message })
+        }
+        _ => .None
+    }
+}
+
+priv fn Connection.handle_registry(mut c: Connection, frame: Frame) -> Option<Event> fails { Invalid } {
+    let items = decode_frame_struct(frame.payload.view_of())?
+    match frame.opcode {
+        REGISTRY_EVENT_GLOBAL => {
+            if items.len() < 5 { fail Invalid { reason: "Registry.Global missing fields" } }
+            let .Some(global_id) = items[0].as_u32() else {
+                fail Invalid { reason: "Registry.Global invalid id" }
+            }
+            let iface = items[2].as_str() ?? ""
+            let props = decode_dict(items[4].clone())?
+            if iface == INTERFACE_NODE {
+                let media_class = props.lookup("media.class") ?? ""
+                let .Some(kind) = classify_media_class(media_class) else { return .None }
+                let name = props.lookup("node.name") ?? ""
+                let description = props.lookup("node.description")
+                    ?? props.lookup("node.nick")
+                    ?? name.clone()
+                let app = props.lookup("application.name") ?? name.clone()
+                let node = Node {
+                    id: global_id
+                    kind
+                    name
+                    description
+                    app
+                    volume: 100
+                    muted: false
+                    channels: 0
+                }
+                c.nodes.insert(global_id, move node)
+                let proxy_id = c.alloc_proxy()
+                c.proxy_to_global.insert(proxy_id, global_id)
+                c.global_to_proxy.insert(global_id, proxy_id)
+                c.send_frame(c.registry_id, REGISTRY_METHOD_BIND, .Struct([
+                    .Int(global_id.to_i32())
+                    .String(INTERFACE_NODE.clone())
+                    .Int(VERSION_NODE.to_i32())
+                    .Int(proxy_id.to_i32())
+                ]))
+                c.send_frame(proxy_id, NODE_METHOD_SUBSCRIBE_PARAMS, .Struct([
+                    Pod.id_array([SPA_PARAM_PROPS])
+                ]))
+                c.send_frame(proxy_id, NODE_METHOD_ENUM_PARAMS, .Struct([
+                    .Int(0)
+                    .Id(SPA_PARAM_PROPS)
+                    .Int(0)
+                    .Int(1)
+                    .None
+                ]))
+                return .Some(.NodeChanged { id: global_id })
+            }
+            if iface == INTERFACE_METADATA {
+                let meta_name = props.lookup("metadata.name") ?? ""
+                if meta_name == "default" && c.metadata_proxy_id.is_none() {
+                    let proxy_id = c.alloc_proxy()
+                    c.metadata_global_id = .Some(global_id)
+                    c.metadata_proxy_id = .Some(proxy_id)
+                    c.send_frame(c.registry_id, REGISTRY_METHOD_BIND, .Struct([
+                        .Int(global_id.to_i32())
+                        .String(INTERFACE_METADATA.clone())
+                        .Int(VERSION_METADATA.to_i32())
+                        .Int(proxy_id.to_i32())
+                    ]))
+                }
+            }
+            .None
+        }
+        REGISTRY_EVENT_GLOBAL_REMOVE => {
+            if items.is_empty() { fail Invalid { reason: "Registry.GlobalRemove missing id" } }
+            let .Some(global_id) = items[0].as_u32() else {
+                fail Invalid { reason: "Registry.GlobalRemove invalid id" }
+            }
+            if c.metadata_global_id is .Some(mg) && mg == global_id {
+                if c.metadata_proxy_id is .Some(mp) {
+                    c.send_frame(ID_CORE, CORE_METHOD_DESTROY, .Struct([.Int(mp.to_i32())]))
+                }
+                c.metadata_global_id = .None
+                c.metadata_proxy_id = .None
+                c.default_sink_name = .None
+                c.default_source_name = .None
+                c.configured_sink_name = .None
+                c.configured_source_name = .None
+                return .Some(.DefaultChanged)
+            }
+            if c.nodes.remove(global_id).is_some() {
+                if c.global_to_proxy.remove(global_id) is .Some(proxy_id) {
+                    let _ = c.proxy_to_global.remove(proxy_id)
+                    c.send_frame(ID_CORE, CORE_METHOD_DESTROY, .Struct([.Int(proxy_id.to_i32())]))
+                }
+                return .Some(.NodeRemoved { id: global_id })
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn Connection.handle_node(mut c: Connection, global_id: u32, frame: Frame) -> Option<Event> fails { Invalid } {
+    let items = decode_frame_struct(frame.payload.view_of())?
+    match frame.opcode {
+        NODE_EVENT_INFO => {
+            if items.len() < 9 { return .None }
+            let .Some(node) = c.nodes.lookup(global_id) else { return .None }
+            let change_mask = items[3].as_i64() ?? 0
+            // Bit 3 = PW_NODE_CHANGE_MASK_PROPS
+            if (change_mask & 8) != 0 {
+                let props = decode_dict(items[8].clone())?
+                let changed = false
+                if props.lookup("node.name") is .Some(v) && v != node.name {
+                    node.name = v
+                    changed = true
+                }
+                let desc: Option<str> = if props.lookup("node.description") is .Some(v) { .Some(v) }
+                    else if props.lookup("node.nick") is .Some(v) { .Some(v) }
+                    else { props.lookup("node.name") }
+                if desc is .Some(v) && v != node.description {
+                    node.description = v
+                    changed = true
+                }
+                if props.lookup("application.name") is .Some(v) && v != node.app {
+                    node.app = v
+                    changed = true
+                }
+                if changed {
+                    c.nodes.insert(global_id, move node)
+                    return .Some(.NodeChanged { id: global_id })
+                }
+            }
+            .None
+        }
+        NODE_EVENT_PARAM => {
+            if items.len() < 5 { return .None }
+            let param_id = items[1].as_u32() ?? 0
+            if param_id != SPA_PARAM_PROPS { return .None }
+            let .Some(node) = c.nodes.lookup(global_id) else { return .None }
+            let .Object { object_type, props, .. } = items[4].clone() else { return .None }
+            if object_type != SPA_TYPE_OBJECT_PROPS { return .None }
+            let updated = apply_props_to_node(mut node, props)
+            if updated {
+                c.nodes.insert(global_id, move node)
+                return .Some(.NodeChanged { id: global_id })
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn Connection.handle_metadata(mut c: Connection, frame: Frame) -> Option<Event> fails { Invalid } {
+    if frame.opcode != METADATA_EVENT_PROPERTY { return .None }
+    let items = decode_frame_struct(frame.payload.view_of())?
+    if items.len() < 4 { return .None }
+    let subject = items[0].as_u32() ?? 0
+    if subject != 0 { return .None }
+    let key = items[1].as_str()
+    let val = items[3].as_str()
+    let .Some(k) = key else {
+        // NULL key clears all properties for subject 0
+        c.default_sink_name = .None
+        c.default_source_name = .None
+        c.configured_sink_name = .None
+        c.configured_source_name = .None
+        return .Some(.DefaultChanged)
+    }
+    let parsed_name: Option<str> = match val {
+        .Some(raw) => parse_default_json_name(raw)
+        .None => .None
+    }
+    match k {
+        "default.audio.sink" => {
+            if c.default_sink_name != parsed_name {
+                c.default_sink_name = parsed_name
+                return .Some(.DefaultChanged)
+            }
+        }
+        "default.audio.source" => {
+            if c.default_source_name != parsed_name {
+                c.default_source_name = parsed_name
+                return .Some(.DefaultChanged)
+            }
+        }
+        "default.configured.audio.sink" => {
+            if c.configured_sink_name != parsed_name {
+                c.configured_sink_name = parsed_name
+                return .Some(.DefaultChanged)
+            }
+        }
+        "default.configured.audio.source" => {
+            if c.configured_source_name != parsed_name {
+                c.configured_source_name = parsed_name
+                return .Some(.DefaultChanged)
+            }
+        }
+        _ => ()
+    }
+    .None
+}
+
+priv fn Connection.nodes_of_kind(c: Connection, kind: NodeKind) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for k in c.nodes.keys_view() {
+        if c.nodes.lookup(k) is .Some(n) && n.kind == kind {
+            out.push(move n)
+        }
+    }
+    out.sort_by { a, b =>
+        if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+priv fn Connection.find_node_by_name(c: Connection, kind: NodeKind, name: str) -> Option<Node> {
+    for k in c.nodes.keys_view() {
+        if c.nodes.lookup(k) is .Some(n) && n.kind == kind && n.name == name {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn classify_media_class(mc: str) -> Option<NodeKind> {
+    match mc {
+        "Audio/Sink" | "Audio/Sink/Virtual" => .Some(.Sink)
+        "Audio/Source" | "Audio/Source/Virtual" => .Some(.Source)
+        "Stream/Output/Audio" => .Some(.Stream)
+        _ => .None
+    }
+}
+
+priv fn apply_props_to_node(mut node: Node, props: Vec<PodProp>) -> bool {
+    let changed = false
+    let has_channel_vols = false
+    let fallback_vol: Option<f32> = .None
+    let soft_vols: Option<Vec<f32>> = .None
+
+    for prop in props {
+        match prop.key {
+            SPA_PROP_MUTE => {
+                if prop.value.as_bool() is .Some(m) && m != node.muted {
+                    node.muted = m
+                    changed = true
+                }
+            }
+            SPA_PROP_CHANNEL_VOLUMES => {
+                if prop.value.as_f32_array() is .Some(vols) && !vols.is_empty() {
+                    has_channel_vols = true
+                    let ch = vols.len().to_u32()
+                    if ch != node.channels {
+                        node.channels = ch
+                        changed = true
+                    }
+                    let v = linear_to_volume(avg_f32(vols))
+                    if v != node.volume {
+                        node.volume = v
+                        changed = true
+                    }
+                }
+            }
+            SPA_PROP_SOFT_VOLUMES => {
+                if prop.value.as_f32_array() is .Some(vols) && !vols.is_empty() {
+                    soft_vols = .Some(vols)
+                }
+            }
+            SPA_PROP_VOLUME => {
+                if prop.value.as_f32() is .Some(v) {
+                    fallback_vol = .Some(v)
+                }
+            }
+            _ => ()
+        }
+    }
+    if !has_channel_vols {
+        if soft_vols is .Some(vols) {
+            let ch = vols.len().to_u32()
+            if ch != node.channels {
+                node.channels = ch
+                changed = true
+            }
+            let v = linear_to_volume(avg_f32(vols))
+            if v != node.volume {
+                node.volume = v
+                changed = true
+            }
+        } else if fallback_vol is .Some(lin) {
+            let v = linear_to_volume(lin)
+            if v != node.volume {
+                node.volume = v
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn avg_f32(xs: Vec<f32>) -> f32 {
+    if xs.is_empty() { return 0.0 }
+    let sum: f32 = 0.0
+    for x in xs { sum += x }
+    sum / xs.len().to_f32()
+}
+
+priv fn parse_default_json_name(raw: str) -> Option<str> {
+    let decoded = std.json.decode<DefaultName>(raw) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if decoded.name.is_empty() { .None } else { .Some(decoded.name) }
+}

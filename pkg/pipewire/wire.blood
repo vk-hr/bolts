@@ -1,0 +1,168 @@
+/// PipeWire native protocol framing and message encoding/decoding.
+namespace pipewire
+
+/// Standard object IDs and interface versions.
+pub const ID_CORE: u32 = 0
+pub const ID_CLIENT: u32 = 1
+
+pub const INTERFACE_CORE: str = "PipeWire:Interface:Core"
+pub const INTERFACE_REGISTRY: str = "PipeWire:Interface:Registry"
+pub const INTERFACE_CLIENT: str = "PipeWire:Interface:Client"
+pub const INTERFACE_NODE: str = "PipeWire:Interface:Node"
+pub const INTERFACE_METADATA: str = "PipeWire:Interface:Metadata"
+
+pub const VERSION_CORE: u32 = 4
+pub const VERSION_REGISTRY: u32 = 3
+pub const VERSION_NODE: u32 = 3
+pub const VERSION_METADATA: u32 = 3
+
+/// Core method opcodes (`pipewire/core.h`).
+pub const CORE_METHOD_HELLO: u8 = 1
+pub const CORE_METHOD_SYNC: u8 = 2
+pub const CORE_METHOD_PONG: u8 = 3
+pub const CORE_METHOD_ERROR: u8 = 4
+pub const CORE_METHOD_GET_REGISTRY: u8 = 5
+pub const CORE_METHOD_DESTROY: u8 = 7
+
+/// Core event opcodes (`pipewire/core.h`).
+pub const CORE_EVENT_INFO: u8 = 0
+pub const CORE_EVENT_DONE: u8 = 1
+pub const CORE_EVENT_PING: u8 = 2
+pub const CORE_EVENT_ERROR: u8 = 3
+pub const CORE_EVENT_REMOVE_ID: u8 = 4
+pub const CORE_EVENT_BOUND_ID: u8 = 5
+pub const CORE_EVENT_BOUND_PROPS: u8 = 8
+
+/// Client method opcodes (`pipewire/client.h`).
+pub const CLIENT_METHOD_UPDATE_PROPERTIES: u8 = 2
+
+/// Registry method and event opcodes (`pipewire/core.h`).
+pub const REGISTRY_METHOD_BIND: u8 = 1
+pub const REGISTRY_METHOD_DESTROY: u8 = 2
+pub const REGISTRY_EVENT_GLOBAL: u8 = 0
+pub const REGISTRY_EVENT_GLOBAL_REMOVE: u8 = 1
+
+/// Node method and event opcodes (`pipewire/node.h`).
+pub const NODE_METHOD_SUBSCRIBE_PARAMS: u8 = 1
+pub const NODE_METHOD_ENUM_PARAMS: u8 = 2
+pub const NODE_METHOD_SET_PARAM: u8 = 3
+pub const NODE_EVENT_INFO: u8 = 0
+pub const NODE_EVENT_PARAM: u8 = 1
+
+/// Metadata method and event opcodes (`pipewire/extensions/metadata.h`).
+pub const METADATA_METHOD_SET_PROPERTY: u8 = 1
+pub const METADATA_METHOD_CLEAR: u8 = 2
+pub const METADATA_EVENT_PROPERTY: u8 = 0
+
+/// Maximum allowed native protocol frame payload (4 MiB).
+pub const MAX_FRAME_SIZE: u64 = 4194304
+
+/// A single decoded PipeWire native protocol frame.
+@derive(Eq, Show)
+pub struct Frame {
+    pub id: u32
+    pub opcode: u8
+    pub seq: u32
+    pub n_fds: u32
+    pub payload: Vec<u8>
+}
+
+/// Encodes a PipeWire native protocol frame (16-byte header + body POD) into `out`.
+pub fn encode_frame(id: u32, opcode: u8, seq: u32, body: Pod, mut out: std.bytes.Bytes) {
+    let header_at = out.len()
+    out.push_u32_le(id)
+    out.push_u32_le(0)
+    out.push_u32_le(seq)
+    out.push_u32_le(0)
+    let payload_start = out.len()
+    encode_pod(body, mut out)
+    let payload_size = (out.len() - payload_start).to_u32()
+    let size_and_opcode = (opcode.to_u32() << 24) | (payload_size & 0x00ffffff)
+    out.put_u32_le(header_at + 4, size_and_opcode)
+}
+
+/// Streaming decoder for PipeWire native protocol frames.
+pub struct FrameReader {
+    buf: std.bytes.Bytes
+    pub max_frame: u64
+}
+
+pub fn FrameReader.new() -> FrameReader {
+    FrameReader { buf: std.bytes.Bytes.new(), max_frame: MAX_FRAME_SIZE }
+}
+
+pub fn FrameReader.feed(mut r: FrameReader, bytes: [u8]) {
+    r.buf.push_bytes(bytes)
+}
+
+/// Returns the next complete frame from the buffer, or `.None` if more bytes are needed.
+pub fn FrameReader.next(mut r: FrameReader) -> Option<Frame> fails { Invalid } {
+    if r.buf.len() < 16 { return .None }
+    let view = r.buf.view_of()
+    let id = read_u32_le(view, 0)
+    let size_and_opcode = read_u32_le(view, 4)
+    let size = (size_and_opcode & 0x00ffffff).to_u64()
+    let opcode = (size_and_opcode >> 24).to_u8()
+    let seq = read_u32_le(view, 8)
+    let n_fds = read_u32_le(view, 12)
+    if size > r.max_frame {
+        fail Invalid { reason: "frame payload size exceeds limit" }
+    }
+    let total = 16 + size
+    if r.buf.len() < total { return .None }
+    let payload = Vec.with_capacity<u8>(size)
+    for i in 16..total {
+        payload.push(view[i])
+    }
+    r.buf.consume(total)
+    .Some(Frame { id, opcode, seq, n_fds, payload })
+}
+
+/// Encodes a PipeWire dictionary `Struct(Int(n), String(k), String(v), ...)`.
+pub fn encode_dict(entries: Vec<(str, str)>) -> Pod {
+    let items: Vec<Pod> = [.Int(entries.len().to_i32())]
+    for (k, v) in entries {
+        items.push(.String(k.clone()))
+        items.push(.String(v.clone()))
+    }
+    .Struct(items)
+}
+
+/// Decodes a PipeWire dictionary `Struct(Int(n), String(k), String(v), ...)` into a `Map<str, str>`.
+pub fn decode_dict(p: Pod) -> Map<str, str> fails { Invalid } {
+    let .Struct(items) = p else {
+        fail Invalid { reason: "expected Struct for dict" }
+    }
+    if items.is_empty() { return Map.new() }
+    let .Some(count_i) = items[0].as_i32() else {
+        fail Invalid { reason: "dict missing item count" }
+    }
+    if count_i < 0 { fail Invalid { reason: "negative dict item count" } }
+    let count = count_i.to_u64()
+    if items.len() < 1 + count * 2 {
+        fail Invalid { reason: "dict has fewer entries than declared count" }
+    }
+    let out: Map<str, str> = Map.new()
+    for i in 0..count {
+        let key = items[1 + i * 2].as_str() ?? ""
+        let val = items[2 + i * 2].as_str() ?? ""
+        out.insert(move key, move val)
+    }
+    out
+}
+
+/// Decodes the body `Struct` from a frame payload (ignoring any optional trailing footer POD).
+pub fn decode_frame_struct(payload: [u8]) -> Vec<Pod> fails { Invalid } {
+    let (pod, _) = decode_pod_at(payload, 0)?
+    let .Struct(items) = pod else {
+        fail Invalid { reason: "expected Struct body in PipeWire frame" }
+    }
+    items
+}
+
+priv fn read_u32_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
