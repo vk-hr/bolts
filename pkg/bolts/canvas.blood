@@ -20,6 +20,10 @@ priv struct Look {
     items: Vec<Item>
     theme: bolts.settings.Theme
     way: Way
+    /// Available width in logical pixels (used to size slider/progress fills).
+    width: f32 = 200.0
+    /// Target index highlighted by keyboard navigation, if any.
+    highlighted: Option<u32> = .None
     /// To find out how large it wants to be: with this width, or as wide as what is in it.
     measuring: Option<Option<u32>> = .None
     /// It is higher than its surface.
@@ -69,6 +73,8 @@ struct Canvas {
     /// The size that `fit` found, and what it was found for.
     priv found: Extent = Extent { width: 1, height: 1 }
     priv found_for: Option<(Option<u32>, Extent)> = .None
+    /// Target index highlighted by keyboard navigation.
+    priv highlighted: Option<u32> = .None
 }
 
 fn Canvas.open(items: Vec<Item>, theme: bolts.settings.Theme, way: Way, width: u32, height: u32) -> Canvas {
@@ -76,7 +82,23 @@ fn Canvas.open(items: Vec<Item>, theme: bolts.settings.Theme, way: Way, width: u
     let scene = ui.Scene.open<u32>(64, w, h)
     // Without this, everything that moves would ask for more frames.
     scene.prefer(.Instant)
-    Canvas { scene, encoder: Encoder { frame: ui.engine.FrameBuffers.empty() }, look: Look { items: items.clone(), theme: theme.clone(), way }, width: w, height: h }
+    Canvas { scene, encoder: Encoder { frame: ui.engine.FrameBuffers.empty() }, look: Look { items: items.clone(), theme: theme.clone(), way, width: w }, width: w, height: h }
+}
+
+fn Canvas.set_highlighted(mut c: Canvas, target: Option<u32>) {
+    if c.highlighted == target { return }
+    c.highlighted = target
+    c.look.highlighted = target
+    c.lay_out_again()
+}
+
+/// Computes the slider value at the current pointer x position for `target`.
+fn Canvas.slider_value(c: Canvas, target: u32, max: u32) -> Option<u32> {
+    let r = c.place_of(target)?
+    let track_x = r.x + INSIDE
+    let track_w = std.f32.max(r.w - INSIDE * 2.0, 1.0)
+    let frac = std.f32.min(std.f32.max((c.x - track_x) / track_w, 0.0), 1.0)
+    .Some(std.num.min(std.f32.round(frac * max.to_f32()).to_u32(), max))
 }
 
 fn Canvas.show(mut c: Canvas, items: Vec<Item>, theme: bolts.settings.Theme) {
@@ -112,7 +134,7 @@ fn Canvas.fit(mut c: Canvas, host: u64, width: Option<u32>, most: Extent) needs 
     if c.found_for == .Some((width, most)) { return }
     let scene = ui.Scene.open<u32>(64, most.width.to_f32(), ENDLESS)
     scene.prefer(.Instant)
-    let look = Look { items: c.look.items.clone(), theme: c.look.theme.clone(), way: c.look.way, measuring: .Some(width) }
+    let look = Look { items: c.look.items.clone(), theme: c.look.theme.clone(), way: c.look.way, width: (width ?? most.width).to_f32(), highlighted: c.highlighted, measuring: .Some(width) }
     let nowhere = Encoder { frame: ui.engine.FrameBuffers.empty() }
     let _ = scene.step_host_text_with(look, mut nowhere, c.text(host), lay_out)
     let size = scene.rect_of(ui.key("room").child(ROOT)) ?? ui.Rect.zero()
@@ -157,7 +179,7 @@ fn Canvas.update(mut c: Canvas, host: u64) needs { ui.WindowHost } {
     if !c.scene.wants_frame_now() { return }
     c.changed = true
     let text = c.text(host)
-    let cut = Look { items: if c.look.way is .Sheet { c.look.items.clone() } else { cut_titles(c.look, host, c.width) }, theme: c.look.theme.clone(), way: c.look.way, scrolls: c.look.scrolls }
+    let cut = Look { items: if c.look.way is .Sheet { c.look.items.clone() } else { cut_titles(c.look, host, c.width) }, theme: c.look.theme.clone(), way: c.look.way, width: c.width, highlighted: c.highlighted, scrolls: c.look.scrolls }
     let _ = c.scene.step_host_text_with(cut, mut c.encoder, text, lay_out)
 }
 
@@ -192,7 +214,7 @@ fn Canvas.input(mut c: Canvas, host: u64, input: Input) -> Vec<Click> needs { ui
             let target = std.mem.take(mut c.right) ?? { return [] }
             if c.under_pointer() == .Some(target) { [Click { target, right: true }] } else { [] }
         }
-        .Press { .. } | .Release { .. } | .Dismissed => []
+        .Press { .. } | .Release { .. } | .Dismissed | .Key { .. } | .TextCommit { .. } | .TextPreedit { .. } | .ToggleOverlay { .. } => []
         .Scroll { dx, dy } => c.send(.Wheel { x: c.x, y: c.y, dx, dy })
         .Resize { width, height, fonts } => {
             c.sized = true
@@ -259,7 +281,7 @@ priv fn style(kind: Kind, theme: bolts.settings.Theme) -> ui.Style {
         ..plain
     }
     match kind {
-        .Text | .Title | .Spacer | .Separator | .Picture | .Row | .Column | .Card { .. } => plain
+        .Text | .Title | .Spacer | .Separator | .Picture | .Row | .Column | .Card { .. } | .Slider { .. } | .Progress { .. } | .TextField { .. } => plain
         .Button | .Popup { open: false } => button
         .Popup { .. } => ui.Style { bg: .Some(color(theme.colors[2])), hover_bg: .None, ..button }
         .Workspace { urgent: true, .. } => ui.Style { bg: .Some(color(theme.urgent())), color: .Some(color(theme.bg())), ..button }
@@ -307,6 +329,9 @@ priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
     match item.kind {
         .Button | .Popup { .. } | .Workspace { .. } => {
             let s = if item.target is .Some(_) { plain } else { ui.Style { color: .Some(color(l.theme.muted())), hover_bg: .None, pressed_bg: .None, ..plain } }
+            if item.target is .Some(t) && l.highlighted == .Some(t) {
+                s = ui.Style { bg: .Some(color(l.theme.colors[2])), border: .Some(color(l.theme.accent())), border_w: 1.0, ..s }
+            }
             if !sheet && !shows(label.picture) && label.checked is .None && item.target is .Some(t) {
                 let own = v.style(s)
                 return v.button_styled(item.key, label.text, own, t)
@@ -350,6 +375,38 @@ priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
         .Text | .Title => {
             v.text(item.key, label.text, v.style(if sheet { ui.Style { pad: ui.Insets.xy(INSIDE, 2.0), ..plain } } else { plain }))
         }
+        .Slider { value, max } => put_bar(item.key, value, max, false, item.target, l, mut v)
+        .Progress { value, max, muted } => put_bar(item.key, value, max, muted, .None, l, mut v)
+        .TextField { focused, .. } => {
+            let border_col = if focused { color(l.theme.accent()) } else { color(l.theme.colors[3]) }
+            let frame = v.style(ui.Style {
+                bg: .Some(color(l.theme.colors[1])), pad: ui.Insets.xy(INSIDE, 6.0), radius: 6.0
+                border: .Some(border_col), border_w: 1.0
+            })
+            let is_placeholder = label.text.is_empty() && !focused
+            let shown_text = if is_placeholder { item.placeholder } else { label.text }
+            let text_col = if is_placeholder { color(l.theme.muted()) } else { color(l.theme.fg()) }
+            let words = v.style(ui.Style { font: font(l.theme), color: .Some(text_col) })
+            v.row(item.key, ui.Box { style: frame, w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                if item.target is .Some(t) { v.on_click(t) }
+                v.text_box("input", shown_text, .Fill, .Hug, words)
+            }
+        }
+    }
+}
+
+priv fn put_bar(key: str, value: u32, max: u32, muted: bool, target: Option<u32>, l: Look, mut v: ui.View<u32>) {
+    let track_w = std.f32.max(l.width - FRAME * 2.0 - INSIDE * 2.0 - 2.0, 40.0)
+    let ratio = if max == 0 { 0.0 } else { std.f32.min(std.f32.max(value.to_f32() / max.to_f32(), 0.0), 1.0) }
+    let fill_w = ratio * track_w
+    let track_style = v.style(ui.Style { bg: .Some(color(l.theme.colors[2])), radius: 3.0 })
+    let fill_col = if muted { color(l.theme.muted()) } else { color(l.theme.accent()) }
+    let fill_style = v.style(ui.Style { bg: .Some(fill_col), radius: 3.0 })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, align: .Center, pad: ui.Insets.xy(INSIDE, 0.0) }) { mut v =>
+        if target is .Some(t) { v.on_click(t) }
+        v.row("track", ui.Box { style: track_style, w: .Fill, h: .Fixed { pt: 6.0 } }) { mut v =>
+            if fill_w > 0.5 { v.rect("fill", ui.Box { style: fill_style, w: .Fixed { pt: fill_w }, h: .Fill }) }
+        }
     }
 }
 
@@ -374,7 +431,7 @@ priv fn cut_titles(l: Look, host: u64, width: f32) -> Vec<Item> needs { ui.Windo
         room -= GAP
         match item.kind {
             .Title => titles += 1
-            .Spacer | .Separator | .Row | .Column | .Card { .. } => ()
+            .Spacer | .Separator | .Row | .Column | .Card { .. } | .Slider { .. } | .Progress { .. } | .TextField { .. } => ()
             .Picture => room -= item.label.size.to_f32()
             .Text => room -= text_width(item.label.text, l.theme, host)
             _ => {

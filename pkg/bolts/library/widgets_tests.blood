@@ -1,0 +1,192 @@
+/// End-to-end tests for Milestone 3 widgets (overlay, OSD, sliders, text field, password masking,
+/// IME, and keyboard navigation) built and run through `bolts.library`.
+namespace bolts.library
+
+priv const M3_CONFIG: str = r#"namespace shell
+
+pub fn shell(s: bolts.State, mut v: bolts.Shell) {
+    let out = s.primary()
+    v.bar(out, .Top, 32) { mut b =>
+        b.button("Apps", .ToggleOverlay { id: "launcher" })
+        b.popup("menu", "Menu") { mut p =>
+            p.button("First", .FocusWorkspace { id: 1 })
+            p.button("Second", .FocusWorkspace { id: 2 })
+        }
+        b.popup("controls", "Controls") { mut p =>
+            p.width(240)
+            if s.audio.sink is .Some(sink) { p.volume_slider(sink.id, sink.volume) }
+            if s.brightness is .Some(br) { p.brightness_slider(br.percent) }
+        }
+    }
+    v.overlay("launcher", out, 480) { mut p =>
+        p.text_field("search", "Search apps...", false)
+        let q = p.field_text("search")
+        for app in bolts.filter_apps(s.apps, q) {
+            p.button(app.name, .LaunchApp { id: app.id.clone() })
+        }
+    }
+    v.overlay("wifi", out, 360) { mut p =>
+        p.password_field("wifi-pw", "Password...", .ConnectWifi { ssid: "HomeNet" })
+    }
+    v.overlay("bt", out, 360) { mut p =>
+        p.text_field_with("bt-pin", "PIN...", false, .RespondBluetooth { accept: true })
+    }
+    v.osd(out, .BottomRight)
+}
+"#
+
+priv fn m3_state() -> bolts.State {
+    bolts.State {
+        audio: bolts.Audio {
+            sink: .Some(bolts.AudioNode { id: 42, name: "sink", description: "Speakers", volume: 50, default: true })
+        }
+        brightness: .Some(bolts.Brightness { percent: 60, max: 100, device: "intel_backlight" })
+        apps: [
+            bolts.App { id: "firefox.desktop", name: "Firefox", comment: "Web browser" }
+            bolts.App { id: "foot.desktop", name: "Foot", comment: "Terminal" }
+            bolts.App { id: "files.desktop", name: "Files", comment: "File manager" }
+        ]
+        ..state()
+    }
+}
+
+/// Tests overlays, OSD, sliders, text fields (typing, editing, password masking, IME, submit), and
+/// keyboard navigation against a compiled config library.
+fn m3_widgets(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, bolts.glue.Error } {
+    let path = build("m3_widgets", file(M3_CONFIG))?
+    let l = load(path, fonts.handle(NORMAL))?
+    defer l.close()
+    let s = m3_state()
+
+    // Initial state: only bar, no overlay, no OSD, text_input false.
+    let r0 = l.open([], [], s)?
+    assert [x.id.clone() for x in r0.surfaces] == ["eDP-1:top"]
+    assert r0.surfaces[0].keyboard == .None && !r0.text_input
+
+    // --- Overlays & Escape ---
+    let ov = "eDP-1:overlay:launcher"
+    let r1 = l.input("", .ToggleOverlay { id: "launcher" })?
+    assert [x.id.clone() for x in r1.surfaces] == ["eDP-1:top", ov.clone()]
+    assert r1.surfaces[1].place is .Overlay { width: 480, .. }
+    assert r1.surfaces[1].keyboard == .Exclusive && r1.text_input
+
+    // Toggle off via ToggleOverlay.
+    let r2 = l.input("", .ToggleOverlay { id: "launcher" })?
+    assert [x.id.clone() for x in r2.surfaces] == ["eDP-1:top"] && !r2.text_input
+
+    // Toggle on via bar button, then Escape closes it.
+    let r_btn = l.click("eDP-1:top", "Apps")?
+    assert [x.id.clone() for x in r_btn.surfaces] == ["eDP-1:top", ov.clone()]
+    let r_esc = l.input(ov, .Key { sym: bolts.boundary.KEY_ESCAPE, text: "" })?
+    assert [x.id.clone() for x in r_esc.surfaces] == ["eDP-1:top"]
+
+    // Escape dismisses popups, and Up/Down/Enter activates popup buttons.
+    let pop = l.click("eDP-1:top", "Menu")?
+    let menu = "eDP-1:top/=menu"
+    assert [x.id.clone() for x in pop.surfaces] == ["eDP-1:top", menu.clone()]
+    let _ = l.input(menu, .Key { sym: bolts.boundary.KEY_DOWN, text: "" })?
+    let _ = l.input(menu, .Key { sym: bolts.boundary.KEY_DOWN, text: "" })?
+    let pop_enter = l.input(menu, .Key { sym: bolts.boundary.KEY_RETURN, text: "" })?
+    assert pop_enter.actions == [.FocusWorkspace { id: 2 }]
+    assert [x.id.clone() for x in pop_enter.surfaces] == ["eDP-1:top"]
+
+    let _ = l.click("eDP-1:top", "Menu")?
+    let pop_esc = l.input(menu, .Key { sym: bolts.boundary.KEY_ESCAPE, text: "" })?
+    assert [x.id.clone() for x in pop_esc.surfaces] == ["eDP-1:top"]
+
+    // --- OSD ---
+    s.osd = .Some(bolts.Osd { kind: .Volume, label: "Speakers", percent: 75, muted: false })
+    let osd_on = l.set_state(s)?
+    assert [x.id.clone() for x in osd_on.surfaces] == ["eDP-1:top", "eDP-1:panel:osd"]
+    assert osd_on.surfaces[1].keyboard == .None
+    let osd_words = l.draw("eDP-1:panel:osd")?.words()
+    assert osd_words.any({ w => w.contains("Speakers") }) && osd_words.any({ w => w == "75%" })
+
+    s.osd = .Some(bolts.Osd { kind: .Volume, label: "Speakers", percent: 75, muted: true })
+    let _ = l.set_state(s)?
+    assert l.draw("eDP-1:panel:osd")?.words().any({ w => w == "Muted" })
+
+    s.osd = .None
+    let osd_off = l.set_state(s)?
+    assert [x.id.clone() for x in osd_off.surfaces] == ["eDP-1:top"]
+
+    // --- Sliders (click, drag, scroll) ---
+    let ctrl_pop = l.click("eDP-1:top", "Controls")?
+    let ctrl = "eDP-1:top/=controls"
+    assert [x.id.clone() for x in ctrl_pop.surfaces] == ["eDP-1:top", ctrl.clone()]
+    let .Popup { width, height, .. } = ctrl_pop.surfaces[1].place else { assert false; return }
+    let _ = l.input(ctrl, .Resize { width, height, fonts: fonts.handle(NORMAL) })?
+
+    // Volume slider (row 1, y ~ 15): click near middle -> ~75 of 150.
+    let _ = l.input(ctrl, .Enter { x: 120.0, y: 15.0 })?
+    let v_click = l.input(ctrl, .Press { button: .Left })?
+    assert v_click.actions.len() == 1
+    let .SetVolume { node: 42, percent: p1 } = v_click.actions[0] else { assert false; return }
+    assert p1 >= 65 && p1 <= 85
+
+    // Drag right -> higher volume.
+    let v_drag = l.input(ctrl, .Motion { x: 200.0, y: 15.0 })?
+    assert v_drag.actions.len() == 1
+    let .SetVolume { node: 42, percent: p2 } = v_drag.actions[0] else { assert false; return }
+    assert p2 > p1
+    let _ = l.input(ctrl, .Release { button: .Left })?
+
+    // Scroll up/down on volume slider.
+    assert l.input(ctrl, .Scroll { dx: 0.0, dy: -1.0 })?.actions == [.SetVolume { node: 42, percent: 55 }]
+    assert l.input(ctrl, .Scroll { dx: 0.0, dy: 1.0 })?.actions == [.SetVolume { node: 42, percent: 45 }]
+
+    // Brightness slider (row 2, y ~ 35): click & scroll.
+    let _ = l.input(ctrl, .Motion { x: 120.0, y: 35.0 })?
+    let b_click = l.input(ctrl, .Press { button: .Left })?
+    assert b_click.actions.len() == 1
+    let .SetBrightness { percent: bp } = b_click.actions[0] else { assert false; return }
+    assert bp >= 40 && bp <= 60
+    let _ = l.input(ctrl, .Release { button: .Left })?
+    assert l.input(ctrl, .Scroll { dx: 0.0, dy: -1.0 })?.actions == [.SetBrightness { percent: 65 }]
+    let _ = l.input(ctrl, .Key { sym: bolts.boundary.KEY_ESCAPE, text: "" })?
+
+    // --- Launcher text field (typing, Backspace, IME, nav, Enter) ---
+    let _ = l.input("", .ToggleOverlay { id: "launcher" })?
+    let _ = l.input(ov, .Key { sym: 0x0066, text: "f" })?
+    let _ = l.input(ov, .Key { sym: 0x006f, text: "o" })?
+    let w_fo = l.draw(ov)?.words()
+    assert w_fo.contains("fo|") && w_fo.contains("Foot") && !w_fo.contains("Files")
+
+    let _ = l.input(ov, .Key { sym: bolts.boundary.KEY_BACKSPACE, text: "" })?
+    let _ = l.input(ov, .TextPreedit { text: "il" })?
+    assert l.draw(ov)?.words().contains("fil|")
+    let _ = l.input(ov, .TextCommit { text: "ile" })?
+    let w_file = l.draw(ov)?.words()
+    assert w_file.contains("file|") && w_file.contains("Files")
+
+    let launched = l.input(ov, .Key { sym: bolts.boundary.KEY_RETURN, text: "" })?
+    assert launched.actions == [.LaunchApp { id: "files.desktop" }]
+    assert [x.id.clone() for x in launched.surfaces] == ["eDP-1:top"]
+
+    // Reopen launcher -> cleared query, Down/Down/Enter launches Foot (index 1).
+    let _ = l.input("", .ToggleOverlay { id: "launcher" })?
+    let _ = l.input(ov, .Key { sym: bolts.boundary.KEY_DOWN, text: "" })?
+    let _ = l.input(ov, .Key { sym: bolts.boundary.KEY_DOWN, text: "" })?
+    let nav_go = l.input(ov, .Key { sym: bolts.boundary.KEY_RETURN, text: "" })?
+    assert nav_go.actions == [.LaunchApp { id: "foot.desktop" }]
+
+    // --- Password field masking & ConnectWifi / RespondBluetooth submit ---
+    let wifi = "eDP-1:overlay:wifi"
+    let _ = l.input("", .ToggleOverlay { id: "wifi" })?
+    let _ = l.input(wifi, .Key { sym: 0x0073, text: "s" })?
+    let _ = l.input(wifi, .Key { sym: 0x0065, text: "e" })?
+    let _ = l.input(wifi, .Key { sym: 0x0063, text: "c" })?
+    let pw_words = l.draw(wifi)?.words()
+    assert pw_words.contains("•••|") && !pw_words.any({ w => w.contains("sec") })
+    let wifi_sub = l.input(wifi, .Key { sym: bolts.boundary.KEY_RETURN, text: "" })?
+    assert wifi_sub.actions == [.ConnectWifi { ssid: "HomeNet", password: .Some("sec") }]
+
+    let bt = "eDP-1:overlay:bt"
+    let _ = l.input("", .ToggleOverlay { id: "bt" })?
+    let _ = l.input(bt, .Key { sym: 0x0031, text: "1" })?
+    let _ = l.input(bt, .Key { sym: 0x0032, text: "2" })?
+    let _ = l.input(bt, .Key { sym: 0x0033, text: "3" })?
+    let _ = l.input(bt, .Key { sym: 0x0034, text: "4" })?
+    let bt_sub = l.input(bt, .Key { sym: bolts.boundary.KEY_RETURN, text: "" })?
+    assert bt_sub.actions == [.RespondBluetooth { accept: true, text: "1234" }]
+}

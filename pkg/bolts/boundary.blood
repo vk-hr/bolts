@@ -3,7 +3,7 @@
 namespace bolts.boundary
 
 /// Goes up when the functions below change in a way that [[abi]] can't see.
-priv const VERSION: u64 = 4
+priv const VERSION: u64 = 5
 
 /// The face number that `State.theme.font` is registered under, with the renderer and for
 /// measuring. Without a font in the theme, text uses face 0.
@@ -18,6 +18,10 @@ pub const DRAW: u32 = 4
 pub const SAVE: u32 = 5
 pub const CLOSE: u32 = 6
 
+/// How a surface takes keyboard focus.
+@derive(Eq, Show, Copy, std.Json)
+pub enum KeyboardFocus { None, OnDemand, Exclusive }
+
 /// A window the config wants open. `id` stays the same across redraws and reloads.
 @derive(Eq, Show, std.Json)
 pub struct Surface {
@@ -26,6 +30,7 @@ pub struct Surface {
     pub place: Place
     /// It looks different from when it was last drawn.
     pub redraw: bool
+    pub keyboard: KeyboardFocus = .None
 }
 
 /// Where a surface is, and how large. All sizes are in logical pixels.
@@ -36,6 +41,8 @@ pub enum Place {
     Panel { corner: bolts.Corner, width: u32, height: u32 }
     /// On that `side` of `button`, which is on the surface `parent`. Parents come before it.
     Popup { parent: str, button: Area, side: bolts.Edge, width: u32, height: u32 }
+    /// Centered on the output on the overlay layer.
+    Overlay { width: u32, height: u32 }
 }
 
 /// Whether both have the same size, as far as the config decides it.
@@ -43,6 +50,7 @@ pub fn Place.same_size(a: Place, b: Place) -> bool {
     match (a, b) {
         (.Panel { width, height, .. }, .Panel { width: w, height: h, .. }) => width == w && height == h
         (.Popup { width, height, .. }, .Popup { width: w, height: h, .. }) => width == w && height == h
+        (.Overlay { width, height }, .Overlay { width: w, height: h }) => width == w && height == h
         _ => a == b
     }
 }
@@ -61,13 +69,15 @@ pub struct Reply {
     pub menus: Vec<str> = []
     /// After `open`: the fields of the user's `State` that didn't fit and got their defaults.
     pub reset: Vec<str> = []
+    /// Whether a text field currently has focus, so the host can enable `zwp_text_input_v3`.
+    pub text_input: bool = false
 }
 
 @derive(Eq, Show, Copy, std.Json)
 pub enum MouseButton { Left, Middle, Right }
 
 /// Positions and sizes are in logical pixels, from the surface's top left.
-@derive(Eq, Show, Copy, std.Json)
+@derive(Eq, Show, std.Json)
 pub enum Input {
     Enter { x: f32, y: f32 }
     Motion { x: f32, y: f32 }
@@ -81,8 +91,16 @@ pub enum Input {
     /// `fonts` is a `bolts.gfx.Fonts.handle` for the surface's scale, since text is a little wider or
     /// narrower on another one.
     Resize { width: u32, height: u32, fonts: u64 }
-    /// The compositor closed this popup, because the user clicked somewhere else.
+    /// The compositor closed this popup or overlay, because the user clicked somewhere else.
     Dismissed
+    /// A key press, with its XKB keysym, UTF-8 text (if printable), and modifiers.
+    Key { sym: u32, text: str, shift: bool = false, ctrl: bool = false, alt: bool = false }
+    /// Committed text from an input method (`zwp_text_input_v3`).
+    TextCommit { text: str }
+    /// Composing (preedit) text from an input method (`zwp_text_input_v3`).
+    TextPreedit { text: str }
+    /// Opens or closes an overlay surface by its id (e.g. from `bolts ctl toggle <id>`).
+    ToggleOverlay { id: str }
 }
 
 @derive(Eq, Show, std.Json)
@@ -119,12 +137,13 @@ pub fn abi() -> u64 {
         clock: bolts.Clock { unix: 0, offset: 0 }
         theme: bolts.settings.Theme { colors: [bolts.settings.Color { red: 0, green: 0, blue: 0 }] }
     }
-    let places: [Place; 3] = [
+    let places: [Place; 4] = [
         .Bar { edge: .Top, size: 0 }, .Panel { corner: .TopLeft, width: 0, height: 0 }
         .Popup { parent: "", button: Area { x: 0, y: 0, width: 0, height: 0 }, side: .Top, width: 0, height: 0 }
+        .Overlay { width: 0, height: 0 }
     ]
     let reply = Reply {
-        surfaces: [Surface { id: "", output: "", place: place.clone(), redraw: false } for place in places]
+        surfaces: [Surface { id: "", output: "", place: place.clone(), redraw: false, keyboard: .Exclusive } for place in places]
         actions: [
             .FocusWorkspace { id: 0 }, .Spawn { command: [] }, .PlayPause { player: "" }, .NextTrack { player: "" }, .PreviousTrack { player: "" }
             .CloseNotification { id: 0 }, .OpenNotification { id: 0 }, .ChooseNotification { id: 0, key: "" }
@@ -137,9 +156,16 @@ pub fn abi() -> u64 {
             .SetBrightness { percent: 0 }, .StepBrightness { delta: 0 }, .LaunchApp { id: "" }
             .CopyClipboard { id: 0 }, .ClearClipboard, .ToggleOverlay { id: "" }
         ]
+        text_input: true
     }
-    let input = SurfaceInput { surface: "", input: .Enter { x: 0.0, y: 0.0 } }
-    let all = "$VERSION ${std.json.encode(state)} ${std.json.encode(reply)} ${std.json.encode(input)} ${ui.engine.abi_c_header()}"
+    let inputs: Vec<SurfaceInput> = [
+        SurfaceInput { surface: "", input: .Enter { x: 0.0, y: 0.0 } }
+        SurfaceInput { surface: "", input: .Key { sym: 0, text: "" } }
+        SurfaceInput { surface: "", input: .TextCommit { text: "" } }
+        SurfaceInput { surface: "", input: .TextPreedit { text: "" } }
+        SurfaceInput { surface: "", input: .ToggleOverlay { id: "" } }
+    ]
+    let all = "$VERSION ${std.json.encode(state)} ${std.json.encode(reply)} ${std.json.encode(inputs)} ${ui.engine.abi_c_header()}"
     let hash: u64 = 0xCBF2_9CE4_8422_2325
     for b in std.bytes.of_str(all) { hash = (hash ^ b.to_u64()).wrapping_mul(0x0000_0100_0000_01B3) }
     hash
@@ -174,12 +200,32 @@ pub fn metrics(host: u64, size: f32, face: u64, mut out: [f32]) -> u64 needs { C
     Calls.metrics(h.metrics, h.fonts, size, face, mut out)
 }
 
-/// What a click does.
+/// What a slider emits when its value changes.
+@derive(Eq, Show, Copy)
+pub enum SliderAction {
+    Volume { node: u32 }
+    StreamVolume { id: u32 }
+    Brightness
+}
+
+pub fn SliderAction.to_action(a: SliderAction, value: u32) -> bolts.Action {
+    match a {
+        .Volume { node } => .SetVolume { node, percent: value }
+        .StreamVolume { id } => .SetStreamVolume { id, percent: value }
+        .Brightness => .SetBrightness { percent: value }
+    }
+}
+
+/// What a click or interaction does.
 pub enum Target<Msg> {
     Run(bolts.Action)
     Send(Msg)
     /// Opens or closes a popup. `opened` is done when it opens, and `click` is for the left button.
     Popup { id: str, click: Option<bolts.Action>, opened: Option<bolts.Action> }
+    /// A horizontal slider from 0 to `max` in steps of `step`.
+    Slider { value: u32, max: u32, step: u32, action: SliderAction }
+    /// An editable text field identified by `id`.
+    TextField { id: str, password: bool, submit: Option<bolts.Action> }
 }
 
 @derive(Eq, Show, Copy)
@@ -188,11 +234,22 @@ pub enum Kind {
     Card { tone: bolts.Tone }
     Popup { open: bool }
     Workspace { active: bool, focused: bool, urgent: bool }
+    Slider { value: u32, max: u32 }
+    Progress { value: u32, max: u32, muted: bool }
+    TextField { password: bool, focused: bool }
 }
 
 /// One widget. `target` is its place in [[Drawn]]'s targets. Rows, columns and cards have `items`.
 @derive(Eq, Show)
-pub struct Item { pub key: str, pub label: bolts.Label, pub kind: Kind, pub target: Option<u32>, pub items: Vec<Item> = [] }
+pub struct Item {
+    pub key: str
+    pub label: bolts.Label
+    pub kind: Kind
+    pub target: Option<u32>
+    pub items: Vec<Item> = []
+    /// Placeholder text shown when a text field is empty and unfocused.
+    pub placeholder: str = ""
+}
 
 /// What kind of surface the config described, as far as it decides that.
 @derive(Eq, Show)
@@ -201,6 +258,8 @@ pub enum Shape {
     Panel { corner: bolts.Corner, width: u32 }
     /// Without a `width` it is as wide as what is in it.
     Popup { parent: str, side: bolts.Edge, width: Option<u32> }
+    /// Centered overlay on the output, toggled by `overlay_id`.
+    Overlay { overlay_id: str, width: u32 }
 }
 
 /// A surface as the config described it. Popups are here even when they are closed.

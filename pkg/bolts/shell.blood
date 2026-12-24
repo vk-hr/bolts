@@ -55,6 +55,42 @@ pub fn Shell.panel<Msg>(mut v: Shell<Msg>, id: str, output: Output, corner: Corn
     v.add(move panel.sheet, .Panel { corner, width: own_width })
 }
 
+/// A centered overlay on the overlay layer with exclusive keyboard focus, shown when toggled on by
+/// `Action.ToggleOverlay { id }` or `bolts ctl toggle <id>`. Pressing Escape closes it.
+pub fn Shell.overlay<Msg>(mut v: Shell<Msg>, id: str, output: Output, width: u32, body: |mut Panel<Msg>| -> ()) {
+    if output.name.is_empty() { return }
+    if !v.known.overlays.any({ o => o == id }) { return }
+    let own = v.free_id("${output.name}:overlay:$id")
+    let panel = Panel<Msg> { sheet: Sheet.new<Msg>(std.mem.take(mut v.known), own, output.name, .Right) }
+    body(mut panel)
+    let own_width = panel.sheet.width ?? width
+    v.add(move panel.sheet, .Overlay { overlay_id: id.clone(), width: own_width })
+}
+
+/// Shows [[State.osd]] when present, as a non-interactive floating panel with icon/label, progress
+/// bar, and percentage (or "Muted").
+pub fn Shell.osd<Msg>(mut v: Shell<Msg>, output: Output, corner: Corner) {
+    if output.name.is_empty() { return }
+    let .Some(o) = v.known.osd.clone() else { return }
+    let own = v.free_id("${output.name}:panel:osd")
+    let p = Panel<Msg> { sheet: Sheet.new<Msg>(std.mem.take(mut v.known), own, output.name, .Right) }
+    let icon = match o.kind {
+        .Volume => if o.muted { "🔇" } else { "🔊" }
+        .Mic => if o.muted { "🎙✕" } else { "🎙" }
+        .Brightness => "☀"
+    }
+    let title = if o.label.is_empty() { icon.clone() } else { "$icon ${o.label}" }
+    let value_text = if o.muted { "Muted" } else { "${o.percent}%" }
+    let max: u32 = if o.kind is .Brightness { 100 } else { 150 }
+    let row = p.sheet.part("osd-head")
+    row.add(Label { text: one_line(title) }, .Text)
+    row.add(Label {}, .Spacer)
+    row.add(Label { text: value_text, tone: if o.muted { .Muted } else { .Accent } }, .Text)
+    p.sheet.join("osd-head", .Row, .None, move row)
+    p.sheet.add(Label {}, .Progress { value: if o.muted { 0 } else { std.num.min(o.percent, max) }, max, muted: o.muted })
+    v.add(move p.sheet, .Panel { corner, width: 260 })
+}
+
 /// Notifications while their time on screen lasts, in a corner. If there are many, some wait for their turn. A panel with
 /// [[Panel.notification]] for each of [[State.toasts]], which you can write yourself to change it.
 pub fn Shell.toasts<Msg>(mut v: Shell<Msg>, output: Output, corner: Corner) {
@@ -62,6 +98,11 @@ pub fn Shell.toasts<Msg>(mut v: Shell<Msg>, output: Output, corner: Corner) {
     let p = Panel<Msg> { sheet: Sheet.new<Msg>(std.mem.take(mut v.known), v.free_id("${output.name}:panel:toasts"), output.name, .Right) }
     for n in p.sheet.known.toasts.clone() { p.notification(Notification { body: short(n.body, 300), ..n.clone() }) }
     v.add(move p.sheet, .Panel { corner, width: 360 })
+}
+
+/// The current text in the text field with `id`, or `""` if it has none yet.
+pub fn Shell.field_text<Msg>(v: Shell<Msg>, id: str) -> str {
+    if v.known.fields.get_view(id) is .Some(f) { f.text.clone() } else { "" }
 }
 
 /// `id`, with a number after it if another surface has it.
@@ -78,14 +119,21 @@ priv fn Shell.free_id<Msg>(v: Shell<Msg>, id: str) -> str {
 priv fn Shell.add<Msg>(mut v: Shell<Msg>, move s: Sheet<Msg>, move shape: bolts.boundary.Shape) {
     let Sheet { known, id, output, items, targets, popups, .. } = move s
     v.known = move known
-    if shape is .Panel { .. } && items.is_empty() { return }
+    if (shape is .Panel { .. } || shape is .Overlay { .. }) && items.is_empty() { return }
     v.surfaces.push(bolts.boundary.Drawn<Msg> { id: move id, output: move output, shape: move shape, items: move items, targets: move targets })
     v.surfaces.append_move(move popups)
 }
 
 /// For the generated code: a shell for `state` to describe, while the popups `open` are open.
 fn Shell.new<Msg>(state: State, open: Vec<str>) -> Shell<Msg> {
-    let known = Known { workspaces: state.workspaces.clone(), window: state.window.clone(), tray: state.tray.clone(), toasts: state.toasts(), open: open.clone() }
+    Shell.new_with<Msg>(state, open, [], Map.new(), .None)
+}
+
+fn Shell.new_with<Msg>(state: State, open: Vec<str>, overlays: Vec<str>, fields: Map<str, bolts.boundary.FieldState>, focused_field: Option<str>) -> Shell<Msg> {
+    let known = Known {
+        workspaces: state.workspaces.clone(), window: state.window.clone(), tray: state.tray.clone(), toasts: state.toasts()
+        osd: state.osd.clone(), open: open.clone(), overlays: overlays.clone(), fields: fields.clone(), focused_field: focused_field.clone()
+    }
     Shell<Msg> { known, surfaces: [] }
 }
 fn Shell.into_surfaces<Msg>(move v: Shell<Msg>) -> Vec<bolts.boundary.Drawn<Msg>> { move v.surfaces }

@@ -1,0 +1,105 @@
+namespace bolts
+
+test "FieldState typing, cursor movement, deletion, shortcuts, password masking, and IME" {
+    let f = bolts.boundary.FieldState {}
+    assert f.display(bolts.boundary.FieldView {}) == ""
+    assert f.display(bolts.boundary.FieldView { focused: true }) == "|"
+
+    // Typing and UTF-8 handling.
+    f.insert("he")
+    f.insert("llo")
+    assert f.text == "hello" && f.cursor == 5
+    assert f.display(bolts.boundary.FieldView { focused: true }) == "hello|"
+    assert f.display(bolts.boundary.FieldView { password: true }) == "•••••"
+    assert f.display(bolts.boundary.FieldView { password: true, focused: true }) == "•••••|"
+
+    // Left / Right / Home / End.
+    f.move_left()
+    f.move_left()
+    assert f.cursor == 3 && f.display(bolts.boundary.FieldView { focused: true }) == "hel|lo"
+    f.insert("X")
+    assert f.text == "helXlo" && f.cursor == 4
+    f.backspace()
+    assert f.text == "hello" && f.cursor == 3
+    f.delete()
+    assert f.text == "helo" && f.cursor == 3
+    f.home()
+    assert f.cursor == 0 && f.display(bolts.boundary.FieldView { focused: true }) == "|helo"
+    f.delete()
+    assert f.text == "elo" && f.cursor == 0
+    f.end()
+    assert f.cursor == 3
+    f.move_right()
+    assert f.cursor == 3
+
+    // Ctrl+U clears to start of line.
+    f.move_left()
+    f.clear_to_start()
+    assert f.text == "o" && f.cursor == 0
+
+    // Ctrl+A selects all; typing replaces it.
+    f.insert("abc")
+    assert f.text == "abco"
+    f.select_all_text()
+    f.insert("new")
+    assert f.text == "new" && f.cursor == 3
+
+    // Multi-byte UTF-8 backspace and password masking.
+    f.insert("é日")
+    assert f.text == "newé日"
+    assert f.display(bolts.boundary.FieldView { password: true }) == "•••••"
+    f.backspace()
+    assert f.text == "newé"
+    f.backspace()
+    assert f.text == "new"
+
+    // IME preedit and commit.
+    f.set_preedit("にほ")
+    assert f.display(bolts.boundary.FieldView { focused: true }) == "newにほ|"
+    assert f.display(bolts.boundary.FieldView { password: true }) == "•••••"
+    f.commit("日本")
+    assert f.text == "new日本" && f.preedit == ""
+
+    // Control characters are stripped.
+    f.insert("a\nb\tc\u{7f}d")
+    assert f.text == "new日本abcd"
+
+    f.clear()
+    assert f.text == "" && f.cursor == 0 && f.preedit == ""
+}
+
+test "filter_apps ranks exact, prefix, word, substring, keyword, comment, and subsequence matches" {
+    let apps: Vec<App> = [
+        App { id: "firefox.desktop", name: "Firefox", comment: "Browse the web", keywords: ["browser", "internet"] }
+        App { id: "foot.desktop", name: "Foot", comment: "Wayland terminal emulator", keywords: ["shell", "console"] }
+        App { id: "foot-server.desktop", name: "Foot Server", comment: "Terminal daemon" }
+        App { id: "files.desktop", name: "File Manager", comment: "Browse files", keywords: ["nautilus"] }
+        App { id: "gimp.desktop", name: "GNU Image Manipulation Program", comment: "Edit photos", keywords: ["photoshop"] }
+    ]
+
+    // Empty/whitespace query preserves all apps in original order.
+    assert [a.id.clone() for a in filter_apps(apps, "")] == [a.id.clone() for a in apps]
+    assert [a.id.clone() for a in filter_apps(apps, "   ")] == [a.id.clone() for a in apps]
+
+    // Exact match beats prefix match.
+    assert [a.id.clone() for a in filter_apps(apps, "foot")] == ["foot.desktop", "foot-server.desktop"]
+
+    // Case-insensitive prefix match.
+    assert [a.id.clone() for a in filter_apps(apps, "FIRE")] == ["firefox.desktop"]
+
+    // Keyword match.
+    assert [a.id.clone() for a in filter_apps(apps, "browser")] == ["firefox.desktop"]
+    assert [a.id.clone() for a in filter_apps(apps, "nautilus")] == ["files.desktop"]
+
+    // Comment match.
+    assert [a.id.clone() for a in filter_apps(apps, "wayland")] == ["foot.desktop"]
+
+    // Subsequence match ("ffx" -> Firefox).
+    assert [a.id.clone() for a in filter_apps(apps, "ffx")] == ["firefox.desktop"]
+
+    // Word boundary match ("manager" -> File Manager).
+    assert [a.id.clone() for a in filter_apps(apps, "manager")] == ["files.desktop"]
+
+    // No match returns empty.
+    assert filter_apps(apps, "zzzzz").is_empty()
+}

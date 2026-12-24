@@ -1,0 +1,180 @@
+/// Text field buffer, editing operations, and XKB keysym constants used by the config library.
+namespace bolts.boundary
+
+/// Standard XKB keysym constants (matching `pkg/xkb/keysyms.blood`).
+pub const KEY_BACKSPACE: u32 = 0xff08
+pub const KEY_TAB: u32 = 0xff09
+pub const KEY_RETURN: u32 = 0xff0d
+pub const KEY_KP_ENTER: u32 = 0xff8d
+pub const KEY_ESCAPE: u32 = 0xff1b
+pub const KEY_DELETE: u32 = 0xffff
+pub const KEY_ISO_LEFT_TAB: u32 = 0xfe20
+pub const KEY_HOME: u32 = 0xff50
+pub const KEY_LEFT: u32 = 0xff51
+pub const KEY_UP: u32 = 0xff52
+pub const KEY_RIGHT: u32 = 0xff53
+pub const KEY_DOWN: u32 = 0xff54
+pub const KEY_END: u32 = 0xff57
+pub const KEY_A: u32 = 0x0061
+pub const KEY_A_UPPER: u32 = 0x0041
+pub const KEY_U: u32 = 0x0075
+pub const KEY_U_UPPER: u32 = 0x0055
+
+/// State of a single editable text field, managed by the config library.
+@derive(Eq, Show)
+pub struct FieldState {
+    pub text: str = ""
+    /// Cursor position as a UTF-8 byte offset into `text` (always on a character boundary).
+    pub cursor: u64 = 0
+    /// Whether all text is currently selected (e.g. after Ctrl+A).
+    pub select_all: bool = false
+    /// Active IME preedit (composing) string shown at the cursor.
+    pub preedit: str = ""
+}
+
+/// Inserts printable text at the cursor, replacing all text if `select_all` is set.
+pub fn FieldState.insert(mut f: FieldState, s: str) {
+    let clean = strip_control(s)
+    if clean.is_empty() { return }
+    if f.select_all {
+        f.text = ""
+        f.cursor = 0
+        f.select_all = false
+    }
+    let at = clamp_cursor(f.text, f.cursor)
+    f.text = "${f.text[0..at]}$clean${f.text[at..f.text.len()]}"
+    f.cursor = at + clean.len()
+    f.preedit = ""
+}
+
+/// Deletes the character before the cursor (or the entire buffer if `select_all`).
+pub fn FieldState.backspace(mut f: FieldState) {
+    f.preedit = ""
+    if f.select_all {
+        f.text = ""
+        f.cursor = 0
+        f.select_all = false
+        return
+    }
+    let at = clamp_cursor(f.text, f.cursor)
+    if at == 0 { return }
+    let prev = prev_char_boundary(f.text, at)
+    f.text = "${f.text[0..prev]}${f.text[at..f.text.len()]}"
+    f.cursor = prev
+}
+
+/// Deletes the character after the cursor (or the entire buffer if `select_all`).
+pub fn FieldState.delete(mut f: FieldState) {
+    f.preedit = ""
+    if f.select_all {
+        f.text = ""
+        f.cursor = 0
+        f.select_all = false
+        return
+    }
+    let at = clamp_cursor(f.text, f.cursor)
+    if at >= f.text.len() { return }
+    let next = next_char_boundary(f.text, at)
+    f.text = "${f.text[0..at]}${f.text[next..f.text.len()]}"
+}
+
+pub fn FieldState.move_left(mut f: FieldState) {
+    f.select_all = false
+    let at = clamp_cursor(f.text, f.cursor)
+    f.cursor = if at > 0 { prev_char_boundary(f.text, at) } else { 0 }
+}
+
+pub fn FieldState.move_right(mut f: FieldState) {
+    f.select_all = false
+    let at = clamp_cursor(f.text, f.cursor)
+    f.cursor = if at < f.text.len() { next_char_boundary(f.text, at) } else { f.text.len() }
+}
+
+pub fn FieldState.home(mut f: FieldState) {
+    f.select_all = false
+    f.cursor = 0
+}
+
+pub fn FieldState.end(mut f: FieldState) {
+    f.select_all = false
+    f.cursor = f.text.len()
+}
+
+/// Deletes everything before the cursor (Ctrl+U).
+pub fn FieldState.clear_to_start(mut f: FieldState) {
+    f.preedit = ""
+    f.select_all = false
+    let at = clamp_cursor(f.text, f.cursor)
+    f.text = f.text[at..f.text.len()].clone()
+    f.cursor = 0
+}
+
+/// Selects all text in the field (Ctrl+A).
+pub fn FieldState.select_all_text(mut f: FieldState) {
+    f.select_all = !f.text.is_empty()
+    f.cursor = f.text.len()
+}
+
+/// Updates the active IME preedit (composing) string.
+pub fn FieldState.set_preedit(mut f: FieldState, s: str) {
+    f.preedit = strip_control(s)
+}
+
+/// Commits an IME string at the cursor and clears preedit.
+pub fn FieldState.commit(mut f: FieldState, s: str) {
+    f.preedit = ""
+    f.insert(s)
+}
+
+/// Empties the buffer, cursor, selection and preedit.
+pub fn FieldState.clear(mut f: FieldState) {
+    f.text = ""
+    f.cursor = 0
+    f.select_all = false
+    f.preedit = ""
+}
+
+/// Options for rendering a [[FieldState]] into visible text.
+@derive(Eq, Show, Copy)
+pub struct FieldView { pub password: bool = false, pub focused: bool = false }
+
+/// Renders the visible text of the field, applying password masking (`•`), IME preedit, and a
+/// cursor bar (`|`) when focused.
+pub fn FieldState.display(f: FieldState, view: FieldView) -> str {
+    let at = clamp_cursor(f.text, f.cursor)
+    let before = if view.password { mask_bullets(f.text[0..at]) } else { f.text[0..at].clone() }
+    let after = if view.password { mask_bullets(f.text[at..f.text.len()]) } else { f.text[at..f.text.len()].clone() }
+    let pre = if view.password { mask_bullets(f.preedit) } else { f.preedit.clone() }
+    if view.focused { "$before$pre|$after" } else { "$before$pre$after" }
+}
+
+priv fn mask_bullets(s: str) -> str {
+    let count: u64 = 0
+    for _ in s.chars() { count += 1 }
+    "•".repeat(count)
+}
+
+priv fn clamp_cursor(text: str, cursor: u64) -> u64 {
+    if cursor >= text.len() { text.len() } else { text.floor_char_boundary(cursor) }
+}
+
+priv fn prev_char_boundary(text: str, cursor: u64) -> u64 {
+    if cursor == 0 { 0 } else { text.floor_char_boundary(cursor - 1) }
+}
+
+priv fn next_char_boundary(text: str, cursor: u64) -> u64 {
+    let bytes: [u8] = text
+    if cursor >= bytes.len() { return bytes.len() }
+    let next = cursor + 1
+    while next < bytes.len() && !text.is_char_boundary(next) { next += 1 }
+    next
+}
+
+priv fn strip_control(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 32 && b != 127 { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}

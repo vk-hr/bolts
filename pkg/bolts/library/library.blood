@@ -95,8 +95,8 @@ pub fn Library.set_state(mut l: Library, state: bolts.State) -> bolts.boundary.R
 
 /// Sends what the user did on a surface, or its new size.
 pub fn Library.input(mut l: Library, surface: str, input: bolts.boundary.Input) -> bolts.boundary.Reply needs { Native } fails { Error } {
-    if input is .Resize { l.remember(surface, input) }
-    let in = l.send(bolts.boundary.INPUT, std.json.encode(bolts.boundary.SurfaceInput { surface: surface.clone(), input }))?
+    if input is .Resize { .. } { l.remember(surface, input) }
+    let in = l.send(bolts.boundary.INPUT, std.json.encode(bolts.boundary.SurfaceInput { surface: surface.clone(), input: input.clone() }))?
     l.reply(in.reply)?
 }
 
@@ -156,5 +156,5 @@ priv fn Library.reply(mut l: Library, bytes: [u8]) -> bolts.boundary.Reply fails
 
 priv fn Library.remember(mut l: Library, id: str, size: bolts.boundary.Input) {
     l.sizes = [s.clone() for s in l.sizes if s.surface.id != id]
-    for s in l.surfaces { if s.id == id { l.sizes.push(Sized { surface: s.clone(), size }) } }
+    for s in l.surfaces { if s.id == id { l.sizes.push(Sized { surface: s.clone(), size: size.clone() }) } }
 }

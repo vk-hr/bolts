@@ -340,6 +340,7 @@ test "configs are built, used and replaced" {
         simple_bar(fonts)?
         example(fonts)?
         popups(fonts)?
+        m3_widgets(fonts)?
         replacing(fonts)?
     } }
 }
