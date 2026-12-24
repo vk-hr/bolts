@@ -1,0 +1,50 @@
+# Security (Milestone 4)
+
+Production-grade lock screen, Polkit authorization agent, and idle/sleep/lid handling.
+
+## `pkg/pam`
+
+Standalone library wrapping `libpam` ([decision 8](../decisions/0008-pam.md)). Never depends on `bolts`.
+
+- `service_exists(service: str) -> bool` checks `/etc/pam.d/<service>`, `/run/current-system/sw/etc/pam.d/<service>`, and `/usr/lib/pam.d/<service>` (rejecting empty names, `/`, or `..`).
+- `authenticate(service, user, password)` runs `pam_start` -> `pam_authenticate` -> `pam_acct_mgmt` -> `pam_end` on a dedicated `pthread` worker thread, returning a pollable notification pipe fd so callers never block the Wayland event loop.
+- Password bytes are wiped with `explicit_bzero` immediately after the PAM conversation completes, on every error path, and on teardown.
+- Only one authentication attempt may run per `Authenticator` instance at a time.
+
+## Lock screen (`pkg/bolts/lock`, `bolts lock`)
+
+Separate process. **Never depends on `bolts.host`, `bolts.library`, or user config code.**
+
+- Reads only `settings.toml` (`[theme]` and `[lock]`: `background`, `pam_service`).
+- Refuses to lock (exits non-zero without calling `ext_session_lock_manager_v1.lock`) if `pam.service_exists(pam_service)` is false.
+- Binds `ext_session_lock_manager_v1`, `wl_compositor`, `wl_output`, `wl_seat` (`wl_keyboard`), `wp_fractional_scale_v1`, `wp_viewporter`.
+- Creates an `ext_session_lock_surface_v1` for every existing monitor AND every monitor added while locked; cleans up when a monitor leaves.
+- Draws immediately on every surface `configure` so the compositor confirms `locked`.
+- Only a PAM `Ok` result for the current lock session calls `lock.unlock_and_destroy()`. No `bolts.Action`, no `bolts ctl` command, and no signal can unlock it.
+- Killing `bolts lock`, `bolts run`, or the shell while locked leaves the compositor locked (`ext_session_lock_v1` invariant: desktop is never revealed).
+- Password buffer in `bolts.lock` is wiped with `explicit_bzero` after every submit, on Escape/Ctrl+U, and on exit.
+- Ignores Enter while a PAM check is in flight and shows `"Wrong password"` on failure.
+
+## Polkit agent (`bolts.services.Polkit`)
+
+Off unless `services.polkit_agent = true` in `settings.toml`.
+
+- Registers `/org/bolts/PolkitAgent` (`org.freedesktop.PolicyKit1.AuthenticationAgent`) with `org.freedesktop.PolicyKit1.Authority` on the system D-Bus for the current `unix-session`.
+- `BeginAuthentication` sets `state.polkit = .Some(PolkitPrompt { cookie, action_id, message, icon, user, error: .None })` and holds the D-Bus reply serial until `Action.RespondPolkit`, `CancelAuthentication`, or 60s timeout.
+- Passwords never enter `bolts.State` or logs.
+- On `Action.RespondPolkit { cookie, accept: true, password }`, `bolts.host` spawns `polkit-agent-helper-1` (`/run/wrappers/bin/polkit-agent-helper-1`, `/usr/lib/polkit-1/polkit-agent-helper-1`, or `$BOLTS_POLKIT_HELPER`), writes `cookie\n` + `password\n` to stdin, closes stdin immediately, wipes the password buffer, and reads `SUCCESS` / `FAILURE` from stdout before replying to `BeginAuthentication`.
+- Cleanly unregisters when `services.polkit_agent` is turned off or on shutdown, and re-registers if `polkitd` restarts.
+
+## Idle, sleep and lid (`bolts.services.Session`, `ext_idle_notifier_v1`)
+
+- Follows `org.freedesktop.login1.Manager.PrepareForSleep(bool)`, `org.freedesktop.login1.Session.Lock`, and `UPower`/`logind` `LidClosed`.
+- Holds a `logind` `delay` sleep inhibitor (`Inhibit("sleep", "bolts", "Lock screen before suspend", "delay")`) while `idle.lock_on_sleep` is true: when `PrepareForSleep(true)` arrives, spawns `bolts lock`, waits for the lock to engage (or up to 2s), then releases the inhibitor fd so suspend proceeds with the session already locked; re-acquires the inhibitor on `PrepareForSleep(false)`.
+- Binds `ext_idle_notifier_v1` in `bolts.windows` for `idle.dim_seconds` (dims brightness on idle, restores on resume) and `idle.lock_seconds` (spawns `bolts lock` on idle).
+- `bolts ctl lock` and `Action.Lock` spawn `bolts lock`. There is never an `Unlock` action or `bolts ctl unlock`.
+
+## Done when
+
+- [ ] Virtual machine tests cover wrong password, right password, crash while locked, monitor added while locked, and suspend
+- [ ] Killing any Bolts process while locked never shows the desktop
+- [ ] A dedicated security review has audited only Milestone 4's code
+- [ ] Tested in a nested session before a real one

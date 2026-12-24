@@ -23,4 +23,21 @@ pub struct Services {
     pub notifications: bool = false
     pub tray_watcher: bool = false
     pub clipboard_history: bool = false
+    pub polkit_agent: bool = false
+}
+
+/// Settings for the standalone `bolts lock` screen (`[lock]` table).
+@derive(Eq, Show)
+pub struct LockConfig {
+    pub background: Option<str> = .None
+    pub pam_service: str = "bolts"
+}
+
+/// Settings for idle, sleep and lid handling (`[idle]` table). 0 disables a timer.
+@derive(Eq, Show, Copy)
+pub struct IdleConfig {
+    pub lock_seconds: u32 = 0
+    pub dim_seconds: u32 = 0
+    pub lock_on_sleep: bool = true
+    pub lock_on_lid: bool = false
 }

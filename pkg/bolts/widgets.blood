@@ -353,9 +353,9 @@ pub fn Action.closes_popup(a: Action) -> bool {
         | .SetWifiEnabled { .. } | .ScanWifi | .ConnectWifi { .. } | .DisconnectNet { .. } | .CancelWifiPrompt
         | .SetBluetoothPowered { .. } | .ScanBluetooth { .. } | .ConnectBluetooth { .. } | .DisconnectBluetooth { .. }
         | .PairBluetooth { .. } | .RemoveBluetooth { .. } | .RespondBluetooth { .. }
-        | .SetBrightness { .. } | .StepBrightness { .. } | .ClearClipboard => false
+        | .SetBrightness { .. } | .StepBrightness { .. } | .ClearClipboard | .RespondPolkit { .. } => false
         .FocusWorkspace { .. } | .Spawn { .. } | .OpenNotification { .. } | .ChooseNotification { .. }
-        | .ActivateTray { .. } | .ChooseMenu { .. } | .LaunchApp { .. } | .CopyClipboard { .. } | .ToggleOverlay { .. } => true
+        | .ActivateTray { .. } | .ChooseMenu { .. } | .LaunchApp { .. } | .CopyClipboard { .. } | .ToggleOverlay { .. } | .Lock => true
     }
 }
 

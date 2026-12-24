@@ -141,6 +141,7 @@
         pkgs.fontconfig
         pkgs.fribidi
         pkgs.libxkbcommon
+        pkgs.linux-pam
       ];
 
       # Blood removes CPATH and similar variables, so extra folders go in a wrapper. The defines turn

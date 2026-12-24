@@ -1,6 +1,6 @@
 # Specs
 
-Specs for milestones 1 to 3. Milestone 4 gets its spec when it starts.
+Specs for milestones 1 to 4.
 
 | Spec | Covers |
 |---|---|
@@ -13,5 +13,6 @@ Specs for milestones 1 to 3. Milestone 4 gets its spec when it starts.
 | [Services](services.md) | Battery, media, tray and notifications |
 | [Controls](controls.md) | Audio (PipeWire), network, Bluetooth, brightness, clipboard, OSD and `bolts ctl` |
 | [Input](input.md) | `xkb`, keyboard and IME, overlays, text fields, sliders, desktop entries and launcher |
+| [Security](security.md) | `pam`, standalone lock screen, Polkit agent, and idle/sleep/lid handling |
 
 Code blocks show the intended shape. They have not been compiled.

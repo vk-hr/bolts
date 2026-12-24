@@ -32,6 +32,8 @@ pub struct State {
     pub clipboard: Vec<ClipboardEntry> = []
     /// Short-lived on-screen display after audio or brightness changes.
     pub osd: Option<Osd> = .None
+    /// Active Polkit authorization prompt. Only with `services.polkit_agent`.
+    pub polkit: Option<PolkitPrompt> = .None
     pub clock: Clock
     pub theme: bolts.settings.Theme
 }
@@ -294,6 +296,17 @@ pub struct Osd {
     pub muted: bool = false
 }
 
+/// Set when `polkitd` asks the user to authenticate an action. Passwords never enter `State`.
+@derive(Eq, Show, std.Json)
+pub struct PolkitPrompt {
+    pub cookie: str
+    pub action_id: str
+    pub message: str
+    pub icon: Picture = Picture {}
+    pub user: str
+    pub error: Option<str> = .None
+}
+
 /// The time on the wall, to the second.
 @derive(Eq, Show, Copy, std.Json)
 pub struct Clock {
@@ -361,4 +374,8 @@ pub enum Action {
     ClearClipboard
     /// Opens or closes an overlay surface by id, e.g. from `bolts ctl toggle launcher`.
     ToggleOverlay { id: str }
+    /// Locks the session by spawning the standalone `bolts lock` process. There is never an `Unlock` action.
+    Lock
+    /// Responds to the active Polkit authorization prompt.
+    RespondPolkit { cookie: str, accept: bool, password: str = "" }
 }
