@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs `bolts` in compositors that nobody can see, and uses it only from outside: it edits files, clicks, and looks at
 # the screen. Usage, from the repository root:
-#   nix shell nixpkgs#{cage,sway-unwrapped,foot,wlrctl,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
+#   nix shell nixpkgs#{cage,sway-unwrapped,foot,wlrctl,wtype,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
 #
 # Parts: use, crashes, popups, popups_away, ends, monitors, controls, services, switches (without arguments all of them, four at a time), and on an idle
 # machine, one at a time: harm, speed, idle. The parts services, switches, harm and idle download programs the first time.
@@ -264,6 +264,8 @@ popups() {
   sleep 0.3; [ -n "${SHOTS:-}" ] && grim "$SHOTS/popup.png"
   colour "it ends inside the monitor" 212121 $((width - 1)) 70
   mark; click 200 300; closed "a click outside closes it"; expect "because niri says so" 'xdg_popup#.*popup_done' 1
+  open_clock "it opens again"
+  wtype -k Escape; closed "Escape closes it"
   open_clock "it opens again"
   click $((width - 25)) 16; closed "a click on its button closes it"; sleep 0.5; closed "for good"
   open_clock "it opens again"
