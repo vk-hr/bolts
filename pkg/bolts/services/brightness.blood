@@ -1,0 +1,243 @@
+/// Backlight brightness: pure/injectable sysfs reader and `org.freedesktop.login1` D-Bus writer.
+/// See docs/specs/controls.md and docs/specs/services.md.
+namespace bolts.services
+
+pub const BACKLIGHT_ROOT: str = "/sys/class/backlight"
+pub const MAX_SYSFS_BYTES: u64 = 64
+
+const LOGIND: str = "org.freedesktop.login1"
+const LOGIND_SESSION_PATH: str = "/org/freedesktop/login1/session/auto"
+const LOGIND_SESSION: str = "org.freedesktop.login1.Session"
+
+const MAX_BACKLIGHT_DEVICES: u64 = 32
+const BL_SECOND: u64 = 1_000_000_000
+const BL_CALL_TIMEOUT: u64 = 5 * BL_SECOND
+const BL_OSD_DURATION: u64 = 1_500_000_000
+
+/// Raw sysfs contents for one backlight device under `/sys/class/backlight/<device>`.
+@derive(Eq, Show)
+pub struct BacklightRaw {
+    pub device: str
+    pub brightness: str
+    pub max_brightness: str
+}
+
+@derive(Copy)
+priv struct PendingBlCall {
+    serial: u32
+    deadline: u64
+}
+
+/// Owns `brightness` (and brightness `osd`) in [[bolts.State]].
+///
+/// `bolts.services` has `caps: []` (no I/O): use [[Brightness.scan_with]] (or [[Brightness.update]])
+/// to feed sysfs contents from `/sys/class/backlight` or a test `TempDir`, and [[Brightness.act]]
+/// to write via `org.freedesktop.login1.Session.SetBrightness` on the system bus (or
+/// [[Brightness.write_sysfs_with]] for direct sysfs write fallback).
+pub struct Brightness {
+    priv root: str
+    priv shown: Option<bolts.Brightness> = .None
+    priv raw_brightness: u32 = 0
+    priv osd: Option<bolts.Osd> = .None
+    priv osd_until: Option<u64> = .None
+    priv pending: Vec<PendingBlCall> = []
+}
+
+/// Creates a brightness service rooted at `root` (defaults to `/sys/class/backlight`).
+pub fn Brightness.new(root: str = BACKLIGHT_ROOT) -> Brightness {
+    Brightness { root: root.clone() }
+}
+
+/// The sysfs root directory this service reads from.
+pub fn Brightness.root(b: Brightness) -> view str { b.root }
+
+/// Scans `b.root` using caller-supplied directory listing and bounded file reading callbacks.
+/// Returns whether [[Brightness.fill]] gives something else now.
+pub fn Brightness.scan_with(
+    mut b: Brightness
+    list_dir: (str) -> Vec<str> from { list_dir }
+    read_file: (str) -> Option<str> from { read_file }
+) -> bool {
+    let names = list_dir(b.root)
+    let raw: Vec<BacklightRaw> = []
+    for name in names {
+        if raw.len() >= MAX_BACKLIGHT_DEVICES { break }
+        if !is_valid_device_name(name) { continue }
+        let max_text = read_file("${b.root}/$name/max_brightness") ?? { continue }
+        let cur_text = read_file("${b.root}/$name/brightness") ?? { continue }
+        raw.push(BacklightRaw { device: name.clone(), brightness: cur_text, max_brightness: max_text })
+    }
+    b.update(raw)
+}
+
+/// Updates state from a list of raw backlight entries, choosing the best usable device.
+/// Returns whether [[Brightness.fill]] gives something else now.
+pub fn Brightness.update(mut b: Brightness, entries: [BacklightRaw]) -> bool {
+    let best: Option<(bolts.Brightness, u32, u32)> = .None
+    for e in entries {
+        if !is_valid_device_name(e.device) { continue }
+        let max = parse_sysfs_u32(e.max_brightness) ?? { continue }
+        if max == 0 { continue }
+        let cur = std.num.min(parse_sysfs_u32(e.brightness) ?? { continue }, max)
+        let tier = backlight_priority(e.device)
+        let better = match best {
+            .None => true
+            .Some((prev, prev_tier, _)) => {
+                if tier != prev_tier { tier > prev_tier }
+                else if max != prev.max { max > prev.max }
+                else { e.device < prev.device }
+            }
+        }
+        if better {
+            let percent = brightness_percent(cur, max)
+            best = .Some((bolts.Brightness { percent, max, device: e.device.clone() }, tier, cur))
+        }
+    }
+    let (next_shown, next_raw): (Option<bolts.Brightness>, u32) = match best {
+        .Some((bl, _, cur)) => (.Some(bl), cur)
+        .None => (.None, 0)
+    }
+    b.raw_brightness = next_raw
+    if next_shown == b.shown { return false }
+    b.shown = move next_shown
+    true
+}
+
+/// Computes the raw sysfs value corresponding to a clamped percentage `0..=100`.
+pub fn Brightness.raw_value_for(b: Brightness, percent: u32) -> Option<u32> {
+    let bl = b.shown?
+    let clamped = std.num.min(percent, 100)
+    .Some(percent_to_raw(clamped, bl.max))
+}
+
+/// Direct sysfs write fallback (e.g. when writable or in tests with a fake sysfs directory).
+/// Writes `<raw>\n` to `<root>/<device>/brightness`, updates state and sets the 1.5s OSD.
+pub fn Brightness.write_sysfs_with(
+    mut b: Brightness
+    percent: u32
+    now: u64
+    write_file: (str, str) -> bool from { write_file }
+) -> bool {
+    let .Some(bl) = b.shown else { return false }
+    let clamped = std.num.min(percent, 100)
+    let raw = percent_to_raw(clamped, bl.max)
+    let path = "${b.root}/${bl.device}/brightness"
+    if !write_file(path, "$raw\n") { return false }
+    b.apply_local(clamped, raw, now)
+    true
+}
+
+/// Takes in a system bus event. Handles replies to `SetBrightness` calls.
+pub fn Brightness.handle(mut b: Brightness, mut _bus: dbus.Connection, event: dbus.Event, _now: u64) -> bool {
+    if event is .Reply { serial, .. } {
+        b.pending.retain { p => p.serial != serial }
+    }
+    false
+}
+
+pub fn Brightness.fill(b: Brightness, mut _pictures: Pictures, mut state: bolts.State) {
+    state.brightness = b.shown.clone()
+    if b.osd is .Some(o) {
+        state.osd = .Some(o.clone())
+    } else if state.osd is .Some(existing) && existing.kind == .Brightness {
+        state.osd = .None
+    }
+}
+
+/// Handles `SetBrightness` (clamped `0..=100`) and `StepBrightness`, sending
+/// `org.freedesktop.login1.Session.SetBrightness("backlight", device, value)` on the system bus
+/// and showing `OsdKind.Brightness` for 1.5 seconds.
+pub fn Brightness.act(mut b: Brightness, mut bus: dbus.Connection, action: bolts.Action, now: u64) -> bool {
+    let .Some(bl) = b.shown else { return false }
+    let target: u32 = match action {
+        .SetBrightness { percent } => std.num.min(percent, 100)
+        .StepBrightness { delta } => {
+            let next = bl.percent.to_i64() + delta.to_i64()
+            std.num.clamp(next, 0, 100).to_u32()
+        }
+        _ => return false
+    }
+    let raw = percent_to_raw(target, bl.max)
+    let serial = bus.call(dbus.Call {
+        to: LOGIND.clone(), path: LOGIND_SESSION_PATH.clone(), interface: LOGIND_SESSION.clone()
+        member: "SetBrightness", body: [.Str("backlight"), .Str(bl.device.clone()), .Uint32(raw)]
+    }) catch { dbus.Invalid { .. } => 0 }
+    if serial != 0 { b.pending.push(PendingBlCall { serial, deadline: now + BL_CALL_TIMEOUT }) }
+    b.apply_local(target, raw, now)
+    true
+}
+
+/// When to call [[Brightness.wake]] next (OSD expiry or pending logind call timeout).
+pub fn Brightness.wake_at(b: Brightness) -> Option<u64> {
+    let at = b.osd_until
+    for p in b.pending {
+        at = .Some(std.num.min(at ?? p.deadline, p.deadline))
+    }
+    at
+}
+
+/// Clears the brightness OSD after 1.5 seconds and forgets hung D-Bus calls after 5 seconds.
+pub fn Brightness.wake(mut b: Brightness, mut bus: dbus.Connection, now: u64) -> bool {
+    let i: u64 = 0
+    while i < b.pending.len() {
+        if b.pending[i].deadline <= now {
+            let p = b.pending.remove(i) catch { std.NotFound { .. } => break }
+            bus.forget(p.serial)
+        } else {
+            i += 1
+        }
+    }
+    if b.osd_until is .Some(until) && until <= now {
+        b.osd_until = .None
+        b.osd = .None
+        return true
+    }
+    false
+}
+
+/// Parses a bounded, trimmed unsigned 32-bit integer from a sysfs file.
+pub fn parse_sysfs_u32(text: str) -> Option<u32> {
+    if text.len() > MAX_SYSFS_BYTES { return .None }
+    let trimmed = std.text.trim(text)
+    if trimmed.is_empty() { return .None }
+    let val = std.num.parse_u64(trimmed) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if val > std.u32.MAX.to_u64() { return .None }
+    .Some(val.to_u32())
+}
+
+// --- Internal helpers ---
+
+priv fn Brightness.apply_local(mut b: Brightness, percent: u32, raw: u32, now: u64) {
+    let .Some(bl) = b.shown else { return }
+    let dev = bl.device.clone()
+    let max = bl.max
+    b.raw_brightness = raw
+    b.shown = .Some(bolts.Brightness { percent, max, device: dev.clone() })
+    b.osd = .Some(bolts.Osd { kind: .Brightness, label: dev, percent })
+    b.osd_until = .Some(now + BL_OSD_DURATION)
+}
+
+priv fn backlight_priority(device: str) -> u32 {
+    if device == "intel_backlight" { 3 }
+    else if std.text.starts_with(device, "amdgpu_bl") { 2 }
+    else if std.text.starts_with(device, "acpi_video") { 1 }
+    else { 0 }
+}
+
+priv fn brightness_percent(cur: u32, max: u32) -> u32 {
+    if max == 0 { return 0 }
+    let num = cur.to_u64() * 100 + max.to_u64() / 2
+    std.num.min((num / max.to_u64()).to_u32(), 100)
+}
+
+priv fn percent_to_raw(percent: u32, max: u32) -> u32 {
+    let clamped = std.num.min(percent, 100)
+    let raw = (clamped.to_u64() * max.to_u64() + 50) / 100
+    std.num.min(raw, max.to_u64()).to_u32()
+}
+
+priv fn is_valid_device_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.is_empty() || b.len() > 255 || name == "." || name == ".." { return false }
+    !b.any({ c => c == '/' || c == 0 || c < 0x20 || c == 0x7f })
+}

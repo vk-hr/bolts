@@ -1,0 +1,667 @@
+/// NetworkManager over the system bus. See docs/specs/controls.md and docs/specs/services.md.
+namespace bolts.services
+
+const NM: str = "org.freedesktop.NetworkManager"
+const NM_PATH: str = "/org/freedesktop/NetworkManager"
+const NM_SETTINGS_PATH: str = "/org/freedesktop/NetworkManager/Settings"
+const NM_SETTINGS: str = "org.freedesktop.NetworkManager.Settings"
+const NM_SAVED_CONN: str = "org.freedesktop.NetworkManager.Settings.Connection"
+const NM_ACTIVE: str = "org.freedesktop.NetworkManager.Connection.Active"
+const NM_DEVICE: str = "org.freedesktop.NetworkManager.Device"
+const NM_WIRELESS: str = "org.freedesktop.NetworkManager.Device.Wireless"
+const NM_AP: str = "org.freedesktop.NetworkManager.AccessPoint"
+const DBUS_PROPERTIES: str = "org.freedesktop.DBus.Properties"
+
+const NM_DEVICE_WIFI: u32 = 2
+const NM_AP_PRIVACY: u32 = 1
+
+const MAX_ACTIVE_NETS: u64 = 64
+const MAX_NET_DEVICES: u64 = 32
+const MAX_ACCESS_POINTS: u64 = 128
+const MAX_SAVED_CONNS: u64 = 128
+
+const NM_SECOND: u64 = 1_000_000_000
+const NM_CALL_TIMEOUT: u64 = 5 * NM_SECOND
+const NM_SCAN_TIMEOUT: u64 = 10 * NM_SECOND
+
+/// Owns `network` in [[bolts.State]]. Make a new one on every connection to the system bus.
+pub struct Network {
+    priv manager: dbus.Remote
+    priv settings: dbus.Remote
+    priv owner: str = ""
+    priv active: Vec<TrackedActive> = []
+    priv devices: Vec<TrackedDevice> = []
+    priv aps: Vec<TrackedAp> = []
+    priv saved: Vec<SavedConn> = []
+    priv pending: Vec<PendingNetCall> = []
+    priv scanning_until: Option<u64> = .None
+    priv prompt: Option<bolts.WifiPrompt> = .None
+    priv shown: bolts.Network = bolts.Network {}
+}
+
+priv struct TrackedActive {
+    path: str
+    remote: dbus.Remote
+}
+
+priv struct TrackedDevice {
+    path: str
+    device: dbus.Remote
+    wireless: Option<dbus.Remote> = .None
+}
+
+priv struct TrackedAp {
+    path: str
+    device: str
+    remote: dbus.Remote
+}
+
+priv struct SavedConn {
+    path: str
+    ssid: Option<str> = .None
+    loading: u32 = 0
+}
+
+priv enum NetCallKind {
+    GetSettings { path: str }
+    Scan
+    Connect { ssid: str, secured: bool }
+    Other
+}
+
+priv struct PendingNetCall {
+    serial: u32
+    deadline: u64
+    kind: NetCallKind
+}
+
+/// Follows NetworkManager on the system bus. A missing NetworkManager leaves `state.network` empty
+/// and recovers automatically when it appears.
+pub fn Network.new(mut bus: dbus.Connection) -> Network fails { dbus.Invalid } {
+    let manager = dbus.Remote.new(mut bus, NM, NM_PATH, NM)?
+    let settings = dbus.Remote.new(mut bus, NM, NM_SETTINGS_PATH, NM_SETTINGS)?
+    Network { manager, settings }
+}
+
+/// Stops following all NetworkManager objects.
+pub fn Network.close(move n: Network, mut bus: dbus.Connection) {
+    n.clear_children(mut bus)
+    n.manager.close(mut bus)
+    n.settings.close(mut bus)
+}
+
+/// Takes in an event of the connection. Returns whether [[Network.fill]] gives something else now.
+pub fn Network.handle(mut n: Network, mut bus: dbus.Connection, event: dbus.Event, now: u64) -> bool {
+    let dirty = false
+
+    if n.manager.handle(mut bus, event) {
+        dirty = true
+        if event is .Signal { .. } && n.manager.failure() is .Some(_) { n.manager.refresh(mut bus) }
+    }
+    if n.settings.handle(mut bus, event) {
+        dirty = true
+        if event is .Signal { .. } && n.settings.failure() is .Some(_) { n.settings.refresh(mut bus) }
+    }
+
+    let current_owner = (n.manager.owner() ?? "").to_owned()
+    if current_owner != n.owner {
+        n.clear_children(mut bus)
+        n.prompt = .None
+        n.scanning_until = .None
+        n.owner = current_owner
+        dirty = true
+    }
+
+    if n.owner == "" {
+        return n.update_shown()
+    }
+
+    // Handle replies to our own calls (GetSettings, RequestScan, Connect, etc.).
+    if event is .Reply { serial, result } {
+        if n.handle_reply(serial, result) { dirty = true }
+    }
+
+    // Handle signals from Settings and Wireless devices.
+    if event is .Signal { message } {
+        if n.settings.sent(message) && message.named(NM_SETTINGS, "NewConnection") {
+            if message.arg(0) is .Some(v) && v.str() is .Some(path) {
+                n.track_saved(mut bus, path.to_owned(), now)
+                dirty = true
+            }
+        } else if n.settings.sent(message) && message.named(NM_SETTINGS, "ConnectionRemoved") {
+            if message.arg(0) is .Some(v) && v.str() is .Some(path) {
+                let target = path.to_owned()
+                n.saved.retain { s => s.path != target }
+                dirty = true
+            }
+        }
+    }
+
+    // Sync active connections and devices when manager is ready.
+    if n.manager.is_ready() && n.manager.failure() is .None {
+        if n.sync_active(mut bus) { dirty = true }
+        if n.sync_devices(mut bus) { dirty = true }
+    }
+    if n.settings.is_ready() && n.settings.failure() is .None {
+        if n.sync_saved(mut bus, now) { dirty = true }
+    }
+
+    // Forward event to tracked active connections.
+    for a in mut n.active {
+        if a.remote.handle(mut bus, event) { dirty = true }
+    }
+
+    // Forward event to tracked devices and wireless interfaces.
+    for i in 0..n.devices.len() {
+        if n.devices[i].device.handle(mut bus, event) {
+            dirty = true
+            n.maybe_attach_wireless(mut bus, i)
+        }
+        if std.mem.replace(mut n.devices[i].wireless, .None) is .Some(w) {
+            let handled = w.handle(mut bus, event)
+            if handled {
+                dirty = true
+                if event is .Signal { message } && w.sent(message) && message.named(DBUS_PROPERTIES, "PropertiesChanged") {
+                    if message.arg(1) is .Some(changed) && changed.get("LastScan").is_some() {
+                        n.scanning_until = .None
+                    }
+                }
+            }
+            if event is .Signal { message } && w.sent(message) {
+                if message.named(NM_WIRELESS, "AccessPointAdded") || message.named(NM_WIRELESS, "AccessPointRemoved") {
+                    w.refresh(mut bus)
+                    dirty = true
+                }
+            }
+            n.devices[i].wireless = .Some(move w)
+        }
+    }
+
+    if n.sync_aps(mut bus) { dirty = true }
+
+    for ap in mut n.aps {
+        if ap.remote.handle(mut bus, event) { dirty = true }
+    }
+
+    if !dirty { return false }
+    n.update_shown()
+}
+
+pub fn Network.fill(n: Network, mut _pictures: Pictures, mut state: bolts.State) {
+    state.network = n.shown.clone()
+}
+
+/// Handles `SetWifiEnabled`, `ScanWifi`, `ConnectWifi`, `DisconnectNet`, and `CancelWifiPrompt`.
+pub fn Network.act(mut n: Network, mut bus: dbus.Connection, action: bolts.Action, now: u64) -> bool {
+    match action {
+        .CancelWifiPrompt => {
+            if n.prompt is .None { return false }
+            n.prompt = .None
+            n.update_shown()
+        }
+        .SetWifiEnabled { enabled } => {
+            if n.owner == "" { return false }
+            let serial = bus.call(dbus.Call {
+                to: n.owner.clone(), path: NM_PATH.clone(), interface: DBUS_PROPERTIES.clone()
+                member: "Set", body: [.Str(NM.clone()), .Str("WirelessEnabled"), dbus.variant(.Bool(enabled))]
+            }) catch { dbus.Invalid { .. } => return false }
+            n.track_call(serial, now + NM_CALL_TIMEOUT, .Other)
+            false
+        }
+        .ScanWifi => {
+            if n.owner == "" { return false }
+            let started = false
+            for d in n.devices {
+                if d.wireless is .Some(w) {
+                    let serial = w.call(mut bus, "RequestScan", [dbus.dict([])]) catch { dbus.Invalid { .. } => continue }
+                    n.track_call(serial, now + NM_CALL_TIMEOUT, .Scan)
+                    started = true
+                }
+            }
+            if !started { return false }
+            n.scanning_until = .Some(now + NM_SCAN_TIMEOUT)
+            n.update_shown()
+        }
+        .DisconnectNet { id } => {
+            if n.owner == "" { return false }
+            let path = n.find_active_path(id) ?? { return false }
+            let serial = n.manager.call(mut bus, "DeactivateConnection", [.Path(path)]) catch { dbus.Invalid { .. } => return false }
+            n.track_call(serial, now + NM_CALL_TIMEOUT, .Other)
+            false
+        }
+        .ConnectWifi { ssid, password } => n.connect_wifi(mut bus, ssid, password, now)
+        _ => false
+    }
+}
+
+/// When to call [[Network.wake]] next (pending call timeouts or scan expiry).
+pub fn Network.wake_at(n: Network) -> Option<u64> {
+    let at = n.scanning_until
+    for p in n.pending {
+        at = .Some(std.num.min(at ?? p.deadline, p.deadline))
+    }
+    at
+}
+
+/// Drops timed-out calls and ends stale scan state.
+pub fn Network.wake(mut n: Network, mut bus: dbus.Connection, now: u64) -> bool {
+    let changed = false
+    let i: u64 = 0
+    while i < n.pending.len() {
+        if n.pending[i].deadline <= now {
+            let p = n.pending.remove(i) catch { std.NotFound { .. } => break }
+            bus.forget(p.serial)
+            changed = true
+        } else {
+            i += 1
+        }
+    }
+    if n.scanning_until is .Some(until) && until <= now {
+        n.scanning_until = .None
+        changed = true
+    }
+    if !changed { return false }
+    n.update_shown()
+}
+
+// --- Internal helpers ---
+
+priv fn Network.connect_wifi(mut n: Network, mut bus: dbus.Connection, ssid: str, password: Option<str>, now: u64) -> bool {
+    if n.owner == "" || ssid == "" { return false }
+    let (device_path, ap_path, secured) = n.best_ap_for(ssid)
+    let saved_path = n.saved_path_for(ssid)
+
+    // Saved profile and no new password supplied: activate directly.
+    if saved_path is .Some(conn_path) && password is .None {
+        let dev = device_path ?? n.first_wifi_device() ?? { return false }
+        let specific = ap_path ?? "/"
+        let serial = n.manager.call(mut bus, "ActivateConnection", [.Path(conn_path), .Path(dev), .Path(specific)]) catch { dbus.Invalid { .. } => return false }
+        n.track_call(serial, now + NM_CALL_TIMEOUT, .Connect { ssid: ssid.clone(), secured })
+        if n.prompt is .Some(p) && p.ssid == ssid {
+            n.prompt = .None
+            return n.update_shown()
+        }
+        return false
+    }
+
+    // Secured, unsaved, and no password yet: ask the UI for a password.
+    if secured && password is .None {
+        n.prompt = .Some(bolts.WifiPrompt { ssid: ssid.clone(), error: .None })
+        return n.update_shown()
+    }
+
+    // Open network or password supplied: AddAndActivateConnection without storing password in State.
+    let dev = device_path ?? n.first_wifi_device() ?? { return false }
+    let specific = ap_path ?? "/"
+    let entries: Vec<dbus.Entry> = [
+        dbus.Entry {
+            key: .Str("connection")
+            value: dbus.dict([("type", .Str("802-11-wireless")), ("id", .Str(ssid.clone()))])
+        }
+        dbus.Entry {
+            key: .Str("802-11-wireless")
+            value: dbus.dict([("ssid", .Bytes(std.bytes.of_str(ssid)))])
+        }
+    ]
+    if password is .Some(pw) {
+        entries.push(dbus.Entry {
+            key: .Str("802-11-wireless-security")
+            value: dbus.dict([("key-mgmt", .Str("wpa-psk")), ("psk", .Str(pw.clone()))])
+        })
+    }
+    let settings = dbus.Value.Dict { key: "s", value: "a{sv}", entries }
+    let serial = n.manager.call(mut bus, "AddAndActivateConnection", [settings, .Path(dev), .Path(specific)]) catch { dbus.Invalid { .. } => return false }
+    n.track_call(serial, now + NM_CALL_TIMEOUT, .Connect { ssid: ssid.clone(), secured: secured || password.is_some() })
+    if n.prompt is .Some(_) {
+        n.prompt = .None
+        return n.update_shown()
+    }
+    false
+}
+
+priv fn Network.handle_reply(mut n: Network, serial: u32, result: Result<Vec<dbus.Value>, dbus.Failure>) -> bool {
+    let idx = n.pending.find_index({ p => p.serial == serial }) ?? { return false }
+    let call = n.pending.remove(idx) catch { std.NotFound { .. } => return false }
+    match call.kind {
+        .GetSettings { path } => {
+            if result is .Ok(body) && body.len() == 1 {
+                if saved_ssid_of(body[0]) is .Some(ssid) {
+                    for s in mut n.saved {
+                        if s.path == path { s.ssid = .Some(ssid.clone()); s.loading = 0 }
+                    }
+                    return true
+                }
+            }
+            for s in mut n.saved { if s.path == path { s.loading = 0 } }
+            false
+        }
+        .Scan => {
+            if !n.pending.any({ p => p.kind is .Scan }) {
+                // Keep scanning_until until LastScan updates or timeout, unless scan failed outright.
+                if result is .Err(_) { n.scanning_until = .None; return true }
+            }
+            false
+        }
+        .Connect { ssid, secured } => {
+            if result is .Err(f) && secured {
+                let msg = plain_line(if f.message == "" { f.name.clone() } else { f.message.clone() })
+                n.prompt = .Some(bolts.WifiPrompt { ssid, error: .Some(msg) })
+                return true
+            }
+            false
+        }
+        .Other => false
+    }
+}
+
+priv fn Network.track_call(mut n: Network, serial: u32, deadline: u64, move kind: NetCallKind) {
+    if serial == 0 { return }
+    n.pending.push(PendingNetCall { serial, deadline, kind })
+}
+
+priv fn Network.clear_children(mut n: Network, mut bus: dbus.Connection) {
+    loop {
+        let a = n.active.pop() catch { std.NotFound { .. } => break }
+        a.remote.close(mut bus)
+    }
+    loop {
+        let d = n.devices.pop() catch { std.NotFound { .. } => break }
+        d.device.close(mut bus)
+        if d.wireless is .Some(w) { w.close(mut bus) }
+    }
+    loop {
+        let ap = n.aps.pop() catch { std.NotFound { .. } => break }
+        ap.remote.close(mut bus)
+    }
+    n.saved.clear()
+    loop {
+        let p = n.pending.pop() catch { std.NotFound { .. } => break }
+        bus.forget(p.serial)
+    }
+}
+
+priv fn Network.sync_active(mut n: Network, mut bus: dbus.Connection) -> bool {
+    let want = valid_paths(n.manager.get("ActiveConnections"), MAX_ACTIVE_NETS)
+    let changed = false
+    let i: u64 = 0
+    while i < n.active.len() {
+        if !want.contains(n.active[i].path) {
+            let old = n.active.remove(i) catch { std.NotFound { .. } => break }
+            old.remote.close(mut bus)
+            changed = true
+        } else {
+            i += 1
+        }
+    }
+    for path in want {
+        if n.active.any({ a => a.path == path }) { continue }
+        let remote = dbus.Remote.new(mut bus, n.owner, path, NM_ACTIVE) catch { dbus.Invalid { .. } => continue }
+        n.active.push(TrackedActive { path: path.clone(), remote })
+        changed = true
+    }
+    changed
+}
+
+priv fn Network.sync_devices(mut n: Network, mut bus: dbus.Connection) -> bool {
+    let want = valid_paths(n.manager.get("Devices"), MAX_NET_DEVICES)
+    let changed = false
+    let i: u64 = 0
+    while i < n.devices.len() {
+        if !want.contains(n.devices[i].path) {
+            let old = n.devices.remove(i) catch { std.NotFound { .. } => break }
+            old.device.close(mut bus)
+            if old.wireless is .Some(w) { w.close(mut bus) }
+            changed = true
+        } else {
+            i += 1
+        }
+    }
+    for path in want {
+        if n.devices.any({ d => d.path == path }) { continue }
+        let device = dbus.Remote.new(mut bus, n.owner, path, NM_DEVICE) catch { dbus.Invalid { .. } => continue }
+        n.devices.push(TrackedDevice { path: path.clone(), device })
+        changed = true
+    }
+    changed
+}
+
+priv fn Network.maybe_attach_wireless(mut n: Network, mut bus: dbus.Connection, idx: u64) {
+    if n.devices[idx].wireless.is_some() { return }
+    let kind = if n.devices[idx].device.get("DeviceType") is .Some(v) { v.u32() ?? 0 } else { 0 }
+    if kind != NM_DEVICE_WIFI { return }
+    let path = n.devices[idx].path.clone()
+    let w = dbus.Remote.new(mut bus, n.owner, path, NM_WIRELESS) catch { dbus.Invalid { .. } => return }
+    n.devices[idx].wireless = .Some(move w)
+}
+
+priv fn Network.sync_aps(mut n: Network, mut bus: dbus.Connection) -> bool {
+    let want: Vec<(str, str)> = []
+    for d in n.devices {
+        if d.wireless is .Some(w) && w.is_ready() && w.failure() is .None {
+            for ap_path in valid_paths(w.get("AccessPoints"), MAX_ACCESS_POINTS) {
+                if want.len() >= MAX_ACCESS_POINTS { break }
+                if !want.any({ x => x.0 == ap_path }) { want.push((ap_path.clone(), d.path.clone())) }
+            }
+        }
+    }
+    let changed = false
+    let i: u64 = 0
+    while i < n.aps.len() {
+        if !want.any({ x => x.0 == n.aps[i].path }) {
+            let old = n.aps.remove(i) catch { std.NotFound { .. } => break }
+            old.remote.close(mut bus)
+            changed = true
+        } else {
+            i += 1
+        }
+    }
+    for (ap_path, dev_path) in want {
+        if n.aps.any({ a => a.path == ap_path }) { continue }
+        let remote = dbus.Remote.new(mut bus, n.owner, ap_path, NM_AP) catch { dbus.Invalid { .. } => continue }
+        n.aps.push(TrackedAp { path: ap_path.clone(), device: dev_path.clone(), remote })
+        changed = true
+    }
+    changed
+}
+
+priv fn Network.sync_saved(mut n: Network, mut bus: dbus.Connection, now: u64) -> bool {
+    let want = valid_paths(n.settings.get("Connections"), MAX_SAVED_CONNS)
+    let before = n.saved.len()
+    n.saved.retain { s => want.contains(s.path) }
+    let changed = n.saved.len() != before
+    for path in want {
+        if n.saved.any({ s => s.path == path }) { continue }
+        n.track_saved(mut bus, path, now)
+        changed = true
+    }
+    changed
+}
+
+priv fn Network.track_saved(mut n: Network, mut bus: dbus.Connection, path: str, now: u64) {
+    if n.saved.len() >= MAX_SAVED_CONNS || !is_nonroot_path(path) || n.saved.any({ s => s.path == path }) { return }
+    let serial = bus.call(dbus.Call {
+        to: n.owner.clone(), path: path.clone(), interface: NM_SAVED_CONN.clone(), member: "GetSettings"
+    }) catch { dbus.Invalid { .. } => return }
+    n.saved.push(SavedConn { path: path.clone(), loading: serial })
+    n.track_call(serial, now + NM_CALL_TIMEOUT, .GetSettings { path: path.clone() })
+}
+
+priv fn Network.update_shown(mut n: Network) -> bool {
+    let fresh = n.read_state()
+    if fresh == n.shown { return false }
+    n.shown = move fresh
+    true
+}
+
+priv fn Network.read_state(n: Network) -> bolts.Network {
+    if n.owner == "" || !n.manager.is_ready() || n.manager.failure() is .Some(_) {
+        return bolts.Network {}
+    }
+    let enabled = n.manager.get("NetworkingEnabled") is .Some(v) && v.bool() == .Some(true)
+    let wifi_enabled = n.manager.get("WirelessEnabled") is .Some(v) && v.bool() == .Some(true)
+
+    // Collect active AP paths from wireless devices and active connections.
+    let active_ap_paths: Vec<str> = []
+    for d in n.devices {
+        if d.wireless is .Some(w) && w.is_ready() && w.failure() is .None {
+            if w.get("ActiveAccessPoint") is .Some(v) && v.str() is .Some(p) && is_nonroot_path(p) {
+                active_ap_paths.push(p.to_owned())
+            }
+        }
+    }
+
+    let active: Vec<bolts.ActiveNet> = []
+    for a in n.active {
+        if !a.remote.is_ready() || a.remote.failure() is .Some(_) { continue }
+        let state = if a.remote.get("State") is .Some(v) { v.u32() ?? 2 } else { 2 }
+        // 3 = Deactivating, 4 = Deactivated
+        if state >= 3 { continue }
+        let raw_id = if a.remote.get("Id") is .Some(v) { plain_line(v.str() ?? "") } else { "" }
+        let name = if raw_id == "" { plain_line(a.path) } else { raw_id }
+        let is_vpn = a.remote.get("Vpn") is .Some(v) && v.bool() == .Some(true)
+        let kind_str = if a.remote.get("Type") is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+        let kind: bolts.NetKind = if is_vpn { .Vpn } else { net_kind_of(kind_str) }
+        let strength: Option<u32> = .None
+        if a.remote.get("SpecificObject") is .Some(v) && v.str() is .Some(sp) && is_nonroot_path(sp) {
+            let sp_owned = sp.to_owned()
+            if kind == .Wifi {
+                if !active_ap_paths.contains(sp_owned) { active_ap_paths.push(sp_owned.clone()) }
+                strength = n.ap_strength(sp_owned)
+            }
+        }
+        active.push(bolts.ActiveNet { id: a.path.clone(), name, kind, strength })
+    }
+
+    // Deduplicate Wi-Fi access points by SSID, keeping strongest signal.
+    let wifi: Vec<bolts.WifiNet> = []
+    for ap in n.aps {
+        if !ap.remote.is_ready() || ap.remote.failure() is .Some(_) { continue }
+        let ssid = ap_ssid(ap.remote)
+        if ssid == "" { continue }
+        let strength = ap_strength_val(ap.remote)
+        let secured = ap_is_secured(ap.remote)
+        let connected = active_ap_paths.contains(ap.path)
+        let saved = n.saved.any({ s => s.ssid == .Some(ssid.clone()) })
+        if wifi.find_index({ w => w.ssid == ssid }) is .Some(idx) {
+            if strength > wifi[idx].strength { wifi[idx].strength = strength }
+            if secured { wifi[idx].secured = true }
+            if connected { wifi[idx].connected = true }
+            if saved { wifi[idx].saved = true }
+        } else {
+            wifi.push(bolts.WifiNet { ssid, strength, secured, connected, saved })
+        }
+    }
+
+    wifi.sort_by { a, b =>
+        if a.connected != b.connected { if a.connected { .Less } else { .Greater } }
+        else if a.strength != b.strength { if a.strength > b.strength { .Less } else { .Greater } }
+        else if a.ssid < b.ssid { .Less }
+        else if a.ssid > b.ssid { .Greater }
+        else { .Equal }
+    }
+
+    bolts.Network {
+        enabled, wifi_enabled, scanning: n.scanning_until.is_some(), active, wifi, prompt: n.prompt.clone()
+    }
+}
+
+priv fn Network.ap_strength(n: Network, ap_path: str) -> Option<u32> {
+    for ap in n.aps {
+        if ap.path == ap_path && ap.remote.is_ready() && ap.remote.failure() is .None {
+            return .Some(ap_strength_val(ap.remote))
+        }
+    }
+    .None
+}
+
+priv fn Network.best_ap_for(n: Network, ssid: str) -> (Option<str>, Option<str>, bool) {
+    let best_dev: Option<str> = .None
+    let best_ap: Option<str> = .None
+    let best_strength: u32 = 0
+    let found = false
+    let secured = false
+    for ap in n.aps {
+        if !ap.remote.is_ready() || ap.remote.failure() is .Some(_) { continue }
+        if ap_ssid(ap.remote) != ssid { continue }
+        let s = ap_strength_val(ap.remote)
+        if ap_is_secured(ap.remote) { secured = true }
+        if !found || s > best_strength {
+            found = true
+            best_strength = s
+            best_dev = .Some(ap.device.clone())
+            best_ap = .Some(ap.path.clone())
+        }
+    }
+    (best_dev, best_ap, secured)
+}
+
+priv fn Network.first_wifi_device(n: Network) -> Option<str> {
+    for d in n.devices { if d.wireless.is_some() { return .Some(d.path.clone()) } }
+    .None
+}
+
+priv fn Network.saved_path_for(n: Network, ssid: str) -> Option<str> {
+    for s in n.saved { if s.ssid == .Some(ssid.clone()) { return .Some(s.path.clone()) } }
+    .None
+}
+
+priv fn Network.find_active_path(n: Network, id: str) -> Option<str> {
+    for a in n.active { if a.path == id { return .Some(a.path.clone()) } }
+    for s in n.shown.active { if s.name == id { return .Some(s.id.clone()) } }
+    .None
+}
+
+priv fn net_kind_of(kind: str) -> bolts.NetKind {
+    match kind {
+        "802-11-wireless" => .Wifi
+        "802-3-ethernet" => .Ethernet
+        "vpn" | "wireguard" => .Vpn
+        _ => .Other
+    }
+}
+
+priv fn ap_ssid(r: dbus.Remote) -> str {
+    let raw = if r.get("Ssid") is .Some(v) {
+        if v.bytes() is .Some(b) { std.text.from_utf8_lossy(b) }
+        else if v.str() is .Some(s) { s.to_owned() }
+        else { "" }
+    } else { "" }
+    plain_line(raw)
+}
+
+priv fn ap_strength_val(r: dbus.Remote) -> u32 {
+    let s = if r.get("Strength") is .Some(v) { v.u32() ?? 0 } else { 0 }
+    std.num.min(s, 100)
+}
+
+priv fn ap_is_secured(r: dbus.Remote) -> bool {
+    let flags = if r.get("Flags") is .Some(v) { v.u32() ?? 0 } else { 0 }
+    let wpa = if r.get("WpaFlags") is .Some(v) { v.u32() ?? 0 } else { 0 }
+    let rsn = if r.get("RsnFlags") is .Some(v) { v.u32() ?? 0 } else { 0 }
+    (flags & NM_AP_PRIVACY) != 0 || wpa != 0 || rsn != 0
+}
+
+priv fn saved_ssid_of(settings: dbus.Value) -> Option<str> {
+    let wifi = settings.get("802-11-wireless")?
+    let ssid_val = wifi.get("ssid")?
+    let raw = if ssid_val.bytes() is .Some(b) { std.text.from_utf8_lossy(b) }
+        else if ssid_val.str() is .Some(s) { s.to_owned() }
+        else { return .None }
+    let clean = plain_line(raw)
+    if clean == "" { .None } else { .Some(clean) }
+}
+
+priv fn valid_paths(val: Option<view dbus.Value>, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = val else { return out }
+    for item in v.items() ?? [] {
+        if out.len() >= limit { break }
+        if item.str() is .Some(p) && is_nonroot_path(p) {
+            let owned = p.to_owned()
+            if !out.contains(owned) { out.push(owned) }
+        }
+    }
+    out
+}
+
+priv fn is_nonroot_path(p: str) -> bool { p.len() > 1 && std.text.starts_with(p, "/") }

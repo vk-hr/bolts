@@ -1,0 +1,189 @@
+/// Unit, TempDir fake-sysfs, and private dbus-daemon logind tests for [[bolts.services.Brightness]].
+namespace bolts.services.brightness_tests
+
+const LOGIND: str = "org.freedesktop.login1"
+const LOGIND_SESSION_PATH: str = "/org/freedesktop/login1/session/auto"
+const LOGIND_SESSION: str = "org.freedesktop.login1.Session"
+
+fn empty_state() -> bolts.State {
+    bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+}
+
+fn fill_state(b: bolts.services.Brightness) -> bolts.State {
+    let s = empty_state()
+    let pictures = bolts.services.Pictures.new()
+    b.fill(mut pictures, mut s)
+    s
+}
+
+test "device selection prefers intel_backlight, amdgpu_bl*, acpi_video*, then largest max_brightness" {
+    let b = bolts.services.Brightness.new()
+    assert b.update([
+        bolts.services.BacklightRaw { device: "generic_low", brightness: "50", max_brightness: "100" }
+        bolts.services.BacklightRaw { device: "generic_high", brightness: "500", max_brightness: "1000" }
+    ])
+    assert fill_state(b).brightness == .Some(bolts.Brightness { percent: 50, max: 1000, device: "generic_high" })
+
+    assert b.update([
+        bolts.services.BacklightRaw { device: "generic_high", brightness: "500", max_brightness: "1000" }
+        bolts.services.BacklightRaw { device: "acpi_video0", brightness: "5", max_brightness: "10" }
+    ])
+    assert fill_state(b).brightness == .Some(bolts.Brightness { percent: 50, max: 10, device: "acpi_video0" })
+
+    assert b.update([
+        bolts.services.BacklightRaw { device: "acpi_video0", brightness: "5", max_brightness: "10" }
+        bolts.services.BacklightRaw { device: "amdgpu_bl0", brightness: "128", max_brightness: "255" }
+    ])
+    assert fill_state(b).brightness == .Some(bolts.Brightness { percent: 50, max: 255, device: "amdgpu_bl0" })
+
+    assert b.update([
+        bolts.services.BacklightRaw { device: "amdgpu_bl0", brightness: "128", max_brightness: "255" }
+        bolts.services.BacklightRaw { device: "intel_backlight", brightness: "480", max_brightness: "960" }
+    ])
+    assert fill_state(b).brightness == .Some(bolts.Brightness { percent: 50, max: 960, device: "intel_backlight" })
+
+    // No devices -> None.
+    assert b.update([])
+    assert fill_state(b).brightness is .None
+}
+
+test "percent rounding and malformed sysfs entries" {
+    let b = bolts.services.Brightness.new()
+    assert b.update([
+        bolts.services.BacklightRaw { device: "bad_zero", brightness: "1", max_brightness: "0" }
+        bolts.services.BacklightRaw { device: "bad_text", brightness: "abc", max_brightness: "100" }
+        bolts.services.BacklightRaw { device: "../escape", brightness: "50", max_brightness: "100" }
+        bolts.services.BacklightRaw { device: "neg", brightness: "-5", max_brightness: "100" }
+        bolts.services.BacklightRaw { device: "ok_round_down", brightness: "1\n", max_brightness: "3\n" }
+    ])
+    assert fill_state(b).brightness == .Some(bolts.Brightness { percent: 33, max: 3, device: "ok_round_down" })
+
+    assert b.update([bolts.services.BacklightRaw { device: "ok_round_up", brightness: "2\n", max_brightness: "3\n" }])
+    assert fill_state(b).brightness == .Some(bolts.Brightness { percent: 67, max: 3, device: "ok_round_up" })
+
+    // Brightness above max_brightness clamps to 100%.
+    assert b.update([bolts.services.BacklightRaw { device: "over", brightness: "999", max_brightness: "100" }])
+    assert fill_state(b).brightness == .Some(bolts.Brightness { percent: 100, max: 100, device: "over" })
+
+    // Oversized sysfs text is rejected.
+    let huge = ""
+    for _ in 0..80 { huge.push("1") }
+    assert bolts.services.parse_sysfs_u32(huge) is .None
+}
+
+test "TempDir fake sysfs scan_with bounded regular reads and write_sysfs_with fallback" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-bl")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/acpi_video0")?
+        std.sys.Fs.make_dir_all("$root/intel_backlight")?
+        std.sys.write_text("$root/acpi_video0/max_brightness", "15\n")?
+        std.sys.write_text("$root/acpi_video0/brightness", "10\n")?
+        std.sys.write_text("$root/intel_backlight/max_brightness", "1000\n")?
+        std.sys.write_text("$root/intel_backlight/brightness", "250\n")?
+
+        let b = bolts.services.Brightness.new(root)
+        let changed = b.scan_with(
+            { p =>
+                let entries = std.sys.Fs.list(p) catch { std.sys.IoError { .. } => return [] }
+                [e.name.clone() for e in entries]
+            }
+            { p =>
+                let bytes = std.sys.Fs.read_regular_bounded(p, bolts.services.MAX_SYSFS_BYTES) catch { std.sys.IoError { .. } => return .None }
+                let text = bytes.to_str() catch { std.Malformed { .. } => return .None }
+                .Some(text)
+            }
+        )
+        assert changed
+        assert fill_state(b).brightness == .Some(bolts.Brightness { percent: 25, max: 1000, device: "intel_backlight" })
+
+        // Write fallback updates the fake sysfs file, state, and OSD.
+        assert b.write_sysfs_with(80, 1_000_000_000, { path, content =>
+            let ok = true
+            std.sys.write_text(path, content) catch { std.sys.IoError { .. } => { ok = false } }
+            ok
+        })
+        assert std.text.trim(std.sys.Fs.read_text("$root/intel_backlight/brightness")?) == "800"
+        let st = fill_state(b)
+        assert st.brightness == .Some(bolts.Brightness { percent: 80, max: 1000, device: "intel_backlight" })
+        assert st.osd == .Some(bolts.Osd { kind: .Brightness, label: "intel_backlight", percent: 80 })
+    }
+}
+
+test "SetBrightness, StepBrightness clamping, OSD 1.5s expiry, and preserving non-brightness OSD" {
+    let bus = dbus.Connection.new()
+    let b = bolts.services.Brightness.new()
+    // No backlight -> actions return false.
+    assert !b.act(mut bus, .SetBrightness { percent: 50 }, 0)
+    assert !b.act(mut bus, .StepBrightness { delta: 10 }, 0)
+
+    let _ = b.update([bolts.services.BacklightRaw { device: "intel_backlight", brightness: "500", max_brightness: "1000" }])
+
+    // SetBrightness clamps above 100.
+    assert b.act(mut bus, .SetBrightness { percent: 150 }, 1_000_000_000)
+    assert fill_state(b).brightness == .Some(bolts.Brightness { percent: 100, max: 1000, device: "intel_backlight" })
+    assert fill_state(b).osd == .Some(bolts.Osd { kind: .Brightness, label: "intel_backlight", percent: 100 })
+
+    // StepBrightness clamps at 0.
+    assert b.act(mut bus, .StepBrightness { delta: -120 }, 2_000_000_000)
+    assert fill_state(b).brightness == .Some(bolts.Brightness { percent: 0, max: 1000, device: "intel_backlight" })
+    assert b.wake_at() == .Some(3_500_000_000)
+
+    // Before 1.5s, OSD stays.
+    assert !b.wake(mut bus, 3_499_999_999)
+    assert fill_state(b).osd.is_some()
+
+    // At 1.5s, OSD clears.
+    assert b.wake(mut bus, 3_500_000_000)
+    assert fill_state(b).osd is .None
+
+    // Does not clobber a Volume OSD when brightness OSD is inactive.
+    let s = empty_state()
+    s.osd = .Some(bolts.Osd { kind: .Volume, label: "Speakers", percent: 60 })
+    let pics = bolts.services.Pictures.new()
+    b.fill(mut pics, mut s)
+    assert s.osd == .Some(bolts.Osd { kind: .Volume, label: "Speakers", percent: 60 })
+}
+
+test "real dbus-daemon: Brightness writes via org.freedesktop.login1.Session.SetBrightness" {
+    provide { std.sys.Host } {
+        let d = bolts.services.battery_tests.Daemon.start()?
+        defer d.stop()
+        let logind = d.join()?
+        defer logind.leave()
+        logind.bus.export(LOGIND_SESSION_PATH, dbus.Interface {
+            name: LOGIND_SESSION.clone()
+            methods: [
+                dbus.Method { name: "SetBrightness", takes: [("subsystem", "s"), ("name", "s"), ("brightness", "u")] }
+            ]
+        })?
+        logind.bus.request_name(LOGIND, dbus.NameOptions {})?
+        let _ = logind.settle()?
+
+        let shell = d.join()?
+        defer shell.leave()
+        let _ = shell.settle()?
+
+        let b = bolts.services.Brightness.new()
+        let _ = b.update([bolts.services.BacklightRaw { device: "intel_backlight", brightness: "400", max_brightness: "800" }])
+
+        assert b.act(mut shell.bus, .SetBrightness { percent: 75 }, 1_000_000_000)
+        assert b.act(mut shell.bus, .StepBrightness { delta: -25 }, 2_000_000_000)
+
+        let received: Vec<(str, str, u32)> = []
+        for _ in 0..4 {
+            for e in shell.settle()? { let _ = b.handle(mut shell.bus, e, 2_000_000_000) }
+            for e in logind.settle()? {
+                if e is .Call { message } && message.member == "SetBrightness" {
+                    let sub = (message.body[0].str() ?? "").to_owned()
+                    let name = (message.body[1].str() ?? "").to_owned()
+                    let val = message.body[2].u32() ?? 0
+                    received.push((sub, name, val))
+                    logind.bus.reply(message, [])?
+                }
+            }
+        }
+        assert received == [("backlight", "intel_backlight", 600), ("backlight", "intel_backlight", 400)]
+    }
+}

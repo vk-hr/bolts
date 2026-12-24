@@ -1,0 +1,595 @@
+/// BlueZ over the system bus, with an exported `org.bluez.Agent1` for pairing prompts.
+/// See docs/specs/controls.md and docs/specs/services.md.
+namespace bolts.services
+
+const BLUEZ: str = "org.bluez"
+const BLUEZ_PATH: str = "/org/bluez"
+const BLUEZ_ADAPTER: str = "org.bluez.Adapter1"
+const BLUEZ_DEVICE: str = "org.bluez.Device1"
+const BLUEZ_BATTERY: str = "org.bluez.Battery1"
+const BLUEZ_AGENT_MGR: str = "org.bluez.AgentManager1"
+const BLUEZ_AGENT: str = "org.bluez.Agent1"
+const BT_AGENT_PATH: str = "/org/bolts/BluetoothAgent"
+const OBJ_MANAGER: str = "org.freedesktop.DBus.ObjectManager"
+const DBUS_NAME: str = "org.freedesktop.DBus"
+const DBUS_PATH: str = "/org/freedesktop/DBus"
+
+const BT_ICON_SIZE: u32 = 20
+const MAX_BT_ADAPTERS: u64 = 8
+const MAX_BT_DEVICES: u64 = 128
+
+const BT_SECOND: u64 = 1_000_000_000
+const BT_CALL_TIMEOUT: u64 = 5 * BT_SECOND
+const BT_PROMPT_TIMEOUT: u64 = 30 * BT_SECOND
+
+/// Owns `bluetooth` in [[bolts.State]]. Make a new one on every connection to the system bus.
+pub struct Bluetooth {
+    priv owner: str = ""
+    priv finding_owner: u32 = 0
+    priv loading_objects: u32 = 0
+    priv adapters: Vec<BtAdapter> = []
+    priv devices: Vec<BtTrackedDevice> = []
+    priv prompt: Option<PendingBtPrompt> = .None
+    priv pending: Vec<PendingBtCall> = []
+    priv shown: ShownBt = ShownBt {}
+}
+
+priv struct BtAdapter {
+    path: str
+    powered: bool = false
+    discovering: bool = false
+}
+
+priv struct BtTrackedDevice {
+    path: str
+    adapter: str = ""
+    address: str = ""
+    alias: str = ""
+    name: str = ""
+    icon: Option<Source> = .None
+    connected: bool = false
+    paired: bool = false
+    trusted: bool = false
+    battery: Option<u32> = .None
+}
+
+priv struct PendingBtPrompt {
+    message: dbus.Message
+    prompt: bolts.BtPrompt
+    deadline: u64
+}
+
+@derive(Copy)
+priv struct PendingBtCall {
+    serial: u32
+    deadline: u64
+}
+
+@derive(Eq)
+priv struct ShownBtDevice {
+    device: bolts.BtDevice
+    icon: Option<Source>
+}
+
+@derive(Eq)
+priv struct ShownBt {
+    powered: bool = false
+    discovering: bool = false
+    devices: Vec<ShownBtDevice> = []
+    prompt: Option<bolts.BtPrompt> = .None
+}
+
+/// Follows BlueZ on the system bus and exports `/org/bolts/BluetoothAgent` (`org.bluez.Agent1`).
+pub fn Bluetooth.new(mut bus: dbus.Connection) -> Bluetooth fails { dbus.Invalid } {
+    bus.export(BT_AGENT_PATH, dbus.Interface {
+        name: BLUEZ_AGENT.clone()
+        methods: [
+            dbus.Method { name: "Release" }
+            dbus.Method { name: "RequestPinCode", takes: [("device", "o")], returns: [("pincode", "s")] }
+            dbus.Method { name: "DisplayPinCode", takes: [("device", "o"), ("pincode", "s")] }
+            dbus.Method { name: "RequestPasskey", takes: [("device", "o")], returns: [("passkey", "u")] }
+            dbus.Method { name: "DisplayPasskey", takes: [("device", "o"), ("passkey", "u"), ("entered", "q")] }
+            dbus.Method { name: "RequestConfirmation", takes: [("device", "o"), ("passkey", "u")] }
+            dbus.Method { name: "RequestAuthorization", takes: [("device", "o")] }
+            dbus.Method { name: "AuthorizeService", takes: [("device", "o"), ("uuid", "s")] }
+            dbus.Method { name: "Cancel" }
+        ]
+    })?
+    bus.add_match(bt_owner_rule())?
+    bus.add_match(bt_iface_added_rule())?
+    bus.add_match(bt_iface_removed_rule())?
+    bus.add_match(bt_props_changed_rule())?
+    let finding_owner = bus.call(dbus.Call {
+        to: DBUS_NAME.clone(), path: DBUS_PATH.clone(), interface: DBUS_NAME.clone()
+        member: "GetNameOwner", body: [.Str(BLUEZ.clone())]
+    })?
+    Bluetooth { finding_owner }
+}
+
+/// Unexports the pairing agent and removes match rules.
+pub fn Bluetooth.close(move b: Bluetooth, mut bus: dbus.Connection) {
+    if b.owner != "" {
+        let serial = bus.call(dbus.Call {
+            to: b.owner.clone(), path: BLUEZ_PATH.clone(), interface: BLUEZ_AGENT_MGR.clone()
+            member: "UnregisterAgent", body: [.Path(BT_AGENT_PATH.clone())]
+        }) catch { dbus.Invalid { .. } => 0 }
+        bus.forget(serial)
+    }
+    if b.prompt is .Some(p) {
+        bus.reply_error(p.message, "org.bluez.Error.Canceled", "Shutting down") ?? ()
+    }
+    bus.forget(b.finding_owner)
+    bus.forget(b.loading_objects)
+    for p in b.pending { bus.forget(p.serial) }
+    bus.unexport(BT_AGENT_PATH, BLUEZ_AGENT)
+    bus.remove_match(bt_owner_rule()) ?? ()
+    bus.remove_match(bt_iface_added_rule()) ?? ()
+    bus.remove_match(bt_iface_removed_rule()) ?? ()
+    bus.remove_match(bt_props_changed_rule()) ?? ()
+}
+
+/// Takes in an event of the connection. Returns whether [[Bluetooth.fill]] gives something else now.
+pub fn Bluetooth.handle(mut b: Bluetooth, mut bus: dbus.Connection, event: dbus.Event, now: u64) -> bool {
+    let dirty = false
+    match event {
+        .Reply { serial, result } if serial == b.finding_owner => {
+            b.finding_owner = 0
+            let owner = match result { .Ok(body) if body.len() == 1 => (body[0].str() ?? "").to_owned(), _ => "" }
+            dirty = b.set_owner(mut bus, owner, now)
+        }
+        .Reply { serial, result } if serial == b.loading_objects => {
+            b.loading_objects = 0
+            b.remove_pending(serial)
+            if result is .Ok(body) && body.len() == 1 {
+                b.adapters.clear()
+                b.devices.clear()
+                b.apply_managed_objects(body[0])
+                dirty = true
+            }
+        }
+        .Reply { serial, .. } => {
+            b.remove_pending(serial)
+        }
+        .Signal { message } if message.sender == DBUS_NAME && message.named(DBUS_NAME, "NameOwnerChanged") => {
+            if message.signature() == "sss" && message.body[0].str() == .Some(BLUEZ) {
+                let owner = (message.body[2].str() ?? "").to_owned()
+                dirty = b.set_owner(mut bus, owner, now)
+            }
+        }
+        .Signal { message } if b.owner != "" && message.sender == b.owner => {
+            if message.named(OBJ_MANAGER, "InterfacesAdded") && message.body.len() == 2 {
+                if message.body[0].str() is .Some(path) && is_bt_path(path) {
+                    if b.apply_interfaces(path.to_owned(), message.body[1]) { dirty = true }
+                }
+            } else if message.named(OBJ_MANAGER, "InterfacesRemoved") && message.body.len() == 2 {
+                if message.body[0].str() is .Some(path) && is_bt_path(path) {
+                    if b.remove_interfaces(path.to_owned(), message.body[1].strs()) { dirty = true }
+                }
+            } else if message.named(DBUS_PROPERTIES, "PropertiesChanged") && message.signature() == "sa{sv}as" {
+                if message.body[0].str() is .Some(iface) && is_bt_path(message.path) {
+                    if b.apply_interface_props(message.path.clone(), iface.to_owned(), message.body[1]) { dirty = true }
+                }
+            }
+        }
+        .Call { message } if message.path == BT_AGENT_PATH && (message.interface == BLUEZ_AGENT || message.interface == "") => {
+            if b.owner != "" && message.sender == b.owner {
+                dirty = b.serve_agent(mut bus, message, now)
+            } else {
+                bus.reply_error(message, "org.bluez.Error.Rejected", "Unexpected caller") ?? ()
+            }
+        }
+        _ => ()
+    }
+    if !dirty { return false }
+    b.update_shown()
+}
+
+pub fn Bluetooth.fill(b: Bluetooth, mut pictures: Pictures, mut state: bolts.State) {
+    let devices: Vec<bolts.BtDevice> = []
+    for s in b.shown.devices {
+        let d = s.device.clone()
+        if s.icon is .Some(src) { d.icon = pictures.number(src, BT_ICON_SIZE) }
+        devices.push(move d)
+    }
+    state.bluetooth = bolts.Bluetooth {
+        powered: b.shown.powered
+        discovering: b.shown.discovering
+        devices
+        prompt: b.shown.prompt.clone()
+    }
+}
+
+/// Handles Bluetooth actions including `RespondBluetooth`.
+pub fn Bluetooth.act(mut b: Bluetooth, mut bus: dbus.Connection, action: bolts.Action, now: u64) -> bool {
+    match action {
+        .RespondBluetooth { accept, text } => b.respond_prompt(mut bus, accept, text)
+        .SetBluetoothPowered { powered } => {
+            if b.owner == "" || b.adapters.is_empty() { return false }
+            let path = b.adapters[0].path.clone()
+            let serial = bus.call(dbus.Call {
+                to: b.owner.clone(), path, interface: DBUS_PROPERTIES.clone()
+                member: "Set", body: [.Str(BLUEZ_ADAPTER.clone()), .Str("Powered"), dbus.variant(.Bool(powered))]
+            }) catch { dbus.Invalid { .. } => return false }
+            b.track_call(serial, now + BT_CALL_TIMEOUT)
+            false
+        }
+        .ScanBluetooth { active } => {
+            if b.owner == "" || b.adapters.is_empty() { return false }
+            let path = b.adapters[0].path.clone()
+            let member = if active { "StartDiscovery" } else { "StopDiscovery" }
+            let serial = bus.call(dbus.Call {
+                to: b.owner.clone(), path, interface: BLUEZ_ADAPTER.clone(), member: member.clone()
+            }) catch { dbus.Invalid { .. } => return false }
+            b.track_call(serial, now + BT_CALL_TIMEOUT)
+            false
+        }
+        .ConnectBluetooth { address } => b.call_device(mut bus, address, "Connect", now)
+        .DisconnectBluetooth { address } => b.call_device(mut bus, address, "Disconnect", now)
+        .PairBluetooth { address } => b.call_device(mut bus, address, "Pair", now)
+        .RemoveBluetooth { address } => {
+            if b.owner == "" { return false }
+            let idx = b.find_device_by_address(address) ?? { return false }
+            let dev_path = b.devices[idx].path.clone()
+            let adapter_path = if b.devices[idx].adapter != "" { b.devices[idx].adapter.clone() }
+                else if !b.adapters.is_empty() { b.adapters[0].path.clone() }
+                else { return false }
+            let serial = bus.call(dbus.Call {
+                to: b.owner.clone(), path: adapter_path, interface: BLUEZ_ADAPTER.clone()
+                member: "RemoveDevice", body: [.Path(dev_path)]
+            }) catch { dbus.Invalid { .. } => return false }
+            b.track_call(serial, now + BT_CALL_TIMEOUT)
+            false
+        }
+        _ => false
+    }
+}
+
+/// When to call [[Bluetooth.wake]] next (pairing prompt 30s timeout or pending D-Bus call timeout).
+pub fn Bluetooth.wake_at(b: Bluetooth) -> Option<u64> {
+    let at: Option<u64> = if b.prompt is .Some(p) { .Some(p.deadline) } else { .None }
+    for p in b.pending {
+        at = .Some(std.num.min(at ?? p.deadline, p.deadline))
+    }
+    at
+}
+
+/// Expires timed-out pairing prompts (30s) and forgets hung D-Bus calls (5s).
+pub fn Bluetooth.wake(mut b: Bluetooth, mut bus: dbus.Connection, now: u64) -> bool {
+    let changed = false
+    let i: u64 = 0
+    while i < b.pending.len() {
+        if b.pending[i].deadline <= now {
+            let p = b.pending.remove(i) catch { std.NotFound { .. } => break }
+            if p.serial == b.loading_objects { b.loading_objects = 0 }
+            bus.forget(p.serial)
+        } else {
+            i += 1
+        }
+    }
+    if b.prompt is .Some(p) && p.deadline <= now {
+        let taken = std.mem.replace(mut b.prompt, .None)
+        if taken is .Some(expired) {
+            bus.reply_error(expired.message, "org.bluez.Error.Canceled", "Pairing prompt timed out") ?? ()
+            changed = true
+        }
+    }
+    if !changed { return false }
+    b.update_shown()
+}
+
+// --- Internal helpers ---
+
+priv fn Bluetooth.set_owner(mut b: Bluetooth, mut bus: dbus.Connection, owner: str, now: u64) -> bool {
+    if owner == b.owner { return false }
+    b.adapters.clear()
+    b.devices.clear()
+    if std.mem.replace(mut b.prompt, .None) is .Some(old) {
+        bus.reply_error(old.message, "org.bluez.Error.Canceled", "BlueZ restarted") ?? ()
+    }
+    bus.forget(b.loading_objects)
+    b.loading_objects = 0
+    loop {
+        let p = b.pending.pop() catch { std.NotFound { .. } => break }
+        bus.forget(p.serial)
+    }
+    b.owner = owner.clone()
+    if owner == "" { return true }
+
+    let load_serial = bus.call(dbus.Call {
+        to: owner.clone(), path: "/", interface: OBJ_MANAGER.clone(), member: "GetManagedObjects"
+    }) catch { dbus.Invalid { .. } => 0 }
+    b.loading_objects = load_serial
+    b.track_call(load_serial, now + BT_CALL_TIMEOUT)
+
+    let reg_serial = bus.call(dbus.Call {
+        to: owner.clone(), path: BLUEZ_PATH.clone(), interface: BLUEZ_AGENT_MGR.clone()
+        member: "RegisterAgent", body: [.Path(BT_AGENT_PATH.clone()), .Str("KeyboardDisplay")]
+    }) catch { dbus.Invalid { .. } => 0 }
+    b.track_call(reg_serial, now + BT_CALL_TIMEOUT)
+    true
+}
+
+priv fn Bluetooth.serve_agent(mut b: Bluetooth, mut bus: dbus.Connection, m: dbus.Message, now: u64) -> bool {
+    match m.member.clone() {
+        "Release" => {
+            bus.reply(m, []) ?? ()
+            b.cancel_prompt(mut bus)
+        }
+        "Cancel" => {
+            bus.reply(m, []) ?? ()
+            b.cancel_prompt(mut bus)
+        }
+        "DisplayPinCode" | "DisplayPasskey" | "AuthorizeService" => {
+            bus.reply(m, []) ?? ()
+            false
+        }
+        "RequestConfirmation" => {
+            let dev_path = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+            let passkey = if m.arg(1) is .Some(v) { v.u32() ?? 0 } else { 0 }
+            let (address, name) = b.device_identity(dev_path)
+            b.set_prompt(mut bus, m, bolts.BtPrompt { address, name, kind: .Confirm, code: .Some(format_passkey(passkey)) }, now)
+        }
+        "RequestPinCode" => {
+            let dev_path = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+            let (address, name) = b.device_identity(dev_path)
+            b.set_prompt(mut bus, m, bolts.BtPrompt { address, name, kind: .Pin, code: .None }, now)
+        }
+        "RequestPasskey" => {
+            let dev_path = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+            let (address, name) = b.device_identity(dev_path)
+            b.set_prompt(mut bus, m, bolts.BtPrompt { address, name, kind: .Passkey, code: .None }, now)
+        }
+        "RequestAuthorization" => {
+            let dev_path = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+            let (address, name) = b.device_identity(dev_path)
+            b.set_prompt(mut bus, m, bolts.BtPrompt { address, name, kind: .Authorize, code: .None }, now)
+        }
+        _ => false
+    }
+}
+
+priv fn Bluetooth.set_prompt(mut b: Bluetooth, mut bus: dbus.Connection, m: dbus.Message, move prompt: bolts.BtPrompt, now: u64) -> bool {
+    if std.mem.replace(mut b.prompt, .None) is .Some(prev) {
+        bus.reply_error(prev.message, "org.bluez.Error.Canceled", "Superseded") ?? ()
+    }
+    b.prompt = .Some(PendingBtPrompt { message: m.clone(), prompt, deadline: now + BT_PROMPT_TIMEOUT })
+    true
+}
+
+priv fn Bluetooth.cancel_prompt(mut b: Bluetooth, mut bus: dbus.Connection) -> bool {
+    if std.mem.replace(mut b.prompt, .None) is .Some(prev) {
+        bus.reply_error(prev.message, "org.bluez.Error.Canceled", "Canceled by BlueZ") ?? ()
+        return true
+    }
+    false
+}
+
+priv fn Bluetooth.respond_prompt(mut b: Bluetooth, mut bus: dbus.Connection, accept: bool, text: str) -> bool {
+    let .Some(pending) = std.mem.replace(mut b.prompt, .None) else { return false }
+    if !accept {
+        bus.reply_error(pending.message, "org.bluez.Error.Rejected", "Rejected by user") ?? ()
+        return b.update_shown()
+    }
+    match pending.prompt.kind {
+        .Confirm | .Authorize => bus.reply(pending.message, []) ?? ()
+        .Pin => bus.reply(pending.message, [.Str(plain_line(text))]) ?? ()
+        .Passkey => {
+            let parsed = std.num.parse_u64(std.text.trim(text)) catch { std.Malformed { .. } => 1_000_000, std.Overflow { .. } => 1_000_000 }
+            if parsed <= 999_999 {
+                bus.reply(pending.message, [.Uint32(parsed.to_u32())]) ?? ()
+            } else {
+                bus.reply_error(pending.message, "org.bluez.Error.Rejected", "Invalid passkey") ?? ()
+            }
+        }
+    }
+    b.update_shown()
+}
+
+priv fn Bluetooth.call_device(mut b: Bluetooth, mut bus: dbus.Connection, address: str, member: str, now: u64) -> bool {
+    if b.owner == "" { return false }
+    let idx = b.find_device_by_address(address) ?? { return false }
+    let path = b.devices[idx].path.clone()
+    let serial = bus.call(dbus.Call {
+        to: b.owner.clone(), path, interface: BLUEZ_DEVICE.clone(), member: member.clone()
+    }) catch { dbus.Invalid { .. } => return false }
+    b.track_call(serial, now + BT_CALL_TIMEOUT)
+    false
+}
+
+priv fn Bluetooth.find_device_by_address(b: Bluetooth, address: str) -> Option<u64> {
+    b.devices.find_index({ d => d.address == address })
+}
+
+priv fn Bluetooth.device_identity(b: Bluetooth, path: str) -> (str, str) {
+    for d in b.devices {
+        if d.path == path {
+            let name = display_device_name(d)
+            return (d.address.clone(), name)
+        }
+    }
+    (plain_line(path), plain_line(path))
+}
+
+priv fn Bluetooth.apply_managed_objects(mut b: Bluetooth, root: dbus.Value) {
+    let entries = root.entries() ?? []
+    let count: u64 = 0
+    for e in entries {
+        if count >= MAX_BT_DEVICES + MAX_BT_ADAPTERS { break }
+        if e.key.str() is .Some(path) && is_bt_path(path) {
+            let _ = b.apply_interfaces(path.to_owned(), e.value)
+            count += 1
+        }
+    }
+}
+
+priv fn Bluetooth.apply_interfaces(mut b: Bluetooth, path: str, ifaces: dbus.Value) -> bool {
+    let changed = false
+    for e in ifaces.entries() ?? [] {
+        if e.key.str() is .Some(iface) {
+            if b.apply_interface_props(path, iface.to_owned(), e.value) { changed = true }
+        }
+    }
+    changed
+}
+
+priv fn Bluetooth.apply_interface_props(mut b: Bluetooth, path: str, iface: str, props: dbus.Value) -> bool {
+    if iface == BLUEZ_ADAPTER {
+        if b.adapters.find_index({ a => a.path == path }) is .Some(idx) {
+            update_adapter(mut b.adapters[idx], props)
+            return true
+        }
+        if b.adapters.len() >= MAX_BT_ADAPTERS { return false }
+        let a = BtAdapter { path: path.clone() }
+        update_adapter(mut a, props)
+        b.adapters.push(move a)
+        true
+    } else if iface == BLUEZ_DEVICE {
+        if b.devices.find_index({ d => d.path == path }) is .Some(idx) {
+            update_device(mut b.devices[idx], props)
+            return true
+        }
+        if b.devices.len() >= MAX_BT_DEVICES { return false }
+        let d = BtTrackedDevice { path: path.clone() }
+        update_device(mut d, props)
+        b.devices.push(move d)
+        true
+    } else if iface == BLUEZ_BATTERY {
+        if b.devices.find_index({ d => d.path == path }) is .Some(idx) {
+            update_battery(mut b.devices[idx], props)
+            return true
+        }
+        if b.devices.len() >= MAX_BT_DEVICES { return false }
+        let d = BtTrackedDevice { path: path.clone() }
+        update_battery(mut d, props)
+        b.devices.push(move d)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Bluetooth.remove_interfaces(mut b: Bluetooth, path: str, ifaces: Vec<str>) -> bool {
+    let changed = false
+    for iface in ifaces {
+        if iface == BLUEZ_ADAPTER {
+            let before = b.adapters.len()
+            b.adapters.retain { a => a.path != path }
+            if b.adapters.len() != before { changed = true }
+        } else if iface == BLUEZ_DEVICE {
+            let before = b.devices.len()
+            b.devices.retain { d => d.path != path }
+            if b.devices.len() != before { changed = true }
+        } else if iface == BLUEZ_BATTERY {
+            if b.devices.find_index({ d => d.path == path }) is .Some(idx) && b.devices[idx].battery.is_some() {
+                b.devices[idx].battery = .None
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn Bluetooth.track_call(mut b: Bluetooth, serial: u32, deadline: u64) {
+    if serial == 0 { return }
+    b.pending.push(PendingBtCall { serial, deadline })
+}
+
+priv fn Bluetooth.remove_pending(mut b: Bluetooth, serial: u32) {
+    b.pending.retain { p => p.serial != serial }
+}
+
+priv fn Bluetooth.update_shown(mut b: Bluetooth) -> bool {
+    let fresh = b.read_state()
+    if fresh == b.shown { return false }
+    b.shown = move fresh
+    true
+}
+
+priv fn Bluetooth.read_state(b: Bluetooth) -> ShownBt {
+    if b.owner == "" { return ShownBt {} }
+    let powered = if !b.adapters.is_empty() { b.adapters[0].powered } else { false }
+    let discovering = if !b.adapters.is_empty() { b.adapters[0].discovering } else { false }
+    let devices: Vec<ShownBtDevice> = []
+    for d in b.devices {
+        if d.address == "" { continue }
+        devices.push(ShownBtDevice {
+            device: bolts.BtDevice {
+                address: d.address.clone()
+                name: display_device_name(d)
+                connected: d.connected
+                paired: d.paired
+                trusted: d.trusted
+                battery: d.battery
+            }
+            icon: d.icon.clone()
+        })
+    }
+    devices.sort_by { a, b =>
+        if a.device.connected != b.device.connected { if a.device.connected { .Less } else { .Greater } }
+        else if a.device.paired != b.device.paired { if a.device.paired { .Less } else { .Greater } }
+        else if a.device.name < b.device.name { .Less }
+        else if a.device.name > b.device.name { .Greater }
+        else if a.device.address < b.device.address { .Less }
+        else if a.device.address > b.device.address { .Greater }
+        else { .Equal }
+    }
+    let prompt: Option<bolts.BtPrompt> = if b.prompt is .Some(p) { .Some(p.prompt.clone()) } else { .None }
+    ShownBt { powered, discovering, devices, prompt }
+}
+
+priv fn update_adapter(mut a: BtAdapter, props: dbus.Value) {
+    if props.get("Powered") is .Some(v) && v.bool() is .Some(val) { a.powered = val }
+    if props.get("Discovering") is .Some(v) && v.bool() is .Some(val) { a.discovering = val }
+}
+
+priv fn update_device(mut d: BtTrackedDevice, props: dbus.Value) {
+    if props.get("Adapter") is .Some(v) && v.str() is .Some(p) && is_bt_path(p) { d.adapter = p.to_owned() }
+    if props.get("Address") is .Some(v) && v.str() is .Some(addr) { d.address = plain_line(addr) }
+    if props.get("Alias") is .Some(v) && v.str() is .Some(alias) { d.alias = plain_line(alias) }
+    if props.get("Name") is .Some(v) && v.str() is .Some(name) { d.name = plain_line(name) }
+    if props.get("Icon") is .Some(v) && v.str() is .Some(icon) { d.icon = bt_icon_source(icon.to_owned()) }
+    if props.get("Connected") is .Some(v) && v.bool() is .Some(val) { d.connected = val }
+    if props.get("Paired") is .Some(v) && v.bool() is .Some(val) { d.paired = val }
+    if props.get("Trusted") is .Some(v) && v.bool() is .Some(val) { d.trusted = val }
+}
+
+priv fn update_battery(mut d: BtTrackedDevice, props: dbus.Value) {
+    if props.get("Percentage") is .Some(v) && v.u32() is .Some(pct) {
+        d.battery = .Some(std.num.min(pct, 100))
+    }
+}
+
+priv fn display_device_name(d: BtTrackedDevice) -> str {
+    if d.alias != "" { d.alias.clone() }
+    else if d.name != "" { d.name.clone() }
+    else { d.address.clone() }
+}
+
+priv fn bt_icon_source(raw: str) -> Option<Source> {
+    let b: [u8] = raw
+    if b.len() == 0 || b.len() > 255 || b.any({ c => c == '/' || c < 0x20 || c == 0x7f }) { return .None }
+    .Some(.Icon { name: raw.clone(), app: false })
+}
+
+priv fn format_passkey(passkey: u32) -> str {
+    let s = "${passkey % 1_000_000}"
+    let out = ""
+    while out.len() + s.len() < 6 { out.push("0") }
+    out.push(s)
+    out
+}
+
+priv fn is_bt_path(p: str) -> bool { p.len() > 1 && std.text.starts_with(p, "/") }
+
+priv fn bt_owner_rule() -> dbus.Match {
+    dbus.Match { sender: DBUS_NAME.clone(), path: DBUS_PATH.clone(), interface: DBUS_NAME.clone(), member: "NameOwnerChanged", arg0: BLUEZ.clone() }
+}
+priv fn bt_iface_added_rule() -> dbus.Match {
+    dbus.Match { sender: BLUEZ.clone(), interface: OBJ_MANAGER.clone(), member: "InterfacesAdded" }
+}
+priv fn bt_iface_removed_rule() -> dbus.Match {
+    dbus.Match { sender: BLUEZ.clone(), interface: OBJ_MANAGER.clone(), member: "InterfacesRemoved" }
+}
+priv fn bt_props_changed_rule() -> dbus.Match {
+    dbus.Match { sender: BLUEZ.clone(), interface: DBUS_PROPERTIES.clone(), member: "PropertiesChanged" }
+}

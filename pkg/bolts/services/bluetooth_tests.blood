@@ -1,0 +1,527 @@
+/// Unit and private dbus-daemon tests for [[bolts.services.Bluetooth]].
+namespace bolts.services.bluetooth_tests
+
+const BUS: str = "org.freedesktop.DBus"
+const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+const OBJ_MANAGER: str = "org.freedesktop.DBus.ObjectManager"
+const BLUEZ: str = "org.bluez"
+const BLUEZ_PATH: str = "/org/bluez"
+const BLUEZ_ADAPTER: str = "org.bluez.Adapter1"
+const BLUEZ_DEVICE: str = "org.bluez.Device1"
+const BLUEZ_BATTERY: str = "org.bluez.Battery1"
+const BLUEZ_AGENT_MGR: str = "org.bluez.AgentManager1"
+const BLUEZ_AGENT: str = "org.bluez.Agent1"
+const BT_AGENT_PATH: str = "/org/bolts/BluetoothAgent"
+
+fn empty_state() -> bolts.State {
+    bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+}
+
+fn shown(b: bolts.services.Bluetooth) -> (bolts.Bluetooth, Vec<bolts.services.Load>) {
+    let s = empty_state()
+    let pictures = bolts.services.Pictures.new()
+    pictures.begin()
+    b.fill(mut pictures, mut s)
+    let _ = pictures.end()
+    let loads: Vec<bolts.services.Load> = []
+    while pictures.next() is .Some(l) {
+        pictures.done(l.id, true)
+        loads.push(l)
+    }
+    (s.bluetooth, loads)
+}
+
+fn ifaces_dict(move entries: Vec<(str, Vec<(str, dbus.Value)>)>) -> dbus.Value {
+    let out: Vec<dbus.Entry> = []
+    for (iface, props) in move entries {
+        out.push(dbus.Entry { key: .Str(iface), value: dbus.dict(move props) })
+    }
+    .Dict { key: "s", value: "a{sv}", entries: move out }
+}
+
+fn managed_objects(move objects: Vec<(str, Vec<(str, Vec<(str, dbus.Value)>)>)>) -> dbus.Value {
+    let out: Vec<dbus.Entry> = []
+    for (path, ifaces) in move objects {
+        out.push(dbus.Entry { key: .Path(path), value: ifaces_dict(move ifaces) })
+    }
+    .Dict { key: "o", value: "a{sa{sv}}", entries: move out }
+}
+
+// --- Fake BlueZ bus for unit tests ---
+
+struct FakeBtCall {
+    path: str
+    interface: str
+    member: str
+    body: Vec<dbus.Value>
+}
+
+struct FakeReply {
+    reply_to: u32
+    error: str
+    body: Vec<dbus.Value>
+}
+
+struct FakeBluez {
+    bus: dbus.Connection
+    owner: str = ""
+    objects: dbus.Value = managed_objects([])
+    calls: Vec<FakeBtCall> = []
+    replies: Vec<FakeReply> = []
+    next_serial: u32 = 100
+}
+
+fn FakeBluez.new() -> FakeBluez fails { dbus.Ended } {
+    let bus = dbus.Connection.new()
+    bus.feed(std.bytes.of_str("DATA\r\nOK 0123456789abcdef0123456789abcdef\r\n"))
+    assert bus.next()? is .None
+    bus.sent(bus.output().len())
+    FakeBluez { bus }
+}
+
+fn FakeBluez.own(mut f: FakeBluez, owner: str) fails { dbus.Invalid } {
+    let old = f.owner.clone()
+    f.owner = owner.clone()
+    let m = dbus.Message {
+        kind: .Signal, serial: 1, sender: BUS.clone(), path: "/org/freedesktop/DBus"
+        interface: BUS.clone(), member: "NameOwnerChanged"
+        body: [.Str(BLUEZ.clone()), .Str(old), .Str(owner.clone())]
+    }
+    f.bus.feed(m.encode(.Little)?.view_of())
+}
+
+fn FakeBluez.emit_added(mut f: FakeBluez, path: str, move ifaces: Vec<(str, Vec<(str, dbus.Value)>)>) fails { dbus.Invalid } {
+    let m = dbus.Message {
+        kind: .Signal, serial: 1, sender: f.owner.clone(), path: "/"
+        interface: OBJ_MANAGER.clone(), member: "InterfacesAdded"
+        body: [.Path(path.clone()), ifaces_dict(move ifaces)]
+    }
+    f.bus.feed(m.encode(.Little)?.view_of())
+}
+
+fn FakeBluez.emit_removed(mut f: FakeBluez, path: str, ifaces: [str]) fails { dbus.Invalid } {
+    let m = dbus.Message {
+        kind: .Signal, serial: 1, sender: f.owner.clone(), path: "/"
+        interface: OBJ_MANAGER.clone(), member: "InterfacesRemoved"
+        body: [.Path(path.clone()), dbus.strs(ifaces)]
+    }
+    f.bus.feed(m.encode(.Little)?.view_of())
+}
+
+fn FakeBluez.prop_changed(mut f: FakeBluez, path: str, interface: str, move changed: Vec<(str, dbus.Value)>) fails { dbus.Invalid } {
+    let m = dbus.Message {
+        kind: .Signal, serial: 1, sender: f.owner.clone(), path: path.clone()
+        interface: PROPERTIES.clone(), member: "PropertiesChanged"
+        body: [.Str(interface.clone()), dbus.dict(move changed), dbus.strs([])]
+    }
+    f.bus.feed(m.encode(.Little)?.view_of())
+}
+
+fn FakeBluez.call_agent(mut f: FakeBluez, sender: str, member: str, move body: Vec<dbus.Value>) -> u32 fails { dbus.Invalid } {
+    let serial = f.next_serial
+    f.next_serial += 1
+    let m = dbus.Message {
+        kind: .Call, serial, sender: sender.clone(), path: BT_AGENT_PATH.clone()
+        interface: BLUEZ_AGENT.clone(), member: member.clone(), body
+    }
+    f.bus.feed(m.encode(.Little)?.view_of())
+    serial
+}
+
+fn FakeBluez.events(mut f: FakeBluez) -> Vec<dbus.Event> fails { dbus.Ended, dbus.Invalid } {
+    let sent = f.bus.output().view_of().to_vec()
+    f.bus.sent(sent.len())
+    let at: u64 = 0
+    while at < sent.len() {
+        let size = dbus.Message.size(sent[at..])? ?? sent.len()
+        if dbus.Message.decode(sent[at..at + size])? is .Some(m) {
+            if m.kind == .Call {
+                f.answer(m)?
+            } else if m.kind == .Return || m.kind == .Error {
+                f.replies.push(FakeReply { reply_to: m.reply_to, error: m.error.clone(), body: m.body.clone() })
+            }
+        }
+        at += size
+    }
+    let out: Vec<dbus.Event> = []
+    while f.bus.next()? is .Some(e) { out.push(e) }
+    out
+}
+
+priv fn FakeBluez.answer(mut f: FakeBluez, m: dbus.Message) fails { dbus.Invalid } {
+    let first = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    let body: Vec<dbus.Value> = []
+    let err: Option<(str, str)> = .None
+    match m.member {
+        "AddMatch" | "RemoveMatch" => ()
+        "GetNameOwner" => {
+            if first == BLUEZ && f.owner != "" { body.push(.Str(f.owner.clone())) }
+            else { err = .Some(("org.freedesktop.DBus.Error.NameHasNoOwner", "no owner")) }
+        }
+        "GetManagedObjects" => {
+            body.push(f.objects.clone())
+        }
+        _ => {
+            f.calls.push(FakeBtCall { path: m.path.clone(), interface: m.interface.clone(), member: m.member.clone(), body: m.body.clone() })
+        }
+    }
+    let reply = match err {
+        .None => dbus.Message { kind: .Return, serial: 1, reply_to: m.serial, sender: m.to.clone(), body }
+        .Some((name, msg)) => dbus.Message { kind: .Error, serial: 1, reply_to: m.serial, sender: m.to.clone(), error: name, body: [.Str(msg)] }
+    }
+    f.bus.feed(reply.encode(.Little)?.view_of())
+}
+
+fn run(mut f: FakeBluez, mut b: bolts.services.Bluetooth, now: u64) -> bool fails { dbus.Ended, dbus.Invalid } {
+    let changed = false
+    loop {
+        let events = f.events()?
+        if events.is_empty() { return changed }
+        for e in events { if b.handle(mut f.bus, e, now) { changed = true } }
+    }
+}
+
+fn typical_objects() -> dbus.Value {
+    managed_objects([
+        ("/org/bluez/hci0", [
+            (BLUEZ_ADAPTER.clone(), [("Powered", .Bool(true)), ("Discovering", .Bool(false))])
+        ])
+        ("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF", [
+            (BLUEZ_DEVICE.clone(), [
+                ("Adapter", .Path("/org/bluez/hci0"))
+                ("Address", .Str("AA:BB:CC:DD:EE:FF"))
+                ("Alias", .Str("WH-1000XM5"))
+                ("Name", .Str("Sony"))
+                ("Icon", .Str("audio-headphones"))
+                ("Connected", .Bool(true))
+                ("Paired", .Bool(true))
+                ("Trusted", .Bool(true))
+            ])
+            (BLUEZ_BATTERY.clone(), [("Percentage", .Byte(85))])
+        ])
+        ("/org/bluez/hci0/dev_11_22_33_44_55_66", [
+            (BLUEZ_DEVICE.clone(), [
+                ("Adapter", .Path("/org/bluez/hci0"))
+                ("Address", .Str("11:22:33:44:55:66"))
+                ("Name", .Str("Keychron"))
+                ("Icon", .Str("input-keyboard"))
+                ("Connected", .Bool(false))
+                ("Paired", .Bool(true))
+                ("Trusted", .Bool(false))
+            ])
+        ])
+    ])
+}
+
+// --- Unit tests ---
+
+test "tracks adapter, devices, battery, icons, InterfacesAdded/Removed, and PropertiesChanged" {
+    let f = FakeBluez.new()?
+    f.owner = ":1.30"
+    f.objects = typical_objects()
+    let b = bolts.services.Bluetooth.new(mut f.bus)?
+    assert run(mut f, mut b, 1000)?
+
+    // Agent1 registered with KeyboardDisplay.
+    assert f.calls.any({ c => c.member == "RegisterAgent" && c.body.len() == 2 && c.body[0].str() == .Some(BT_AGENT_PATH) && c.body[1].str() == .Some("KeyboardDisplay") })
+
+    let (st, loads) = shown(b)
+    assert st.powered && !st.discovering && st.prompt is .None
+    assert st.devices == [
+        bolts.BtDevice { address: "AA:BB:CC:DD:EE:FF", name: "WH-1000XM5", connected: true, paired: true, trusted: true, battery: .Some(85) }
+        bolts.BtDevice { address: "11:22:33:44:55:66", name: "Keychron", connected: false, paired: true, trusted: false, battery: .None }
+    ]
+    assert loads == [
+        bolts.services.Load { id: 1, source: .Icon { name: "audio-headphones", app: false }, size: 20 }
+        bolts.services.Load { id: 2, source: .Icon { name: "input-keyboard", app: false }, size: 20 }
+    ]
+
+    // PropertiesChanged updates Discovering and Battery1.
+    f.prop_changed("/org/bluez/hci0", BLUEZ_ADAPTER, [("Discovering", .Bool(true))])?
+    f.prop_changed("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF", BLUEZ_BATTERY, [("Percentage", .Byte(72))])?
+    assert run(mut f, mut b, 2000)?
+    let (st2, _) = shown(b)
+    assert st2.discovering && st2.devices[0].battery == .Some(72)
+
+    // InterfacesAdded adds a third device; InterfacesRemoved clears battery then removes device.
+    f.emit_added("/org/bluez/hci0/dev_99_88_77_66_55_44", [
+        (BLUEZ_DEVICE.clone(), [("Address", .Str("99:88:77:66:55:44")), ("Connected", .Bool(false)), ("Paired", .Bool(false))])
+    ])?
+    assert run(mut f, mut b, 3000)?
+    assert shown(b).0.devices.len() == 3
+
+    f.emit_removed("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF", [BLUEZ_BATTERY.clone()])?
+    assert run(mut f, mut b, 4000)?
+    assert shown(b).0.devices[0].battery is .None
+
+    f.emit_removed("/org/bluez/hci0/dev_99_88_77_66_55_44", [BLUEZ_DEVICE.clone()])?
+    assert run(mut f, mut b, 5000)?
+    assert shown(b).0.devices.len() == 2
+}
+
+test "Agent1 pairing prompts: confirm, pin, passkey, authorize, cancel, 30s timeout, and spoof rejection" {
+    let f = FakeBluez.new()?
+    f.owner = ":1.30"
+    f.objects = typical_objects()
+    let b = bolts.services.Bluetooth.new(mut f.bus)?
+    let _ = run(mut f, mut b, 0)?
+    f.replies.clear()
+
+    let dev = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
+
+    // 1. Spoofed call from another sender is rejected and does NOT set prompt.
+    let spoof = f.call_agent(":1.999", "RequestConfirmation", [.Path(dev.clone()), .Uint32(123456)])?
+    assert !run(mut f, mut b, 1000)?
+    assert shown(b).0.prompt is .None
+    assert f.replies.any({ r => r.reply_to == spoof && r.error == "org.bluez.Error.Rejected" })
+    f.replies.clear()
+
+    // 2. RequestConfirmation formats 6-digit zero-padded code and replies on RespondBluetooth.
+    let s1 = f.call_agent(":1.30", "RequestConfirmation", [.Path(dev.clone()), .Uint32(1234)])?
+    assert run(mut f, mut b, 2000)?
+    assert shown(b).0.prompt == .Some(bolts.BtPrompt { address: "AA:BB:CC:DD:EE:FF", name: "WH-1000XM5", kind: .Confirm, code: .Some("001234") })
+    assert b.act(mut f.bus, .RespondBluetooth { accept: true, text: "" }, 3000)
+    assert shown(b).0.prompt is .None
+    let _ = run(mut f, mut b, 3000)?
+    assert f.replies.any({ r => r.reply_to == s1 && r.error == "" && r.body.is_empty() })
+    f.replies.clear()
+
+    // 3. RequestPinCode replies with pin string.
+    let s2 = f.call_agent(":1.30", "RequestPinCode", [.Path(dev.clone())])?
+    assert run(mut f, mut b, 4000)?
+    assert shown(b).0.prompt == .Some(bolts.BtPrompt { address: "AA:BB:CC:DD:EE:FF", name: "WH-1000XM5", kind: .Pin, code: .None })
+    assert b.act(mut f.bus, .RespondBluetooth { accept: true, text: "0000" }, 4500)
+    let _ = run(mut f, mut b, 4500)?
+    assert f.replies.any({ r => r.reply_to == s2 && r.error == "" && r.body == [.Str("0000")] })
+    f.replies.clear()
+
+    // 4. RequestPasskey replies with u32, and rejects non-numeric text.
+    let s3 = f.call_agent(":1.30", "RequestPasskey", [.Path(dev.clone())])?
+    assert run(mut f, mut b, 5000)?
+    assert shown(b).0.prompt == .Some(bolts.BtPrompt { address: "AA:BB:CC:DD:EE:FF", name: "WH-1000XM5", kind: .Passkey, code: .None })
+    assert b.act(mut f.bus, .RespondBluetooth { accept: true, text: "004242" }, 5500)
+    let _ = run(mut f, mut b, 5500)?
+    assert f.replies.any({ r => r.reply_to == s3 && r.error == "" && r.body == [.Uint32(4242)] })
+    f.replies.clear()
+
+    // 5. RequestAuthorization rejected by user -> org.bluez.Error.Rejected.
+    let s4 = f.call_agent(":1.30", "RequestAuthorization", [.Path(dev.clone())])?
+    assert run(mut f, mut b, 6000)?
+    assert shown(b).0.prompt == .Some(bolts.BtPrompt { address: "AA:BB:CC:DD:EE:FF", name: "WH-1000XM5", kind: .Authorize, code: .None })
+    assert b.act(mut f.bus, .RespondBluetooth { accept: false, text: "" }, 6500)
+    let _ = run(mut f, mut b, 6500)?
+    assert f.replies.any({ r => r.reply_to == s4 && r.error == "org.bluez.Error.Rejected" })
+    f.replies.clear()
+
+    // 6. Cancel from BlueZ clears prompt and cancels held call.
+    let s5 = f.call_agent(":1.30", "RequestConfirmation", [.Path(dev.clone()), .Uint32(999999)])?
+    assert run(mut f, mut b, 7000)?
+    assert shown(b).0.prompt.is_some()
+    let cancel_s = f.call_agent(":1.30", "Cancel", [])?
+    assert run(mut f, mut b, 7500)?
+    assert shown(b).0.prompt is .None
+    assert f.replies.any({ r => r.reply_to == cancel_s && r.error == "" })
+    assert f.replies.any({ r => r.reply_to == s5 && r.error == "org.bluez.Error.Canceled" })
+    f.replies.clear()
+
+    // 7. 30-second timeout via wake_at / wake.
+    let start: u64 = 10_000_000_000
+    let s6 = f.call_agent(":1.30", "RequestConfirmation", [.Path(dev.clone()), .Uint32(555555)])?
+    assert run(mut f, mut b, start)?
+    assert b.wake_at() == .Some(start + 30_000_000_000)
+    assert !b.wake(mut f.bus, start + 29_999_999_999)
+    assert shown(b).0.prompt.is_some()
+    assert b.wake(mut f.bus, start + 30_000_000_000)
+    assert shown(b).0.prompt is .None
+    let _ = run(mut f, mut b, start + 30_000_000_000)?
+    assert f.replies.any({ r => r.reply_to == s6 && r.error == "org.bluez.Error.Canceled" })
+}
+
+test "Bluetooth actions dispatch to adapter and device objects" {
+    let f = FakeBluez.new()?
+    f.owner = ":1.30"
+    f.objects = typical_objects()
+    let b = bolts.services.Bluetooth.new(mut f.bus)?
+    let _ = run(mut f, mut b, 0)?
+    f.calls.clear()
+
+    let _ = b.act(mut f.bus, .SetBluetoothPowered { powered: false }, 100)
+    let _ = b.act(mut f.bus, .ScanBluetooth { active: true }, 100)
+    let _ = b.act(mut f.bus, .ScanBluetooth { active: false }, 100)
+    let _ = b.act(mut f.bus, .ConnectBluetooth { address: "11:22:33:44:55:66" }, 100)
+    let _ = b.act(mut f.bus, .DisconnectBluetooth { address: "AA:BB:CC:DD:EE:FF" }, 100)
+    let _ = b.act(mut f.bus, .PairBluetooth { address: "11:22:33:44:55:66" }, 100)
+    let _ = b.act(mut f.bus, .RemoveBluetooth { address: "11:22:33:44:55:66" }, 100)
+    let _ = run(mut f, mut b, 200)?
+
+    let members = [c.member.clone() for c in f.calls]
+    assert members == ["Set", "StartDiscovery", "StopDiscovery", "Connect", "Disconnect", "Pair", "RemoveDevice"]
+    assert f.calls[6].path == "/org/bluez/hci0" && f.calls[6].body == [.Path("/org/bluez/hci0/dev_11_22_33_44_55_66")]
+}
+
+test "untrusted BlueZ values are sanitized and missing BlueZ recovers on restart" {
+    let f = FakeBluez.new()?
+    let b = bolts.services.Bluetooth.new(mut f.bus)?
+    assert !run(mut f, mut b, 0)?
+    assert shown(b).0 == bolts.Bluetooth {}
+
+    let long_name = ""
+    for _ in 0..1200 { long_name.push("x") }
+    f.objects = managed_objects([
+        ("/org/bluez/hci0", [(BLUEZ_ADAPTER.clone(), [("Powered", .Bool(true))])])
+        ("/org/bluez/hci0/dev_01", [
+            (BLUEZ_DEVICE.clone(), [
+                ("Address", .Str("01:02:03:04:05:06"))
+                ("Alias", .Str(long_name))
+                ("Icon", .Str("../bad/path"))
+            ])
+            (BLUEZ_BATTERY.clone(), [("Percentage", .Uint32(250))])
+        ])
+    ])
+    f.own(":1.40")?
+    assert run(mut f, mut b, 100)?
+    let (st, loads) = shown(b)
+    assert st.powered && st.devices.len() == 1
+    assert st.devices[0].name.len() == 1024
+    assert st.devices[0].battery == .Some(100)
+    assert loads.is_empty()
+
+    f.own("")?
+    assert run(mut f, mut b, 200)?
+    assert shown(b).0 == bolts.Bluetooth {}
+
+    f.own(":1.41")?
+    assert run(mut f, mut b, 300)?
+    assert shown(b).0.powered && shown(b).0.devices.len() == 1
+}
+
+// --- Real dbus-daemon integration test ---
+
+priv fn serve_bluez(mut c: bolts.services.battery_tests.Client) fails { dbus.Invalid } {
+    c.bus.export("/", dbus.Interface {
+        name: OBJ_MANAGER.clone()
+        methods: [
+            dbus.Method { name: "GetManagedObjects", returns: [("objects", "a{oa{sa{sv}}}")] }
+        ]
+    })?
+    c.bus.export(BLUEZ_PATH, dbus.Interface {
+        name: BLUEZ_AGENT_MGR.clone()
+        methods: [
+            dbus.Method { name: "RegisterAgent", takes: [("agent", "o"), ("capability", "s")] }
+            dbus.Method { name: "UnregisterAgent", takes: [("agent", "o")] }
+        ]
+    })?
+    c.bus.export("/org/bluez/hci0", dbus.Interface {
+        name: BLUEZ_ADAPTER.clone()
+        methods: [
+            dbus.Method { name: "StartDiscovery" }
+            dbus.Method { name: "StopDiscovery" }
+            dbus.Method { name: "RemoveDevice", takes: [("device", "o")] }
+        ]
+        properties: [
+            dbus.Property { name: "Powered", value: .Bool(true) }
+            dbus.Property { name: "Discovering", value: .Bool(false) }
+        ]
+    })?
+    c.bus.export("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF", dbus.Interface {
+        name: BLUEZ_DEVICE.clone()
+        methods: [
+            dbus.Method { name: "Connect" }
+            dbus.Method { name: "Disconnect" }
+            dbus.Method { name: "Pair" }
+        ]
+    })?
+    c.bus.request_name(BLUEZ, dbus.NameOptions {})?
+}
+
+priv fn pump_bt(
+    mut shell: bolts.services.battery_tests.Client
+    mut bluez: bolts.services.battery_tests.Client
+    mut svc: bolts.services.Bluetooth
+    mut registered_agent: str
+    mut agent_replies: Vec<str>
+) -> bool needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let changed = false
+    for _ in 0..8 {
+        for e in bluez.settle()? {
+            match e {
+                .Call { message } => {
+                    match message.member {
+                        "GetManagedObjects" => bluez.bus.reply(message, [typical_objects()])?
+                        "RegisterAgent" => {
+                            if message.arg(0) is .Some(v) && v.str() is .Some(p) { registered_agent = p.to_owned() }
+                            bluez.bus.reply(message, [])?
+                        }
+                        _ => bluez.bus.reply(message, [])?
+                    }
+                }
+                .Reply { result: .Ok(_), .. } => agent_replies.push("ok")
+                .Reply { result: .Err(f), .. } => agent_replies.push(f.name.clone())
+                _ => ()
+            }
+        }
+        for e in shell.settle()? {
+            if svc.handle(mut shell.bus, e, 1000) { changed = true }
+        }
+    }
+    changed
+}
+
+test "real dbus-daemon: BlueZ ObjectManager, Agent1 pairing roundtrip, and restart recovery" {
+    provide { std.sys.Host } {
+        let d = bolts.services.battery_tests.Daemon.start()?
+        defer d.stop()
+        let shell = d.join()?
+        defer shell.leave()
+        let shell_name = ""
+        for e in shell.settle()? {
+            if e is .Connected { name } { shell_name = name.clone() }
+        }
+        assert shell_name != ""
+
+        let svc = bolts.services.Bluetooth.new(mut shell.bus)?
+        for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 0) }
+        assert shown(svc).0 == bolts.Bluetooth {}
+
+        let bluez = d.join()?
+        defer bluez.leave()
+        serve_bluez(mut bluez)?
+        let agent_path = ""
+        let replies: Vec<str> = []
+        assert pump_bt(mut shell, mut bluez, mut svc, mut agent_path, mut replies)?
+        assert agent_path == BT_AGENT_PATH
+        assert shown(svc).0.powered && shown(svc).0.devices.len() == 2
+
+        // BlueZ calls RequestConfirmation on our exported Agent1.
+        let _ = bluez.bus.call(dbus.Call {
+            to: shell_name.clone(), path: BT_AGENT_PATH.clone(), interface: BLUEZ_AGENT.clone()
+            member: "RequestConfirmation", body: [.Path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"), .Uint32(42069)]
+        })?
+        assert pump_bt(mut shell, mut bluez, mut svc, mut agent_path, mut replies)?
+        assert shown(svc).0.prompt == .Some(bolts.BtPrompt {
+            address: "AA:BB:CC:DD:EE:FF", name: "WH-1000XM5", kind: .Confirm, code: .Some("042069")
+        })
+        assert replies.is_empty()
+
+        // User accepts -> BlueZ receives empty Ok reply.
+        assert svc.act(mut shell.bus, .RespondBluetooth { accept: true, text: "" }, 2000)
+        assert shown(svc).0.prompt is .None
+        let _ = pump_bt(mut shell, mut bluez, mut svc, mut agent_path, mut replies)?
+        assert replies == ["ok"]
+
+        // BlueZ crashes -> state empties -> new BlueZ starts -> recovers & re-registers agent.
+        bluez.crash()?
+        while shown(svc).0.powered {
+            for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 3000) }
+        }
+        assert shown(svc).0 == bolts.Bluetooth {}
+
+        let bluez2 = d.join()?
+        defer bluez2.leave()
+        serve_bluez(mut bluez2)?
+        let agent_path2 = ""
+        let replies2: Vec<str> = []
+        assert pump_bt(mut shell, mut bluez2, mut svc, mut agent_path2, mut replies2)?
+        assert agent_path2 == BT_AGENT_PATH && shown(svc).0.powered && shown(svc).0.devices.len() == 2
+    }
+}
