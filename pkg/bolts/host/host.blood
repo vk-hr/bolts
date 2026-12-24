@@ -1,11 +1,11 @@
-/// The shell process: one thread and one loop over the supervisor, the compositor, niri, two message
-/// buses and the clock. The supervisor starts it. See docs/specs/reload.md.
+/// The shell process: one thread and one loop over the supervisor, the compositor, niri, PipeWire,
+/// two message buses, the control socket, clipboard pipes, and the clock. See docs/specs/reload.md.
 namespace bolts.host
 
 /// The supervisor's socket goes both ways.
 const SUPERVISOR: i32 = 0
 
-/// Everything except the windows and fonts, which have to be closed.
+/// Everything except the windows, keyboard and fonts, which have to be closed.
 struct Host {
     config: str
     state: bolts.State
@@ -24,19 +24,25 @@ struct Host {
     surfaces: Vec<bolts.boundary.Surface> = []
     /// Ids to draw again.
     redraw: Vec<str> = []
-    /// Asked for by the config, and not done yet.
+    /// Asked for by the config or `bolts ctl`, and not done yet.
     actions: std.VecDeque<bolts.Action>
     /// The tray items whose menus the config shows.
     menus: Vec<str> = []
+    /// Whether the config currently has a focused text field.
+    want_text_input: bool = false
+    /// Whether we last enabled IME text input on `windows`.
+    text_input_enabled: bool = false
     problems: Problems = Problems {}
     link: Link
     services: Services
+    ctl: CtlServer = CtlServer {}
+    clip_io: ClipboardIo = ClipboardIo {}
     inbox: bolts.control.Reader
 }
 
 /// Runs until the supervisor closes standard input. `config` is the folder with `settings.toml`.
 pub fn run(config: str) needs {
-    Native, bolts.gfx.Native, bolts.library.Native, wayland.libwayland.Native, std.os.Libc
+    Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
 } fails { wayland.Error, bolts.windows.Missing, bolts.gfx.Error } {
     die_with_parent()
@@ -45,22 +51,33 @@ pub fn run(config: str) needs {
     defer fonts.close()
     let windows = bolts.windows.Windows.open("bolts")?
     defer windows.close()
+    let keyboard = bolts.windows.Keyboard.new()
+    defer keyboard.close()
     let path = std.sys.Env.var("NIRI_SOCKET")
     if path is .None { std.sys.Stdio.eprintln("NIRI_SOCKET isn't set, so there are no workspaces") }
+    let ctl = if ctl_socket_path() is .Some(p) { CtlServer.open(p) } else { CtlServer.none() }
     let h = Host {
-        config: config.clone(), library: bolts.library.Library.none(), actions: std.VecDeque.new(), link: Link.new(path), services: Services.new(), inbox: bolts.control.Reader.new()
+        config: config.clone(), library: bolts.library.Library.none(), actions: std.VecDeque.new(), link: Link.new(path)
+        services: Services.new(), ctl, clip_io: ClipboardIo.new(), inbox: bolts.control.Reader.new()
         state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
     }
+    defer h.close()
     h.state.outputs = outputs(windows)
     h.read_settings(mut fonts, mut windows)
-    while h.step(mut fonts, mut windows)? {}
+    while h.step(mut fonts, mut windows, mut keyboard)? {}
+}
+
+priv fn Host.close(mut h: Host) needs { Native, std.sys.Fs } {
+    h.ctl.close()
+    h.clip_io.close()
+    h.services.close()
 }
 
 priv fn outputs(windows: bolts.windows.Windows) -> Vec<bolts.Output> { [bolts.Output { name: o.name.clone(), width: o.width, height: o.height } for o in windows.outputs()] }
 
 /// Handles everything that has happened, draws, and waits for more. Returns whether to go on.
-priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) -> bool needs {
-    Native, bolts.gfx.Native, bolts.library.Native, wayland.libwayland.Native, std.os.Libc
+priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows, mut keyboard: bolts.windows.Keyboard) -> bool needs {
+    Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
 } fails { wayland.Error, bolts.gfx.Error } {
     while windows.next() is .Some(event) {
@@ -74,11 +91,24 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
             }
         }
     }
+    let now = std.sys.Clock.now()
+    for kev in keyboard.poll(mut windows, now) { h.key_event(kev, fonts, mut windows)? }
+    if keyboard.tick_repeat(now) is .Some(kev) { h.key_event(kev, fonts, mut windows)? }
+    while windows.next_clipboard() is .Some(cev) {
+        match cev {
+            .Offer { mimes } => {
+                if h.services.clipboard.is_enabled() && bolts.services.pick_mime(mimes) is .Some(mime) {
+                    h.clip_io.start_receive(mime, mut windows)?
+                }
+            }
+            .Send { fd, text } => h.clip_io.start_send(fd, text)
+        }
+    }
     let wall = std.sys.Clock.wall()
     if bolts.services.set_clock(mut h.state, wall, std.sys.Clock.zone_offset(wall) ?? h.state.clock.offset) { h.news = true }
-    let now = std.sys.Clock.now()
     if h.link.connect(now, mut h.state) { h.changed() }
     h.services.wake(now)
+    h.ctl.expire(now)
     h.services.look(windows.scale(), h.state.theme, h.state.theme)
     if h.services.fill(now, mut h.state, mut windows) { h.changed() }
     if h.services.news() is .Some(problem) {
@@ -91,7 +121,12 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
         // If it isn't time yet, the clock brings the next news within a second.
         else if h.path != "" && h.retry.due(std.sys.Clock.now()) { h.start_again(fonts) }
     }
-    while h.actions.pop_front() is .Some(action) { h.act(action) }
+    while h.actions.pop_front() is .Some(action) { h.act(action, fonts, mut windows) }
+
+    if h.want_text_input != h.text_input_enabled {
+        h.text_input_enabled = h.want_text_input
+        windows.set_text_input(h.text_input_enabled, .None, .None)?
+    }
 
     windows.want(wanted(h.surfaces, h.problems.lines().len(), h.state))
     for id in std.mem.take(mut h.redraw) { windows.redraw(id) }
@@ -102,20 +137,62 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     let quiet = windows.prepare()? && !h.news && h.redraw.is_empty() && h.actions.is_empty()
     h.services.system.send()
     h.services.session.send()
+    h.services.audio.send()
+    h.clip_io.flush()
     let fds: Vec<Wait> = [
-        Wait { fd: SUPERVISOR }, Wait { fd: windows.poll_fd(), write: windows.wants_write() }, Wait { fd: h.link.events }
-        Wait { fd: h.services.system.fd, write: h.services.system.wants_write() }, Wait { fd: h.services.session.fd, write: h.services.session.wants_write() }
+        Wait { fd: SUPERVISOR }
+        Wait { fd: windows.poll_fd(), write: windows.wants_write() }
+        Wait { fd: h.link.events }
+        Wait { fd: h.services.system.fd, write: h.services.system.wants_write() }
+        Wait { fd: h.services.session.fd, write: h.services.session.wants_write() }
+        Wait { fd: h.services.audio.fd, write: h.services.audio.wants_write() }
+        Wait { fd: h.ctl.fd }
     ]
+    let asked_start = fds.len()
     for a in h.link.asked { fds.push(Wait { fd: a.fd }) }
-    let ready = wait_any(fds, if quiet { h.patience() } else { 0 })
+    let ctl_start = fds.len()
+    for c in h.ctl.clients { fds.push(Wait { fd: c.fd }) }
+    let clip_start = fds.len()
+    let (clip_reads, _) = h.clip_io.poll_fds(mut fds)
+
+    let ready = wait_any(fds, if quiet { h.patience(keyboard) } else { 0 })
     windows.finish(ready[1])?
     let now = std.sys.Clock.now()
     if ready[2] && h.link.hear(now, mut h.state) { h.changed() }
     if ready[3] { h.services.hear_system(now) }
     if ready[4] { h.services.hear_session(now) }
-    h.link.hear_answers(ready[5..ready.len()])
+    if ready[5] { h.services.hear_audio(now) }
+    h.link.hear_answers(ready[asked_start..ctl_start])
+    h.ctl.hear_clients(ready[ctl_start..clip_start], mut h.actions)
+    if ready[6] { h.ctl.accept_all(now) }
+    if h.clip_io.hear(ready[clip_start..clip_start + clip_reads], mut h.services.clipboard) {
+        h.services.stale = true
+    }
     if ready[0] { return h.listen(mut fonts, mut windows) }
     true
+}
+
+priv fn Host.key_event(mut h: Host, kev: bolts.windows.KeyEvent, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs {
+    bolts.library.Native, std.sys.Clock, std.sys.Stdio
+} fails { wayland.Error } {
+    match kev {
+        .Key { surface, sym, text, mods, pressed, .. } => {
+            if pressed && h.alive {
+                let input = bolts.boundary.Input.Key { sym, text: text.clone(), shift: mods.shift, ctrl: mods.ctrl, alt: mods.alt }
+                h.heard(try { h.library.input(surface, input)? }, fonts)
+            }
+        }
+        .TextCommit { surface, text } => {
+            if h.alive { h.heard(try { h.library.input(surface, .TextCommit { text: text.clone() })? }, fonts) }
+        }
+        .TextPreedit { surface, text, .. } => {
+            if h.alive { h.heard(try { h.library.input(surface, .TextPreedit { text: text.clone() })? }, fonts) }
+        }
+        .FocusEnter { .. } => {
+            if h.want_text_input { windows.set_text_input(true, .None, .None)? }
+        }
+        .FocusLeave { .. } => ()
+    }
 }
 
 /// Notes that something else than the time changed, which may be what a crashed config needs.
@@ -125,9 +202,11 @@ priv fn Host.changed(mut h: Host) {
 }
 
 /// How long to wait, in milliseconds: until the next second, or until something is due before that.
-priv fn Host.patience(h: Host) -> i32 needs { std.sys.Clock } {
+priv fn Host.patience(h: Host, keyboard: bolts.windows.Keyboard) -> i32 needs { std.sys.Clock } {
     let left = bolts.services.until_tick(std.sys.Clock.wall()).ns.to_u64()
-    for due in [h.link.wake_at(), h.services.wake_at()] { if due is .Some(at) { left = std.num.min(left, at.saturating_sub(std.sys.Clock.now())) } }
+    for due in [h.link.wake_at(), h.services.wake_at(), h.ctl.wake_at(), keyboard.next_repeat_at()] {
+        if due is .Some(at) { left = std.num.min(left, at.saturating_sub(std.sys.Clock.now())) }
+    }
     // Rounded up, so that it is time when we wake.
     ((left + 999_999) / 1_000_000).to_i32()
 }
@@ -136,7 +215,10 @@ priv fn Host.patience(h: Host) -> i32 needs { std.sys.Clock } {
 fn wanted(surfaces: Vec<bolts.boundary.Surface>, problems: u64, s: bolts.State) -> Vec<bolts.windows.Surface> {
     let out: Vec<bolts.windows.Surface> = []
     for x in surfaces {
-        out.push(bolts.windows.Surface { id: x.id.clone(), output: x.output.clone(), place: same_place(x.place, surfaces), transparent: !(x.place is .Bar { .. }) })
+        out.push(bolts.windows.Surface {
+            id: x.id.clone(), output: x.output.clone(), place: same_place(x.place, surfaces)
+            transparent: !(x.place is .Bar { .. }), keyboard: same_keyboard(x.keyboard)
+        })
     }
     if problems == 0 { return out }
     for o in s.outputs {
@@ -144,6 +226,10 @@ fn wanted(surfaces: Vec<bolts.boundary.Surface>, problems: u64, s: bolts.State) 
         out.push(bolts.windows.Surface { id: "$PANEL${o.name}", output: o.name.clone(), place: .Bar { edge: .Top, size: panel_size(problems, s.theme), reserve: false }, above: true })
     }
     out
+}
+
+priv fn same_keyboard(k: bolts.boundary.KeyboardFocus) -> bolts.windows.KeyboardInteractivity {
+    match k { .None => .None, .OnDemand => .OnDemand, .Exclusive => .Exclusive }
 }
 
 /// Between a button and its popup, in logical pixels.
@@ -185,6 +271,7 @@ priv fn Host.heard(mut h: Host, answer: Result<bolts.boundary.Reply, bolts.libra
 fn Host.take(mut h: Host, reply: bolts.boundary.Reply) {
     for a in reply.actions { h.actions.push_back(a.clone()) }
     h.surfaces = reply.surfaces.clone()
+    h.want_text_input = reply.text_input
     h.show_menus(reply.menus)
 }
 
@@ -197,6 +284,7 @@ priv fn Host.show_menus(mut h: Host, menus: Vec<str>) {
 /// Starts the config again, unless it crashed too often lately. Then it has to wait for its next try.
 priv fn Host.crashed(mut h: Host, e: bolts.library.Error, fonts: bolts.gfx.Fonts) needs { bolts.library.Native, std.sys.Clock, std.sys.Stdio } {
     h.alive = false
+    h.want_text_input = false
     // Nothing could close them. If the crash was in one, the next try would crash in it again.
     h.surfaces.retain { s => !(s.place is .Popup { .. }) }
     h.show_menus([])
@@ -269,16 +357,36 @@ fn translate(i: bolts.windows.Input) -> bolts.boundary.Input {
 
 priv fn same_button(b: bolts.windows.Button) -> bolts.boundary.MouseButton { match b { .Left => .Left, .Middle => .Middle, .Right => .Right } }
 
-priv fn Host.act(mut h: Host, action: bolts.Action) needs { Native, std.sys.Clock, std.sys.Env, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix } {
+priv fn Host.act(mut h: Host, action: bolts.Action, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs {
+    Native, bolts.library.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
+} {
     if bolts.services.niri_request(action) is .Some(request) { h.link.ask(request) }
-    h.services.act(action, std.sys.Clock.now())
-    if action is .Spawn { command } {
-        start(command) catch { std.sys.IoError { kind, path } => {
-            let message = "Can't start $path: ${kind.message()}"
-            std.sys.Stdio.eprintln(message)
-            h.report([message])
-        } }
+    h.services.act(action, std.sys.Clock.now(), h.state.brightness)
+    match h.services.clipboard.act(action) {
+        .Offer { text } => {
+            let _ = windows.set_clipboard(text) catch { e => { std.sys.Stdio.eprintln("clipboard offer failed: $e"); false } }
+        }
+        .Cleared => h.services.stale = true
+        .None => ()
     }
+    match action {
+        .Spawn { command } => h.spawn_detached(command)
+        .LaunchApp { id } => {
+            if h.services.app_command(id) is .Some(cmd) { h.spawn_detached(cmd) }
+        }
+        .ToggleOverlay { id } => {
+            if h.alive { h.heard(try { h.library.input("", .ToggleOverlay { id: id.clone() })? }, fonts) }
+        }
+        _ => ()
+    }
+}
+
+priv fn Host.spawn_detached(mut h: Host, command: Vec<str>) needs { Native, std.sys.Env, std.sys.ProcSys, std.sys.Stdio } {
+    start(command) catch { std.sys.IoError { kind, path } => {
+        let message = "Can't start $path: ${kind.message()}"
+        std.sys.Stdio.eprintln(message)
+        h.report([message])
+    } }
 }
 
 priv fn Host.draw(mut h: Host, r: bolts.windows.Ready, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs {
@@ -353,6 +461,7 @@ priv fn Host.read_settings(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows:
     for p in problems { std.sys.Stdio.eprintln(p) }
     h.services.look(windows.scale(), old, theme)
     h.services.use(services)
+    windows.set_clipboard_enabled(services.clipboard_history) catch { e => std.sys.Stdio.eprintln("clipboard toggle failed: $e") }
     h.state.theme = theme
     h.problems.settings = some_of(problems)
     h.changed()

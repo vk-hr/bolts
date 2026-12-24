@@ -8,6 +8,30 @@ test "arguments" {
     assert parse(["run", "x"]) == .None
 }
 
+test "ctl argument parsing" {
+    assert parse_ctl([]) == .Help
+    assert parse_ctl(["--help"]) == .Help
+    assert parse_ctl(["volume", "+5%"]) == .Action(.StepVolume { delta: 5 })
+    assert parse_ctl(["volume", "-10%"]) == .Action(.StepVolume { delta: -10 })
+    assert parse_ctl(["volume", "50%"]) == .Action(.SetVolume { node: 0, percent: 50 })
+    assert parse_ctl(["volume", "150%"]) == .Action(.SetVolume { node: 0, percent: 150 })
+    assert parse_ctl(["volume", "151%"]) is .Error(_)
+    assert parse_ctl(["volume"]) is .Error(_)
+    assert parse_ctl(["mute"]) == .Action(.ToggleMute { node: 0 })
+    assert parse_ctl(["mute", "extra"]) is .Error(_)
+    assert parse_ctl(["brightness", "+10%"]) == .Action(.StepBrightness { delta: 10 })
+    assert parse_ctl(["brightness", "-15%"]) == .Action(.StepBrightness { delta: -15 })
+    assert parse_ctl(["brightness", "80%"]) == .Action(.SetBrightness { percent: 80 })
+    assert parse_ctl(["brightness", "101%"]) is .Error(_)
+    assert parse_ctl(["toggle", "launcher"]) == .Action(.ToggleOverlay { id: "launcher" })
+    assert parse_ctl(["toggle"]) is .Error(_)
+    assert parse_ctl(["toggle", ""]) is .Error(_)
+    let raw = std.json.encode(bolts.Action.ClearClipboard)
+    assert parse_ctl(["action", raw]) == .Action(.ClearClipboard)
+    assert parse_ctl(["action", "not json"]) is .Error(_)
+    assert parse_ctl(["bogus"]) is .Error(_)
+}
+
 test "a build has the config, the glue and Bolts' own sources" {
     provide { std.sys.Host } {
         // Tests run from the workspace root.

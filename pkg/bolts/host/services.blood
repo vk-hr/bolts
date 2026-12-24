@@ -1,4 +1,4 @@
-/// The services that talk to other programs over D-Bus, and their pictures.
+/// The services that talk to other programs over D-Bus, PipeWire, sysfs and XDG, and their pictures.
 namespace bolts.host
 
 /// The least time between two states because of other programs, in nanoseconds. They can change as often
@@ -8,11 +8,20 @@ const PACE: u64 = 40_000_000
 struct Services {
     system: Bus
     session: Bus
-    /// Each is there while its bus is, and the last two only if the settings say so.
+    audio: AudioLink
+    /// Each is there while its bus is, and notifications/tray only if the settings say so.
     battery: Option<bolts.services.Battery> = .None
+    network: Option<bolts.services.Network> = .None
+    bluetooth: Option<bolts.services.Bluetooth> = .None
     media: Option<bolts.services.Media> = .None
     notifications: Option<bolts.services.Notifications> = .None
     tray: Option<bolts.services.Tray> = .None
+    brightness: bolts.services.Brightness
+    custom_backlight: bool = false
+    /// Most recent OSD owner: true if brightness, false if audio.
+    last_osd_brightness: bool = false
+    apps: Vec<xdg.apps.App> = []
+    clipboard: bolts.services.Clipboard
     enabled: bolts.settings.Services = bolts.settings.Services {}
     pictures: bolts.services.Pictures
     loader: Loader
@@ -26,17 +35,68 @@ struct Services {
     problem: Option<str> = .None
 }
 
-fn Services.new() -> Services needs { std.sys.Env, std.sys.Stdio } {
-    Services { system: system_bus(), session: session_bus(), pictures: bolts.services.Pictures.new(), loader: Loader.new() }
+fn Services.new() -> Services needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let bl_env = std.sys.Env.var_non_empty("BOLTS_BACKLIGHT_DIR")
+    let custom_backlight = bl_env.is_some()
+    let bl_root = bl_env ?? bolts.services.BACKLIGHT_ROOT
+    let brightness = bolts.services.Brightness.new(bl_root)
+    let _ = scan_brightness(mut brightness)
+    let apps = xdg.apps.discover()
+    Services {
+        system: system_bus(), session: session_bus(), audio: AudioLink.new()
+        brightness, custom_backlight, apps, clipboard: bolts.services.Clipboard.new(false)
+        pictures: bolts.services.Pictures.new(), loader: Loader.new(), stale: true
+    }
+}
+
+priv fn scan_brightness(mut b: bolts.services.Brightness) -> bool needs { std.sys.Fs } {
+    b.scan_with(
+        |dir| {
+            let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
+            [e.name.clone() for e in entries]
+        }
+        |path| {
+            let bytes = std.sys.Fs.read_regular_bounded(path, bolts.services.MAX_SYSFS_BYTES) catch { std.sys.IoError { .. } => return .None }
+            let text = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return .None }
+            .Some(text)
+        }
+    )
+}
+
+/// Closes open service connections cleanly on shutdown.
+fn Services.close(mut s: Services) needs { Native } {
+    if s.bluetooth.take() is .Some(bt) {
+        bt.close(mut s.system.connection)
+        s.system.send()
+    }
+    if s.network.take() is .Some(net) {
+        net.close(mut s.system.connection)
+        s.system.send()
+    }
+    s.audio.close()
 }
 
 /// Connects where it is time to, and does what services want to do at this time.
 fn Services.wake(mut s: Services, now: u64) needs { Native, std.os.Libc, std.sys.Stdio } {
-    if s.system.connect(now) { s.battery = started("battery", try { bolts.services.Battery.new(mut s.system.connection)? }) }
+    if s.system.connect(now) {
+        s.battery = started("battery", try { bolts.services.Battery.new(mut s.system.connection)? })
+        s.network = started("network", try { bolts.services.Network.new(mut s.system.connection)? })
+        s.bluetooth = started("bluetooth", try { bolts.services.Bluetooth.new(mut s.system.connection)? })
+    }
     if s.session.connect(now) {
         s.media = started("media", try { bolts.services.Media.new(mut s.session.connection)? })
         s.start()
     }
+    if s.audio.wake(now) { s.stale = true }
+    if s.network.take() is .Some(net) {
+        if net.wake_at() is .Some(at) && at <= now && net.wake(mut s.system.connection, now) { s.stale = true }
+        s.network = .Some(net)
+    }
+    if s.bluetooth.take() is .Some(bt) {
+        if bt.wake_at() is .Some(at) && at <= now && bt.wake(mut s.system.connection, now) { s.stale = true }
+        s.bluetooth = .Some(bt)
+    }
+    if s.brightness.wake_at() is .Some(at) && at <= now && s.brightness.wake(mut s.system.connection, now) { s.stale = true }
     if s.notifications.take() is .Some(n) {
         if n.wake_at() is .Some(at) && at <= now && n.wake(mut s.session.connection, now) { s.stale = true }
         s.notifications = .Some(n)
@@ -49,7 +109,9 @@ fn Services.wake(mut s: Services, now: u64) needs { Native, std.os.Libc, std.sys
 
 /// When to call [[Services.wake]], and [[Services.fill]] after it.
 fn Services.wake_at(s: Services) -> Option<u64> {
-    let times: Vec<Option<u64>> = [s.system.wake_at(), s.session.wake_at()]
+    let times: Vec<Option<u64>> = [s.system.wake_at(), s.session.wake_at(), s.audio.wake_at(), s.brightness.wake_at()]
+    if s.network is .Some(net) { times.push(net.wake_at()) }
+    if s.bluetooth is .Some(bt) { times.push(bt.wake_at()) }
     if s.notifications is .Some(n) { times.push(n.wake_at()) }
     if s.tray is .Some(t) { times.push(t.wake_at()) }
     if s.stale { times.push(.Some(s.filled + PACE)) }
@@ -64,6 +126,7 @@ fn Services.use(mut s: Services, enabled: bolts.settings.Services) needs { std.s
     s.enabled = enabled
     if !enabled.notifications && s.notifications.take() is .Some(n) { n.close(mut s.session.connection); s.stale = true }
     if !enabled.tray_watcher && s.tray.take() is .Some(t) { t.close(mut s.session.connection); s.stale = true }
+    if s.clipboard.set_enabled(enabled.clipboard_history) { s.stale = true }
     if s.session.fd >= 0 { s.start() }
 }
 
@@ -88,7 +151,23 @@ fn Services.hear_system(mut s: Services, now: u64) needs { Native, std.sys.Stdio
         for e in heard.events { if b.handle(mut s.system.connection, e, now) { s.stale = true } }
         s.battery = .Some(b)
     }
-    if heard.lost { s.battery = .None; s.stale = true }
+    if s.network.take() is .Some(net) {
+        for e in heard.events { if net.handle(mut s.system.connection, e, now) { s.stale = true } }
+        s.network = .Some(net)
+    }
+    if s.bluetooth.take() is .Some(bt) {
+        for e in heard.events { if bt.handle(mut s.system.connection, e, now) { s.stale = true } }
+        s.bluetooth = .Some(bt)
+    }
+    for e in heard.events {
+        if s.brightness.handle(mut s.system.connection, e, now) { s.stale = true }
+    }
+    if heard.lost {
+        s.battery = .None
+        if s.network.take() is .Some(net) { net.close(mut s.system.connection) }
+        if s.bluetooth.take() is .Some(bt) { bt.close(mut s.system.connection) }
+        s.stale = true
+    }
 }
 
 /// Reads what arrived on the session bus.
@@ -114,14 +193,68 @@ fn Services.hear_session(mut s: Services, now: u64) needs { Native, std.sys.Stdi
     }
 }
 
+/// Reads what arrived on the PipeWire socket.
+fn Services.hear_audio(mut s: Services, now: u64) needs { Native, std.sys.Stdio } {
+    if s.audio.hear(now) { s.stale = true }
+}
+
 /// Does what the user asked for. Those that aren't for a service do nothing here.
-fn Services.act(mut s: Services, action: bolts.Action, now: u64) {
+fn Services.act(mut s: Services, action: bolts.Action, now: u64, current_brightness: Option<bolts.Brightness>) needs { std.sys.Fs } {
+    if s.audio.act(action, now) {
+        if action is .SetVolume { .. } | .StepVolume { .. } | .ToggleMute { .. } { s.last_osd_brightness = false }
+        s.stale = true
+    }
+    if s.network.take() is .Some(net) {
+        if net.act(mut s.system.connection, action, now) { s.stale = true }
+        s.network = .Some(net)
+    }
+    if s.bluetooth.take() is .Some(bt) {
+        if bt.act(mut s.system.connection, action, now) { s.stale = true }
+        s.bluetooth = .Some(bt)
+    }
+    if action is .SetBrightness { .. } | .StepBrightness { .. } {
+        if s.act_brightness(action, now, current_brightness) {
+            s.last_osd_brightness = true
+            s.stale = true
+        }
+    }
     if s.media.take() is .Some(m) { let _ = m.act(mut s.session.connection, action, now); s.media = .Some(m) }
     if s.notifications.take() is .Some(n) {
         if n.act(mut s.session.connection, action, now) { s.stale = true }
         s.notifications = .Some(n)
     }
     if s.tray.take() is .Some(t) { let _ = t.act(mut s.session.connection, action, now); s.tray = .Some(t) }
+}
+
+priv fn Services.act_brightness(mut s: Services, action: bolts.Action, now: u64, current_brightness: Option<bolts.Brightness>) -> bool needs { std.sys.Fs } {
+    let _ = scan_brightness(mut s.brightness)
+    let target: Option<u32> = match action {
+        .SetBrightness { percent } => .Some(std.num.min(percent, 100))
+        .StepBrightness { delta } => {
+            if current_brightness is .Some(bl) {
+                .Some(std.num.clamp(bl.percent.to_i64() + delta.to_i64(), 0, 100).to_u32())
+            } else { .None }
+        }
+        _ => .None
+    }
+    if s.custom_backlight || s.system.fd < 0 {
+        let .Some(pct) = target else { return false }
+        return s.brightness.write_sysfs_with(pct, now, |path, content| {
+            try { std.sys.write_text(path, content)?; true } catch { std.sys.IoError { .. } => false }
+        })
+    }
+    s.brightness.act(mut s.system.connection, action, now)
+}
+
+/// Finds the expanded command for a desktop application id, if known.
+fn Services.app_command(s: Services, id: str) -> Option<Vec<str>> {
+    for a in s.apps {
+        if a.id == id {
+            let cmd = a.command()
+            if !cmd.is_empty() { return .Some(cmd) }
+        }
+    }
+    .None
 }
 
 /// Why something the user switched on doesn't work, if that is news.
@@ -171,5 +304,33 @@ priv fn Services.round(mut s: Services, now: u64, mut state: bolts.State, mut wi
     if s.media is .Some(m) { m.fill(mut s.pictures, mut state) } else { state.players = [] }
     if s.notifications.take() is .Some(n) { n.fill(mut s.pictures, mut state); s.notifications = .Some(n) } else { state.notifications = [] }
     if s.tray is .Some(t) { t.fill(mut s.pictures, mut state) } else { state.tray = [] }
+    if s.network is .Some(net) { net.fill(mut s.pictures, mut state) } else { state.network = bolts.Network {} }
+    if s.bluetooth is .Some(bt) { bt.fill(mut s.pictures, mut state) } else { state.bluetooth = bolts.Bluetooth {} }
+
+    // Coordinate OSD between Audio and Brightness: most recent wins, clears after 1.5s.
+    state.osd = .None
+    if s.last_osd_brightness {
+        s.audio.fill(mut state)
+        s.brightness.fill(mut s.pictures, mut state)
+    } else {
+        s.brightness.fill(mut s.pictures, mut state)
+        s.audio.fill(mut state)
+    }
+
+    let _ = s.clipboard.fill(mut state)
+
+    // Fill desktop apps last so critical service icons get picture slots first.
+    let apps: Vec<bolts.App> = []
+    for a in s.apps {
+        let icon = if !a.icon.is_empty() {
+            s.pictures.number(.Icon { name: a.icon.clone(), app: true }, 24)
+        } else { bolts.Picture {} }
+        apps.push(bolts.App {
+            id: a.id.clone(), name: a.name.clone(), comment: a.comment.clone()
+            icon, keywords: a.keywords.clone(), terminal: a.terminal
+        })
+    }
+    state.apps = apps
+
     for id in s.pictures.end() { windows.remove_picture(id) }
 }
