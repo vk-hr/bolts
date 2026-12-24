@@ -1,0 +1,224 @@
+/// Lists PipeWire outputs, inputs and streams, follows changes (including PipeWire restarts),
+/// sets volume and mute, and switches the default sink or source.
+///
+///     pw-list
+///     pw-list watch
+///     pw-list set-volume ID PERCENT
+///     pw-list set-mute ID on|off
+///     pw-list set-default-sink ID
+///     pw-list set-default-source ID
+namespace pw_list
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, pipewire.Invalid } {
+    let args = std.os.args()
+    let .Some(path) = pipewire.socket_path(
+        std.sys.Env.var("XDG_RUNTIME_DIR")
+        std.sys.Env.var("PIPEWIRE_RUNTIME_DIR")
+        std.sys.Env.var("PIPEWIRE_REMOTE")
+    ) else {
+        std.sys.Stdio.eprintln("cannot find PipeWire socket (set PIPEWIRE_RUNTIME_DIR or XDG_RUNTIME_DIR)")
+        return 1
+    }
+
+    if args.is_empty() || (args.len() == 1 && args[0] == "list") {
+        return run_list(path)?
+    }
+    if args.len() == 1 && args[0] == "watch" {
+        return run_watch(path)?
+    }
+    if args.len() == 3 && args[0] == "set-volume" {
+        let id = parse_u32(args[1]) ?? { return usage() }
+        let pct = parse_u32(args[2]) ?? { return usage() }
+        return run_set_volume(path, id, pct)?
+    }
+    if args.len() == 3 && args[0] == "set-mute" {
+        let id = parse_u32(args[1]) ?? { return usage() }
+        let muted = match args[2] {
+            "on" | "1" | "true" => true
+            "off" | "0" | "false" => false
+            _ => return usage()
+        }
+        return run_set_mute(path, id, muted)?
+    }
+    if args.len() == 2 && args[0] == "set-default-sink" {
+        let id = parse_u32(args[1]) ?? { return usage() }
+        return run_set_default(path, id, true)?
+    }
+    if args.len() == 2 && args[0] == "set-default-source" {
+        let id = parse_u32(args[1]) ?? { return usage() }
+        return run_set_default(path, id, false)?
+    }
+    usage()
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: pw-list [list | watch | set-volume ID PCT | set-mute ID on|off | set-default-sink ID | set-default-source ID]")
+    2
+}
+
+priv fn parse_u32(s: str) -> Option<u32> {
+    let v = std.num.parse_u32(s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(v)
+}
+
+/// Flushes all outgoing bytes and waits for the next read from the socket.
+/// Returns `false` if the peer closed the connection.
+priv fn step_io(socket: std.os.Fd, mut conn: pipewire.Connection) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    flush(socket, mut conn)?
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(socket, mut bytes, 65536)? == 0 { return false }
+    conn.feed(bytes.view_of())
+    true
+}
+
+priv fn flush(socket: std.os.Fd, mut conn: pipewire.Connection) needs { std.sys.Net } fails { std.sys.IoError } {
+    while !conn.output().is_empty() {
+        let n = std.sys.Net.send_from(socket, conn.output(), 0)?
+        if n == 0 { break }
+        conn.sent(n)
+    }
+}
+
+/// Performs two sync roundtrips so that globals, bound node params, and metadata are all populated.
+priv fn connect_and_sync(socket: std.os.Fd) -> pipewire.Connection needs { std.sys.Net } fails { std.sys.IoError, pipewire.Invalid } {
+    let conn = pipewire.Connection.new("pw-list")
+    // Roundtrip 1: receive all Registry.Global events and queue Bind/SubscribeParams/EnumParams.
+    while !conn.is_synced() {
+        if !step_io(socket, mut conn)? { break }
+        while conn.next()? is .Some(_) {}
+    }
+    // Roundtrip 2: receive initial Node.Param and Metadata.Property events for bound objects.
+    let seq2 = conn.sync()
+    roundtrip(socket, mut conn, seq2)?
+    conn
+}
+
+priv fn roundtrip(socket: std.os.Fd, mut conn: pipewire.Connection, target_seq: u32) needs { std.sys.Net } fails { std.sys.IoError, pipewire.Invalid } {
+    let done = false
+    while !done {
+        if !step_io(socket, mut conn)? { return }
+        while conn.next()? is .Some(ev) {
+            if ev is .Synced { seq } && seq == target_seq {
+                done = true
+            }
+        }
+    }
+}
+
+priv fn run_list(path: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, pipewire.Invalid } {
+    let socket = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move socket)
+    let conn = connect_and_sync(socket)?
+    std.sys.Stdio.write_out(format_snapshot(conn))?
+    0
+}
+
+priv fn run_set_volume(path: str, id: u32, pct: u32) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, pipewire.Invalid } {
+    let socket = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move socket)
+    let conn = connect_and_sync(socket)?
+    if !conn.set_volume(id, pct) {
+        std.sys.Stdio.eprintln("node $id not found")
+        return 1
+    }
+    let seq = conn.sync()
+    roundtrip(socket, mut conn, seq)?
+    0
+}
+
+priv fn run_set_mute(path: str, id: u32, muted: bool) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, pipewire.Invalid } {
+    let socket = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move socket)
+    let conn = connect_and_sync(socket)?
+    if !conn.set_mute(id, muted) {
+        std.sys.Stdio.eprintln("node $id not found")
+        return 1
+    }
+    let seq = conn.sync()
+    roundtrip(socket, mut conn, seq)?
+    0
+}
+
+priv fn run_set_default(path: str, id: u32, is_sink: bool) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, pipewire.Invalid } {
+    let socket = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move socket)
+    let conn = connect_and_sync(socket)?
+    let ok = if is_sink { conn.set_default_sink(id) } else { conn.set_default_source(id) }
+    if !ok {
+        std.sys.Stdio.eprintln("cannot set default to node $id (missing node or default metadata)")
+        return 1
+    }
+    let seq = conn.sync()
+    roundtrip(socket, mut conn, seq)?
+    0
+}
+
+priv fn run_watch(path: str) -> u8 needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let backoff_ms: i64 = 100
+    while true {
+        let maybe_sock: Option<std.os.Fd> = try { .Some(std.sys.Unix.connect(path)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(socket) = maybe_sock else {
+            std.sys.Clock.sleep(std.time.millis(backoff_ms))
+            if backoff_ms < 2000 { backoff_ms = backoff_ms * 2 }
+            continue
+        }
+        backoff_ms = 100
+        let _ = try {
+            watch_once(socket)?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("socket error")
+            pipewire.Invalid { reason } => std.sys.Stdio.eprintln("protocol error: $reason")
+        }
+        std.sys.Net.close_quiet(move socket)
+        std.sys.Stdio.write_out("disconnected\n")?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    0
+}
+
+priv fn watch_once(socket: std.os.Fd) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, pipewire.Invalid } {
+    let conn = connect_and_sync(socket)?
+    std.sys.Stdio.write_out("connected\n")?
+    let last = format_snapshot(conn)
+    std.sys.Stdio.write_out(last)?
+    loop {
+        if !step_io(socket, mut conn)? { return }
+        let changed = false
+        while conn.next()? is .Some(ev) {
+            match ev {
+                .NodeChanged { .. } | .NodeRemoved { .. } | .DefaultChanged => changed = true
+                _ => ()
+            }
+        }
+        if changed {
+            let now = format_snapshot(conn)
+            if now != last {
+                std.sys.Stdio.write_out(now)?
+                last = now
+            }
+        }
+    }
+}
+
+priv fn format_snapshot(conn: pipewire.Connection) -> str {
+    let out = ""
+    let def_sink = conn.default_sink_name() ?? ""
+    let def_source = conn.default_source_name() ?? ""
+    for n in conn.sinks() {
+        let star = if !def_sink.is_empty() && n.name == def_sink { "*" } else { " " }
+        let mute = if n.muted { " MUTED" } else { "" }
+        out.push("sink   $star ${n.id} vol=${n.volume}%$mute name=${n.name} desc=\"${n.description}\"\n")
+    }
+    for n in conn.sources() {
+        let star = if !def_source.is_empty() && n.name == def_source { "*" } else { " " }
+        let mute = if n.muted { " MUTED" } else { "" }
+        out.push("source $star ${n.id} vol=${n.volume}%$mute name=${n.name} desc=\"${n.description}\"\n")
+    }
+    for n in conn.streams() {
+        let mute = if n.muted { " MUTED" } else { "" }
+        out.push("stream   ${n.id} vol=${n.volume}%$mute app=\"${n.app}\" name=${n.name}\n")
+    }
+    out
+}
