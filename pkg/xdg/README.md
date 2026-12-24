@@ -1,8 +1,8 @@
 # xdg
 
-Finds icons by name in the installed icon themes, following the [icon theme specification](https://specifications.freedesktop.org/icon-theme-spec/latest/) 0.13. Pure Blood with no dependencies.
+Finds icons by name in the installed icon themes (following the [icon theme specification](https://specifications.freedesktop.org/icon-theme-spec/latest/) 0.13) and discovers desktop applications (following the [desktop entry specification](https://specifications.freedesktop.org/desktop-entry-spec/latest/)). Pure Blood with no dependencies.
 
-It gives you a path. Reading and decoding the file is up to you.
+It gives you icon paths and parsed desktop entries. Reading icon images and spawning commands is up to you.
 
 ```sh
 blood pkg add https://github.com/vk-hr/bolts.git --path=pkg/xdg --rev=<commit> --caps=Env,Fs
@@ -11,6 +11,10 @@ blood pkg add https://github.com/vk-hr/bolts.git --path=pkg/xdg --rev=<commit> -
 ```blood
 let icons = xdg.Icons.new(xdg.icon_folders())     // once, reads nothing yet
 let path = icons.find(xdg.Search { name: "firefox", size: 24, scale: 2, theme: "Papirus-Dark", shorten: false })
+
+let apps = xdg.apps.discover()
+let hits = xdg.apps.search(apps, "ffx")
+let argv = hits[0].command()
 ```
 
 `find` needs `std.sys.Fs`, and `icon_folders` needs `std.sys.Env`. So both your package and its dependency on `xdg` state `caps: [.Env, .Fs]`, which `--caps` does for the dependency.
@@ -60,9 +64,16 @@ A folder is read when a search first needs it, then kept. Measured with a releas
 
 Names, sizes and `Search.first` may come from other programs. A name can't leave its folder. Themes that inherit from each other, broken or huge index files and links that lead nowhere do no harm. **The file found may still be anything:** limit how much of it you read, for example with `std.sys.Fs.read_regular_bounded`.
 
+## Desktop entries (`xdg.apps`)
+
+- `xdg.apps.discover()` reads `.desktop` files from `$XDG_DATA_HOME/applications` and `$XDG_DATA_DIRS/applications`, computing subdirectory desktop IDs (`foo/bar.desktop` -> `foo-bar.desktop`) with first-match shadowing.
+- Filters out `Hidden=true`, `NoDisplay=true`, non-`Application` entries, and honors `OnlyShowIn` / `NotShowIn` against `$XDG_CURRENT_DESKTOP`.
+- `app.command()` (or `xdg.apps.expand_exec`) unquotes `Exec` and expands `%f`, `%F`, `%u`, `%U`, `%i`, `%c`, `%k`, and `%%` into `Vec<str>` argv.
+- `xdg.apps.search(apps, query)` ranks matching applications using substring and subsequence fuzzy scoring over `name`, `keywords`, `generic_name`, `comment`, and `id`.
+
 ## Not here
 
-Finding the user's theme, `icon-theme.cache`, `.icon` files, `file:` addresses and desktop entries.
+Finding the user's theme, `icon-theme.cache`, `.icon` files, and `file:` addresses.
 
 ## Tests
 

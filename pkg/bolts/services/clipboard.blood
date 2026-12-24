@@ -1,0 +1,144 @@
+/// Clipboard history state machine (for `ext_data_control_v1`). See docs/specs/controls.md.
+namespace bolts.services
+
+/// Maximum number of clipboard entries kept in memory.
+pub const MAX_CLIPBOARD_ENTRIES: u64 = 50
+/// Maximum size of a single clipboard entry in bytes (64 KB).
+pub const MAX_CLIPBOARD_BYTES: u64 = 65_536
+
+priv const MIME_UTF8: str = "text/plain;charset=utf-8"
+priv const MIME_PLAIN: str = "text/plain"
+priv const MIME_KDE_PASSWORD: str = "x-kde-passwordManagerHint"
+priv const MIME_KEEPASS: str = "application/x-keepass"
+
+/// Chooses the best text MIME type from an offer's advertised list, or `.None` if no supported
+/// text type is offered or if a password-manager hint MIME type is present.
+pub fn pick_mime(mimes: [str]) -> Option<str> {
+    let has_utf8 = false
+    let has_plain = false
+    for m in mimes {
+        if m == MIME_KDE_PASSWORD || m == MIME_KEEPASS { return .None }
+        if m == MIME_UTF8 { has_utf8 = true }
+        else if m == MIME_PLAIN { has_plain = true }
+    }
+    if has_utf8 { .Some(MIME_UTF8.clone()) }
+    else if has_plain { .Some(MIME_PLAIN.clone()) }
+    else { .None }
+}
+
+/// What the host should do in response to [[Clipboard.act]].
+@derive(Eq, Show)
+pub enum ClipboardEffect {
+    /// Not a clipboard action, disabled, or no change.
+    None
+    /// Set the Wayland selection to `text` via `ext_data_control_source_v1`.
+    Offer { text: str }
+    /// The history was cleared; call [[Clipboard.fill]] to update `bolts.State`.
+    Cleared
+}
+
+/// Owns `clipboard` in [[bolts.State]]. Off unless `services.clipboard_history` is enabled.
+/// Kept in memory only (never written to disk).
+pub struct Clipboard {
+    priv enabled: bool
+    /// Newest first, bounded to [[MAX_CLIPBOARD_ENTRIES]].
+    priv entries: Vec<bolts.ClipboardEntry> = []
+    priv next_id: u64 = 1
+}
+
+pub fn Clipboard.new(enabled: bool) -> Clipboard {
+    Clipboard { enabled }
+}
+
+pub fn Clipboard.is_enabled(c: Clipboard) -> bool { c.enabled }
+
+/// Enables or disables clipboard history. Disabling clears any stored entries. Returns whether
+/// the visible history changed.
+pub fn Clipboard.set_enabled(mut c: Clipboard, enabled: bool) -> bool {
+    if c.enabled == enabled { return false }
+    c.enabled = enabled
+    if !enabled && !c.entries.is_empty() {
+        c.entries.clear()
+        return true
+    }
+    false
+}
+
+/// Records raw bytes received from an `ext_data_control_offer_v1` pipe. Ignores empty, oversized
+/// (> 64 KB), or invalid UTF-8 payloads, and does nothing when disabled.
+/// Returns whether the history changed.
+pub fn Clipboard.record_bytes(mut c: Clipboard, bytes: [u8]) -> bool {
+    if !c.enabled || bytes.is_empty() || bytes.len() > MAX_CLIPBOARD_BYTES { return false }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return false }
+    c.record(text)
+}
+
+/// Records a UTF-8 clipboard text entry. Deduplicates consecutive identical entries, moves
+/// repeated entries to the top, and bounds history to 50 entries and 64 KB per entry.
+/// Returns whether the history changed.
+pub fn Clipboard.record(mut c: Clipboard, text: str) -> bool {
+    if !c.enabled || text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES { return false }
+    if !c.entries.is_empty() && c.entries[0].text == text { return false }
+
+    // Look for an earlier identical entry and move it to the top.
+    let existing: Option<u64> = .None
+    for i in 1..c.entries.len() {
+        if c.entries[i].text == text {
+            existing = .Some(i)
+            break
+        }
+    }
+    if existing is .Some(idx) {
+        let moved = c.entries[idx].clone()
+        let next: Vec<bolts.ClipboardEntry> = Vec.with_capacity(c.entries.len())
+        next.push(moved)
+        for i in 0..c.entries.len() {
+            if i != idx { next.push(c.entries[i].clone()) }
+        }
+        c.entries = next
+        return true
+    }
+
+    let id = c.next_id
+    c.next_id += 1
+    let keep = std.num.min(c.entries.len(), MAX_CLIPBOARD_ENTRIES - 1)
+    let next: Vec<bolts.ClipboardEntry> = Vec.with_capacity(keep + 1)
+    next.push(bolts.ClipboardEntry { id, text: text.clone() })
+    for i in 0..keep {
+        next.push(c.entries[i].clone())
+    }
+    c.entries = next
+    true
+}
+
+/// Copies the current clipboard history into `s.clipboard` (empty when disabled).
+/// Returns whether `s.clipboard` changed.
+pub fn Clipboard.fill(c: Clipboard, mut s: bolts.State) -> bool {
+    if !c.enabled {
+        if s.clipboard.is_empty() { return false }
+        s.clipboard = []
+        return true
+    }
+    if s.clipboard == c.entries { return false }
+    s.clipboard = c.entries.clone()
+    true
+}
+
+/// Handles `Action.CopyClipboard` and `Action.ClearClipboard`.
+pub fn Clipboard.act(mut c: Clipboard, action: bolts.Action) -> ClipboardEffect {
+    if !c.enabled { return .None }
+    match action {
+        .CopyClipboard { id } => {
+            for e in c.entries {
+                if e.id == id { return .Offer { text: e.text.clone() } }
+            }
+            .None
+        }
+        .ClearClipboard => {
+            if c.entries.is_empty() { return .None }
+            c.entries.clear()
+            .Cleared
+        }
+        _ => .None
+    }
+}

@@ -1,0 +1,200 @@
+namespace xdg.apps_tests
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(path.rsplit_once("/")?.before)?
+    let bytes: [u8] = text
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+test "parse reads all Desktop Entry fields and ignores actions and localized keys" {
+    let raw = """
+        # Comment line
+        [Desktop Entry]
+        Type=Application
+        Name=Firefox Web Browser
+        Name[fr]=Navigateur Web Firefox
+        GenericName=Web Browser
+        Comment=Browse the World Wide Web
+        Exec=/usr/bin/firefox --new-window %u
+        TryExec=firefox
+        Icon=firefox
+        Path=/tmp
+        Terminal=false
+        Hidden=false
+        NoDisplay=false
+        StartupNotify=true
+        OnlyShowIn=niri;Sway;
+        NotShowIn=KDE;
+        Categories=Network;WebBrowser;
+        Keywords=Internet;WWW;Browser;Web;
+
+        [Desktop Action new-private-window]
+        Name=Open a New Private Window
+        Exec=firefox --private-window
+    """
+    let .Some(app) = xdg.apps.parse(raw, "firefox.desktop", "/usr/share/applications/firefox.desktop") else {
+        assert false
+        return
+    }
+    assert app.id == "firefox.desktop"
+    assert app.file_path == "/usr/share/applications/firefox.desktop"
+    assert app.kind == "Application"
+    assert app.name == "Firefox Web Browser"
+    assert app.generic_name == "Web Browser"
+    assert app.comment == "Browse the World Wide Web"
+    assert app.exec == "/usr/bin/firefox --new-window %u"
+    assert app.try_exec == "firefox"
+    assert app.icon == "firefox"
+    assert app.path == "/tmp"
+    assert !app.terminal
+    assert !app.hidden
+    assert !app.no_display
+    assert app.startup_notify
+    assert app.only_show_in == ["niri", "Sway"]
+    assert app.not_show_in == ["KDE"]
+    assert app.categories == ["Network", "WebBrowser"]
+    assert app.keywords == ["Internet", "WWW", "Browser", "Web"]
+
+    assert xdg.apps.parse("Name=NoHeader\nExec=foo\n", "bad.desktop", "") is .None
+}
+
+test "parse unescapes desktop strings and semicolon lists" {
+    let raw = "[Desktop Entry]\nType=Application\nName=Hello\\sWorld\\nLine2\\t\\\\end\nComment=a\\rb\nKeywords=foo\\;bar;baz;\\slead;\nExec=echo hi\n"
+    let .Some(app) = xdg.apps.parse(raw, "esc.desktop", "") else {
+        assert false
+        return
+    }
+    assert app.name == "Hello World\nLine2\t\\end"
+    assert app.comment == "a\rb"
+    assert app.keywords == ["foo;bar", "baz", "lead"]
+}
+
+test "expand_exec handles quoting, escaping and field codes" {
+    let ff = xdg.apps.ExecContext { name: "Firefox", icon: "firefox", file_path: "/a/firefox.desktop" }
+    assert xdg.apps.expand_exec("firefox %u", ff) == ["firefox"]
+    assert xdg.apps.expand_exec("gimp %F %f %U", xdg.apps.ExecContext { name: "GIMP" }) == ["gimp"]
+    let my = xdg.apps.ExecContext { name: "My App", icon: "my-icon", file_path: "/a/app.desktop" }
+    assert xdg.apps.expand_exec("app %i %c %k 100%%", my) == [
+        "app", "--icon", "my-icon", "My App", "/a/app.desktop", "100%"
+    ]
+    // Empty icon omits %i completely.
+    assert xdg.apps.expand_exec("app %i --flag", xdg.apps.ExecContext { name: "My App" }) == ["app", "--flag"]
+    // Inline %c and %k inside arguments.
+    let ed = xdg.apps.ExecContext { name: "Editor", icon: "ed", file_path: "/p/ed.desktop" }
+    assert xdg.apps.expand_exec("app --title=%c --file=%k", ed) == [
+        "app", "--title=Editor", "--file=/p/ed.desktop"
+    ]
+    // Double quotes with escaped characters, single quotes, and explicit empty quoted arg.
+    assert xdg.apps.expand_exec(
+        r#"sh -c "echo \"hi \$USER\" \`id\` \\ok" 'a b' "" "%u""#,
+        xdg.apps.ExecContext { name: "Shell" },
+    ) == ["sh", "-c", r#"echo "hi $USER" `id` \ok"#, "a b", ""]
+    // Backslash escape outside quotes and deprecated field codes stripped.
+    assert xdg.apps.expand_exec(r"my\ app %d %D %n %N %v %m --go", xdg.apps.ExecContext { name: "A" }) == ["my app", "--go"]
+}
+
+test "discover_in handles subdirectory IDs, shadowing, filtering, and OnlyShowIn/NotShowIn" {
+    provide { std.sys.MemFs() } {
+        // System apps
+        write("/sys/applications/foot.desktop",
+            "[Desktop Entry]\nType=Application\nName=Foot\nExec=foot\nTerminal=false\n")?
+        write("/sys/applications/hidden-by-user.desktop",
+            "[Desktop Entry]\nType=Application\nName=Visible In Sys\nExec=sysapp\n")?
+        write("/sys/applications/link.desktop",
+            "[Desktop Entry]\nType=Link\nName=Docs\nURL=https://example.com\n")?
+        write("/sys/applications/nodisplay.desktop",
+            "[Desktop Entry]\nType=Application\nName=Helper\nExec=helper\nNoDisplay=true\n")?
+        write("/sys/applications/kde-only.desktop",
+            "[Desktop Entry]\nType=Application\nName=Dolphin\nExec=dolphin\nOnlyShowIn=KDE;\n")?
+        write("/sys/applications/no-niri.desktop",
+            "[Desktop Entry]\nType=Application\nName=XTerm\nExec=xterm\nNotShowIn=niri;Sway;\n")?
+        write("/sys/applications/org/kde/kate.desktop",
+            "[Desktop Entry]\nType=Application\nName=Kate\nExec=kate %U\n")?
+
+        // User overrides
+        write("/usr/applications/foot.desktop",
+            "[Desktop Entry]\nType=Application\nName=Foot Custom\nExec=foot -e tmux\n")?
+        write("/usr/applications/hidden-by-user.desktop",
+            "[Desktop Entry]\nType=Application\nName=Visible In Sys\nExec=sysapp\nHidden=true\n")?
+
+        let niri_apps = xdg.apps.discover_in(["/usr/applications", "/sys/applications"], ["niri"])
+        let ids: Vec<str> = [a.id.clone() for a in niri_apps]
+        assert ids == ["foot.desktop", "org-kde-kate.desktop"]
+        assert niri_apps[0].name == "Foot Custom"
+        assert niri_apps[0].command() == ["foot", "-e", "tmux"]
+        assert niri_apps[1].command() == ["kate"]
+
+        let kde_apps = xdg.apps.discover_in(["/usr/applications", "/sys/applications"], ["KDE"])
+        let kde_ids: Vec<str> = [a.id.clone() for a in kde_apps]
+        assert kde_ids == ["kde-only.desktop", "foot.desktop", "org-kde-kate.desktop", "no-niri.desktop"]
+    }
+}
+
+test "folders and current_desktops read XDG env vars" {
+    let dirs = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([
+        ("HOME", "/h"), ("XDG_DATA_DIRS", "/a:relative::/b"), ("XDG_CURRENT_DESKTOP", "niri:wlroots")
+    ])?) } {
+        assert xdg.apps.current_desktops() == ["niri", "wlroots"]
+        xdg.apps.folders()
+    }
+    assert dirs == ["/h/.local/share/applications", "/a/applications", "/b/applications"]
+
+    let dirs2 = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_DATA_HOME", "/d")])?) } {
+        assert xdg.apps.current_desktops() == []
+        xdg.apps.folders()
+    }
+    assert dirs2 == ["/d/applications", "/usr/local/share/applications", "/usr/share/applications"]
+}
+
+test "search ranks exact, prefix, substring, subsequence and field weights" {
+    let apps: Vec<xdg.apps.App> = [
+        xdg.apps.App {
+            id: "firefox.desktop", kind: "Application", name: "Firefox"
+            generic_name: "Web Browser", comment: "Browse the web", exec: "firefox"
+            keywords: ["internet", "browser"]
+        }
+        xdg.apps.App {
+            id: "fire-tools.desktop", kind: "Application", name: "Fire Tools"
+            comment: "Utilities for managing firefox profiles", exec: "fire-tools"
+        }
+        xdg.apps.App {
+            id: "foot.desktop", kind: "Application", name: "Foot"
+            generic_name: "Terminal Emulator", comment: "Fast Wayland terminal", exec: "foot"
+            keywords: ["shell", "console", "tty"]
+        }
+        xdg.apps.App {
+            id: "files.desktop", kind: "Application", name: "Files"
+            comment: "File manager", exec: "nautilus"
+        }
+    ]
+
+    // Empty query preserves original order.
+    assert [a.id.clone() for a in xdg.apps.search(apps, "   ")] == [
+        "firefox.desktop", "fire-tools.desktop", "foot.desktop", "files.desktop"
+    ]
+
+    // Exact name match beats comment mention.
+    let r1 = xdg.apps.search(apps, "firefox")
+    assert r1.len() >= 2
+    assert r1[0].id == "firefox.desktop"
+    assert r1[1].id == "fire-tools.desktop"
+
+    // Subsequence match: "ffx" matches "Firefox" (name) ahead of "Fire Tools" (comment).
+    let r2 = xdg.apps.search(apps, "ffx")
+    assert r2.len() == 2
+    assert r2[0].id == "firefox.desktop"
+    assert r2[1].id == "fire-tools.desktop"
+
+    // Keyword match finds Foot for "tty".
+    let r3 = xdg.apps.search(apps, "tty")
+    assert r3.len() == 1
+    assert r3[0].id == "foot.desktop"
+
+    // Multi-term query matches across fields.
+    let r4 = xdg.apps.search(apps, "wayland term")
+    assert r4.len() == 1
+    assert r4[0].id == "foot.desktop"
+
+    // Non-matching query returns empty.
+    assert xdg.apps.search(apps, "zzzzz").is_empty()
+}
