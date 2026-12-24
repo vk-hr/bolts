@@ -45,7 +45,7 @@ priv fn draw(bytes: [u8], side: u32) -> Pixels fails { Error } {
         let wide = try { svg.probe_svg_viewport(text, size, 0)?.height <= size } catch { svg.Error.CanvasTooLarge { .. } => false, _ => ? }
         if wide { svg.render(text, size, 0)? } else { svg.render(text, 0, size)? }
     } catch {
-        svg.Error.CanvasTooLarge { .. } => fail .TooLarge
+        svg.Error.CanvasTooLarge { .. } | svg.Error.LimitExceeded => fail .TooLarge
         svg.Error.InvalidDimension => fail .Damaged
     }
     Pixels { width: surface.width.to_u32(), height: surface.height.to_u32(), rgba: move surface.pixels }
@@ -74,11 +74,20 @@ priv fn prepare(bytes: [u8]) -> Vec<u8> fails { Error } {
                 let whole = token.kind is .EmptyTag
                 if token.attr(bytes, "class") is .Some(a) {
                     if rules.len() > 0 {
-                        let end = token.end - if whole { 2 } else { 1 }
-                        out.push_bytes(bytes[copied..end])
-                        copied = end
-                        apply(rules, a.value(bytes), mut out)
-                        if out.len() > 2 * MAX_SVG_BYTES { fail .TooLarge }
+                        let decls = class_declarations(rules, a.value(bytes))
+                        if !decls.is_empty() {
+                            if token.attr(bytes, "style") is .Some(st) {
+                                out.push_bytes(bytes[copied..st.value_start])
+                                copied = st.value_start
+                                out.push_bytes(decls)
+                            } else {
+                                let end = token.end - if whole { 2 } else { 1 }
+                                out.push_bytes(bytes[copied..end])
+                                copied = end
+                                out.push_bytes(" style=\"$decls\"")
+                            }
+                            if out.len() > 2 * MAX_SVG_BYTES { fail .TooLarge }
+                        }
                     }
                 }
                 let named = work.start(token, bytes)
@@ -145,7 +154,7 @@ priv fn without_comments(sheet: str) -> str {
     out
 }
 
-/// Turns `fill: red; x: y` into ` fill="red"`, with the properties that `svg` knows. Nothing else
+/// Turns `fill: red; x: y` into `fill:red;`, with the properties that `svg` knows. Nothing else
 /// may pass: an `id` or `href` from here would escape the count of what there is to draw.
 priv fn attributes(declarations: str) -> str {
     let out = ""
@@ -154,7 +163,7 @@ priv fn attributes(declarations: str) -> str {
         let name = pair.before.trim()
         let value = pair.after.trim()
         if !is_property(name) || value.contains("\"") || value.contains("<") || value.contains("&") { continue }
-        out.push(" $name=\"$value\"")
+        out.push("$name:$value;")
     }
     out
 }
@@ -168,13 +177,15 @@ priv fn is_property(name: str) -> bool {
     }
 }
 
-/// Writes what the rules say about an element's classes. The last one wins, as in CSS.
-priv fn apply(rules: [Rule], classes: str, mut out: Vec<u8>) {
+/// Collects what the rules say about an element's classes as CSS declarations. The last one wins.
+priv fn class_declarations(rules: [Rule], classes: str) -> str {
     let names = classes.split_whitespace()
-    if names.len() > MAX_CLASSES { return }
+    if names.len() > MAX_CLASSES { return "" }
+    let out = ""
     for rule in rules {
-        if names.contains(rule.name) { out.push_bytes(rule.declarations) }
+        if names.contains(rule.name) { out.push(rule.declarations) }
     }
+    out
 }
 
 /// Counts a tag. The result belongs to its end, if it has an id.

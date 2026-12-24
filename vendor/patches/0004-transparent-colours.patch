@@ -5,7 +5,7 @@ diff --git a/ui_renderer/linux/wgpu_linux.c b/ui_renderer/linux/wgpu_linux.c
 index 7cfda05..1339570 100644
 --- a/ui_renderer/linux/wgpu_linux.c
 +++ b/ui_renderer/linux/wgpu_linux.c
-@@ -103,6 +103,12 @@ struct UiGpu {
+@@ -122,6 +122,12 @@ struct UiGpu {
      WGPUTextureView     target_view;
      WGPUBuffer          readback_buf;
      uint64_t            readback_cap;
@@ -15,9 +15,9 @@ index 7cfda05..1339570 100644
 +    WGPUTextureView     scene_view;
 +    WGPUBindGroup       scene_bg;
 +    uint32_t            scene_w, scene_h;
-     // The swapchain's own format, and the sRGB format the pipelines draw through views of it.
-     WGPUTextureFormat   surface_fmt;
-     WGPUTextureFormat   view_fmt;
+     // Instances that fit each buffer and its CPU copy, and the largest storage buffer a shader may read.
+     uint32_t            quad_cap, tri_cap, stroke_cap;
+     uint64_t            max_storage;
 @@ -904,6 +910,96 @@ static WGPUTextureView acquire(UiGpu *g, WGPUTexture *frame_tex) {
      return NULL;
  }
@@ -130,12 +130,12 @@ index 7cfda05..1339570 100644
      ca.loadOp = WGPULoadOp_Clear;
      ca.storeOp = WGPUStoreOp_Store;
      ca.clearValue = (transparent || g->post_next) ? (WGPUColor){0}
-@@ -1147,6 +1248,7 @@ uint64_t ui_gpu_render_scene(
+@@ -1480,6 +1581,7 @@ uint64_t ui_gpu_render_scene(
          ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
      wgpuRenderPassEncoderEnd(rp);
      wgpuRenderPassEncoderRelease(rp);
 +    if (transparent) finish_transparent(g, enc, view);
-     if (g->post_next) {
+     if (g->post_next && !is_device_lost(g)) {
          UiLinuxPostPass fn = g->post_next;
          void *ctx = g->post_ctx;
 @@ -1553,6 +1655,8 @@ void ui_gpu_destroy(UiGpu *g) {

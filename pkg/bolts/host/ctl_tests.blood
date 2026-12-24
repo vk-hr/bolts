@@ -2,10 +2,10 @@ namespace bolts.host
 
 test "ctl.sock creates mode 0600 socket, checks SO_PEERCRED UID, and dispatches JSON actions" {
     provide { std.sys.Host, std.os.Libc, Native } {
-        let t = std.r#test.TempDir.with_prefix("bolts-ctl")?
+        let t = std.r#test.TempDir.with_prefix("c")?
         defer std.r#test.TempDir.close_quiet(move t)
-        let dir = "${t.path()}/bolts"
-        let path = "$dir/ctl.sock"
+        let dir = "${t.path()}/b"
+        let path = "$dir/s"
 
         let srv = CtlServer.open(path)
         defer srv.close()

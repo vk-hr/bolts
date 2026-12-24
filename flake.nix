@@ -15,18 +15,18 @@
 
       blood = pkgs.stdenv.mkDerivation (finalAttrs: {
         pname = "blood";
-        version = "0.0.19";
+        version = "0.0.22";
 
         src = pkgs.fetchurl {
           url = "https://github.com/anomalyco/blood/releases/download/v${finalAttrs.version}/blood-${finalAttrs.version}-linux-x86_64.tar.gz";
-          hash = "sha256-HtnBoi8mpd4EkBoM0qxOXchvx03BFRIx0wzAH4ihucg=";
+          hash = "sha256-8hiUUldZZ/ANdU6KnGfcapFfnY6BELZVFNz1JUfiC3s=";
         };
 
         bloodSource = pkgs.fetchFromGitHub {
           owner = "anomalyco";
           repo = "blood";
           tag = "v${finalAttrs.version}";
-          hash = "sha256-fkkoHXXP4HP/PY4C1gzUXuVzPj5fdqMgUkXZyRf23iE=";
+          hash = "sha256-cKTClYp7lGg7g7yUDybvZFtJP488VRgGp9hx7z3NXhI=";
         };
 
         sourceRoot = ".";
@@ -76,13 +76,13 @@
       # to notice breaking changes early. See docs/decisions/0010-blood-versions.md.
       blood-dev = pkgs.stdenv.mkDerivation (finalAttrs: {
         pname = "blood-dev";
-        version = "0.0.19-dev-2026-12-23";
+        version = "0.0.22-dev-2026-12-25";
 
         src = pkgs.fetchFromGitHub {
           owner = "anomalyco";
           repo = "blood";
-          rev = "bfc2f66955e0c993fa6899611be3b1d3cf1331ec";
-          hash = "sha256-j1XXbpDtHnrEQOywiwodLtW9W43hKV1rN8aLiIB11l4=";
+          rev = "52e41e610c18a712b0d3551ad414f8f1bee65552";
+          hash = "sha256-9cjelHzXUDI3f54JYaq/btS2zZ4EVvw15NikMYlczIE=";
         };
 
         nativeBuildInputs = [
@@ -130,7 +130,7 @@
         '';
       });
 
-      releaseDependencies = "sha256-olqFVEEHyokgsNCRvvP/9CkB+VgJn/V/aVYxe0Whx98=";
+      releaseDependencies = "sha256-3bheIGVmPWzT9Rr9iqAquUXKuop5V59C9AVKdB6DsWE=";
 
       # What our packages link.
       libraries = [
@@ -295,7 +295,7 @@
       checks.${system} = {
         release = check blood releaseDependencies;
         inherit bolts;
-        dev = check blood-dev "sha256-bBhtCIiU+6JbuXWSNyBDdM7ksGvNxTAmOz//s+Kijk8=";
+        dev = check blood-dev "sha256-3bheIGVmPWzT9Rr9iqAquUXKuop5V59C9AVKdB6DsWE=";
       };
     };
 }

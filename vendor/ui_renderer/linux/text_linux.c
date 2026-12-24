@@ -228,9 +228,11 @@ void ui_text_set_scale(UiText *t, float scale) {
     forget_shapes(t);
 }
 
-void ui_text_begin_frame(UiText *t) {
+bool ui_text_begin_frame(UiText *t) {
     // With little room left, glyphs of this frame may not fit, and stay missing until the next one.
-    if (t && (t->atlas_full || t->shelf_y > UI_ATLAS_DIM / 4u * 3u)) forget_glyphs(t);
+    if (!t || (!t->atlas_full && t->shelf_y <= UI_ATLAS_DIM / 4u * 3u)) return false;
+    forget_glyphs(t);
+    return true;
 }
 
 bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
@@ -840,8 +842,9 @@ void ui_text_set_scale(UiText *t, float scale) {
     (void)t; (void)scale;
 }
 
-void ui_text_begin_frame(UiText *t) {
+bool ui_text_begin_frame(UiText *t) {
     (void)t;
+    return false;
 }
 
 bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
