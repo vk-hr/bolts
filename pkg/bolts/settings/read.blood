@@ -72,8 +72,9 @@ pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
                 }
                 "services.notifications" => services.notifications = found.yes_or_no(path, e.value, running.notifications)
                 "services.tray_watcher" => services.tray_watcher = found.yes_or_no(path, e.value, running.tray_watcher)
-                // Nothing uses these yet, but docs/config.md has them, so they aren't mistakes.
-                "services.polkit_agent" | "services.clipboard_history" => { let _ = found.yes_or_no(path, e.value, false) }
+                "services.clipboard_history" => services.clipboard_history = found.yes_or_no(path, e.value, running.clipboard_history)
+                // Nothing uses this yet, but docs/config.md has it, so it isn't a mistake.
+                "services.polkit_agent" => { let _ = found.yes_or_no(path, e.value, false) }
                 "lock.background" => {
                     if plain_text(e.value) is .None { found.report(path, "must be the path of a file") }
                 }

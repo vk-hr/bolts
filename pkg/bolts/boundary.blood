@@ -3,7 +3,7 @@
 namespace bolts.boundary
 
 /// Goes up when the functions below change in a way that [[abi]] can't see.
-priv const VERSION: u64 = 3
+priv const VERSION: u64 = 4
 
 /// The face number that `State.theme.font` is registered under, with the renderer and for
 /// measuring. Without a font in the theme, text uses face 0.
@@ -99,6 +99,23 @@ pub fn abi() -> u64 {
         players: [bolts.Player { id: "", name: "", playback: .Playing }]
         notifications: [bolts.Notification { id: 0, app: "", title: "", choices: [bolts.Choice { key: "", label: "" }], unix: 0 }]
         tray: [bolts.TrayItem { id: "", title: "", menu: [bolts.MenuItem { id: 0, label: "", checked: .Some(false) }] }]
+        audio: bolts.Audio {
+            sink: .Some(bolts.AudioNode { id: 0, name: "", description: "" })
+            streams: [bolts.AudioStream { id: 0, name: "" }]
+        }
+        network: bolts.Network {
+            active: [bolts.ActiveNet { id: "", name: "", kind: .Wifi, strength: .Some(0) }]
+            wifi: [bolts.WifiNet { ssid: "" }]
+            prompt: .Some(bolts.WifiPrompt { ssid: "", error: .Some("") })
+        }
+        bluetooth: bolts.Bluetooth {
+            devices: [bolts.BtDevice { address: "", name: "", battery: .Some(0) }]
+            prompt: .Some(bolts.BtPrompt { address: "", name: "", kind: .Confirm, code: .Some("") })
+        }
+        brightness: .Some(bolts.Brightness { percent: 0, max: 100, device: "" })
+        apps: [bolts.App { id: "", name: "", keywords: [""] }]
+        clipboard: [bolts.ClipboardEntry { id: 0, text: "" }]
+        osd: .Some(bolts.Osd { kind: .Volume, label: "", percent: 0 })
         clock: bolts.Clock { unix: 0, offset: 0 }
         theme: bolts.settings.Theme { colors: [bolts.settings.Color { red: 0, green: 0, blue: 0 }] }
     }
@@ -112,6 +129,13 @@ pub fn abi() -> u64 {
             .FocusWorkspace { id: 0 }, .Spawn { command: [] }, .PlayPause { player: "" }, .NextTrack { player: "" }, .PreviousTrack { player: "" }
             .CloseNotification { id: 0 }, .OpenNotification { id: 0 }, .ChooseNotification { id: 0, key: "" }
             .ActivateTray { item: "" }, .OpenMenu { item: "" }, .CloseMenu { item: "" }, .ChooseMenu { item: "", id: 0 }
+            .SetVolume { node: 0, percent: 0 }, .StepVolume { delta: 0 }, .ToggleMute { node: 0 }
+            .SetDefaultSink { node: 0 }, .SetDefaultSource { node: 0 }, .SetStreamVolume { id: 0, percent: 0 }, .ToggleStreamMute { id: 0 }
+            .SetWifiEnabled { enabled: false }, .ScanWifi, .ConnectWifi { ssid: "", password: .Some("") }, .DisconnectNet { id: "" }, .CancelWifiPrompt
+            .SetBluetoothPowered { powered: false }, .ScanBluetooth { active: false }, .ConnectBluetooth { address: "" }
+            .DisconnectBluetooth { address: "" }, .PairBluetooth { address: "" }, .RemoveBluetooth { address: "" }, .RespondBluetooth { accept: false, text: "" }
+            .SetBrightness { percent: 0 }, .StepBrightness { delta: 0 }, .LaunchApp { id: "" }
+            .CopyClipboard { id: 0 }, .ClearClipboard, .ToggleOverlay { id: "" }
         ]
     }
     let input = SurfaceInput { surface: "", input: .Enter { x: 0.0, y: 0.0 } }

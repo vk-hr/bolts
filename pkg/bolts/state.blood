@@ -18,6 +18,20 @@ pub struct State {
     pub notifications: Vec<Notification> = []
     /// Only with `services.tray_watcher`.
     pub tray: Vec<TrayItem> = []
+    /// Outputs, inputs and streams from PipeWire.
+    pub audio: Audio = Audio {}
+    /// NetworkManager state and Wi-Fi networks.
+    pub network: Network = Network {}
+    /// BlueZ adapter, devices and pairing prompt.
+    pub bluetooth: Bluetooth = Bluetooth {}
+    /// Primary backlight, or `None` on a machine without one.
+    pub brightness: Option<Brightness> = .None
+    /// Desktop applications found in XDG data directories.
+    pub apps: Vec<App> = []
+    /// Recent clipboard text, newest first. Only with `services.clipboard_history`.
+    pub clipboard: Vec<ClipboardEntry> = []
+    /// Short-lived on-screen display after audio or brightness changes.
+    pub osd: Option<Osd> = .None
     pub clock: Clock
     pub theme: bolts.settings.Theme
 }
@@ -143,6 +157,143 @@ pub struct MenuItem {
 /// The notifications whose time on screen isn't over, newest first.
 pub fn State.toasts(s: State) -> Vec<Notification> { [n.clone() for n in s.notifications if n.toast] }
 
+@derive(Eq, Show, std.Json)
+pub struct Audio {
+    pub sink: Option<AudioNode> = .None
+    pub source: Option<AudioNode> = .None
+    pub sinks: Vec<AudioNode> = []
+    pub sources: Vec<AudioNode> = []
+    pub streams: Vec<AudioStream> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioNode {
+    pub id: u32
+    pub name: str
+    pub description: str
+    /// 0 to 150 (100 is unity).
+    pub volume: u32 = 0
+    pub muted: bool = false
+    pub default: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioStream {
+    pub id: u32
+    pub name: str
+    pub app: str = ""
+    /// 0 to 150.
+    pub volume: u32 = 100
+    pub muted: bool = false
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum NetKind { Wifi, Ethernet, Vpn, Other }
+
+@derive(Eq, Show, std.Json)
+pub struct ActiveNet {
+    pub id: str
+    pub name: str
+    pub kind: NetKind
+    pub strength: Option<u32> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WifiNet {
+    pub ssid: str
+    /// 0 to 100.
+    pub strength: u32 = 0
+    pub secured: bool = false
+    pub connected: bool = false
+    pub saved: bool = false
+}
+
+/// Set when connecting to a secured network needs a password.
+@derive(Eq, Show, std.Json)
+pub struct WifiPrompt {
+    pub ssid: str
+    pub error: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Network {
+    pub enabled: bool = false
+    pub wifi_enabled: bool = false
+    pub scanning: bool = false
+    pub active: Vec<ActiveNet> = []
+    pub wifi: Vec<WifiNet> = []
+    pub prompt: Option<WifiPrompt> = .None
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum BtPromptKind { Confirm, Pin, Passkey, Authorize }
+
+/// Set when BlueZ asks the user to confirm or enter a code while pairing.
+@derive(Eq, Show, std.Json)
+pub struct BtPrompt {
+    pub address: str
+    pub name: str
+    pub kind: BtPromptKind
+    pub code: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BtDevice {
+    pub address: str
+    pub name: str
+    pub icon: Picture = Picture {}
+    pub connected: bool = false
+    pub paired: bool = false
+    pub trusted: bool = false
+    pub battery: Option<u32> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Bluetooth {
+    pub powered: bool = false
+    pub discovering: bool = false
+    pub devices: Vec<BtDevice> = []
+    pub prompt: Option<BtPrompt> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Brightness {
+    /// 0 to 100.
+    pub percent: u32
+    pub max: u32
+    pub device: str
+}
+
+/// A desktop application from a `.desktop` file.
+@derive(Eq, Show, std.Json)
+pub struct App {
+    /// Desktop file id, such as `foot.desktop`.
+    pub id: str
+    pub name: str
+    pub comment: str = ""
+    pub icon: Picture = Picture {}
+    pub keywords: Vec<str> = []
+    pub terminal: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClipboardEntry {
+    pub id: u64
+    pub text: str
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum OsdKind { Volume, Mic, Brightness }
+
+@derive(Eq, Show, std.Json)
+pub struct Osd {
+    pub kind: OsdKind
+    pub label: str
+    /// 0 to 150 for audio, 0 to 100 for brightness.
+    pub percent: u32
+    pub muted: bool = false
+}
+
 /// The time on the wall, to the second.
 @derive(Eq, Show, Copy, std.Json)
 pub struct Clock {
@@ -178,4 +329,36 @@ pub enum Action {
     CloseMenu { item: str }
     /// By [[MenuItem.id]].
     ChooseMenu { item: str, id: i32 }
+    /// Audio controls, by [[AudioNode.id]] or default sink when `node` is 0.
+    SetVolume { node: u32, percent: u32 }
+    StepVolume { delta: i32 }
+    ToggleMute { node: u32 }
+    SetDefaultSink { node: u32 }
+    SetDefaultSource { node: u32 }
+    SetStreamVolume { id: u32, percent: u32 }
+    ToggleStreamMute { id: u32 }
+    /// NetworkManager controls.
+    SetWifiEnabled { enabled: bool }
+    ScanWifi
+    ConnectWifi { ssid: str, password: Option<str> = .None }
+    DisconnectNet { id: str }
+    CancelWifiPrompt
+    /// BlueZ controls.
+    SetBluetoothPowered { powered: bool }
+    ScanBluetooth { active: bool }
+    ConnectBluetooth { address: str }
+    DisconnectBluetooth { address: str }
+    PairBluetooth { address: str }
+    RemoveBluetooth { address: str }
+    RespondBluetooth { accept: bool, text: str = "" }
+    /// Backlight controls.
+    SetBrightness { percent: u32 }
+    StepBrightness { delta: i32 }
+    /// Launches an app by [[App.id]].
+    LaunchApp { id: str }
+    /// Clipboard history controls.
+    CopyClipboard { id: u64 }
+    ClearClipboard
+    /// Opens or closes an overlay surface by id, e.g. from `bolts ctl toggle launcher`.
+    ToggleOverlay { id: str }
 }

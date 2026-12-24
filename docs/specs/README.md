@@ -1,6 +1,6 @@
 # Specs
 
-Specs for milestones 1 and 2. Later milestones get specs when they start, because what we learn here will change them.
+Specs for milestones 1 to 3. Milestone 4 gets its spec when it starts.
 
 | Spec | Covers |
 |---|---|
@@ -11,5 +11,7 @@ Specs for milestones 1 and 2. Later milestones get specs when they start, becaus
 | [D-Bus](dbus.md) | The `dbus` library and how services follow a program that restarts |
 | [Popups](popups.md) | Popups, panels, pictures and icons |
 | [Services](services.md) | Battery, media, tray and notifications |
+| [Controls](controls.md) | Audio (PipeWire), network, Bluetooth, brightness, clipboard, OSD and `bolts ctl` |
+| [Input](input.md) | `xkb`, keyboard and IME, overlays, text fields, sliders, desktop entries and launcher |
 
 Code blocks show the intended shape. They have not been compiled.

@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../../.."
 # The generator is built on its own, because Blood builds nothing in a workspace while code that
 # waits for these files is broken.
 tmp=$(mktemp -d)
-trap 'rm -r "$tmp"' EXIT
+trap 'chmod -R u+w "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 cp -r pkg/wayland/scan package.lock "$tmp"
 printf 'Workspace {\n    members: ["scan", "scan/cli"]\n}\n' > "$tmp/workspace.blood"
 (cd "$tmp" && blood build wayland.scan.cli.main --dev -o "$tmp/wayland-scan")

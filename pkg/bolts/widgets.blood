@@ -228,8 +228,15 @@ priv fn Sheet.entries<Msg>(mut s: Sheet<Msg>, item: str, entries: Vec<MenuItem>)
 /// people do several times, or while they look at the result.
 pub fn Action.closes_popup(a: Action) -> bool {
     match a {
-        .PlayPause { .. } | .NextTrack { .. } | .PreviousTrack { .. } | .CloseNotification { .. } | .OpenMenu { .. } | .CloseMenu { .. } => false
-        .FocusWorkspace { .. } | .Spawn { .. } | .OpenNotification { .. } | .ChooseNotification { .. } | .ActivateTray { .. } | .ChooseMenu { .. } => true
+        .PlayPause { .. } | .NextTrack { .. } | .PreviousTrack { .. } | .CloseNotification { .. } | .OpenMenu { .. } | .CloseMenu { .. }
+        | .SetVolume { .. } | .StepVolume { .. } | .ToggleMute { .. } | .SetDefaultSink { .. } | .SetDefaultSource { .. }
+        | .SetStreamVolume { .. } | .ToggleStreamMute { .. }
+        | .SetWifiEnabled { .. } | .ScanWifi | .ConnectWifi { .. } | .DisconnectNet { .. } | .CancelWifiPrompt
+        | .SetBluetoothPowered { .. } | .ScanBluetooth { .. } | .ConnectBluetooth { .. } | .DisconnectBluetooth { .. }
+        | .PairBluetooth { .. } | .RemoveBluetooth { .. } | .RespondBluetooth { .. }
+        | .SetBrightness { .. } | .StepBrightness { .. } | .ClearClipboard => false
+        .FocusWorkspace { .. } | .Spawn { .. } | .OpenNotification { .. } | .ChooseNotification { .. }
+        | .ActivateTray { .. } | .ChooseMenu { .. } | .LaunchApp { .. } | .CopyClipboard { .. } | .ToggleOverlay { .. } => true
     }
 }
 

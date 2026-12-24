@@ -19,4 +19,8 @@ pub struct Theme {
 
 /// The services that take the place of another program, so each has to be switched on.
 @derive(Eq, Show, Copy)
-pub struct Services { pub notifications: bool = false, pub tray_watcher: bool = false }
+pub struct Services {
+    pub notifications: bool = false
+    pub tray_watcher: bool = false
+    pub clipboard_history: bool = false
+}
