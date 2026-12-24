@@ -7,14 +7,17 @@
 Package {
     name: "bolts.windows"
     caps: []
-    test_caps: [.Fs]
+    test_caps: [.Fs, .Env]
     deps: [
         Dep { name: "bolts.gfx", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "wayland" }
         Dep { name: "wayland.protocols" }
         Dep { name: "wayland.libwayland", allow_ffi: true }
+        Dep { name: "xkb", allow_ffi: true }
     ]
     test_deps: [Dep { name: "wayland.scan" }]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["mmap", "munmap", "memcpy", "close"]
+    }
 }

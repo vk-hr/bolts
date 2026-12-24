@@ -287,3 +287,16 @@ test "a picture that isn't square gets empty sides" {
     assert !usable(bolts.gfx.Size { width: 257, height: 1 }, long)
     assert square(bolts.gfx.Size { width: 1, height: 1 }, [1, 2, 3, 4]).1 == [1, 2, 3, 4]
 }
+
+test "overlay placement clamps to output and keyboard interactivity changes trigger update" {
+    let p = Plan {}
+    let _ = p.connect(7, output("A"))
+    let ov = Surface { id: "launcher", output: "A", place: .Overlay { width: 3000, height: 400 }, keyboard: .Exclusive }
+    p.want([ov.clone()])
+    assert p.todo[0] is .Open { surface: Surface { place: .Overlay { width: 1920, height: 400 }, keyboard: .Exclusive, .. }, .. }
+    let _ = done(mut p)
+    p.configure(1, 0, 0)
+    assert p.ready()[0].size == bolts.gfx.Size { width: 1920, height: 400 }
+    p.want([Surface { keyboard: .OnDemand, ..ov }])
+    assert done(mut p) == ["change 1"]
+}

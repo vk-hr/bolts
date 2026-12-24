@@ -1,0 +1,210 @@
+/// Keyboard state, key repeat timer, and IME (`zwp_text_input_v3`) handling.
+namespace bolts.windows
+
+/// Surrounding text context sent to the compositor's input method.
+@derive(Eq, Show)
+pub struct SurroundingText {
+    pub text: str
+    pub cursor: i32
+    pub anchor: i32
+}
+
+/// A decoded keyboard or IME event for the focused surface.
+@derive(Eq, Show)
+pub enum KeyEvent {
+    /// A key was pressed, released, or repeated.
+    Key { surface: str, sym: u32, text: str, mods: xkb.Mods, pressed: bool, repeat: bool }
+    /// Text committed by an input method (IME).
+    TextCommit { surface: str, text: str }
+    /// Composing (pre-edit) text from an input method (IME).
+    TextPreedit { surface: str, text: str, cursor_begin: i32, cursor_end: i32 }
+    /// Keyboard focus entered a surface.
+    FocusEnter { surface: str }
+    /// Keyboard focus left a surface.
+    FocusLeave { surface: str }
+}
+
+/// Raw keyboard and IME events queued by `Windows.handle` until decoded by `Keyboard.poll`.
+@derive(Eq, Show)
+enum RawKeyboard {
+    Keymap { fd: i32, size: u32 }
+    CloseFd { fd: i32 }
+    Enter { surface: str }
+    Leave { surface: str }
+    Key { keycode: u32, pressed: bool, repeated: bool }
+    Modifiers { depressed: u32, latched: u32, locked: u32, group: u32 }
+    RepeatInfo { rate: i32, delay: i32 }
+    TextCommit { surface: str, text: str }
+    TextPreedit { surface: str, text: str, cursor_begin: i32, cursor_end: i32 }
+}
+
+/// Pure key-repeat timer driven by `wl_keyboard.repeat_info` (rate in keys/sec, delay in ms)
+/// and monotonic nanosecond timestamps.
+@derive(Copy)
+struct RepeatTimer {
+    rate: i32 = 25
+    delay: i32 = 600
+    held_key: Option<u32> = .None
+    next_at: Option<u64> = .None
+}
+
+fn RepeatTimer.set_info(mut t: RepeatTimer, rate: i32, delay: i32) {
+    t.rate = std.num.max(rate, 0)
+    t.delay = std.num.max(delay, 0)
+    if t.rate <= 0 { t.next_at = .None }
+}
+
+fn RepeatTimer.press(mut t: RepeatTimer, keycode: u32, repeats: bool, now: u64) {
+    if !repeats || t.rate <= 0 {
+        t.clear()
+        return
+    }
+    t.held_key = .Some(keycode)
+    t.next_at = .Some(now + t.delay.to_u64() * 1_000_000)
+}
+
+fn RepeatTimer.release(mut t: RepeatTimer, keycode: u32) {
+    if t.held_key == .Some(keycode) { t.clear() }
+}
+
+fn RepeatTimer.clear(mut t: RepeatTimer) {
+    t.held_key = .None
+    t.next_at = .None
+}
+
+fn RepeatTimer.next_repeat_at(t: RepeatTimer) -> Option<u64> { t.next_at }
+
+fn RepeatTimer.tick(mut t: RepeatTimer, now: u64) -> Option<u32> {
+    let .Some(key) = t.held_key else { return .None }
+    let .Some(due) = t.next_at else { return .None }
+    if now < due || t.rate <= 0 { return .None }
+    let interval = 1_000_000_000u64 / t.rate.to_u64()
+    t.next_at = .Some(now + std.num.max(interval, 1u64))
+    .Some(key)
+}
+
+/// Double-buffered pending state for `zwp_text_input_v3`.
+struct TextInputState {
+    pending_commit: Option<str> = .None
+    pending_preedit: Option<(str, i32, i32)> = .None
+    active_preedit: bool = false
+}
+
+fn TextInputState.reset(mut s: TextInputState) {
+    s.pending_commit = .None
+    s.pending_preedit = .None
+    s.active_preedit = false
+}
+
+fn TextInputState.set_commit(mut s: TextInputState, text: Option<str>) {
+    s.pending_commit = text.clone()
+}
+
+fn TextInputState.set_preedit(mut s: TextInputState, text: Option<str>, cursor_begin: i32, cursor_end: i32) {
+    s.pending_preedit = .Some(((text ?? "").clone(), cursor_begin, cursor_end))
+}
+
+/// Applies pending commit/preedit on `zwp_text_input_v3.done`.
+fn TextInputState.done(mut s: TextInputState, surface: str) -> Vec<RawKeyboard> {
+    let out: Vec<RawKeyboard> = []
+    if std.mem.take(mut s.pending_commit) is .Some(text) && !text.is_empty() {
+        out.push(.TextCommit { surface: surface.clone(), text })
+    }
+    if std.mem.take(mut s.pending_preedit) is .Some((text, cursor_begin, cursor_end)) {
+        s.active_preedit = !text.is_empty()
+        out.push(.TextPreedit { surface: surface.clone(), text, cursor_begin, cursor_end })
+    } else if s.active_preedit {
+        s.active_preedit = false
+        out.push(.TextPreedit { surface: surface.clone(), text: "", cursor_begin: 0, cursor_end: 0 })
+    }
+    out
+}
+
+/// Decodes raw keyboard and IME events from [[Windows]] using `xkb`, and drives key repeat.
+///
+/// End it with [[Keyboard.close]].
+pub linear struct Keyboard {
+    priv xkb: Vec<xkb.State>
+    priv focus: Option<str>
+    priv repeat: RepeatTimer
+}
+
+pub fn Keyboard.new() -> Keyboard {
+    Keyboard { xkb: Vec.new_linear<xkb.State>(), focus: .None, repeat: RepeatTimer {} }
+}
+
+pub fn Keyboard.close(move kb: Keyboard) needs { xkb.Native } {
+    let Keyboard { xkb: states, .. } = move kb
+    states.drain_with { move s => s.close() }
+}
+
+/// Replaces the current XKB state with one compiled from `bytes`.
+priv fn Keyboard.load_keymap(mut kb: Keyboard, bytes: [u8]) needs { xkb.Native } {
+    let next = xkb.State.from_bytes(bytes) catch { xkb.Error.ContextFailed | xkb.Error.KeymapFailed | xkb.Error.StateFailed => return }
+    while kb.xkb.len_linear() > 0 {
+        let old = kb.xkb.pop_linear() catch { std.NotFound { .. } => break }
+        old.close()
+    }
+    kb.xkb.push_linear(move next)
+}
+
+/// Drains queued keyboard and IME events from `w`, decodes them with XKB, and updates key repeat.
+/// `now` is a monotonic timestamp in nanoseconds (e.g. `std.sys.Clock.now()`).
+pub fn Keyboard.poll(mut kb: Keyboard, mut w: Windows, now: u64) -> Vec<KeyEvent> needs { xkb.Native, Native } {
+    let out: Vec<KeyEvent> = []
+    while w.raw_kb.pop_front() is .Some(raw) {
+        kb.process(raw, now, mut out)
+    }
+    out
+}
+
+fn Keyboard.process(mut kb: Keyboard, raw: RawKeyboard, now: u64, mut out: Vec<KeyEvent>) needs { xkb.Native, Native } {
+    match raw {
+        .Keymap { fd, size } => if read_keymap_fd(fd, size) is .Some(bytes) { kb.load_keymap(bytes) }
+        .CloseFd { fd } => { let _ = Native.close(fd) }
+        .Enter { surface } => {
+            kb.focus = .Some(surface.clone())
+            kb.repeat.clear()
+            out.push(.FocusEnter { surface: surface.clone() })
+        }
+        .Leave { surface } => {
+            kb.focus = .None
+            kb.repeat.clear()
+            out.push(.FocusLeave { surface: surface.clone() })
+        }
+        .Modifiers { depressed, latched, locked, group } => {
+            if kb.xkb.len_linear() > 0 { kb.xkb[0].update_mask(depressed, latched, locked, group) }
+        }
+        .RepeatInfo { rate, delay } => kb.repeat.set_info(rate, delay)
+        .Key { keycode, pressed, repeated } => {
+            if kb.focus is .Some(surface) && kb.xkb.len_linear() > 0 {
+                let ev = kb.xkb[0].key(keycode, pressed)
+                if pressed && !repeated {
+                    kb.repeat.press(keycode, kb.xkb[0].key_repeats(keycode), now)
+                } else if !pressed {
+                    kb.repeat.release(keycode)
+                }
+                out.push(.Key { surface: surface.clone(), sym: ev.sym, text: ev.text, mods: ev.mods, pressed, repeat: repeated })
+            } else if !pressed {
+                kb.repeat.release(keycode)
+            }
+        }
+        .TextCommit { surface, text } => out.push(.TextCommit { surface: surface.clone(), text: text.clone() })
+        .TextPreedit { surface, text, cursor_begin, cursor_end } => out.push(.TextPreedit { surface: surface.clone(), text: text.clone(), cursor_begin, cursor_end })
+    }
+}
+
+/// The next monotonic timestamp (in nanoseconds) when a held key should repeat, if any.
+pub fn Keyboard.next_repeat_at(kb: Keyboard) -> Option<u64> {
+    if kb.focus is .None { return .None }
+    kb.repeat.next_repeat_at()
+}
+
+/// Emits a repeated key event if one is due at monotonic nanosecond timestamp `now`.
+pub fn Keyboard.tick_repeat(mut kb: Keyboard, now: u64) -> Option<KeyEvent> needs { xkb.Native } {
+    let .Some(surface) = kb.focus else { return .None }
+    if kb.xkb.len_linear() == 0 { return .None }
+    let .Some(keycode) = kb.repeat.tick(now) else { return .None }
+    let ev = kb.xkb[0].key(keycode, true)
+    .Some(.Key { surface: surface.clone(), sym: ev.sym, text: ev.text, mods: ev.mods, pressed: true, repeat: true })
+}

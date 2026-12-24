@@ -1,0 +1,10 @@
+/// `xkb`: keyboard layout and keymap decoding via `libxkbcommon`.
+Package {
+    name: "xkb"
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: ["xkb_*"]
+        linux: Link { libs: ["xkbcommon"] }
+    }
+}

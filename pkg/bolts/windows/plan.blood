@@ -7,6 +7,17 @@ pub enum Edge { Top, Bottom, Left, Right }
 @derive(Eq, Show, Copy)
 pub enum Corner { TopLeft, TopRight, BottomLeft, BottomRight }
 
+/// How a layer surface receives keyboard focus from the compositor.
+@derive(Eq, Show, Copy)
+pub enum KeyboardInteractivity {
+    /// Never receives keyboard focus (default for bars and non-interactive panels).
+    None
+    /// Receives keyboard focus on demand (e.g. click to focus). Requires layer-shell v4.
+    OnDemand
+    /// Takes exclusive keyboard focus while open (e.g. launcher overlays).
+    Exclusive
+}
+
 /// A part of a surface, in logical pixels from its top left.
 @derive(Eq, Show, Copy)
 pub struct Area { pub x: u32, pub y: u32, pub width: u32, pub height: u32 }
@@ -27,6 +38,8 @@ pub enum Place {
     /// somewhere else: see [[Event.Dismissed]]. Only one popup can be open, and one popup of that, and
     /// so on. Of others, only the first counts.
     Popup { parent: str, at: Area, side: Edge, width: u32, height: u32, gap: u32 }
+    /// Centered on the output on the overlay layer (e.g. launcher or modal).
+    Overlay { width: u32, height: u32 }
 }
 
 /// A surface that should exist while its output is connected.
@@ -42,6 +55,8 @@ pub struct Surface {
     pub above: bool = false
     /// Whether what is behind it shows where nothing is drawn.
     pub transparent: bool = false
+    /// How this layer surface receives keyboard focus. Ignored for popups.
+    pub keyboard: KeyboardInteractivity = .None
 }
 
 /// A connected monitor. The size is in logical pixels.
@@ -161,7 +176,7 @@ priv fn Plan.update(mut p: Plan) {
             p.shown[i].surface = surface.clone()
             if p.shown[i].closed { continue }
             if old.transparent != surface.transparent { p.shown[i].changed = true }
-            if old.place != surface.place || old.above != surface.above { p.todo.push(.Change { key: p.shown[i].key, surface: surface.clone() }) }
+            if old.place != surface.place || old.above != surface.above || old.keyboard != surface.keyboard { p.todo.push(.Change { key: p.shown[i].key, surface: surface.clone() }) }
         } else {
             // It opens once its parent shows.
             if surface.place is .Popup { parent, .. } && !p.shown.any({ s => s.surface.id == parent && s.drawn && !s.closed }) { continue }
@@ -191,6 +206,7 @@ priv fn Place.inside(p: Place, o: Output) -> Place {
             parent: parent.clone(), side, width: within(width, o.width), height: within(height, o.height), gap
             at: Area { width: std.num.max(at.width, 1), height: std.num.max(at.height, 1), ..at }
         }
+        .Overlay { width, height } => .Overlay { width: within(width, o.width), height: within(height, o.height) }
     }
 }
 
@@ -220,7 +236,7 @@ fn Plan.configure(mut p: Plan, key: u64, width: u32, height: u32) {
     let (w, h) = match s.place {
         .Bar { edge: .Top | .Bottom, size, .. } => (output.width, size)
         .Bar { size, .. } => (size, output.height)
-        .Corner { width: wide, height: high, .. } | .Popup { width: wide, height: high, .. } => (wide, high)
+        .Corner { width: wide, height: high, .. } | .Popup { width: wide, height: high, .. } | .Overlay { width: wide, height: high } => (wide, high)
     }
     let size = bolts.gfx.Size { width: if width == 0 { w } else { width }, height: if height == 0 { h } else { height } }
     if p.shown[i].size == .Some(size) { return }

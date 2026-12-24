@@ -1,0 +1,47 @@
+/// Common XKB keysym constants.
+namespace xkb
+
+pub const SPACE: u32 = 0x0020
+pub const BACKSPACE: u32 = 0xff08
+pub const TAB: u32 = 0xff09
+pub const RETURN: u32 = 0xff0d
+pub const ESCAPE: u32 = 0xff1b
+pub const DELETE: u32 = 0xffff
+pub const ISO_LEFT_TAB: u32 = 0xfe20
+
+pub const HOME: u32 = 0xff50
+pub const LEFT: u32 = 0xff51
+pub const UP: u32 = 0xff52
+pub const RIGHT: u32 = 0xff53
+pub const DOWN: u32 = 0xff54
+pub const PAGE_UP: u32 = 0xff55
+pub const PAGE_DOWN: u32 = 0xff56
+pub const END: u32 = 0xff57
+
+/// Lowercase Latin keysyms (`'a'`..`'z'`), as produced without Shift (including with Ctrl).
+pub const A: u32 = 0x0061
+pub const B: u32 = 0x0062
+pub const C: u32 = 0x0063
+pub const D: u32 = 0x0064
+pub const E: u32 = 0x0065
+pub const F: u32 = 0x0066
+pub const G: u32 = 0x0067
+pub const H: u32 = 0x0068
+pub const I: u32 = 0x0069
+pub const J: u32 = 0x006a
+pub const K: u32 = 0x006b
+pub const L: u32 = 0x006c
+pub const M: u32 = 0x006d
+pub const N: u32 = 0x006e
+pub const O: u32 = 0x006f
+pub const P: u32 = 0x0070
+pub const Q: u32 = 0x0071
+pub const R: u32 = 0x0072
+pub const S: u32 = 0x0073
+pub const T: u32 = 0x0074
+pub const U: u32 = 0x0075
+pub const V: u32 = 0x0076
+pub const W: u32 = 0x0077
+pub const X: u32 = 0x0078
+pub const Y: u32 = 0x0079
+pub const Z: u32 = 0x007a
