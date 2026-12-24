@@ -47,6 +47,7 @@ fn CtlServer.open(path: str) -> CtlServer needs { Native, std.os.Libc, std.sys.F
                 }
             }
         }
+        let _ = Native.chmod("$parent\0", 0o700)
     }
     std.sys.Fs.remove(path) ?? ()
     let listener = std.os.unix_listen(path, 16) catch {
@@ -55,7 +56,12 @@ fn CtlServer.open(path: str) -> CtlServer needs { Native, std.os.Libc, std.sys.F
             return CtlServer.none()
         }
     }
-    let _ = Native.chmod("$path\0", 0o600)
+    if Native.chmod("$path\0", 0o600) != 0 {
+        std.os.close(move listener) ?? ()
+        std.sys.Fs.remove(path) ?? ()
+        std.sys.Stdio.eprintln("can't set permissions on $path")
+        return CtlServer.none()
+    }
     std.os.set_nonblocking(listener) catch {
         std.os.Errno { code } => {
             std.os.close(move listener) ?? ()
@@ -125,14 +131,27 @@ priv fn peer_uid_matches(fd: std.os.Fd, expected_uid: Option<u32>) -> bool needs
 
 /// Reads from ready clients, decodes JSON `bolts.Action` lines, pushes valid actions into `actions`,
 /// and writes the JSON reply before closing each handled client.
-fn CtlServer.hear_clients(mut s: CtlServer, ready: [bool], mut actions: std.VecDeque<bolts.Action>) needs { Native } {
+fn CtlServer.hear_clients(mut s: CtlServer, ready: [bool], mut actions: std.VecDeque<bolts.Action>) needs { Native, std.os.Libc } {
     let i: u64 = 0
     let idx: u64 = 0
     while i < s.clients.len() && idx < ready.len() {
         let is_ready = ready[idx]
         idx += 1
         if !is_ready { i += 1; continue }
-        let open = receive(s.clients[i].fd, mut s.clients[i].buf)
+        let chunk: Vec<u8> = [0 for _ in 0..8192]
+        let ofd = std.os.from_raw(s.clients[i].fd)
+        let res = try { Result<u64, i32>.Ok(std.os.read(ofd, mut chunk)?) } catch {
+            std.os.Errno { code } => Result<u64, i32>.Err(code)
+        }
+        let _ = std.os.into_raw(move ofd)
+        let open = match res {
+            .Ok(n) if n > 0 => {
+                s.clients[i].buf.push_bytes(chunk.view_of()[0..n])
+                true
+            }
+            .Err(code) if code == 4 || code == 11 => true
+            _ => false
+        }
         if s.clients[i].buf.len() > CTL_MAX_LINE {
             let c = s.clients.remove(i) catch { std.NotFound { .. } => break }
             ctl_reply_err(c.fd, "request too large")

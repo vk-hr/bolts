@@ -99,18 +99,19 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
                     c.close_all_overlays()
                     dirty = true
                 }
-            } else if c.drawn.find_index({ d => d.id == e.surface }) is .Some(i) {
+            } else if c.keyboard_target(e.surface) is .Some(i) {
+                let target_surface = c.drawn[i].id.clone()
                 let is_down = sym == KEY_DOWN || (sym == KEY_TAB && !shift)
                 let is_up = sym == KEY_UP || sym == KEY_ISO_LEFT_TAB || (sym == KEY_TAB && shift)
                 if is_down || is_up {
                     let navs = navigable_targets(c.drawn[i])
                     if !navs.is_empty() {
-                        let next_idx: u64 = if c.nav_surface == .Some(e.surface.clone()) && c.nav_index is .Some(idx) {
+                        let next_idx: u64 = if c.nav_surface == .Some(target_surface.clone()) && c.nav_index is .Some(idx) {
                             if is_down { (idx + 1) % navs.len() } else if idx == 0 { navs.len() - 1 } else { idx - 1 }
                         } else {
                             if is_down { 0 } else { navs.len() - 1 }
                         }
-                        c.nav_surface = .Some(e.surface.clone())
+                        c.nav_surface = .Some(target_surface.clone())
                         c.nav_index = .Some(next_idx)
                         c.sync_highlights()
                     }
@@ -129,7 +130,7 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
                         dirty = true
                     } else {
                         let navs = navigable_targets(c.drawn[i])
-                        let idx: u64 = if c.nav_surface == .Some(e.surface.clone()) { c.nav_index ?? 0 } else { 0 }
+                        let idx: u64 = if c.nav_surface == .Some(target_surface.clone()) { c.nav_index ?? 0 } else { 0 }
                         if idx < navs.len() {
                             let t = navs[idx]
                             if c.drawn[i].targets[t.to_u64()] is .Send(msg) {
@@ -160,7 +161,7 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
                         c.fields.insert(fid.clone(), move f)
                         c.focused_field = .Some(fid.clone())
                         if text_changed {
-                            c.nav_surface = .Some(e.surface.clone())
+                            c.nav_surface = .Some(target_surface.clone())
                             c.nav_index = .Some(0)
                         }
                         dirty = true
@@ -169,18 +170,19 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
             }
         }
         .TextCommit { text } => {
-            if c.drawn.find_index({ d => d.id == e.surface }) is .Some(i) && c.active_field_on(i) is .Some(fid) {
+            if c.keyboard_target(e.surface) is .Some(i) && c.active_field_on(i) is .Some(fid) {
+                let target_surface = c.drawn[i].id.clone()
                 let f = c.field_mut(fid)
                 f.commit(text)
                 c.fields.insert(fid.clone(), move f)
                 c.focused_field = .Some(fid.clone())
-                c.nav_surface = .Some(e.surface.clone())
+                c.nav_surface = .Some(target_surface)
                 c.nav_index = .Some(0)
                 dirty = true
             }
         }
         .TextPreedit { text } => {
-            if c.drawn.find_index({ d => d.id == e.surface }) is .Some(i) && c.active_field_on(i) is .Some(fid) {
+            if c.keyboard_target(e.surface) is .Some(i) && c.active_field_on(i) is .Some(fid) {
                 let f = c.field_mut(fid)
                 f.set_preedit(text)
                 c.fields.insert(fid.clone(), move f)
@@ -250,6 +252,7 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
             }
         }
     }
+    if c.open != before { c.clear_closed_popup_fields(before) }
     if sent || dirty || c.open != before || c.overlays != before_overlays { c.refresh(at.host, draw) } else { c.settle(at.host) }
     c.answer(host_of(at), ctx, cmds.into_actions(), [])
     // Only a state that could be shown is worth keeping.
@@ -372,6 +375,9 @@ priv fn Config.run_action<My, Msg>(mut c: Config<My, Msg>, surface_idx: u64, act
         c.toggle_overlay(id)
         return
     }
+    if action is .CancelWifiPrompt | .RespondBluetooth { .. } {
+        for t in c.drawn[surface_idx].targets { if t is .TextField { id, .. } { c.clear_field(id) } }
+    }
     if action.closes_popup() {
         match c.drawn[surface_idx].shape {
             .Popup { .. } => c.open.clear()
@@ -435,6 +441,26 @@ priv fn Config.close_all_overlays<My, Msg>(mut c: Config<My, Msg>) {
 priv fn Config.clear_field<My, Msg>(mut c: Config<My, Msg>, id: str) {
     let _ = c.fields.remove(id)
     if c.focused_field == .Some(id.clone()) { c.focused_field = .None }
+}
+
+priv fn Config.clear_closed_popup_fields<My, Msg>(mut c: Config<My, Msg>, before: Vec<str>) {
+    for pid in before {
+        if !c.open.contains(pid) {
+            for d in c.drawn {
+                if d.id == pid {
+                    for t in d.targets { if t is .TextField { id, .. } { c.clear_field(id) } }
+                }
+            }
+        }
+    }
+}
+
+priv fn Config.keyboard_target<My, Msg>(c: Config<My, Msg>, surface: str) -> Option<u64> {
+    if !c.open.is_empty() && !c.open.contains(surface) {
+        let top = c.open[c.open.len() - 1]
+        if c.drawn.find_index({ d => d.id == top }) is .Some(i) { return .Some(i) }
+    }
+    c.drawn.find_index({ d => d.id == surface })
 }
 
 priv fn Config.field_mut<My, Msg>(c: Config<My, Msg>, id: str) -> FieldState {
@@ -569,7 +595,7 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
             .Overlay { .. } => .Overlay { width, height }
         }
         let keyboard: KeyboardFocus = match c.drawn[i].shape {
-            .Bar { .. } => .None
+            .Bar { .. } => if !c.open.is_empty() && c.has_open_popup_child(c.drawn[i].id) { .Exclusive } else { .None }
             .Overlay { .. } => .Exclusive
             .Panel { .. } | .Popup { .. } => if has_text_field(c.drawn[i].targets) { .OnDemand } else { .None }
         }
@@ -577,6 +603,13 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
     }
     let text_input = if c.focused_field is .Some(fid) { any_has_field(c.drawn, fid) } else { false }
     Calls.reply(host.reply, ctx, std.json.encode(Reply { surfaces, actions: move actions, menus: c.menus(), reset: move reset, text_input }))
+}
+
+priv fn Config.has_open_popup_child<My, Msg>(c: Config<My, Msg>, bar_id: str) -> bool {
+    for d in c.drawn {
+        if d.shape is .Popup { parent, .. } && parent == bar_id && c.open.contains(d.id) { return true }
+    }
+    false
 }
 
 /// The tray items whose menus are open. Such a popup may have no surface yet, but its button does.

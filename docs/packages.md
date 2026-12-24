@@ -18,9 +18,9 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 | [`niri`](../pkg/niri/README.md) | Typed niri requests, events and state | `std.json` | 1 |
 | [`dbus`](../pkg/dbus/README.md) | D-Bus messages, authentication, calls, signals, properties and exported objects | `std` | 2 |
 | [`sni`](../pkg/sni/README.md) | Tray items and their menus, as a client and as a watcher | `dbus` | 2 |
-| `xkb` | Keymaps and key input, over xkbcommon | C: `libxkbcommon` | 3 |
-| [`xdg`](../pkg/xdg/README.md) | Icon themes, later desktop entries | `std` | 2 (icons), 3 (apps) |
-| `pipewire` | Devices, volume, mute and streams. No audio processing | See [decision 9](decisions/0009-pipewire.md) | 3 |
+| [`xkb`](../pkg/xkb/README.md) | Keymaps and key input, over xkbcommon | C: `libxkbcommon` | 3 |
+| [`xdg`](../pkg/xdg/README.md) | Icon themes, desktop entries and fuzzy app search | `std` | 2 (icons), 3 (apps) |
+| [`pipewire`](../pkg/pipewire/README.md) | Devices, volume, mute and streams in pure Blood. No audio processing | `std` | 3 |
 | `pam` | Password checks on a separate thread | C: `libpam` | 4 |
 
 ## Bolts itself
@@ -32,13 +32,13 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 | `bolts.library` | Loads such a library, calls it, survives its crashes and replaces it with the next | `bolts`, `bolts.gfx`, `ui` |
 | `bolts.gfx` | Draws a frame to a window, or returns its pixels | `ui`, C: see [decision 6](decisions/0006-gpu-rendering.md) |
 | `bolts.pictures` | Decodes icons, covers and pixels from other programs to one format and size. No I/O | `image`, `svg`, `xml` |
-| `bolts.services` | Turns protocol messages into `State`, and `Action` into requests | `bolts.pictures`, `dbus`, `niri`, `sni`, later `pipewire` |
+| `bolts.services` | Turns protocol messages into `State`, and `Action` into requests | `bolts.pictures`, `dbus`, `niri`, `pipewire`, `sni` |
 | `bolts.host` | The shell process: event loop, windows, both buses, loading pictures, the config library, and the bar that shows problems | all of the above, `bolts.windows`, `bolts.control`, `xdg` |
 | `bolts.settings` | Reads `settings.toml` | `toml` |
 | `bolts.windows` | Layer-shell windows, their input and when to draw them | `bolts.gfx`, `wayland.libwayland` |
 | `bolts.supervisor` | Watches and builds the config, and keeps the shell running | `bolts.control` |
 | `bolts.control` | The messages between the supervisor and the shell. No I/O | None |
-| `bolts.cli` | The `bolts` program: `run`, `check` and `init`, later `ctl`. `run` is the supervisor, and starts the same program again as the shell | `bolts.glue`, `bolts.host`, `bolts.supervisor` |
+| `bolts.cli` | The `bolts` program: `run`, `check`, `init` and `ctl`. `run` is the supervisor, and starts the same program again as the shell | `bolts.glue`, `bolts.host`, `bolts.supervisor` |
 | `bolts.lock` | The lock screen. Does not depend on `bolts.host` | `bolts.gfx`, `wayland.libwayland`, `xkb`, `pam` |
 
 ## Pinned copy of `ui`

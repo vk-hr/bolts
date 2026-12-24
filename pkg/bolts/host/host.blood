@@ -98,10 +98,10 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
         match cev {
             .Offer { mimes } => {
                 if h.services.clipboard.is_enabled() && bolts.services.pick_mime(mimes) is .Some(mime) {
-                    h.clip_io.start_receive(mime, mut windows)?
+                    h.clip_io.start_receive(mime, now, mut windows)?
                 }
             }
-            .Send { fd, text } => h.clip_io.start_send(fd, text)
+            .Send { fd, text } => h.clip_io.start_send(fd, text, now)
         }
     }
     let wall = std.sys.Clock.wall()
@@ -109,6 +109,7 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     if h.link.connect(now, mut h.state) { h.changed() }
     h.services.wake(now)
     h.ctl.expire(now)
+    h.clip_io.expire(now)
     h.services.look(windows.scale(), h.state.theme, h.state.theme)
     if h.services.fill(now, mut h.state, mut windows) { h.changed() }
     if h.services.news() is .Some(problem) {
@@ -204,7 +205,7 @@ priv fn Host.changed(mut h: Host) {
 /// How long to wait, in milliseconds: until the next second, or until something is due before that.
 priv fn Host.patience(h: Host, keyboard: bolts.windows.Keyboard) -> i32 needs { std.sys.Clock } {
     let left = bolts.services.until_tick(std.sys.Clock.wall()).ns.to_u64()
-    for due in [h.link.wake_at(), h.services.wake_at(), h.ctl.wake_at(), keyboard.next_repeat_at()] {
+    for due in [h.link.wake_at(), h.services.wake_at(), h.ctl.wake_at(), h.clip_io.wake_at(), keyboard.next_repeat_at()] {
         if due is .Some(at) { left = std.num.min(left, at.saturating_sub(std.sys.Clock.now())) }
     }
     // Rounded up, so that it is time when we wake.

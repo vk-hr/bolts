@@ -835,8 +835,11 @@ priv fn Windows.use_keyboard(mut w: Windows, present: bool) fails { wayland.Erro
 priv fn Windows.handle_keyboard(mut w: Windows, event: wayland.protocols.WlKeyboard.Event) {
     match event {
         .Keymap { format, fd, size } => {
-            if format is .XkbV1 { w.raw_kb.push_back(.Keymap { fd, size }) }
-            else { w.raw_kb.push_back(.CloseFd { fd }) }
+            if format is .XkbV1 {
+                if w.conn.take_fd(fd) is .Some(owned) {
+                    w.raw_kb.push_back(.Keymap { fd: std.os.into_raw(move owned), size })
+                }
+            }
         }
         .Enter { surface: .Some(surface), .. } => {
             let .Some(i) = w.windows.find_index({ x => x.surface == surface }) else { return }
@@ -936,7 +939,8 @@ priv fn Windows.handle_clipboard(mut w: Windows, e: wayland.Event) -> bool fails
     }
     for i in 0..w.clip_pending.len() {
         if w.clip_pending[i].offer.event(e) is .Some(.Offer { mime_type }) {
-            if w.clip_pending[i].mimes.len() < MAX_CLIP_MIMES {
+            let is_secret = mime_type == "x-kde-passwordManagerHint" || mime_type == "application/x-keepass"
+            if is_secret || w.clip_pending[i].mimes.len() < MAX_CLIP_MIMES {
                 w.clip_pending[i].mimes.push(mime_type)
             }
             return true
@@ -949,8 +953,10 @@ priv fn Windows.handle_clipboard(mut w: Windows, e: wayland.Event) -> bool fails
     if src_ev is .Some((source, src_text, event)) {
         match event {
             .Send { mime_type, fd } => {
-                let text = if mime_type == "text/plain;charset=utf-8" || mime_type == "text/plain" { src_text } else { "" }
-                w.clip_events.push_back(.Send { fd, text })
+                if w.conn.take_fd(fd) is .Some(owned) {
+                    let text = if mime_type == "text/plain;charset=utf-8" || mime_type == "text/plain" { src_text } else { "" }
+                    w.clip_events.push_back(.Send { fd: std.os.into_raw(move owned), text })
+                }
             }
             .Cancelled => {
                 w.clip_source = .None

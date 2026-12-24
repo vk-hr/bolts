@@ -397,6 +397,7 @@ priv fn Connection.handle_registry(mut c: Connection, frame: Frame) -> Option<Ev
                     muted: false
                     channels: 0
                 }
+                if c.nodes.len() >= 256 && !c.nodes.contains(global_id) { return .None }
                 c.nodes.insert(global_id, move node)
                 let proxy_id = c.alloc_proxy()
                 c.proxy_to_global.insert(proxy_id, global_id)

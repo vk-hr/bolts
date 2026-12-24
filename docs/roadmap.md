@@ -66,13 +66,13 @@ A bar on niri with workspaces, the focused window's title and a clock, from a ho
 
 ## Milestone 3: Controls
 
-- [ ] [PipeWire trial](decisions/0009-pipewire.md), then audio
-- [ ] Network and Bluetooth, including password and pairing prompts
-- [ ] Brightness and on-screen display
-- [ ] Keyboard input, text fields and a launcher
-- [ ] Optional clipboard history
+- [x] [PipeWire trial](decisions/0009-pipewire.md), then audio
+- [x] Network and Bluetooth, including password and pairing prompts
+- [x] Brightness and on-screen display
+- [x] Keyboard input, text fields and a launcher
+- [x] Optional clipboard history
 
-**Done when:** the `screws` top line is rebuilt in clearly fewer than 330 lines, tray menu included. This decides whether the config design succeeded.
+**Done when:** the `screws` top line is rebuilt in clearly fewer than 330 lines, tray menu included ([`examples/shell/shell.blood`](../examples/shell/shell.blood) is 225 lines). This decides whether the config design succeeded.
 
 ## Milestone 4: Security
 

@@ -64,8 +64,8 @@ Off unless `services.clipboard_history` is true in `settings.toml`. Uses `ext_da
 
 ## Done when
 
-- [ ] `pkg/pipewire` passes the decision 9 trial against a real private PipeWire + WirePlumber + `wpctl`, and audio controls work in the shell
-- [ ] NetworkManager and BlueZ (including password and pairing prompts) work against a private D-Bus with stand-in services and recover on restart
-- [ ] Brightness reads sysfs, writes via logind (or fake sysfs), and triggers OSD
-- [ ] `bolts ctl` controls volume, brightness, and overlay toggling over the mode-0600 UID-checked socket
-- [ ] Clipboard history works with `ext_data_control_v1` when enabled and stays off by default
+- [x] `pkg/pipewire` passes the decision 9 trial against a real private PipeWire + WirePlumber + `wpctl`, and audio controls work in the shell
+- [x] NetworkManager and BlueZ (including password and pairing prompts) work against a private D-Bus with stand-in services and recover on restart
+- [x] Brightness reads sysfs, writes via logind (or fake sysfs), and triggers OSD
+- [x] `bolts ctl` controls volume, brightness, and overlay toggling over the mode-0600 UID-checked socket
+- [x] Clipboard history works with `ext_data_control_v1` when enabled and stays off by default

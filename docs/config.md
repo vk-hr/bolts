@@ -1,6 +1,6 @@
 # Config
 
-This is what users write, or will. Bars, popups, panels, pictures, buttons, workspaces, the window's title, the clock, battery, media, the tray, notifications and your own state work: see [`examples/shell`](../examples/shell/shell.blood). Audio, brightness and network come next.
+This is what users write, or will. Bars, popups, panels, overlays, OSD, sliders, text fields, pictures, buttons, workspaces, the window's title, the clock, battery, media, audio, brightness, network, Bluetooth, tray, notifications, apps, clipboard history, `bolts ctl`, and your own state work: see [`examples/shell`](../examples/shell/shell.blood). Lock screen and Polkit come next.
 
 ## Goals
 
@@ -87,8 +87,12 @@ Blood closures can only be passed directly to a call. They can't be kept in a va
 | `b.tray()` | The tray, with a menu for each item. From the ninth on, the last ones are in a popup |
 | `v.panel(id, output, corner, width)` | A panel that floats in a corner while you describe it |
 | `v.toasts(output, corner)` | Notifications, until their time is up. Many at once take turns |
+| `v.overlay(id, output, width)` | A centered overlay with keyboard focus, toggled by `.ToggleOverlay` or `bolts ctl toggle <id>` |
+| `v.osd(output, corner)` | An on-screen display when `s.osd` is set (after volume or brightness changes) |
 
-A layer over the whole monitor, for an on-screen display, and one behind windows come later.
+Inside panels, popups and overlays, you can also use `p.volume_slider`, `p.stream_slider`, `p.brightness_slider`, `p.text_field`, `p.text_field_with`, `p.password_field`, `v.field_text(id)` / `p.field_text(id)`, and `bolts.filter_apps(s.apps, query)`.
+
+A layer behind windows comes later.
 
 A surface's id is its identity. Keep it stable across redraws and reloads.
 
@@ -128,8 +132,15 @@ What Bolts can do when a button is clicked, or when `update` calls `cmds.run`:
 | `.PlayPause { player }`, `.NextTrack { player }`, `.PreviousTrack { player }` | Controls the player with this `id` |
 | `.OpenNotification { id }`, `.ChooseNotification { id, key }`, `.CloseNotification { id }` | Clicks a notification or one of its buttons, or removes it |
 | `.ActivateTray { item }`, `.OpenMenu { item }`, `.ChooseMenu { item, id }`, `.CloseMenu { item }` | Clicks a tray item, or uses its menu |
+| `.SetVolume { node, percent }`, `.StepVolume { delta }`, `.ToggleMute { node }`, `.SetDefaultSink { node }`, `.SetDefaultSource { node }`, `.SetStreamVolume { id, percent }`, `.ToggleStreamMute { id }` | Controls PipeWire audio outputs, inputs and streams (`node: 0` is the default sink) |
+| `.SetWifiEnabled { enabled }`, `.ScanWifi`, `.ConnectWifi { ssid, password }`, `.DisconnectNet { id }`, `.CancelWifiPrompt` | Controls NetworkManager and Wi-Fi password prompts |
+| `.SetBluetoothPowered { powered }`, `.ScanBluetooth { active }`, `.ConnectBluetooth { address }`, `.DisconnectBluetooth { address }`, `.PairBluetooth { address }`, `.RemoveBluetooth { address }`, `.RespondBluetooth { accept, text }` | Controls BlueZ and pairing prompts |
+| `.SetBrightness { percent }`, `.StepBrightness { delta }` | Controls screen brightness |
+| `.LaunchApp { id }` | Launches a `.desktop` application by id |
+| `.CopyClipboard { id }`, `.ClearClipboard` | Copies a clipboard history entry or clears history |
+| `.ToggleOverlay { id }` | Opens or closes a `v.overlay` by id |
 
-Actions for the volume and the lock screen come with those services, and so does `bolts ctl`, which will do the same from the command line. There will be no action to unlock.
+`bolts ctl` sends actions on this same path from the command line (`bolts ctl volume +5%`, `bolts ctl mute`, `bolts ctl brightness -10%`, `bolts ctl toggle launcher`, `bolts ctl action '<json>'`). Lock screen actions come in milestone 4; there will be no action to unlock.
 
 An action keeps what you give it, so copy text out of the state with `.clone()`: `.PlayPause { player: p.id.clone() }`. Without that, the compiler says something about `BorrowedWrite`.
 
@@ -152,7 +163,7 @@ clipboard_history = false
 background = "/path/to/image.png"
 ```
 
-- `polkit_agent`, `clipboard_history` and `[lock]` don't work yet.
+- `polkit_agent` and `[lock]` don't work yet.
 - A service that is switched off gives its name on the bus back at once, so another program can take over. If another program has the name of the notifications, Bolts says so on screen and waits for it.
 - Settings reload without compiling. Bolts notices changes of files that are directly in the config folder.
 - A scheme's path starts at the config folder.

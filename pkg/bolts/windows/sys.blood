@@ -4,20 +4,27 @@ namespace bolts.windows
 priv const PROT_READ: i32 = 1
 priv const MAP_PRIVATE: i32 = 2
 priv const MAP_FAILED: u64 = 0xffffffffffffffff
+priv const SEEK_END: i32 = 2
+/// Maximum keymap size we will map (4 MiB).
+priv const MAX_KEYMAP_BYTES: u32 = 4_194_304
 
-/// Libc `mmap`/`munmap`/`close` service for reading Wayland keymap shared memory.
+/// Libc `mmap`/`munmap`/`lseek`/`close` service for reading Wayland keymap shared memory.
 pub extern service Native {
     priv fn mmap(addr: u64, length: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
     priv fn munmap(addr: u64, length: u64) -> i32 = "munmap"
+    priv fn lseek(fd: i32, offset: i64, whence: i32) -> i64 = "lseek"
     priv fn read_bytes(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
     priv fn close(fd: i32) -> i32 = "close"
 }
 
 /// Maps `fd` with `MAP_PRIVATE`, copies `size` bytes, unmaps, and closes `fd`.
+/// Rejects empty, oversized (> 4 MiB), or truncated descriptors.
 priv fn read_keymap_fd(fd: i32, size: u32) -> Option<Vec<u8>> needs { Native } {
     defer { let _ = Native.close(fd) }
-    if size == 0 { return .None }
+    if size == 0 || size > MAX_KEYMAP_BYTES { return .None }
     let len = size.to_u64()
+    let actual = Native.lseek(fd, 0, SEEK_END)
+    if actual < len.to_i64() { return .None }
     let ptr = Native.mmap(0, len, PROT_READ, MAP_PRIVATE, fd, 0)
     if ptr == 0 || ptr == MAP_FAILED { return .None }
     let out: Vec<u8> = [0 for _ in 0..len]

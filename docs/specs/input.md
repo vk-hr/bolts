@@ -42,9 +42,9 @@ In `bolts` (and `bolts.boundary`):
 
 ## Done when
 
-- [ ] `pkg/xkb` decodes real XKB keymaps and modifiers with tests
-- [ ] Typing into a text field in a headless niri works (including Backspace, arrow keys, Escape, and password masking)
-- [ ] A slider changes value by click and drag
-- [ ] `pkg/xdg` discovers `.desktop` files, expands `Exec`, and ranks fuzzy matches
-- [ ] Opening the launcher with `bolts ctl toggle launcher`, typing a query, and pressing Enter launches the app
-- [ ] The `screws` top line is rebuilt in clearly fewer than 330 lines of Blood, tray menu included
+- [x] `pkg/xkb` decodes real XKB keymaps and modifiers with tests
+- [x] Typing into a text field in a headless niri works (including Backspace, arrow keys, Escape, and password masking)
+- [x] A slider changes value by click and drag
+- [x] `pkg/xdg` discovers `.desktop` files, expands `Exec`, and ranks fuzzy matches
+- [x] Opening the launcher with `bolts ctl toggle launcher`, typing a query, and pressing Enter launches the app
+- [x] The `screws` top line is rebuilt in clearly fewer than 330 lines of Blood, tray menu included

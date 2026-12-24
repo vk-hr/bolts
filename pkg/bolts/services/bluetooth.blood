@@ -319,9 +319,16 @@ priv fn Bluetooth.serve_agent(mut b: Bluetooth, mut bus: dbus.Connection, m: dbu
             bus.reply(m, []) ?? ()
             b.cancel_prompt(mut bus)
         }
-        "DisplayPinCode" | "DisplayPasskey" | "AuthorizeService" => {
+        "DisplayPinCode" | "DisplayPasskey" => {
             bus.reply(m, []) ?? ()
             false
+        }
+        "AuthorizeService" => {
+            let dev_path = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+            let uuid = if m.arg(1) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+            let (address, name) = b.device_identity(dev_path)
+            let code: Option<str> = if uuid.is_empty() { .None } else { .Some(uuid) }
+            b.set_prompt(mut bus, m, bolts.BtPrompt { address, name, kind: .Authorize, code }, now)
         }
         "RequestConfirmation" => {
             let dev_path = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
@@ -344,7 +351,10 @@ priv fn Bluetooth.serve_agent(mut b: Bluetooth, mut bus: dbus.Connection, m: dbu
             let (address, name) = b.device_identity(dev_path)
             b.set_prompt(mut bus, m, bolts.BtPrompt { address, name, kind: .Authorize, code: .None }, now)
         }
-        _ => false
+        _ => {
+            bus.reply_error(m, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown method") ?? ()
+            false
+        }
     }
 }
 
