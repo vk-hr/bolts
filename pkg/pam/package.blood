@@ -1,0 +1,15 @@
+/// `pam`: non-blocking Linux-PAM authentication on a dedicated worker thread.
+Package {
+    name: "pam"
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: []
+    ffi: Ffi {
+        symbols: ["bolts_pam_*"]
+        linux: Link {
+            c_sources: ["pam_worker.c"]
+            c_flags: ["-std=gnu11", "-Wall", "-Wextra"]
+            libs: ["pam", "pthread"]
+        }
+    }
+}

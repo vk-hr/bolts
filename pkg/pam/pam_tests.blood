@@ -1,0 +1,174 @@
+namespace pam
+
+test "wipe_bytes zeroes all bytes and handles empty slice" {
+    provide { Native } {
+        let empty: Vec<u8> = []
+        wipe_bytes(mut empty)
+        assert empty.len() == 0
+
+        let secret = std.bytes.of_str("super-secret-password-123!")
+        assert secret.len() > 0
+        wipe_bytes(mut secret)
+        for i in 0..secret.len() {
+            assert secret[i] == 0
+        }
+    }
+}
+
+test "service_exists_in validates names and checks regular files" {
+    provide { Native, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-pam-test-")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let dir = tmp.path()
+
+        std.sys.write_text("$dir/bolts-lock", "auth required pam_unix.so\n")?
+        std.sys.Fs.make_dir_all("$dir/subdir")?
+
+        let dirs: Vec<str> = [dir.clone()]
+
+        // Valid regular file
+        assert service_exists_in(dirs, "bolts-lock")
+
+        // Missing file and directory (not a regular file)
+        assert !service_exists_in(dirs, "missing-service")
+        assert !service_exists_in(dirs, "subdir")
+
+        // Empty name
+        assert !service_exists_in(dirs, "")
+
+        // Path traversal and slashes
+        assert !service_exists_in(dirs, ".")
+        assert !service_exists_in(dirs, "..")
+        assert !service_exists_in(dirs, "../bolts-lock")
+        assert !service_exists_in(dirs, "a/b")
+        assert !service_exists_in(dirs, "/etc/passwd")
+        assert !service_exists_in(dirs, "foo..bar")
+
+        // NUL byte, control chars, whitespace, non-ASCII
+        assert !service_exists_in(dirs, "bolts\0lock")
+        assert !service_exists_in(dirs, "bolts\nlock")
+        assert !service_exists_in(dirs, "bolts lock")
+        assert !service_exists_in(dirs, "bölts")
+
+        // Too long (> 64 bytes)
+        let too_long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert too_long.len() == 65
+        assert !service_exists_in(dirs, too_long)
+
+        // Exactly 64 bytes is allowed if present
+        let max_ok = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert max_ok.len() == 64
+        std.sys.write_text("$dir/$max_ok", "auth required pam_unix.so\n")?
+        assert service_exists_in(dirs, max_ok)
+    }
+}
+
+test "service_exists rejects invalid names" {
+    provide { Native } {
+        assert !service_exists("")
+        assert !service_exists("../etc/passwd")
+        assert !service_exists("a/b")
+        assert !service_exists("nonexistent-bolts-pam-service-xyz")
+    }
+}
+
+test "current_user returns non-empty username" {
+    provide { Native } {
+        let user = current_user()
+        assert user is .Some(name) && name.len() > 0
+    }
+}
+
+test "authenticator rejects invalid inputs without starting" {
+    provide { Native } {
+        let auth = Authenticator.new()
+        defer auth.close()
+
+        assert auth.poll_fd() == -1
+        assert auth.poll_result() is .None
+
+        let pw = std.bytes.of_str("password")
+        defer wipe_bytes(mut pw)
+
+        // Invalid service names
+        assert !auth.start("", "root", pw)
+        assert !auth.start("../passwd", "root", pw)
+        assert !auth.start("a/b", "root", pw)
+        assert !auth.start("bad\0svc", "root", pw)
+
+        // Invalid user names
+        assert !auth.start("login", "", pw)
+        assert !auth.start("login", "bad\0user", pw)
+        assert !auth.start("login", "bad\nuser", pw)
+
+        // Password with embedded NUL
+        let bad_pw: Vec<u8> = [65, 0, 66]
+        assert !auth.start("login", "root", bad_pw)
+
+        // Still idle after all rejections
+        assert auth.poll_fd() == -1
+        assert auth.poll_result() is .None
+    }
+}
+
+test "authenticator lifecycle, busy guard, and non-existent service" {
+    provide { Native } {
+        let auth = Authenticator.new()
+        defer auth.close()
+
+        let user = current_user() ?? "nobody"
+        let pw = std.bytes.of_str("definitely-wrong-password")
+        defer wipe_bytes(mut pw)
+
+        // Start against a non-existent PAM service
+        assert auth.start("bolts-nonexistent-test-svc", user, pw)
+
+        let fd = auth.poll_fd()
+        assert fd >= 0
+
+        // Busy guard: second concurrent start must be rejected
+        assert !auth.start("bolts-nonexistent-test-svc", user, pw)
+
+        // Wait for worker completion via poll()
+        let ready = Native.bolts_pam_wait_fd(fd, 5000)
+        assert ready > 0
+
+        let res = auth.poll_result()
+        let ok_outcome = match res {
+            .Some(.Denied) => true
+            .Some(.Error { .. }) => true
+            _ => false
+        }
+        assert ok_outcome
+
+        // Back to idle after collecting result
+        assert auth.poll_fd() == -1
+        assert auth.poll_result() is .None
+
+        // Can start a second sequential attempt cleanly
+        assert auth.start("bolts-nonexistent-test-svc", user, pw)
+        let fd2 = auth.poll_fd()
+        assert fd2 >= 0
+        assert Native.bolts_pam_wait_fd(fd2, 5000) > 0
+        let res2 = auth.poll_result()
+        assert !(res2 is .None)
+        assert !(res2 is .Some(.Ok))
+        assert auth.poll_fd() == -1
+    }
+}
+
+test "authenticator close joins in-flight attempt cleanly" {
+    provide { Native } {
+        let auth = Authenticator.new()
+        let user = current_user() ?? "nobody"
+        let pw = std.bytes.of_str("not-a-real-password")
+        defer wipe_bytes(mut pw)
+
+        assert auth.start("bolts-nonexistent-test-svc", user, pw)
+        assert auth.poll_fd() >= 0
+        // Close immediately without polling; must join worker, close fds, and wipe cleanly.
+        auth.close()
+    }
+}
