@@ -1,0 +1,537 @@
+/// Desktop entries (`.desktop` files), Exec expansion, and fuzzy app search.
+namespace xdg.apps
+
+/// The largest `.desktop` file that is read.
+priv const MAX_DESKTOP_FILE: u64 = 262_144
+/// Maximum subdirectory nesting under an `applications/` folder.
+priv const MAX_DEPTH: u64 = 8
+
+/// A parsed `[Desktop Entry]` from a `.desktop` file.
+@derive(Eq, Show)
+pub struct App {
+    /// Desktop file ID, such as `foot.desktop` or `org.kde-kate.desktop`.
+    pub id: str = ""
+    /// Path to the `.desktop` file on disk, used for `%k`.
+    pub file_path: str = ""
+    /// `Type` key, e.g. `"Application"`, `"Link"`, `"Directory"`.
+    pub kind: str = ""
+    pub name: str = ""
+    pub generic_name: str = ""
+    pub comment: str = ""
+    pub exec: str = ""
+    pub try_exec: str = ""
+    pub icon: str = ""
+    /// Working directory (`Path` key).
+    pub path: str = ""
+    pub terminal: bool = false
+    pub hidden: bool = false
+    pub no_display: bool = false
+    pub startup_notify: bool = false
+    pub only_show_in: Vec<str> = []
+    pub not_show_in: Vec<str> = []
+    pub categories: Vec<str> = []
+    pub keywords: Vec<str> = []
+}
+
+/// The `applications` folders from `$XDG_DATA_HOME` and `$XDG_DATA_DIRS`, highest priority first.
+pub fn folders() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME")
+    let data: Vec<str> = []
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(own) { data.push(own.clone()) }
+    else if home is .Some(h) { data.push("$h/.local/share") }
+    data.append_move((std.sys.Env.var_non_empty("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share").split(":"))
+    data.retain(|d| d.starts_with("/"))
+    let out: Vec<str> = []
+    for d in data { out.push("$d/applications") }
+    out
+}
+
+/// Desktop names from `$XDG_CURRENT_DESKTOP` (colon-separated).
+pub fn current_desktops() -> Vec<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var_non_empty("XDG_CURRENT_DESKTOP") else { return [] }
+    let out: Vec<str> = []
+    for part in raw.split(":") {
+        let name = part.trim()
+        if !name.is_empty() { out.push(name) }
+    }
+    out
+}
+
+/// Parses a `.desktop` file's `[Desktop Entry]` group. Returns `.None` if no `[Desktop Entry]`
+/// header is present.
+pub fn parse(text: str, id: str, file_path: str) -> Option<App> {
+    let app = App { id: id.clone(), file_path: file_path.clone() }
+    let found_header = false
+    let in_entry = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            let group = line[1..line.len() - 1].trim()
+            if group == "Desktop Entry" {
+                found_header = true
+                in_entry = true
+            } else {
+                in_entry = false
+            }
+            continue
+        }
+        if !in_entry { continue }
+        let pair = line.split_once("=") catch { NotFound { .. } => continue }
+        let key = pair.before.trim()
+        let value = pair.after.trim()
+        match key {
+            "Type" => app.kind = unescape_string(value)
+            "Name" => app.name = unescape_string(value)
+            "GenericName" => app.generic_name = unescape_string(value)
+            "Comment" => app.comment = unescape_string(value)
+            "Exec" => app.exec = unescape_string(value)
+            "TryExec" => app.try_exec = unescape_string(value)
+            "Icon" => app.icon = unescape_string(value)
+            "Path" => app.path = unescape_string(value)
+            "Terminal" => app.terminal = value == "true"
+            "Hidden" => app.hidden = value == "true"
+            "NoDisplay" => app.no_display = value == "true"
+            "StartupNotify" => app.startup_notify = value == "true"
+            "OnlyShowIn" => app.only_show_in = parse_list(value)
+            "NotShowIn" => app.not_show_in = parse_list(value)
+            "Categories" => app.categories = parse_list(value)
+            "Keywords" => app.keywords = parse_list(value)
+            _ => ()
+        }
+    }
+    if !found_header { return .None }
+    .Some(app)
+}
+
+/// Whether this desktop entry should be shown in a launcher for `desktops`.
+pub fn App.visible_in(app: App, desktops: [str]) -> bool {
+    if app.kind != "Application" || app.hidden || app.no_display { return false }
+    if app.name.is_empty() || app.exec.is_empty() { return false }
+    if !app.only_show_in.is_empty() {
+        let matched = for d in desktops {
+            if app.only_show_in.contains(d) { break true }
+        } else { false }
+        if !matched { return false }
+    }
+    if !app.not_show_in.is_empty() {
+        for d in desktops {
+            if app.not_show_in.contains(d) { return false }
+        }
+    }
+    true
+}
+
+/// Discovers visible applications from `$XDG_DATA_HOME/applications` and `$XDG_DATA_DIRS/applications`,
+/// respecting `$XDG_CURRENT_DESKTOP`.
+pub fn discover() -> Vec<App> needs { std.sys.Env, std.sys.Fs } {
+    discover_in(folders(), current_desktops())
+}
+
+/// Discovers visible applications from `dirs` in priority order (first desktop ID wins).
+pub fn discover_in(dirs: [str], desktops: [str]) -> Vec<App> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let apps: Vec<App> = []
+    for dir in dirs {
+        scan_dir(dir, "", 0, desktops, mut seen, mut apps)
+    }
+    apps.sort_by(|a, b| {
+        let cmp = to_lower(a.name).cmp(to_lower(b.name))
+        if cmp != .Equal { cmp } else { a.id.cmp(b.id) }
+    })
+    apps
+}
+
+priv fn scan_dir(
+    dir: str,
+    prefix: str,
+    depth: u64,
+    desktops: [str],
+    mut seen: Set<str>,
+    mut apps: Vec<App>,
+) needs { std.sys.Fs } {
+    if depth > MAX_DEPTH { return }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    entries.sort_by(|a, b| a.name.cmp(b.name))
+    for e in move entries {
+        let name = e.name
+        if name.is_empty() || name == "." || name == ".." { continue }
+        let full = "$dir/$name"
+        let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full)) catch { std.sys.IoError { .. } => continue }
+        match stat.kind {
+            .Dir => {
+                let next_prefix = if prefix.is_empty() { "$name-" } else { "$prefix$name-" }
+                scan_dir(full, next_prefix, depth + 1, desktops, mut seen, mut apps)
+            }
+            .File => {
+                if !name.ends_with(".desktop") { continue }
+                let id = "$prefix$name"
+                if seen.contains(id) { continue }
+                let bytes = std.sys.Fs.read_regular_bounded(full, MAX_DESKTOP_FILE) catch { std.sys.IoError { .. } => continue }
+                let text = std.text.from_utf8_lossy(bytes.view_of())
+                // Shadow lower-priority entries even if this one is Hidden or NoDisplay.
+                let .Some(app) = parse(text, id, full) else { continue }
+                let _ = seen.insert(id)
+                if app.visible_in(desktops) { apps.push(app) }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Values used when expanding `%c`, `%i`, and `%k` in an `Exec` line.
+@derive(Eq, Show)
+pub struct ExecContext {
+    pub name: str = ""
+    pub icon: str = ""
+    pub file_path: str = ""
+}
+
+/// Expands this app's `Exec` line into argv tokens.
+pub fn App.command(app: App) -> Vec<str> {
+    expand_exec(app.exec, ExecContext { name: app.name.clone(), icon: app.icon.clone(), file_path: app.file_path.clone() })
+}
+
+/// Parses and expands a freedesktop `Exec` string into `Vec<str>` argv.
+///
+/// Handles double quotes (`\"`, `` \` ``, `\$`, `\\`), single quotes, backslash escaping,
+/// and field codes (`%f`, `%F`, `%u`, `%U`, `%i`, `%c`, `%k`, `%%`).
+pub fn expand_exec(exec: str, ctx: ExecContext) -> Vec<str> {
+    let raw_tokens = tokenize_exec(exec)
+    let out: Vec<str> = []
+    for tok in raw_tokens {
+        expand_token(tok, ctx, mut out)
+    }
+    out
+}
+
+priv struct ExecToken {
+    /// Segments are either literal text or a `%x` field code.
+    parts: Vec<ExecPart>
+    /// True if the token used explicit quotes (so `""` stays as an empty arg).
+    quoted: bool
+}
+
+priv enum ExecPart {
+    Literal { text: str }
+    Code { ch: u8 }
+}
+
+priv fn tokenize_exec(exec: str) -> Vec<ExecToken> {
+    let tokens: Vec<ExecToken> = []
+    let len = exec.len()
+    let i: u64 = 0
+    while i < len {
+        // Skip ASCII whitespace.
+        while i < len && (exec.byte(i) == ' ' || exec.byte(i) == '\t') { i += 1 }
+        if i >= len { break }
+
+        let parts: Vec<ExecPart> = []
+        let buf = std.bytes.Bytes.new()
+        let quoted = false
+        let in_double = false
+        let in_single = false
+
+        while i < len {
+            let b = exec.byte(i)
+            if in_single {
+                if b == '\'' {
+                    in_single = false
+                } else {
+                    buf.push_byte(b)
+                }
+                i += 1
+            } else if in_double {
+                if b == '"' {
+                    in_double = false
+                    i += 1
+                } else if b == '\\' && i + 1 < len {
+                    let next = exec.byte(i + 1)
+                    if next == '"' || next == '`' || next == '$' || next == '\\' {
+                        buf.push_byte(next)
+                        i += 2
+                    } else {
+                        buf.push_byte(b)
+                        i += 1
+                    }
+                } else if b == '%' && i + 1 < len {
+                    flush_literal(mut buf, mut parts)
+                    parts.push(.Code { ch: exec.byte(i + 1) })
+                    i += 2
+                } else {
+                    buf.push_byte(b)
+                    i += 1
+                }
+            } else {
+                if b == ' ' || b == '\t' {
+                    break
+                } else if b == '"' {
+                    in_double = true
+                    quoted = true
+                    i += 1
+                } else if b == '\'' {
+                    in_single = true
+                    quoted = true
+                    i += 1
+                } else if b == '\\' && i + 1 < len {
+                    buf.push_byte(exec.byte(i + 1))
+                    i += 2
+                } else if b == '%' && i + 1 < len {
+                    flush_literal(mut buf, mut parts)
+                    parts.push(.Code { ch: exec.byte(i + 1) })
+                    i += 2
+                } else {
+                    buf.push_byte(b)
+                    i += 1
+                }
+            }
+        }
+        flush_literal(mut buf, mut parts)
+        tokens.push(ExecToken { parts, quoted })
+    }
+    tokens
+}
+
+priv fn flush_literal(mut buf: std.bytes.Bytes, mut parts: Vec<ExecPart>) {
+    if buf.is_empty() { return }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    buf.clear()
+    parts.push(.Literal { text })
+}
+
+priv fn expand_token(tok: ExecToken, ctx: ExecContext, mut out: Vec<str>) {
+    // Standalone `%i` expands to two arguments: `--icon`, `<icon>`.
+    if tok.parts.len() == 1 {
+        match tok.parts[0] {
+            .Code { ch } if ch == 'i' => {
+                if !ctx.icon.is_empty() {
+                    out.push("--icon")
+                    out.push(ctx.icon.clone())
+                }
+                return
+            }
+            _ => ()
+        }
+    }
+
+    let acc = ""
+    let has_literal = false
+    let has_dropped_code = false
+    for part in tok.parts {
+        match part {
+            .Literal { text } => {
+                acc.push(text)
+                has_literal = true
+            }
+            .Code { ch } => {
+                if ch == '%' {
+                    acc.push("%")
+                    has_literal = true
+                } else if ch == 'c' {
+                    if !ctx.name.is_empty() {
+                        acc.push(ctx.name)
+                        has_literal = true
+                    } else {
+                        has_dropped_code = true
+                    }
+                } else if ch == 'k' {
+                    if !ctx.file_path.is_empty() {
+                        acc.push(ctx.file_path)
+                        has_literal = true
+                    } else {
+                        has_dropped_code = true
+                    }
+                } else if ch == 'i' {
+                    if !ctx.icon.is_empty() {
+                        acc.push("--icon ")
+                        acc.push(ctx.icon)
+                        has_literal = true
+                    } else {
+                        has_dropped_code = true
+                    }
+                } else {
+                    // %f, %F, %u, %U, deprecated (%d, %D, %n, %N, %v, %m), and unknown codes.
+                    has_dropped_code = true
+                }
+            }
+        }
+    }
+    if has_literal || (tok.quoted && !has_dropped_code) {
+        out.push(acc)
+    }
+}
+
+/// Ranks applications matching `query` using substring and subsequence fuzzy scoring over
+/// `name`, `keywords`, `generic_name`, `comment`, and `id`.
+///
+/// An empty or whitespace-only query returns all `apps` in their original order.
+pub fn search(apps: [App], query: str) -> Vec<App> {
+    let trimmed = query.trim()
+    if trimmed.is_empty() { return [a.clone() for a in apps] }
+    let terms: Vec<str> = []
+    for part in trimmed.split_whitespace() {
+        if !part.is_empty() { terms.push(to_lower(part)) }
+    }
+    if terms.is_empty() { return [a.clone() for a in apps] }
+
+    let hits: Vec<Hit> = []
+    for i in 0..apps.len() {
+        if score_app(apps[i], terms) is .Some(s) {
+            hits.push(Hit { index: i, score: s, name_lower: to_lower(apps[i].name) })
+        }
+    }
+    hits.sort_by(|a, b| {
+        if a.score != b.score {
+            b.score.cmp(a.score)
+        } else {
+            let cmp = a.name_lower.cmp(b.name_lower)
+            if cmp != .Equal { cmp } else { apps[a.index].id.cmp(apps[b.index].id) }
+        }
+    })
+    [apps[h.index].clone() for h in hits]
+}
+
+priv struct Hit {
+    index: u64
+    score: i64
+    name_lower: str
+}
+
+/// Scores an application against all lowercase query terms. Every term must match at least one
+/// field.
+priv fn score_app(app: App, terms: [str]) -> Option<i64> {
+    let name_l = to_lower(app.name)
+    let generic_l = to_lower(app.generic_name)
+    let comment_l = to_lower(app.comment)
+    let id_base = app.id.strip_suffix(".desktop") catch { NotFound { .. } => app.id.clone() }
+    let id_l = to_lower(id_base)
+    let kw_l: Vec<str> = [to_lower(k) for k in app.keywords]
+
+    let total: i64 = 0
+    for term in terms {
+        let best: i64 = 0
+        if score_field(name_l, term) is .Some(s) { best = std.num.max(best, s * 4) }
+        if score_field(generic_l, term) is .Some(s) { best = std.num.max(best, s * 2) }
+        if score_field(id_l, term) is .Some(s) { best = std.num.max(best, s * 2) }
+        for k in kw_l {
+            if score_field(k, term) is .Some(s) { best = std.num.max(best, s * 2) }
+        }
+        if score_field(comment_l, term) is .Some(s) { best = std.num.max(best, s) }
+        if best == 0 { return .None }
+        total += best
+    }
+    .Some(total)
+}
+
+/// Substring + subsequence fuzzy score of `query` in `text` (both lowercase). Returns `.None` if
+/// `query` does not match.
+priv fn score_field(text: str, query: str) -> Option<i64> {
+    if text.is_empty() || query.is_empty() { return .None }
+    if query.len() > text.len() { return .None }
+
+    let extra = (text.len() - query.len()).to_i64()
+    if text == query { return .Some(1000) }
+    if text.starts_with(query) { return .Some(std.num.max(1, 800 - extra)) }
+
+    if std.text.find_sub_in(text, 0, text.len(), query) is .Some(pos) {
+        let boundary = pos > 0 && is_sep(text.byte(pos - 1))
+        let base: i64 = if boundary { 650 } else { 500 }
+        return .Some(std.num.max(1, base - pos.to_i64() * 2 - extra))
+    }
+
+    // Subsequence match over bytes (both strings are UTF-8 lowercase).
+    let qi: u64 = 0
+    let ti: u64 = 0
+    let tlen = text.len()
+    let qlen = query.len()
+    let score: i64 = 200
+    let prev_match: Option<u64> = .None
+    while qi < qlen && ti < tlen {
+        if text.byte(ti) == query.byte(qi) {
+            if ti == 0 {
+                score += 25
+            } else if is_sep(text.byte(ti - 1)) {
+                score += 20
+            }
+            if prev_match is .Some(pm) {
+                if ti == pm + 1 {
+                    score += 15
+                } else {
+                    score -= (ti - pm - 1).to_i64() * 2
+                }
+            }
+            prev_match = .Some(ti)
+            qi += 1
+        }
+        ti += 1
+    }
+    if qi < qlen { return .None }
+    .Some(std.num.max(1, score - extra))
+}
+
+priv fn is_sep(b: u8) -> bool {
+    b == ' ' || b == '-' || b == '_' || b == '.' || b == '/'
+}
+
+priv fn to_lower(s: str) -> str {
+    let b = std.text.Builder.new()
+    for c in s.chars() {
+        b.push_char(std.text.lower_char(c))
+    }
+    b.finish()
+}
+
+/// Unescapes a desktop entry `string` value (`\s`, `\n`, `\t`, `\r`, `\\`).
+priv fn unescape_string(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let len = s.len()
+    let i: u64 = 0
+    while i < len {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < len {
+            let next = s.byte(i + 1)
+            if next == 's' { out.push_byte(' '); i += 2 }
+            else if next == 'n' { out.push_byte('\n'); i += 2 }
+            else if next == 't' { out.push_byte('\t'); i += 2 }
+            else if next == 'r' { out.push_byte('\r'); i += 2 }
+            else if next == '\\' { out.push_byte('\\'); i += 2 }
+            else { out.push_byte(b); i += 1 }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses a semicolon-separated desktop entry list, honoring `\;` and string escapes.
+priv fn parse_list(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let len = s.len()
+    let i: u64 = 0
+    while i < len {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < len {
+            let next = s.byte(i + 1)
+            if next == ';' { cur.push_byte(';'); i += 2 }
+            else if next == 's' { cur.push_byte(' '); i += 2 }
+            else if next == 'n' { cur.push_byte('\n'); i += 2 }
+            else if next == 't' { cur.push_byte('\t'); i += 2 }
+            else if next == 'r' { cur.push_byte('\r'); i += 2 }
+            else if next == '\\' { cur.push_byte('\\'); i += 2 }
+            else { cur.push_byte(b); i += 1 }
+        } else if b == ';' {
+            let item = std.text.from_utf8_lossy(cur.view_of()).trim()
+            if !item.is_empty() { out.push(item) }
+            cur.clear()
+            i += 1
+        } else {
+            cur.push_byte(b)
+            i += 1
+        }
+    }
+    let last = std.text.from_utf8_lossy(cur.view_of()).trim()
+    if !last.is_empty() { out.push(last) }
+    out
+}

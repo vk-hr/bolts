@@ -1,0 +1,137 @@
+namespace bolts.services.clipboard_tests
+
+priv fn empty_state() -> bolts.State {
+    bolts.State {
+        clock: bolts.Clock { unix: 0, offset: 0 }
+        theme: bolts.settings.Theme.default()
+    }
+}
+
+test "pick_mime prefers utf8 over plain and rejects password manager hints" {
+    let m1: Vec<str> = ["text/plain", "text/plain;charset=utf-8", "image/png"]
+    assert bolts.services.pick_mime(m1) == .Some("text/plain;charset=utf-8")
+
+    let m2: Vec<str> = ["text/html", "text/plain"]
+    assert bolts.services.pick_mime(m2) == .Some("text/plain")
+
+    let m3: Vec<str> = ["image/png", "application/octet-stream"]
+    assert bolts.services.pick_mime(m3) is .None
+
+    let kde_pw: Vec<str> = ["text/plain;charset=utf-8", "x-kde-passwordManagerHint"]
+    assert bolts.services.pick_mime(kde_pw) is .None
+
+    let keepass_pw: Vec<str> = ["application/x-keepass", "text/plain"]
+    assert bolts.services.pick_mime(keepass_pw) is .None
+}
+
+test "deduplicates consecutive and moves repeated entries to top" {
+    let c = bolts.services.Clipboard.new(true)
+    let s = empty_state()
+
+    assert c.record("first")
+    assert !c.record("first")
+    assert c.record("second")
+    assert c.record("third")
+
+    assert c.fill(mut s)
+    assert !c.fill(mut s)
+    assert s.clipboard.len() == 3
+    assert s.clipboard[0].text == "third"
+    assert s.clipboard[1].text == "second"
+    assert s.clipboard[2].text == "first"
+    let first_id = s.clipboard[2].id
+
+    // Repeating an earlier entry moves it to the top and preserves its id.
+    assert c.record("first")
+    assert c.fill(mut s)
+    assert s.clipboard.len() == 3
+    assert s.clipboard[0].text == "first"
+    assert s.clipboard[0].id == first_id
+    assert s.clipboard[1].text == "third"
+    assert s.clipboard[2].text == "second"
+}
+
+test "caps history at 50 entries" {
+    let c = bolts.services.Clipboard.new(true)
+    let s = empty_state()
+
+    for i in 0..60u64 {
+        assert c.record("entry-$i")
+    }
+    assert c.fill(mut s)
+    assert s.clipboard.len() == 50
+    assert s.clipboard[0].text == "entry-59"
+    assert s.clipboard[49].text == "entry-10"
+}
+
+test "caps entry size at 64 KB and rejects invalid UTF-8 or empty payloads" {
+    let c = bolts.services.Clipboard.new(true)
+    let s = empty_state()
+
+    // Empty is ignored.
+    assert !c.record("")
+    assert !c.record_bytes([])
+
+    // Invalid UTF-8 is ignored.
+    let bad_utf8: Vec<u8> = [0xFF, 0xFE, 0x80]
+    assert !c.record_bytes(bad_utf8)
+
+    // Exactly 64 KB (65536 bytes) is accepted.
+    let exact: Vec<u8> = Vec.with_capacity(65_536)
+    for _ in 0..65_536u64 { exact.push('a') }
+    assert c.record_bytes(exact)
+
+    // 64 KB + 1 byte is rejected.
+    let too_big: Vec<u8> = Vec.with_capacity(65_537)
+    for _ in 0..65_537u64 { too_big.push('b') }
+    assert !c.record_bytes(too_big)
+
+    assert c.fill(mut s)
+    assert s.clipboard.len() == 1
+    assert s.clipboard[0].text.len() == 65_536
+}
+
+test "act handles CopyClipboard and ClearClipboard" {
+    let c = bolts.services.Clipboard.new(true)
+    let s = empty_state()
+
+    assert c.record("alpha")
+    assert c.record("beta")
+    assert c.fill(mut s)
+    let alpha_id = s.clipboard[1].id
+
+    assert c.act(.CopyClipboard { id: alpha_id }) == .Offer { text: "alpha" }
+    assert c.act(.CopyClipboard { id: 9999 }) == .None
+    assert c.act(.ScanWifi) == .None
+
+    assert c.act(.ClearClipboard) == .Cleared
+    assert c.act(.ClearClipboard) == .None
+    assert c.fill(mut s)
+    assert s.clipboard.is_empty()
+}
+
+test "disabled clipboard ignores records, clears state, and ignores actions" {
+    let c = bolts.services.Clipboard.new(false)
+    let s = empty_state()
+    s.clipboard.push(bolts.ClipboardEntry { id: 1, text: "stale" })
+
+    assert !c.is_enabled()
+    assert !c.record("secret")
+    assert !c.record_bytes([0x61, 0x62])
+    assert c.act(.ClearClipboard) == .None
+    assert c.act(.CopyClipboard { id: 1 }) == .None
+
+    // fill clears stale state when disabled.
+    assert c.fill(mut s)
+    assert s.clipboard.is_empty()
+    assert !c.fill(mut s)
+
+    // Toggling off clears stored entries.
+    assert !c.set_enabled(true)
+    assert c.record("hello")
+    assert c.fill(mut s)
+    assert s.clipboard.len() == 1
+    assert c.set_enabled(false)
+    assert c.fill(mut s)
+    assert s.clipboard.is_empty()
+}
