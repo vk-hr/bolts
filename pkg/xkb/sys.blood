@@ -1,0 +1,30 @@
+/// Raw C bindings to `libxkbcommon`.
+namespace xkb
+
+priv const CONTEXT_NO_FLAGS: u32 = 0
+priv const KEYMAP_FORMAT_TEXT_V1: u32 = 1
+priv const KEYMAP_COMPILE_NO_FLAGS: u32 = 0
+priv const STATE_MODS_EFFECTIVE: u32 = 8
+
+/// `libxkbcommon` FFI service. Provide it at the root: `provide { xkb.Native } { ... }`.
+pub extern service Native {
+    priv fn xkb_context_new(flags: u32) -> u64 = "xkb_context_new"
+    priv fn xkb_context_unref(ctx: u64) = "xkb_context_unref"
+    priv fn xkb_keymap_new_from_buffer(ctx: u64, @ptr buffer: [u8], length: u64, format: u32, flags: u32) -> u64 = "xkb_keymap_new_from_buffer"
+    priv fn xkb_keymap_unref(keymap: u64) = "xkb_keymap_unref"
+    priv fn xkb_keymap_key_repeats(keymap: u64, key: u32) -> i32 = "xkb_keymap_key_repeats"
+    priv fn xkb_state_new(keymap: u64) -> u64 = "xkb_state_new"
+    priv fn xkb_state_unref(state: u64) = "xkb_state_unref"
+    priv fn xkb_state_update_mask(
+        state: u64
+        depressed_mods: u32
+        latched_mods: u32
+        locked_mods: u32
+        depressed_layout: u32
+        latched_layout: u32
+        locked_layout: u32
+    ) -> u32 = "xkb_state_update_mask"
+    priv fn xkb_state_key_get_one_sym(state: u64, key: u32) -> u32 = "xkb_state_key_get_one_sym"
+    priv fn xkb_state_key_get_utf8(state: u64, key: u32, @ptr mut buffer: [u8], size: u64) -> i32 = "xkb_state_key_get_utf8"
+    priv fn xkb_state_mod_name_is_active(state: u64, name: std.ffi.CStr, kind: u32) -> i32 = "xkb_state_mod_name_is_active"
+}

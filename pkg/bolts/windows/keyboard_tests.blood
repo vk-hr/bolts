@@ -1,0 +1,135 @@
+namespace bolts.windows
+
+priv const KB_TEST_KEYMAP: str = """
+xkb_keymap {
+    xkb_keycodes "test" {
+        minimum = 8;
+        maximum = 255;
+        <ESC>  = 9;
+        <RTRN> = 36;
+        <AC01> = 38;
+        <LFSH> = 50;
+    };
+    xkb_types "test" {
+        type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+        type "ALPHABETIC" { modifiers = Shift + Lock; map[Shift] = Level2; map[Lock] = Level2; level_name[Level1] = "Base"; level_name[Level2] = "Caps"; };
+    };
+    xkb_compatibility "test" {
+        interpret.useModMapMods = AnyLevel;
+        interpret.repeat = False;
+        interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods,clearLocks); };
+    };
+    xkb_symbols "test" {
+        key <ESC>  { [ Escape ] };
+        key <RTRN> { [ Return ] };
+        key <AC01> { type = "ALPHABETIC", [ a, A ] };
+        key <LFSH> { repeat = No, [ Shift_L ] };
+        modifier_map Shift { <LFSH> };
+    };
+};
+"""
+
+test "repeat timer respects delay, rate, release, focus loss, and rate 0" {
+    let t = RepeatTimer {}
+    t.set_info(20, 400) // 20 keys/sec (50ms interval), 400ms delay
+
+    let t0: u64 = 1_000_000_000
+    t.press(30, true, t0)
+    assert t.next_repeat_at() == .Some(t0 + 400_000_000)
+
+    // Before delay: no repeat
+    assert t.tick(t0 + 399_999_999) == .None
+    // At delay: first repeat fires, next scheduled +50ms
+    assert t.tick(t0 + 400_000_000) == .Some(30)
+    assert t.next_repeat_at() == .Some(t0 + 450_000_000)
+    // Next repeat fires at +50ms
+    assert t.tick(t0 + 450_000_000) == .Some(30)
+
+    // Releasing an unrelated key does not stop repeat
+    t.release(31)
+    assert t.next_repeat_at() is .Some(_)
+
+    // Releasing the held key stops repeat
+    t.release(30)
+    assert t.next_repeat_at() == .None
+    assert t.tick(t0 + 900_000_000) == .None
+
+    // Non-repeating key (e.g. Shift) never schedules repeat
+    t.press(42, false, t0)
+    assert t.next_repeat_at() == .None
+
+    // Rate 0 disables repeating
+    t.set_info(0, 400)
+    t.press(30, true, t0)
+    assert t.next_repeat_at() == .None
+
+    // Focus loss clears repeat
+    t.set_info(25, 200)
+    t.press(30, true, t0)
+    assert t.next_repeat_at() is .Some(_)
+    t.clear()
+    assert t.next_repeat_at() == .None
+}
+
+test "text input state double-buffers preedit and commit until done" {
+    let ti = TextInputState {}
+
+    ti.set_preedit(.Some("nih"), 3, 3)
+    assert ti.done("launcher") == [.TextPreedit { surface: "launcher", text: "nih", cursor_begin: 3, cursor_end: 3 }]
+
+    // Commit + empty next done clears active preedit
+    ti.set_commit(.Some("你好"))
+    assert ti.done("launcher") == [
+        .TextCommit { surface: "launcher", text: "你好" }
+        .TextPreedit { surface: "launcher", text: "", cursor_begin: 0, cursor_end: 0 }
+    ]
+
+    // Another done with nothing pending emits nothing
+    assert ti.done("launcher") == []
+}
+
+test "read_keymap_fd maps a file descriptor and loads into xkb" {
+    provide { std.sys.Host, xkb.Native, Native } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-xkb-test")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "keymap")
+        let bytes = std.bytes.of_str(KB_TEST_KEYMAP)
+        bytes.push(0)
+        std.sys.Fs.write(path, bytes)?
+        let fd = std.sys.Fs.open(path, .Read)?
+        let raw_fd = std.os.into_raw(move fd)
+        let kb = Keyboard.new()
+        defer kb.close()
+        let out: Vec<KeyEvent> = []
+        kb.process(.Keymap { fd: raw_fd, size: bytes.len().to_u32() }, 1_000_000_000, mut out)
+        kb.process(.Enter { surface: "launcher" }, 1_000_000_000, mut out)
+        kb.process(.RepeatInfo { rate: 20, delay: 300 }, 1_000_000_000, mut out)
+        kb.process(.Key { keycode: 30, pressed: true, repeated: false }, 1_000_000_000, mut out)
+        assert out == [
+            .FocusEnter { surface: "launcher" }
+            .Key { surface: "launcher", sym: xkb.A, text: "a", mods: xkb.Mods {}, pressed: true, repeat: false }
+        ]
+        assert kb.next_repeat_at() == .Some(1_300_000_000)
+        assert kb.tick_repeat(1_200_000_000) == .None
+        assert kb.tick_repeat(1_300_000_000) == .Some(.Key { surface: "launcher", sym: xkb.A, text: "a", mods: xkb.Mods {}, pressed: true, repeat: true })
+
+        // Shift modifier updates decoded key
+        out.clear()
+        kb.process(.Modifiers { depressed: 1, latched: 0, locked: 0, group: 0 }, 1_350_000_000, mut out)
+        kb.process(.Key { keycode: 30, pressed: true, repeated: false }, 1_350_000_000, mut out)
+        assert out == [.Key { surface: "launcher", sym: 0x0041, text: "A", mods: xkb.Mods { shift: true }, pressed: true, repeat: false }]
+
+        // Focus leave stops repeat
+        out.clear()
+        kb.process(.Leave { surface: "launcher" }, 1_400_000_000, mut out)
+        assert out == [.FocusLeave { surface: "launcher" }]
+        assert kb.next_repeat_at() == .None
+    }
+}
+
+test "layer interactivity falls back from OnDemand before v4" {
+    assert layer_interactivity(.None, 4) == .None
+    assert layer_interactivity(.Exclusive, 1) == .Exclusive
+    assert layer_interactivity(.OnDemand, 4) == .OnDemand
+    assert layer_interactivity(.OnDemand, 3) == .Exclusive
+}

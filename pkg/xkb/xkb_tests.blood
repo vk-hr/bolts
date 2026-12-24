@@ -1,0 +1,193 @@
+namespace xkb
+
+/// A minimal, self-contained XKB v1 keymap covering ASCII letters, Shift, Ctrl, Alt, Logo,
+/// special navigation/editing keys, and a UTF-8 accented character (é / É).
+priv const TEST_KEYMAP: str = """
+xkb_keymap {
+    xkb_keycodes "test" {
+        minimum = 8;
+        maximum = 255;
+        <ESC>  = 9;
+        <BKSP> = 22;
+        <TAB>  = 23;
+        <AD01> = 24;
+        <RTRN> = 36;
+        <LCTL> = 37;
+        <AC01> = 38;
+        <AC02> = 39;
+        <LFSH> = 50;
+        <SPCE> = 65;
+        <LALT> = 64;
+        <HOME> = 110;
+        <UP>   = 111;
+        <PGUP> = 112;
+        <LEFT> = 113;
+        <RGHT> = 114;
+        <END>  = 115;
+        <DOWN> = 116;
+        <PGDN> = 117;
+        <DELE> = 119;
+        <LWIN> = 133;
+    };
+    xkb_types "test" {
+        virtual_modifiers Alt, Super;
+        type "ONE_LEVEL" {
+            modifiers = none;
+            level_name[Level1] = "Any";
+        };
+        type "TWO_LEVEL" {
+            modifiers = Shift;
+            map[Shift] = Level2;
+            level_name[Level1] = "Base";
+            level_name[Level2] = "Shift";
+        };
+        type "ALPHABETIC" {
+            modifiers = Shift + Lock;
+            map[Shift] = Level2;
+            map[Lock] = Level2;
+            level_name[Level1] = "Base";
+            level_name[Level2] = "Caps";
+        };
+    };
+    xkb_compatibility "test" {
+        interpret.useModMapMods = AnyLevel;
+        interpret.repeat = False;
+        interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods,clearLocks); };
+    };
+    xkb_symbols "test" {
+        key <ESC>  { [ Escape ] };
+        key <BKSP> { [ BackSpace ] };
+        key <TAB>  { type = "TWO_LEVEL", [ Tab, ISO_Left_Tab ] };
+        key <AD01> { type = "ALPHABETIC", [ eacute, Eacute ] };
+        key <RTRN> { [ Return ] };
+        key <LCTL> { repeat = No, [ Control_L ] };
+        key <AC01> { type = "ALPHABETIC", [ a, A ] };
+        key <AC02> { type = "ALPHABETIC", [ s, S ] };
+        key <LFSH> { repeat = No, [ Shift_L ] };
+        key <SPCE> { [ space ] };
+        key <LALT> { repeat = No, [ Alt_L ] };
+        key <HOME> { [ Home ] };
+        key <UP>   { [ Up ] };
+        key <PGUP> { [ Prior ] };
+        key <LEFT> { [ Left ] };
+        key <RGHT> { [ Right ] };
+        key <END>  { [ End ] };
+        key <DOWN> { [ Down ] };
+        key <PGDN> { [ Next ] };
+        key <DELE> { [ Delete ] };
+        key <LWIN> { repeat = No, [ Super_L ] };
+        modifier_map Shift   { <LFSH> };
+        modifier_map Control { <LCTL> };
+        modifier_map Mod1    { <LALT> };
+        modifier_map Mod4    { <LWIN> };
+    };
+};
+"""
+
+// Modifier bits in the test keymap: Shift=1, Lock=2, Control=4, Mod1=8, Mod4=64.
+priv const MOD_SHIFT: u32 = 1
+priv const MOD_CTRL: u32 = 4
+priv const MOD_ALT: u32 = 8
+priv const MOD_LOGO: u32 = 64
+
+test "ascii, shift, and release" {
+    provide { Native } {
+        let s = State.from_string(TEST_KEYMAP)?
+        defer s.close()
+
+        // Evdev 30 + 8 = 38 (<AC01> = 'a' / 'A')
+        let a = s.key(30, true)
+        assert a.sym == A
+        assert a.text == "a"
+        assert a.mods == Mods {}
+
+        // Release produces no text
+        let a_up = s.key(30, false)
+        assert a_up.sym == A
+        assert a_up.text == ""
+
+        // Shift held
+        s.update_mask(MOD_SHIFT, 0, 0, 0)
+        let cap_a = s.key(30, true)
+        assert cap_a.sym == 0x0041
+        assert cap_a.text == "A"
+        assert cap_a.mods == Mods { shift: true }
+
+        // Shift + Tab -> ISO_LEFT_TAB
+        let shift_tab = s.key(15, true)
+        assert shift_tab.sym == ISO_LEFT_TAB
+        assert shift_tab.mods.shift
+    }
+}
+
+test "ctrl, alt, and logo modifiers" {
+    provide { Native } {
+        let s = State.from_string(TEST_KEYMAP)?
+        defer s.close()
+
+        s.update_mask(MOD_CTRL, 0, 0, 0)
+        let ctrl_a = s.key(30, true)
+        assert ctrl_a.sym == A
+        assert ctrl_a.mods == Mods { ctrl: true }
+
+        s.update_mask(MOD_CTRL | MOD_ALT | MOD_LOGO, 0, 0, 0)
+        assert s.mods() == Mods { ctrl: true, alt: true, logo: true }
+
+        s.update_mask(0, 0, 0, 0)
+        assert s.mods() == Mods {}
+    }
+}
+
+test "special keys and keysym constants" {
+    provide { Native } {
+        let s = State.from_string(TEST_KEYMAP)?
+        defer s.close()
+
+        assert s.key(1, true).sym == ESCAPE
+        assert s.key(14, true).sym == BACKSPACE
+        assert s.key(15, true).sym == TAB
+        assert s.key(28, true).sym == RETURN
+        assert s.key(57, true).sym == SPACE
+        assert s.key(57, true).text == " "
+        assert s.key(102, true).sym == HOME
+        assert s.key(103, true).sym == UP
+        assert s.key(104, true).sym == PAGE_UP
+        assert s.key(105, true).sym == LEFT
+        assert s.key(106, true).sym == RIGHT
+        assert s.key(107, true).sym == END
+        assert s.key(108, true).sym == DOWN
+        assert s.key(109, true).sym == PAGE_DOWN
+        assert s.key(111, true).sym == DELETE
+    }
+}
+
+test "utf-8 characters" {
+    provide { Native } {
+        let s = State.from_string(TEST_KEYMAP)?
+        defer s.close()
+
+        // Evdev 16 + 8 = 24 (<AD01> = eacute / Eacute)
+        let e_acute = s.key(16, true)
+        assert e_acute.text == "é"
+
+        s.update_mask(MOD_SHIFT, 0, 0, 0)
+        let cap_e_acute = s.key(16, true)
+        assert cap_e_acute.text == "É"
+    }
+}
+
+test "from_bytes handles trailing NUL bytes and rejects invalid keymap" {
+    provide { Native } {
+        let raw = std.bytes.of_str(TEST_KEYMAP)
+        raw.push(0)
+        raw.push(0)
+        let s = State.from_bytes(raw)?
+        defer s.close()
+        assert s.key(30, true).text == "a"
+        assert s.key_repeats(30)
+        assert !s.key_repeats(42)
+
+        assert (try { let bad = State.from_bytes([])?; bad.close(); true } catch { Error.KeymapFailed => false, Error.ContextFailed | Error.StateFailed => true }) == false
+        assert (try { let bad = State.from_string("not a keymap")?; bad.close(); true } catch { Error.KeymapFailed => false, Error.ContextFailed | Error.StateFailed => true }) == false
+    }
+}

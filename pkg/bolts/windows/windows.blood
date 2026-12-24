@@ -37,6 +37,7 @@ priv struct Globals {
     /// Both or neither. Without them, scales are whole numbers.
     fractional: Option<(wayland.protocols.WpFractionalScaleManagerV1, wayland.protocols.WpViewporter)>
     cursors: Option<wayland.protocols.WpCursorShapeManagerV1>
+    text_input_manager: Option<wayland.protocols.ZwpTextInputManagerV3>
 }
 
 priv struct Screen { global: u32, output: wayland.protocols.WlOutput, logical: Option<ZxdgOutputV1>, details: Details }
@@ -102,6 +103,12 @@ pub linear struct Windows {
     priv events: std.VecDeque<Event>
     /// Between `prepare` and `finish`.
     priv reading: bool
+    priv keyboard: Option<wayland.protocols.WlKeyboard>
+    priv kb_focus: Option<u64>
+    priv text_input: Option<wayland.protocols.ZwpTextInputV3>
+    priv ti_focus: Option<u64>
+    priv ti_state: TextInputState
+    raw_kb: std.VecDeque<RawKeyboard>
 }
 
 /// Connects to the compositor and waits until it has described its monitors. `name` tells the
@@ -119,8 +126,12 @@ fn Windows.start(move conn: wayland.libwayland.Connection, name: str) -> Windows
     let w = Windows {
         conn: move conn, namespace_: name.clone(), globals, screens: [], plan: Plan {}, windows: [], drawings: Vec.new_linear<Drawing>(), fonts: [], pictures: []
         pointer: Pointer {}, over: .None, mouse: .None, pressed: .None, moves: 0, cursor: .Arrow, events: std.VecDeque.new(), reading: false
+        keyboard: .None, kb_focus: .None, text_input: .None, ti_focus: .None, ti_state: TextInputState {}, raw_kb: std.VecDeque.new()
     }
     errdefer w.close()
+    if w.globals.text_input_manager is .Some(manager) {
+        w.text_input = .Some(manager.get_text_input(mut w.conn, w.globals.seat)?)
+    }
     for (interface, global, version) in found { if interface == "wl_output" { w.add_screen(global, version)? } }
     let described = w.conn.display().sync(mut w.conn)?
     let waiting = true
@@ -157,6 +168,7 @@ priv fn connect(mut conn: wayland.libwayland.Connection, registry: wayland.proto
         outputs: bind(mut conn, registry, found)?
         fractional: if scales is .Some(s) && viewports is .Some(v) { .Some((s, v)) } else { .None }
         cursors: bind(mut conn, registry, found)?
+        text_input_manager: bind(mut conn, registry, found)?
     }
 }
 
@@ -247,6 +259,36 @@ pub fn Windows.set_cursor(mut w: Windows, cursor: Cursor) fails { wayland.Error 
 
 priv fn Windows.show_cursor(mut w: Windows) fails { wayland.Error } {
     if w.mouse is .Some(Mouse { shape: .Some(device), serial: .Some(serial), .. }) { device.set_shape(mut w.conn, serial, w.cursor.shape())? }
+}
+
+/// The id of the surface that currently holds keyboard focus, if any.
+pub fn Windows.keyboard_surface(w: Windows) -> Option<str> {
+    let .Some(key) = w.kb_focus else { return .None }
+    w.surface_id(key)
+}
+
+/// Enables or disables IME text input (`zwp_text_input_v3`) on the focused surface, optionally
+/// providing surrounding text and cursor rectangle in surface-local coordinates.
+pub fn Windows.set_text_input(mut w: Windows, enabled: bool, surrounding: Option<SurroundingText>, cursor_rect: Option<Area>) fails { wayland.Error } {
+    let .Some(ti) = w.text_input else { return }
+    if w.ti_focus is .None { return }
+    if enabled {
+        ti.enable(mut w.conn)?
+        if surrounding is .Some(s) {
+            ti.set_surrounding_text(mut w.conn, s.text, s.cursor, s.anchor)?
+        }
+        if cursor_rect is .Some(r) {
+            ti.set_cursor_rectangle(mut w.conn, r.x.to_i32(), r.y.to_i32(), r.width.to_i32(), r.height.to_i32())?
+        }
+    } else {
+        ti.disable(mut w.conn)?
+    }
+    ti.commit(mut w.conn)?
+}
+
+priv fn Windows.surface_id(w: Windows, key: u64) -> Option<str> {
+    let .Some(s) = w.plan.shown.find_index({ s => s.key == key }) else { return .None }
+    .Some(w.plan.shown[s].surface.id.clone())
 }
 
 // --- Waiting ---
@@ -392,7 +434,7 @@ priv fn Windows.open_window(mut w: Windows, key: u64, global: u32, wanted: Surfa
     let output = w.screens[s].output
     let surface = w.globals.compositor.create_surface(mut w.conn)?
     let role = if wanted.place is .Popup { parent, .. } { w.open_popup(surface, parent, wanted.place)? ?? { surface.destroy(mut w.conn)?; return } } else {
-        let layer = w.globals.shell.get_layer_surface(mut w.conn, surface, .Some(output), if wanted.above { .Overlay } else { .Top }, w.namespace_)?
+        let layer = w.globals.shell.get_layer_surface(mut w.conn, surface, .Some(output), if wanted.above || wanted.place is .Overlay { .. } { .Overlay } else { .Top }, w.namespace_)?
         lay_out(layer, mut w.conn, wanted)?
         Role.Layer { layer }
     }
@@ -426,12 +468,26 @@ priv fn lay_out(layer: wayland.protocols.ZwlrLayerSurfaceV1, mut conn: wayland.l
             let anchor = match corner { .TopLeft => top.with(left), .TopRight => top.with(right), .BottomLeft => bottom.with(left), .BottomRight => bottom.with(right) }
             (anchor, width, height, 0i32, margin.to_i32())
         }
+        .Overlay { width, height } => (wayland.protocols.ZwlrLayerSurfaceV1.Anchor { bits: 0 }, width, height, 0i32, 0i32)
         .Popup { .. } => return
+    }
+    let version = wayland.Backend.version(conn, layer.id) ?? 1
+    if version >= 2 {
+        layer.set_layer(mut conn, if s.above || s.place is .Overlay { .. } { .Overlay } else { .Top })?
     }
     layer.set_anchor(mut conn, anchor)?
     layer.set_size(mut conn, width, height)?
     layer.set_exclusive_zone(mut conn, zone)?
     layer.set_margin(mut conn, margin, margin, margin, margin)?
+    layer.set_keyboard_interactivity(mut conn, layer_interactivity(s.keyboard, version))?
+}
+
+priv fn layer_interactivity(mode: KeyboardInteractivity, version: u32) -> wayland.protocols.ZwlrLayerSurfaceV1.KeyboardInteractivity {
+    match mode {
+        .None => .None
+        .Exclusive => .Exclusive
+        .OnDemand => if version >= 4 { .OnDemand } else { .Exclusive }
+    }
 }
 
 /// Makes `surface` a popup, or returns `None` if its parent has gone.
@@ -490,6 +546,19 @@ priv fn Windows.close_window(mut w: Windows, key: u64) needs { bolts.gfx.Native 
     let window = w.windows[i]
     w.windows.retain { x => x.key != key }
     if w.over == .Some(key) { w.over = .None; w.pointer.leave(); w.push_inputs() }
+    if w.kb_focus == .Some(key) {
+        let id = w.surface_id(key) ?? ""
+        w.kb_focus = .None
+        w.raw_kb.push_back(.Leave { surface: id })
+    }
+    if w.ti_focus == .Some(key) {
+        if w.ti_state.active_preedit {
+            let id = w.surface_id(key) ?? ""
+            w.raw_kb.push_back(.TextPreedit { surface: id, text: "", cursor_begin: 0, cursor_end: 0 })
+        }
+        w.ti_state.reset()
+        w.ti_focus = .None
+    }
     w.close_drawing(key)
     if window.fractional is .Some((scaler, viewport)) {
         scaler.destroy(mut w.conn)?
@@ -518,9 +587,12 @@ priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Nativ
     if w.globals.popups.event(e) is .Some(.Ping { serial }) { w.globals.popups.pong(mut w.conn, serial)?; return }
     if w.globals.seat.event(e) is .Some(.Capabilities { capabilities }) {
         w.use_pointer(capabilities.has(wayland.protocols.WlSeat.Capability.POINTER))?
+        w.use_keyboard(capabilities.has(wayland.protocols.WlSeat.Capability.KEYBOARD))?
         return
     }
     if w.mouse is .Some(mouse) && mouse.pointer.event(e) is .Some(event) { w.handle_pointer(mouse, event)?; return }
+    if w.keyboard is .Some(kb) && kb.event(e) is .Some(event) { w.handle_keyboard(event); return }
+    if w.text_input is .Some(ti) && ti.event(e) is .Some(event) { w.handle_text_input(event); return }
     for i in 0..w.windows.len() {
         let window = w.windows[i]
         match window.role {
@@ -666,4 +738,81 @@ priv fn Windows.handle_pointer(mut w: Windows, mouse: Mouse, event: wayland.prot
 priv fn Windows.push_inputs(mut w: Windows) {
     let inputs = w.pointer.frame()
     if !inputs.is_empty() { w.events.push_back(.Pointer { inputs }) }
+}
+
+/// Follows the seat gaining or losing its keyboard.
+priv fn Windows.use_keyboard(mut w: Windows, present: bool) fails { wayland.Error } {
+    if w.keyboard is .Some(kb) {
+        if present { return }
+        w.keyboard = .None
+        if w.kb_focus is .Some(key) {
+            let id = w.surface_id(key) ?? ""
+            w.kb_focus = .None
+            w.raw_kb.push_back(.Leave { surface: id })
+        }
+        if (wayland.Backend.version(w.conn, kb.id) ?? 0) >= 3 { kb.release(mut w.conn)? }
+    } else if present {
+        w.keyboard = .Some(w.globals.seat.get_keyboard(mut w.conn)?)
+    }
+}
+
+priv fn Windows.handle_keyboard(mut w: Windows, event: wayland.protocols.WlKeyboard.Event) {
+    match event {
+        .Keymap { format, fd, size } => {
+            if format is .XkbV1 { w.raw_kb.push_back(.Keymap { fd, size }) }
+            else { w.raw_kb.push_back(.CloseFd { fd }) }
+        }
+        .Enter { surface: .Some(surface), .. } => {
+            let .Some(i) = w.windows.find_index({ x => x.surface == surface }) else { return }
+            let key = w.windows[i].key
+            let .Some(id) = w.surface_id(key) else { return }
+            w.kb_focus = .Some(key)
+            w.raw_kb.push_back(.Enter { surface: id })
+        }
+        .Enter { surface: .None, .. } => ()
+        .Leave { .. } => {
+            if w.kb_focus is .Some(key) {
+                let id = w.surface_id(key) ?? ""
+                w.kb_focus = .None
+                w.raw_kb.push_back(.Leave { surface: id })
+            }
+        }
+        .Key { key, state, .. } => match state {
+            .Pressed => w.raw_kb.push_back(.Key { keycode: key, pressed: true, repeated: false })
+            .Released => w.raw_kb.push_back(.Key { keycode: key, pressed: false, repeated: false })
+            .Repeated => w.raw_kb.push_back(.Key { keycode: key, pressed: true, repeated: true })
+            .Unrecognized { .. } => ()
+        }
+        .Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
+            w.raw_kb.push_back(.Modifiers { depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group })
+        }
+        .RepeatInfo { rate, delay } => w.raw_kb.push_back(.RepeatInfo { rate, delay })
+    }
+}
+
+priv fn Windows.handle_text_input(mut w: Windows, event: wayland.protocols.ZwpTextInputV3.Event) {
+    match event {
+        .Enter { surface: .Some(surface) } => {
+            let .Some(i) = w.windows.find_index({ x => x.surface == surface }) else { return }
+            w.ti_focus = .Some(w.windows[i].key)
+            w.ti_state.reset()
+        }
+        .Enter { surface: .None } => ()
+        .Leave { .. } => {
+            if w.ti_focus is .Some(key) && w.ti_state.active_preedit {
+                let id = w.surface_id(key) ?? ""
+                w.raw_kb.push_back(.TextPreedit { surface: id, text: "", cursor_begin: 0, cursor_end: 0 })
+            }
+            w.ti_state.reset()
+            w.ti_focus = .None
+        }
+        .PreeditString { text, cursor_begin, cursor_end } => w.ti_state.set_preedit(text, cursor_begin, cursor_end)
+        .CommitString { text } => w.ti_state.set_commit(text)
+        .Done { .. } => {
+            let .Some(key) = w.ti_focus else { w.ti_state.reset(); return }
+            let id = w.surface_id(key) ?? ""
+            for raw in w.ti_state.done(id) { w.raw_kb.push_back(raw.clone()) }
+        }
+        .DeleteSurroundingText { .. } | .Action { .. } | .Language { .. } | .PreeditHint { .. } => ()
+    }
 }

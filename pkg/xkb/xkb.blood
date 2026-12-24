@@ -1,0 +1,121 @@
+/// Keyboard layout and keymap state backed by `libxkbcommon`.
+namespace xkb
+
+/// Wayland evdev keycodes are offset by +8 to form XKB keycodes.
+priv const EVDEV_OFFSET: u32 = 8
+
+/// Why creating an XKB context, keymap, or state failed.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    ContextFailed
+    KeymapFailed
+    StateFailed
+}
+
+/// Active keyboard modifiers.
+@derive(Eq, Show, Copy)
+pub struct Mods {
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub logo: bool = false
+}
+
+/// A decoded keyboard key event.
+@derive(Eq, Show)
+pub struct KeyEvent {
+    pub sym: u32
+    pub text: str
+    pub mods: Mods
+}
+
+/// An XKB context, compiled keymap, and active keyboard state.
+///
+/// Release resources with [[State.close]].
+pub linear struct State {
+    priv ctx: u64
+    priv keymap: u64
+    priv state: u64
+}
+
+/// Compiles a keymap from a UTF-8 XKB keymap string (e.g. `xkb_keymap { ... };`).
+pub fn State.from_string(keymap_text: str) -> State needs { Native } fails { Error } {
+    State.from_bytes(keymap_text)?
+}
+
+/// Compiles a keymap from raw bytes (such as the memory-mapped `wl_keyboard.keymap` buffer).
+/// Trailing NUL bytes are stripped before parsing.
+pub fn State.from_bytes(bytes: [u8]) -> State needs { Native } fails { Error } {
+    let len = bytes.len()
+    while len > 0 && bytes[len - 1] == 0 { len -= 1 }
+    if len == 0 { fail .KeymapFailed }
+    let ctx = Native.xkb_context_new(CONTEXT_NO_FLAGS)
+    if ctx == 0 { fail .ContextFailed }
+    let keymap = Native.xkb_keymap_new_from_buffer(ctx, bytes, len, KEYMAP_FORMAT_TEXT_V1, KEYMAP_COMPILE_NO_FLAGS)
+    if keymap == 0 {
+        Native.xkb_context_unref(ctx)
+        fail .KeymapFailed
+    }
+    let state = Native.xkb_state_new(keymap)
+    if state == 0 {
+        Native.xkb_keymap_unref(keymap)
+        Native.xkb_context_unref(ctx)
+        fail .StateFailed
+    }
+    State { ctx, keymap, state }
+}
+
+/// Updates modifier masks and active layout group from `wl_keyboard.modifiers`.
+pub fn State.update_mask(mut s: State, depressed: u32, latched: u32, locked: u32, group: u32) needs { Native } {
+    let _ = Native.xkb_state_update_mask(s.state, depressed, latched, locked, 0, 0, group)
+}
+
+/// Returns the currently active effective modifiers.
+pub fn State.mods(s: State) -> Mods needs { Native } {
+    Mods {
+        shift: Native.xkb_state_mod_name_is_active(s.state, c"Shift", STATE_MODS_EFFECTIVE) > 0
+        ctrl: Native.xkb_state_mod_name_is_active(s.state, c"Control", STATE_MODS_EFFECTIVE) > 0
+        alt: Native.xkb_state_mod_name_is_active(s.state, c"Mod1", STATE_MODS_EFFECTIVE) > 0
+        logo: Native.xkb_state_mod_name_is_active(s.state, c"Mod4", STATE_MODS_EFFECTIVE) > 0
+    }
+}
+
+/// Translates a Wayland evdev keycode (adding +8 for XKB) into a keysym, UTF-8 text, and active modifiers.
+/// Text is only produced when `pressed` is true.
+pub fn State.key(s: State, evdev_keycode: u32, pressed: bool) -> KeyEvent needs { Native } {
+    let xkb_code = evdev_keycode.wrapping_add(EVDEV_OFFSET)
+    let mods = s.mods()
+    let sym = Native.xkb_state_key_get_one_sym(s.state, xkb_code)
+    let text = if pressed { utf8_for_key(s.state, xkb_code) } else { "" }
+    KeyEvent { sym, text, mods }
+}
+
+/// Reports whether the given Wayland evdev keycode should repeat when held down.
+pub fn State.key_repeats(s: State, evdev_keycode: u32) -> bool needs { Native } {
+    let xkb_code = evdev_keycode.wrapping_add(EVDEV_OFFSET)
+    Native.xkb_keymap_key_repeats(s.keymap, xkb_code) != 0
+}
+
+/// Frees the underlying `xkb_state`, `xkb_keymap`, and `xkb_context`.
+pub fn State.close(move s: State) needs { Native } {
+    let State { ctx, keymap, state } = move s
+    Native.xkb_state_unref(state)
+    Native.xkb_keymap_unref(keymap)
+    Native.xkb_context_unref(ctx)
+}
+
+priv fn utf8_for_key(state: u64, xkb_code: u32) -> str needs { Native } {
+    let cap: u64 = 64
+    let buf: Vec<u8> = [0 for _ in 0..cap]
+    let n = Native.xkb_state_key_get_utf8(state, xkb_code, mut buf, cap)
+    if n <= 0 { return "" }
+    let needed = n.to_u64()
+    if needed < cap {
+        return std.text.from_utf8_lossy(buf[0..needed])
+    }
+    let big_cap = needed + 1
+    let big: Vec<u8> = [0 for _ in 0..big_cap]
+    let m = Native.xkb_state_key_get_utf8(state, xkb_code, mut big, big_cap)
+    if m <= 0 { return "" }
+    std.text.from_utf8_lossy(big[0..m.to_u64()])
+}
