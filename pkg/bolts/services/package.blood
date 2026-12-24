@@ -10,6 +10,7 @@ Package {
         Dep { name: "bolts.settings" }
         Dep { name: "dbus" }
         Dep { name: "niri" }
+        Dep { name: "pipewire" }
         Dep { name: "sni" }
     ]
     ffi: Ffi {}

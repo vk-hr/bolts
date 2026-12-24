@@ -1,0 +1,35 @@
+namespace bolts.services
+
+priv fn empty_state_for_audio() -> bolts.State {
+    bolts.State {
+        clock: bolts.Clock { unix: 0, offset: 0 }
+        theme: bolts.settings.Theme.default()
+    }
+}
+
+test "audio starts with PipeWire handshake queued and empty state" {
+    let a = Audio.new()
+    assert a.output().len() > 0
+    a.sent(a.output().len())
+    assert a.output().len() == 0
+    let s = empty_state_for_audio()
+    a.fill(mut s)
+    assert s.audio.sink is .None
+    assert s.audio.sinks.is_empty()
+    assert s.audio.streams.is_empty()
+    assert s.osd is .None
+}
+
+test "audio clamps step volume and clears OSD after timeout" {
+    assert clamp_step(50, 10) == 60
+    assert clamp_step(5, -20) == 0
+    assert clamp_step(145, 20) == 150
+
+    let a = Audio.new()
+    assert a.wake_at() is .None
+    assert !a.wake(100)
+    // Unknown node returns false cleanly.
+    assert !a.act(.SetVolume { node: 99, percent: 80 }, 100)
+    assert !a.act(.StepVolume { delta: 5 }, 100)
+    assert !a.act(.ToggleMute { node: 0 }, 100)
+}

@@ -1,0 +1,154 @@
+/// Audio service over PipeWire (`pkg/pipewire`). Owns `audio` and audio `osd` in `bolts.State`.
+/// Does no I/O; the host drives the Unix socket via [[Audio.feed]], [[Audio.output]], [[Audio.sent]].
+namespace bolts.services
+
+priv const AUDIO_OSD_DURATION: u64 = 1_500_000_000
+priv const MAX_AUDIO_VOLUME: u32 = 150
+
+/// Owns `audio` (and volume/mic `osd`) in [[bolts.State]]. Make a new one on every PipeWire connection.
+pub struct Audio {
+    priv conn: pipewire.Connection
+    priv osd: Option<bolts.Osd> = .None
+    priv osd_until: Option<u64> = .None
+}
+
+pub fn Audio.new(app_name: str = "bolts") -> Audio {
+    Audio { conn: pipewire.Connection.new(app_name) }
+}
+
+/// Feeds raw bytes from the PipeWire socket and drains events. Returns whether state changed.
+pub fn Audio.feed(mut a: Audio, bytes: [u8]) -> bool fails { pipewire.Invalid } {
+    a.conn.feed(bytes)
+    let changed = false
+    loop {
+        let .Some(ev) = a.conn.next()? else { break }
+        match ev {
+            .NodeChanged { .. } | .NodeRemoved { .. } | .DefaultChanged | .Synced { .. } => changed = true
+            _ => ()
+        }
+    }
+    changed
+}
+
+pub fn Audio.output(a: Audio) -> view std.bytes.Bytes { a.conn.output() }
+pub fn Audio.sent(mut a: Audio, count: u64) { a.conn.sent(count) }
+
+/// Replaces `state.audio` and updates `state.osd` when an audio OSD is active.
+pub fn Audio.fill(a: Audio, mut state: bolts.State) {
+    let default_sink_name = a.conn.default_sink_name()
+    let default_source_name = a.conn.default_source_name()
+
+    let sinks: Vec<bolts.AudioNode> = []
+    let sink: Option<bolts.AudioNode> = .None
+    for n in a.conn.sinks() {
+        let is_default = default_sink_name is .Some(name) && name == n.name
+        let node = to_audio_node(n, is_default)
+        if is_default { sink = .Some(node.clone()) }
+        sinks.push(node)
+    }
+    if sink is .None && !sinks.is_empty() { sink = .Some(sinks[0].clone()) }
+
+    let sources: Vec<bolts.AudioNode> = []
+    let source: Option<bolts.AudioNode> = .None
+    for n in a.conn.sources() {
+        let is_default = default_source_name is .Some(name) && name == n.name
+        let node = to_audio_node(n, is_default)
+        if is_default { source = .Some(node.clone()) }
+        sources.push(node)
+    }
+    if source is .None && !sources.is_empty() { source = .Some(sources[0].clone()) }
+
+    let streams: Vec<bolts.AudioStream> = []
+    for n in a.conn.streams() {
+        streams.push(bolts.AudioStream {
+            id: n.id
+            name: n.description.clone()
+            app: n.app.clone()
+            volume: n.volume
+            muted: n.muted
+        })
+    }
+
+    state.audio = bolts.Audio { sink, source, sinks, sources, streams }
+    if a.osd is .Some(o) { state.osd = .Some(o.clone()) }
+}
+
+/// Handles audio actions and updates the 1.5s OSD. Returns whether `fill` changes now.
+pub fn Audio.act(mut a: Audio, action: bolts.Action, now: u64) -> bool {
+    match action {
+        .SetVolume { node, percent } => {
+            let target = a.resolve_target(node) ?? { return false }
+            let clamped = std.num.min(percent, MAX_AUDIO_VOLUME)
+            if !a.conn.set_volume(target.id, clamped) { return false }
+            a.set_osd(target, clamped, target.muted, now)
+            true
+        }
+        .StepVolume { delta } => {
+            let target = a.resolve_target(0) ?? { return false }
+            let next = clamp_step(target.volume, delta)
+            if !a.conn.set_volume(target.id, next) { return false }
+            a.set_osd(target, next, target.muted, now)
+            true
+        }
+        .ToggleMute { node } => {
+            let target = a.resolve_target(node) ?? { return false }
+            let muted = !target.muted
+            if !a.conn.set_mute(target.id, muted) { return false }
+            a.set_osd(target, target.volume, muted, now)
+            true
+        }
+        .SetDefaultSink { node } => a.conn.set_default_sink(node)
+        .SetDefaultSource { node } => a.conn.set_default_source(node)
+        .SetStreamVolume { id, percent } => {
+            let clamped = std.num.min(percent, MAX_AUDIO_VOLUME)
+            a.conn.set_volume(id, clamped)
+        }
+        .ToggleStreamMute { id } => {
+            let .Some(n) = a.conn.node(id) else { return false }
+            a.conn.set_mute(id, !n.muted)
+        }
+        _ => false
+    }
+}
+
+pub fn Audio.wake_at(a: Audio) -> Option<u64> { a.osd_until }
+
+pub fn Audio.wake(mut a: Audio, now: u64) -> bool {
+    let .Some(until) = a.osd_until else { return false }
+    if now < until { return false }
+    a.osd = .None
+    a.osd_until = .None
+    true
+}
+
+priv fn Audio.resolve_target(a: Audio, node_id: u32) -> Option<pipewire.Node> {
+    if node_id != 0 { return a.conn.node(node_id) }
+    if a.conn.default_sink() is .Some(s) { return .Some(s) }
+    let sinks = a.conn.sinks()
+    if !sinks.is_empty() { .Some(sinks[0].clone()) } else { .None }
+}
+
+priv fn Audio.set_osd(mut a: Audio, node: pipewire.Node, percent: u32, muted: bool, now: u64) {
+    let kind: bolts.OsdKind = if node.kind == .Source { .Mic } else { .Volume }
+    let label = if !node.description.is_empty() { node.description.clone() } else { node.name.clone() }
+    a.osd = .Some(bolts.Osd { kind, label, percent, muted })
+    a.osd_until = .Some(now + AUDIO_OSD_DURATION)
+}
+
+priv fn to_audio_node(n: pipewire.Node, is_default: bool) -> bolts.AudioNode {
+    bolts.AudioNode {
+        id: n.id
+        name: n.name.clone()
+        description: n.description.clone()
+        volume: n.volume
+        muted: n.muted
+        default: is_default
+    }
+}
+
+priv fn clamp_step(current: u32, delta: i32) -> u32 {
+    let next = current.to_i64() + delta.to_i64()
+    if next < 0 { 0 }
+    else if next > MAX_AUDIO_VOLUME.to_i64() { MAX_AUDIO_VOLUME }
+    else { next.to_u32() }
+}
