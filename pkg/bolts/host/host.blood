@@ -162,6 +162,7 @@ priv fn same_place(p: bolts.boundary.Place, all: Vec<bolts.boundary.Surface>) ->
             gap: if all.any({ s => s.id == parent && s.place is .Popup { .. } }) { 0 } else { GAP }
             at: bolts.windows.Area { x: button.x, y: button.y, width: button.width, height: button.height }
         }
+        .Overlay { width, height } => .Overlay { width, height }
     }
 }
 

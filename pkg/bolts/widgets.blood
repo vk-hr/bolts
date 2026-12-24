@@ -212,6 +212,125 @@ priv fn Sheet.notification<Msg>(mut s: Sheet<Msg>, n: Notification) {
 /// The entries of a tray item's menu, with submenus. `item` is its [[TrayItem.id]].
 pub fn Panel.entries<Msg>(mut p: Panel<Msg>, item: str, entries: Vec<MenuItem>) { p.sheet.entries(item, entries) }
 
+/// A horizontal slider controlling an audio node's volume (0..=150). Pass `node: 0` for the default sink.
+pub fn Panel.volume_slider<Msg>(mut p: Panel<Msg>, node: u32, percent: u32) {
+    p.sheet.slider("vol-$node", percent, 150, 5, .Volume { node })
+}
+
+/// A horizontal slider controlling a playback stream's volume (0..=150).
+pub fn Panel.stream_slider<Msg>(mut p: Panel<Msg>, id: u32, percent: u32) {
+    p.sheet.slider("stream-$id", percent, 150, 5, .StreamVolume { id })
+}
+
+/// A horizontal slider controlling screen brightness (0..=100).
+pub fn Panel.brightness_slider<Msg>(mut p: Panel<Msg>, percent: u32) {
+    p.sheet.slider("brightness", percent, 100, 5, .Brightness)
+}
+
+/// An editable text field. Bolts remembers its buffer by `id`; read it with [[Panel.field_text]] or
+/// [[Shell.field_text]]. When `password` is true, characters are masked as `•`.
+pub fn Panel.text_field<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, password: bool) {
+    p.sheet.text_field(id, placeholder, password, .None)
+}
+
+/// An editable text field that runs `on_submit` when Enter is pressed. For `.ConnectWifi`, the
+/// field's text is attached as `password: .Some(text)` and cleared; for `.RespondBluetooth`, it is
+/// attached as `text` and cleared.
+pub fn Panel.text_field_with<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, password: bool, move on_submit: Action) {
+    p.sheet.text_field(id, placeholder, password, .Some(move on_submit))
+}
+
+/// A masked password field that submits `on_submit` on Enter (attaching the password for
+/// `.ConnectWifi` or `.RespondBluetooth` and clearing the buffer).
+pub fn Panel.password_field<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, move on_submit: Action) {
+    p.sheet.text_field(id, placeholder, true, .Some(move on_submit))
+}
+
+/// The current text in the text field with `id`, or `""` if it has none yet.
+pub fn Panel.field_text<Msg>(p: Panel<Msg>, id: str) -> str {
+    if p.sheet.known.fields.get_view(id) is .Some(f) { f.text.clone() } else { "" }
+}
+
+/// Filters and ranks desktop applications matching `query` (case-insensitive substring and
+/// subsequence match on name, keywords and comment). Empty query returns all apps in order.
+pub fn filter_apps(apps: Vec<App>, query: str) -> Vec<App> {
+    let q = ascii_lower(query.trim())
+    if q.is_empty() { return apps.clone() }
+    let scored: Vec<(i64, str, App)> = []
+    for app in apps {
+        let score = score_app(app, q)
+        if score > 0 { scored.push((score, ascii_lower(app.name), app.clone())) }
+    }
+    scored.sort_by { a, b =>
+        if a.0 > b.0 { Ordering.Less }
+        else if a.0 < b.0 { Ordering.Greater }
+        else { a.1.cmp(b.1) }
+    }
+    [entry.2.clone() for entry in scored]
+}
+
+priv fn score_app(app: App, q: str) -> i64 {
+    let name = ascii_lower(app.name)
+    if name == q { return 1000 }
+    if name.starts_with(q) { return 800 }
+    if name.contains(q) {
+        if has_word_match(name, q) { return 650 }
+        return 600
+    }
+    for kw in app.keywords {
+        let k = ascii_lower(kw)
+        if k == q { return 500 }
+        if k.contains(q) { return 450 }
+    }
+    let comment = ascii_lower(app.comment)
+    if comment.contains(q) { return 300 }
+    let sub = subseq_score(name, q)
+    if sub > 0 { return sub }
+    0
+}
+
+priv fn has_word_match(haystack: str, needle: str) -> bool {
+    let pos: u64 = 0
+    while pos < haystack.len() {
+        let found = haystack.find_from(needle, pos) catch { NotFound => return false }
+        if found == 0 { return true }
+        let prev = haystack.byte(found - 1)
+        if prev == ' ' || prev == '-' || prev == '_' || prev == '.' { return true }
+        pos = found + 1
+    }
+    false
+}
+
+priv fn subseq_score(haystack: str, needle: str) -> i64 {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let hi: u64 = 0
+    let ni: u64 = 0
+    let gaps: i64 = 0
+    let matched_any = false
+    while hi < hb.len() && ni < nb.len() {
+        if hb[hi] == nb[ni] {
+            ni += 1
+            matched_any = true
+        } else if matched_any {
+            gaps += 1
+        }
+        hi += 1
+    }
+    if ni < nb.len() { return 0 }
+    let s = 200 - gaps * 2
+    if s > 10 { s } else { 10 }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
 priv fn Sheet.entries<Msg>(mut s: Sheet<Msg>, item: str, entries: Vec<MenuItem>) {
     for e in entries {
         if e.separator { s.add(Label {}, .Separator); continue }
@@ -244,8 +363,20 @@ pub fn Action.closes_popup(a: Action) -> bool {
 
 /// What widgets show without being told. It moves from one surface to the next, since copying it for
 /// each would add up.
-@derive(std.Default)
-struct Known { workspaces: Vec<Workspace> = [], window: Option<Window> = .None, tray: Vec<TrayItem> = [], toasts: Vec<Notification> = [], open: Vec<str> = [] }
+struct Known {
+    workspaces: Vec<Workspace> = []
+    window: Option<Window> = .None
+    tray: Vec<TrayItem> = []
+    toasts: Vec<Notification> = []
+    osd: Option<Osd> = .None
+    open: Vec<str> = []
+    overlays: Vec<str> = []
+    fields: Map<str, bolts.boundary.FieldState>
+    focused_field: Option<str> = .None
+}
+
+priv fn Known.empty() -> Known { Known { fields: Map.new() } }
+impl std.Default for Known { fn default() -> Known { Known.empty() } }
 
 /// A surface while the config describes it.
 struct Sheet<Msg> {
@@ -288,14 +419,14 @@ priv fn Sheet.named_key<Msg>(s: Sheet<Msg>, id: str) -> str {
 }
 
 /// A row, column or card in the sheet, to be filled and then given to [[Sheet.join]].
-priv fn Sheet.part<Msg>(mut s: Sheet<Msg>, key: str) -> Sheet<Msg> {
+fn Sheet.part<Msg>(mut s: Sheet<Msg>, key: str) -> Sheet<Msg> {
     let part = Sheet.new<Msg>(std.mem.take(mut s.known), s.id, s.output, s.side)
     part.prefix = "$key."
     part.first = s.first + s.targets.len()
     part
 }
 
-priv fn Sheet.join<Msg>(mut s: Sheet<Msg>, key: str, kind: bolts.boundary.Kind, target: Option<u32>, move part: Sheet<Msg>) {
+fn Sheet.join<Msg>(mut s: Sheet<Msg>, key: str, kind: bolts.boundary.Kind, target: Option<u32>, move part: Sheet<Msg>) {
     let Sheet { known, items, targets, popups, .. } = move part
     s.known = move known
     s.targets.append_move(move targets)
@@ -314,7 +445,7 @@ priv fn Sheet.put<Msg>(mut s: Sheet<Msg>, key: str, label: Label, kind: bolts.bo
     s.items.push(bolts.boundary.Item { key: key.clone(), label: label.clone(), kind, target: place })
 }
 
-priv fn Sheet.add<Msg>(mut s: Sheet<Msg>, label: Label, kind: bolts.boundary.Kind) {
+fn Sheet.add<Msg>(mut s: Sheet<Msg>, label: Label, kind: bolts.boundary.Kind) {
     let key = s.next_key()
     s.put(key, label, kind, .None)
 }
@@ -329,6 +460,27 @@ priv fn Sheet.popup<Msg>(mut s: Sheet<Msg>, key: str, label: Label, move click: 
     let p = Panel<Msg> { sheet: s.popup_part(key) }
     body(mut p)
     s.join_popup(key, label, move click, move opened, move p.sheet)
+}
+
+priv fn Sheet.slider<Msg>(mut s: Sheet<Msg>, id: str, value: u32, max: u32, step: u32, action: bolts.boundary.SliderAction) {
+    let key = s.named_key(id)
+    let clamped = std.num.min(value, max)
+    s.put(key, Label {}, .Slider { value: clamped, max }, .Some(.Slider { value: clamped, max, step, action }))
+}
+
+priv fn Sheet.text_field<Msg>(mut s: Sheet<Msg>, id: str, placeholder: str, password: bool, move submit: Option<Action>) {
+    let key = s.named_key("field-$id")
+    let focused = s.known.focused_field == .Some(id.clone())
+    let field = s.known.fields.lookup(id) ?? bolts.boundary.FieldState {}
+    let shown_text = field.display(bolts.boundary.FieldView { password, focused })
+    let place = s.target(.TextField { id: id.clone(), password, submit: move submit })
+    s.items.push(bolts.boundary.Item {
+        key: key.clone()
+        label: Label { text: shown_text }
+        kind: .TextField { password, focused }
+        target: place
+        placeholder: placeholder.clone()
+    })
 }
 
 /// What the popup of a button shows, to be filled and then given to [[Sheet.join_popup]].

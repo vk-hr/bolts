@@ -1,0 +1,75 @@
+/// Pure unit tests for Milestone 3 boundary types, OSD, overlay, slider, and text field descriptions.
+namespace bolts.boundary
+
+priv fn test_state() -> bolts.State {
+    bolts.State {
+        outputs: [bolts.Output { name: "eDP-1", width: 1000, height: 800 }]
+        clock: bolts.Clock { unix: 0, offset: 0 }
+        theme: bolts.settings.Theme.default()
+    }
+}
+
+test "boundary Place.Overlay, KeyboardFocus, Reply.text_input, and Input JSON roundtrip" {
+    let p: Place = .Overlay { width: 480, height: 320 }
+    assert p.same_size(.Overlay { width: 480, height: 320 })
+    assert !p.same_size(.Overlay { width: 400, height: 320 })
+
+    let surf = Surface { id: "eDP-1:overlay:launcher", output: "eDP-1", place: p, redraw: true, keyboard: .Exclusive }
+    let rep = Reply { surfaces: [surf], text_input: true }
+    let decoded = std.json.decode<Reply>(std.json.encode(rep))?
+    assert decoded == rep
+
+    let inputs: Vec<SurfaceInput> = [
+        SurfaceInput { surface: "ov", input: .Key { sym: KEY_RETURN, text: "", shift: true, ctrl: false, alt: false } }
+        SurfaceInput { surface: "ov", input: .TextCommit { text: "日本" } }
+        SurfaceInput { surface: "ov", input: .TextPreedit { text: "にほ" } }
+        SurfaceInput { surface: "", input: .ToggleOverlay { id: "launcher" } }
+    ]
+    for si in inputs {
+        assert std.json.decode<SurfaceInput>(std.json.encode(si))? == si
+    }
+    assert abi() != 0
+}
+
+test "SliderAction maps to SetVolume, SetStreamVolume, and SetBrightness" {
+    assert SliderAction.Volume { node: 42 }.to_action(75) == .SetVolume { node: 42, percent: 75 }
+    assert SliderAction.StreamVolume { id: 7 }.to_action(90) == .SetStreamVolume { id: 7, percent: 90 }
+    assert SliderAction.Brightness.to_action(60) == .SetBrightness { percent: 60 }
+}
+
+test "Shell.osd, Shell.overlay, sliders, text fields, and navigable_targets" {
+    let s = test_state()
+    s.osd = .Some(bolts.Osd { kind: .Volume, label: "Speakers", percent: 75, muted: false })
+
+    let fields = Map.new<str, FieldState>()
+    fields.insert("search", FieldState { text: "foot", cursor: 4 })
+
+    let v = bolts.Shell.new_with<()>(s, [], ["launcher"], fields, .Some("search"))
+    v.osd(s.primary(), .BottomRight)
+    v.overlay("launcher", s.primary(), 480) { mut p =>
+        p.text_field("search", "Search...", false)
+        assert p.field_text("search") == "foot"
+        p.volume_slider(0, 80)
+        p.brightness_slider(60)
+        p.button("Foot", .LaunchApp { id: "foot.desktop" })
+        p.button("Firefox", .LaunchApp { id: "firefox.desktop" })
+    }
+    v.overlay("closed", s.primary(), 400) { mut p => p.text("Hidden") }
+    assert v.field_text("search") == "foot"
+
+    let surfaces = v.into_surfaces()
+    assert [d.id.clone() for d in surfaces] == ["eDP-1:panel:osd", "eDP-1:overlay:launcher"]
+    assert surfaces[0].shape == .Panel { corner: .BottomRight, width: 260 }
+    assert surfaces[1].shape == .Overlay { overlay_id: "launcher", width: 480 }
+    assert has_text_field(surfaces[1].targets)
+    assert !has_text_field(surfaces[0].targets)
+    // Only the two buttons are keyboard-navigable (not the text field or sliders).
+    let navs = navigable_targets(surfaces[1])
+    assert navs.len() == 2
+
+    // When s.osd is None, v.osd produces no surface.
+    let s2 = test_state()
+    let v2 = bolts.Shell.new<()>(s2, [])
+    v2.osd(s2.primary(), .BottomRight)
+    assert v2.into_surfaces().is_empty()
+}
