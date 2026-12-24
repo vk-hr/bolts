@@ -1,0 +1,33 @@
+/// Raw C bindings to the `pam_worker.c` shim and `libpam`.
+namespace pam
+
+priv const RES_NONE: i32 = 0
+priv const RES_OK: i32 = 1
+priv const RES_DENIED: i32 = 2
+priv const RES_ERROR: i32 = 3
+
+/// Linux-PAM FFI service. Provide it at the root: `provide { pam.Native } { ... }`.
+pub extern service Native {
+    priv fn bolts_pam_wipe(@ptr mut buf: [u8], len: u64) = "bolts_pam_wipe"
+    priv fn bolts_pam_file_is_regular(
+        @ptr dir: [u8]
+        dir_len: u64
+        @ptr service: [u8]
+        service_len: u64
+    ) -> i32 = "bolts_pam_file_is_regular"
+    priv fn bolts_pam_current_user(@ptr mut out_buf: [u8], out_cap: u64) -> i32 = "bolts_pam_current_user"
+    priv fn bolts_pam_create() -> u64 = "bolts_pam_create"
+    priv fn bolts_pam_start(
+        handle: u64
+        @ptr service: [u8]
+        service_len: u64
+        @ptr user: [u8]
+        user_len: u64
+        @ptr password: [u8]
+        password_len: u64
+    ) -> i32 = "bolts_pam_start"
+    priv fn bolts_pam_poll_fd(handle: u64) -> i32 = "bolts_pam_poll_fd"
+    priv fn bolts_pam_poll_result(handle: u64, mut out_code: i32) -> i32 = "bolts_pam_poll_result"
+    priv fn bolts_pam_destroy(handle: u64) = "bolts_pam_destroy"
+    priv fn bolts_pam_wait_fd(fd: i32, timeout_ms: i32) -> i32 = "bolts_pam_wait_fd"
+}

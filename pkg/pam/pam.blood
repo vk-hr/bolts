@@ -1,0 +1,160 @@
+/// Non-blocking Linux-PAM authentication backed by a dedicated worker thread.
+namespace pam
+
+priv const MAX_SERVICE_LEN: u64 = 64
+priv const MAX_USER_LEN: u64 = 256
+priv const MAX_PASSWORD_LEN: u64 = 4096
+
+/// Outcome of a PAM authentication attempt.
+@derive(Eq, Show, Copy)
+pub enum AuthResult {
+    Ok
+    Denied
+    Error { code: i32 }
+}
+
+/// Non-blocking PAM authenticator that runs each attempt on a dedicated `pthread`.
+///
+/// Only one authentication attempt may be in flight at a time.
+/// Always release resources with [[Authenticator.close]].
+pub linear struct Authenticator {
+    priv handle: u64
+}
+
+/// Overwrites `buf` with zeroes using `explicit_bzero` so sensitive bytes are not left in memory.
+pub fn wipe_bytes(mut buf: [u8]) needs { Native } {
+    let len = buf.len()
+    if len == 0 { return }
+    Native.bolts_pam_wipe(mut buf, len)
+}
+
+/// Reports whether `service` is a syntactically valid PAM service name.
+priv fn is_valid_service(service: str) -> bool {
+    let n = service.len()
+    if n == 0 || n > MAX_SERVICE_LEN { return false }
+    if service == "." { return false }
+    for i in 0..n {
+        let b = service.byte(i)
+        if b < 0x21 || b > 0x7e || b == '/' { return false }
+        if b == '.' && i + 1 < n && service.byte(i + 1) == '.' { return false }
+    }
+    true
+}
+
+/// Reports whether `user` is a syntactically valid PAM user name.
+priv fn is_valid_user(user: str) -> bool {
+    let n = user.len()
+    if n == 0 || n > MAX_USER_LEN { return false }
+    for i in 0..n {
+        let b = user.byte(i)
+        if b == 0 || b < 0x20 || b == 0x7f { return false }
+    }
+    true
+}
+
+/// Reports whether `service` exists as a regular file in any directory in `dirs`.
+///
+/// Rejects empty names, names longer than 64 bytes, `/`, `..`, NUL, whitespace,
+/// control characters, and non-ASCII bytes.
+pub fn service_exists_in(dirs: [str], service: str) -> bool needs { Native } {
+    if !is_valid_service(service) { return false }
+    for dir in dirs {
+        if dir.len() == 0 { continue }
+        if Native.bolts_pam_file_is_regular(dir, dir.len(), service, service.len()) != 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Reports whether a PAM configuration file for `service` exists in the standard system
+/// directories (`/etc/pam.d`, `/run/current-system/sw/etc/pam.d`, `/usr/lib/pam.d`).
+pub fn service_exists(service: str) -> bool needs { Native } {
+    let dirs: Vec<str> = [
+        "/etc/pam.d"
+        "/run/current-system/sw/etc/pam.d"
+        "/usr/lib/pam.d"
+    ]
+    service_exists_in(dirs, service)
+}
+
+/// Returns the login name of the current real UID via `getpwuid_r(getuid(), ...)`.
+/// Never trusts environment variables such as `$USER`.
+pub fn current_user() -> Option<str> needs { Native } {
+    let cap: u64 = 256
+    let buf: Vec<u8> = [0 for _ in 0..cap]
+    let n = Native.bolts_pam_current_user(mut buf, cap)
+    if n <= 0 { return .None }
+    let len = n.to_u64()
+    if len > cap { return .None }
+    try {
+        .Some(std.text.from_utf8_slice(buf[0..len])?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Creates a new idle [[Authenticator]].
+pub fn Authenticator.new() -> Authenticator needs { Native } {
+    Authenticator { handle: Native.bolts_pam_create() }
+}
+
+/// Starts a PAM authentication attempt on a background worker thread.
+///
+/// Returns `false` if an attempt is already in flight, if `service` or `user` is invalid,
+/// if `password` exceeds the maximum length or contains NUL bytes, or if the worker
+/// thread or notification pipe could not be created.
+pub fn Authenticator.start(
+    mut a: Authenticator
+    service: str
+    user: str
+    password: [u8]
+) -> bool needs { Native } {
+    if a.handle == 0 { return false }
+    if !is_valid_service(service) { return false }
+    if !is_valid_user(user) { return false }
+    if password.len() > MAX_PASSWORD_LEN { return false }
+    Native.bolts_pam_start(
+        a.handle
+        service
+        service.len()
+        user
+        user.len()
+        password
+        password.len()
+    ) != 0
+}
+
+/// Returns the readable notification pipe file descriptor while an attempt is in flight,
+/// or `-1` when idle. Callers can include this fd in `poll()` without blocking.
+pub fn Authenticator.poll_fd(a: Authenticator) -> i32 needs { Native } {
+    if a.handle == 0 { return -1 }
+    Native.bolts_pam_poll_fd(a.handle)
+}
+
+/// Checks non-blockingly whether the in-flight authentication attempt has finished.
+///
+/// Returns `.None` if idle or still running. When complete, joins the worker thread,
+/// closes the notification pipe, resets the authenticator to idle, and returns `.Some(result)`.
+pub fn Authenticator.poll_result(mut a: Authenticator) -> Option<AuthResult> needs { Native } {
+    if a.handle == 0 { return .None }
+    let code: i32 = 0
+    let kind = Native.bolts_pam_poll_result(a.handle, mut code)
+    if kind == RES_OK {
+        .Some(.Ok)
+    } else if kind == RES_DENIED {
+        .Some(.Denied)
+    } else if kind == RES_ERROR {
+        .Some(.Error { code })
+    } else {
+        .None
+    }
+}
+
+/// Joins any in-flight worker thread, closes pipes, wipes all sensitive state, and frees memory.
+pub fn Authenticator.close(move a: Authenticator) needs { Native } {
+    let Authenticator { handle } = move a
+    if handle != 0 {
+        Native.bolts_pam_destroy(handle)
+    }
+}
