@@ -1,0 +1,128 @@
+/// Non-blocking pipe I/O for `ext_data_control_v1` clipboard offers and sends.
+namespace bolts.host
+
+priv const O_CLOEXEC: i32 = 0x80000
+priv const O_NONBLOCK: i32 = 0x800
+priv const MAX_CLIP_READS: u64 = 4
+priv const MAX_CLIP_WRITES: u64 = 8
+
+struct ClipRead {
+    fd: i32
+    buf: std.bytes.Bytes
+}
+
+struct ClipWrite {
+    fd: i32
+    data: Vec<u8>
+    sent: u64 = 0
+}
+
+struct ClipboardIo {
+    reads: Vec<ClipRead> = []
+    writes: Vec<ClipWrite> = []
+}
+
+fn ClipboardIo.new() -> ClipboardIo { ClipboardIo {} }
+
+/// Starts a non-blocking pipe transfer for `mime` from `windows`.
+fn ClipboardIo.start_receive(mut io: ClipboardIo, mime: str, mut windows: bolts.windows.Windows) needs { Native, bolts.windows.Native } fails { wayland.Error } {
+    let fds: [i32; 2] = [-1, -1]
+    if Native.pipe2(mut fds, O_CLOEXEC | O_NONBLOCK) != 0 { return }
+    let read_fd = fds[0]
+    let write_fd = std.os.from_raw(fds[1])
+    if !windows.receive_clipboard(mime, move write_fd)? {
+        let _ = Native.close(read_fd)
+        return
+    }
+    if io.reads.len() >= MAX_CLIP_READS {
+        let old = io.reads.remove(0) catch { std.NotFound { .. } => return }
+        let _ = Native.close(old.fd)
+    }
+    io.reads.push(ClipRead { fd: read_fd, buf: std.bytes.Bytes.new() })
+}
+
+/// Starts a non-blocking write of `text` to `fd` (closing `fd` when finished).
+fn ClipboardIo.start_send(mut io: ClipboardIo, fd: i32, text: str) needs { Native, std.os.Libc } {
+    if text.is_empty() || io.writes.len() >= MAX_CLIP_WRITES {
+        let _ = Native.close(fd)
+        return
+    }
+    std.os.fcntl_nonblocking(fd, true) catch {
+        std.os.Errno { .. } => {
+            let _ = Native.close(fd)
+            return
+        }
+    }
+    io.writes.push(ClipWrite { fd, data: std.bytes.of_str(text) })
+}
+
+/// Pushes poll descriptors for active clipboard reads and writes, returning `(read_count, write_count)`.
+fn ClipboardIo.poll_fds(io: ClipboardIo, mut fds: Vec<Wait>) -> (u64, u64) {
+    for r in io.reads { fds.push(Wait { fd: r.fd }) }
+    for w in io.writes { fds.push(Wait { fd: w.fd, write: true }) }
+    (io.reads.len(), io.writes.len())
+}
+
+/// Flushes pending clipboard writes without blocking.
+fn ClipboardIo.flush(mut io: ClipboardIo) needs { Native } {
+    let i: u64 = 0
+    while i < io.writes.len() {
+        let fd = io.writes[i].fd
+        let sent = io.writes[i].sent
+        let total = io.writes[i].data.len()
+        if sent >= total {
+            let _ = Native.close(fd)
+            let _ = io.writes.remove(i) catch { std.NotFound { .. } => break }
+            continue
+        }
+        let n = Native.write(fd, io.writes[i].data[sent..total])
+        if n > 0 {
+            io.writes[i].sent += n.to_u64()
+            if io.writes[i].sent >= total {
+                let _ = Native.close(fd)
+                let _ = io.writes.remove(i) catch { std.NotFound { .. } => break }
+                continue
+            }
+        } else {
+            let _ = Native.close(fd)
+            let _ = io.writes.remove(i) catch { std.NotFound { .. } => break }
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Drains readable clipboard pipes and feeds completed payloads (<= 64 KB) into `clipboard`.
+/// Returns whether `clipboard` changed.
+fn ClipboardIo.hear(mut io: ClipboardIo, ready: [bool], mut clipboard: bolts.services.Clipboard) -> bool needs { Native } {
+    let changed = false
+    let limit = bolts.services.MAX_CLIPBOARD_BYTES
+    let i: u64 = 0
+    let idx: u64 = 0
+    while i < io.reads.len() && idx < ready.len() {
+        let is_ready = ready[idx]
+        idx += 1
+        if !is_ready { i += 1; continue }
+        let chunk: Vec<u8> = [0 for _ in 0..8192]
+        let n = Native.read(io.reads[i].fd, mut chunk)
+        if n > 0 {
+            io.reads[i].buf.push_bytes(chunk.view_of()[0..n.to_u64()])
+            if io.reads[i].buf.len() > limit {
+                let _ = Native.close(io.reads[i].fd)
+                let _ = io.reads.remove(i) catch { std.NotFound { .. } => break }
+                continue
+            }
+            i += 1
+        } else {
+            let done = io.reads.remove(i) catch { std.NotFound { .. } => break }
+            let _ = Native.close(done.fd)
+            if n == 0 && clipboard.record_bytes(done.buf.view_of()) { changed = true }
+        }
+    }
+    changed
+}
+
+fn ClipboardIo.close(mut io: ClipboardIo) needs { Native } {
+    for r in std.mem.take(mut io.reads) { let _ = Native.close(r.fd) }
+    for w in std.mem.take(mut io.writes) { let _ = Native.close(w.fd) }
+}

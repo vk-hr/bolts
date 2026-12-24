@@ -1,0 +1,182 @@
+/// Control socket (`$XDG_RUNTIME_DIR/bolts/ctl.sock`, mode `0600`, `SO_PEERCRED` UID check).
+/// Reads one JSON `bolts.Action` line per connection, enqueues it on the host action path, and
+/// replies `{"ok":true}\n` or `{"ok":false,"error":"..."}\n`.
+namespace bolts.host
+
+priv const CTL_MAX_CLIENTS: u64 = 16
+priv const CTL_MAX_LINE: u64 = 65_536
+priv const CTL_CLIENT_TIMEOUT: u64 = 5_000_000_000
+
+@derive(Copy, std.Json)
+priv struct CtlOk { ok: bool }
+
+@derive(std.Json)
+priv struct CtlErr { ok: bool, error: str }
+
+struct CtlClient {
+    fd: i32
+    buf: std.bytes.Bytes
+    deadline: u64
+}
+
+struct CtlServer {
+    path: str = ""
+    fd: i32 = -1
+    clients: Vec<CtlClient> = []
+}
+
+/// Default control socket path `$XDG_RUNTIME_DIR/bolts/ctl.sock`, or `.None` if unset.
+pub fn ctl_socket_path() -> Option<str> needs { std.sys.Env } {
+    let dir = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR")?
+    .Some(std.path.join(std.path.join(dir, "bolts"), "ctl.sock"))
+}
+
+fn CtlServer.none() -> CtlServer { CtlServer {} }
+
+/// Opens the control socket at `path` (creating its parent dir with mode `0700`, removing any stale
+/// socket, and setting the socket mode to `0600`).
+fn CtlServer.open(path: str) -> CtlServer needs { Native, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        let exists = std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            std.sys.Fs.create_dir_mode(parent, 0o700) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("can't create control socket folder $parent: ${kind.message()}")
+                    return CtlServer.none()
+                }
+            }
+        }
+    }
+    std.sys.Fs.remove(path) ?? ()
+    let listener = std.os.unix_listen(path, 16) catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("can't listen on $path: ${std.sys.io_of(code, path).kind.message()}")
+            return CtlServer.none()
+        }
+    }
+    let _ = Native.chmod("$path\0", 0o600)
+    std.os.set_nonblocking(listener) catch {
+        std.os.Errno { code } => {
+            std.os.close(move listener) ?? ()
+            std.sys.Stdio.eprintln("can't set non-blocking on $path: ${std.sys.io_of(code, path).kind.message()}")
+            return CtlServer.none()
+        }
+    }
+    CtlServer { path: path.clone(), fd: std.os.into_raw(move listener), clients: [] }
+}
+
+fn CtlServer.close(mut s: CtlServer) needs { Native, std.sys.Fs } {
+    for c in std.mem.take(mut s.clients) { let _ = Native.close(c.fd) }
+    if s.fd >= 0 {
+        let _ = Native.close(s.fd)
+        s.fd = -1
+        if !s.path.is_empty() { std.sys.Fs.remove(s.path) ?? () }
+    }
+}
+
+fn CtlServer.wake_at(s: CtlServer) -> Option<u64> {
+    let first: Option<u64> = .None
+    for c in s.clients { first = .Some(std.num.min(first ?? c.deadline, c.deadline)) }
+    first
+}
+
+fn CtlServer.expire(mut s: CtlServer, now: u64) needs { Native } {
+    let i: u64 = 0
+    while i < s.clients.len() {
+        if s.clients[i].deadline <= now {
+            let c = s.clients.remove(i) catch { std.NotFound { .. } => break }
+            let _ = Native.close(c.fd)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Accepts pending connections, rejecting any peer whose UID (`SO_PEERCRED`) != `getuid()`.
+fn CtlServer.accept_all(mut s: CtlServer, now: u64) needs { Native, std.os.Libc } {
+    if s.fd < 0 { return }
+    let my_uid = std.os.current_euid()
+    loop {
+        let lfd = std.os.from_raw(s.fd)
+        let accepted = try { Option.Some(std.os.unix_accept(lfd)?) } catch { std.os.Errno { .. } => Option<std.os.Fd>.None }
+        let _ = std.os.into_raw(move lfd)
+        let .Some(cfd) = move accepted else { break }
+        let allowed = peer_uid_matches(cfd, my_uid)
+        if !allowed || s.clients.len() >= CTL_MAX_CLIENTS {
+            let _ = Native.close(std.os.into_raw(move cfd))
+            continue
+        }
+        std.os.set_nonblocking(cfd) catch {
+            std.os.Errno { .. } => {
+                let _ = Native.close(std.os.into_raw(move cfd))
+                continue
+            }
+        }
+        s.clients.push(CtlClient { fd: std.os.into_raw(move cfd), buf: std.bytes.Bytes.new(), deadline: now + CTL_CLIENT_TIMEOUT })
+    }
+}
+
+priv fn peer_uid_matches(fd: std.os.Fd, expected_uid: Option<u32>) -> bool needs { std.os.Libc } {
+    let .Some(uid) = expected_uid else { return false }
+    let peer = std.os.unix_peer(fd) catch { std.os.Errno { .. } => return false }
+    peer.uid() == uid
+}
+
+/// Reads from ready clients, decodes JSON `bolts.Action` lines, pushes valid actions into `actions`,
+/// and writes the JSON reply before closing each handled client.
+fn CtlServer.hear_clients(mut s: CtlServer, ready: [bool], mut actions: std.VecDeque<bolts.Action>) needs { Native } {
+    let i: u64 = 0
+    let idx: u64 = 0
+    while i < s.clients.len() && idx < ready.len() {
+        let is_ready = ready[idx]
+        idx += 1
+        if !is_ready { i += 1; continue }
+        let open = receive(s.clients[i].fd, mut s.clients[i].buf)
+        if s.clients[i].buf.len() > CTL_MAX_LINE {
+            let c = s.clients.remove(i) catch { std.NotFound { .. } => break }
+            ctl_reply_err(c.fd, "request too large")
+            let _ = Native.close(c.fd)
+            continue
+        }
+        let nl = find_newline(s.clients[i].buf.view_of())
+        if nl is .Some(pos) {
+            let c = s.clients.remove(i) catch { std.NotFound { .. } => break }
+            handle_ctl_line(c.fd, c.buf.view_of()[0..pos], mut actions)
+            let _ = Native.close(c.fd)
+            continue
+        }
+        if !open {
+            let c = s.clients.remove(i) catch { std.NotFound { .. } => break }
+            if !c.buf.is_empty() {
+                handle_ctl_line(c.fd, c.buf.view_of(), mut actions)
+            }
+            let _ = Native.close(c.fd)
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn handle_ctl_line(fd: i32, line: [u8], mut actions: std.VecDeque<bolts.Action>) needs { Native } {
+    let decoded = try { Result<bolts.Action, str>.Ok(std.json.decode_bytes<bolts.Action>(line)?) }
+        catch { bad => Result<bolts.Action, str>.Err("$bad") }
+    match decoded {
+        .Ok(action) => {
+            actions.push_back(move action)
+            let resp = "${std.json.encode(CtlOk { ok: true })}\n"
+            let _ = send_all(fd, resp)
+        }
+        .Err(reason) => ctl_reply_err(fd, reason)
+    }
+}
+
+priv fn ctl_reply_err(fd: i32, error: str) needs { Native } {
+    let resp = "${std.json.encode(CtlErr { ok: false, error: error.clone() })}\n"
+    let _ = send_all(fd, resp)
+}
+
+priv fn find_newline(bytes: [u8]) -> Option<u64> {
+    for i in 0..bytes.len() { if bytes[i] == '\n' { return .Some(i) } }
+    .None
+}

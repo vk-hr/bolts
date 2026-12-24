@@ -9,6 +9,10 @@ pub extern service Native {
     priv fn close(fd: i32) -> i32 = "close"
     priv fn prctl(option: i32, value: u64) -> i32 = "prctl"
     priv fn actions_close_from(mut actions: std.sys.SpawnActions, first: i32) -> i32 = "posix_spawn_file_actions_addclosefrom_np"
+    priv fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod"
+    priv fn pipe2(@ptr mut fds: [i32], flags: i32) -> i32 = "pipe2"
+    priv fn read(fd: i32, mut to: [u8]) -> i64 = "read"
+    priv fn write(fd: i32, from: [u8]) -> i64 = "write"
 }
 
 /// A descriptor to wait for. If `write`, also until it can be written to.

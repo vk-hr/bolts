@@ -1,4 +1,5 @@
-/// A bar on every monitor, and what programs want to tell you. Click the clock to see the date.
+/// A complete desktop shell: bar, media, tray, audio, brightness, network, bluetooth,
+/// notifications, optional clipboard history, clock, OSD, and app launcher overlay.
 namespace shell
 
 /// Describes the desktop. It runs again whenever something changes.
@@ -10,6 +11,11 @@ pub fn shell(s: bolts.State, mut v: bolts.Shell) {
             b.spacer()
             if !s.players.is_empty() { track(s.players[0], mut b) }
             b.tray()
+            if s.audio.sink is .Some(_) || !s.audio.sinks.is_empty() { audio(s.audio, mut b) }
+            if s.brightness is .Some(bl) { brightness(bl, mut b) }
+            if s.network.enabled || !s.network.wifi.is_empty() || s.network.prompt is .Some(_) { network(s.network, mut b) }
+            if s.bluetooth.powered || !s.bluetooth.devices.is_empty() || s.bluetooth.prompt is .Some(_) { bluetooth(s.bluetooth, mut b) }
+            if !s.clipboard.is_empty() { clipboard(s.clipboard, mut b) }
             if s.battery is .Some(power) { b.text("${power.percent}%") }
             if !s.notifications.is_empty() {
                 b.popup("news", "✉ ${s.notifications.len()}") { mut p =>
@@ -25,7 +31,10 @@ pub fn shell(s: bolts.State, mut v: bolts.Shell) {
             }
         }
     }
-    v.toasts(s.primary(), .TopRight)
+    let primary = s.primary()
+    v.toasts(primary, .TopRight)
+    v.osd(primary, .BottomRight)
+    launcher(s.apps, primary, mut v)
 }
 
 /// The music: a button to pause it, and its title, which opens more about it.
@@ -44,5 +53,173 @@ fn track(p: bolts.Player, mut b: bolts.Bar) {
                 }
             }
         }
+    }
+}
+
+/// Audio popup: default sink volume/mute, outputs, inputs, and per-app playback streams.
+fn audio(a: bolts.Audio, mut b: bolts.Bar) {
+    let label = if a.sink is .Some(s) {
+        if s.muted { "🔇" } else { "🔊 ${s.volume}%" }
+    } else { "🔊" }
+    b.popup("audio", label) { mut p =>
+        p.width(320)
+        if a.sink is .Some(sink) {
+            p.row { mut r =>
+                r.text(bolts.short(sink.description, 24))
+                r.spacer()
+                r.button(if sink.muted { "Unmute" } else { "Mute" }, .ToggleMute { node: sink.id })
+            }
+            p.volume_slider(sink.id, sink.volume)
+        }
+        if a.sinks.len() > 1 {
+            p.separator()
+            p.text(bolts.Label { text: "Outputs", tone: .Muted })
+            for n in a.sinks {
+                p.button(bolts.Label { text: bolts.short(n.description, 32), checked: .Some(n.default) }, .SetDefaultSink { node: n.id })
+            }
+        }
+        if !a.sources.is_empty() {
+            p.separator()
+            p.text(bolts.Label { text: "Inputs", tone: .Muted })
+            for n in a.sources {
+                p.row { mut r =>
+                    r.button(bolts.Label { text: bolts.short(n.description, 22), checked: .Some(n.default) }, .SetDefaultSource { node: n.id })
+                    r.spacer()
+                    r.button(if n.muted { "Unmute" } else { "Mute" }, .ToggleMute { node: n.id })
+                }
+                p.volume_slider(n.id, n.volume)
+            }
+        }
+        if !a.streams.is_empty() {
+            p.separator()
+            p.text(bolts.Label { text: "Streams", tone: .Muted })
+            for st in a.streams {
+                p.row { mut r =>
+                    r.text(bolts.short(if st.app.is_empty() { st.name } else { st.app }, 22))
+                    r.spacer()
+                    r.button(if st.muted { "Unmute" } else { "Mute" }, .ToggleStreamMute { id: st.id })
+                }
+                p.stream_slider(st.id, st.volume)
+            }
+        }
+    }
+}
+
+/// Screen brightness popup with slider.
+fn brightness(bl: bolts.Brightness, mut b: bolts.Bar) {
+    b.popup("brightness", "☀ ${bl.percent}%") { mut p =>
+        p.width(260)
+        p.row { mut r =>
+            r.text("Brightness")
+            r.spacer()
+            r.text(bolts.Label { text: "${bl.percent}%", tone: .Accent })
+        }
+        p.brightness_slider(bl.percent)
+    }
+}
+
+/// Network popup: Wi-Fi toggle, scan, active connections, available SSIDs, and password prompt.
+fn network(n: bolts.Network, mut b: bolts.Bar) {
+    let label = if !n.active.is_empty() { bolts.short(n.active[0].name, 16) } else if n.wifi_enabled { "Wi-Fi" } else { "Net" }
+    b.popup("network", label) { mut p =>
+        p.width(320)
+        p.row { mut r =>
+            r.button(if n.wifi_enabled { "Wi-Fi: On" } else { "Wi-Fi: Off" }, .SetWifiEnabled { enabled: !n.wifi_enabled })
+            r.spacer()
+            if n.wifi_enabled { r.button(if n.scanning { "Scanning…" } else { "Scan" }, .ScanWifi) }
+        }
+        if n.prompt is .Some(pr) {
+            p.separator()
+            p.text("Password for ${pr.ssid}")
+            if pr.error is .Some(err) { p.text(bolts.Label { text: err.clone(), tone: .Urgent }) }
+            p.password_field("wifi-pw", "Enter password…", .ConnectWifi { ssid: pr.ssid.clone(), password: .None })
+            p.button("Cancel", .CancelWifiPrompt)
+        }
+        if !n.active.is_empty() {
+            p.separator()
+            for a in n.active {
+                p.row { mut r =>
+                    r.text(bolts.short(a.name, 22))
+                    r.spacer()
+                    r.button("Disconnect", .DisconnectNet { id: a.id.clone() })
+                }
+            }
+        }
+        if n.wifi_enabled && !n.wifi.is_empty() {
+            p.separator()
+            for w in n.wifi {
+                if w.connected { continue }
+                let lock = if w.secured { "🔒 " } else { "" }
+                p.button("$lock${bolts.short(w.ssid, 24)} (${w.strength}%)", .ConnectWifi { ssid: w.ssid.clone(), password: .None })
+            }
+        }
+    }
+}
+
+/// Bluetooth popup: power toggle, discovery, devices, and pairing prompts.
+fn bluetooth(bt: bolts.Bluetooth, mut b: bolts.Bar) {
+    let connected = [1u64 for d in bt.devices if d.connected].len()
+    let label = if !bt.powered { "BT Off" } else if connected > 0 { "BT $connected" } else { "BT" }
+    b.popup("bluetooth", label) { mut p =>
+        p.width(320)
+        p.row { mut r =>
+            r.button(if bt.powered { "Power: On" } else { "Power: Off" }, .SetBluetoothPowered { powered: !bt.powered })
+            r.spacer()
+            if bt.powered { r.button(if bt.discovering { "Stop Scan" } else { "Scan" }, .ScanBluetooth { active: !bt.discovering }) }
+        }
+        if bt.prompt is .Some(pr) {
+            p.separator()
+            p.text("Pair ${pr.name}")
+            if pr.code is .Some(code) { p.text(bolts.Label { text: "Code: $code", tone: .Accent }) }
+            match pr.kind {
+                .Pin | .Passkey => p.text_field_with("bt-pin", "Enter code…", false, .RespondBluetooth { accept: true })
+                .Confirm | .Authorize => p.button("Accept", .RespondBluetooth { accept: true })
+            }
+            p.button("Reject", .RespondBluetooth { accept: false })
+        }
+        if bt.powered && !bt.devices.is_empty() {
+            p.separator()
+            for d in bt.devices {
+                let bat = if d.battery is .Some(pct) { " ($pct%)" } else { "" }
+                p.row { mut r =>
+                    r.text(bolts.Label { text: "${bolts.short(d.name, 20)}$bat", picture: d.icon, size: 16 })
+                    r.spacer()
+                    if d.connected { r.button("Disconnect", .DisconnectBluetooth { address: d.address.clone() }) }
+                    else if d.paired { r.button("Connect", .ConnectBluetooth { address: d.address.clone() }) }
+                    else { r.button("Pair", .PairBluetooth { address: d.address.clone() }) }
+                }
+            }
+        }
+    }
+}
+
+/// Optional clipboard history popup (shown when `services.clipboard_history = true` has entries).
+fn clipboard(entries: Vec<bolts.ClipboardEntry>, mut b: bolts.Bar) {
+    b.popup("clipboard", "📋 ${entries.len()}") { mut p =>
+        p.width(320)
+        p.row { mut r =>
+            r.text("Clipboard")
+            r.spacer()
+            r.button("Clear", .ClearClipboard)
+        }
+        p.separator()
+        for e in entries {
+            p.button(bolts.short(e.text, 36), .CopyClipboard { id: e.id })
+        }
+    }
+}
+
+/// Centered application launcher overlay, toggled with `bolts ctl toggle launcher`.
+fn launcher(apps: Vec<bolts.App>, output: bolts.Output, mut v: bolts.Shell) {
+    let query = v.field_text("launcher")
+    let matches = bolts.filter_apps(apps, query)
+    v.overlay("launcher", output, 460) { mut p =>
+        p.text_field("launcher", "Search applications…", false)
+        p.separator()
+        let shown = std.num.min(matches.len(), 10)
+        for app in matches[0..shown] {
+            p.button(bolts.Label { text: bolts.short(app.name, 40), picture: app.icon, size: 20 }, .LaunchApp { id: app.id.clone() })
+        }
+        if matches.is_empty() { p.text(bolts.Label { text: "No matching applications", tone: .Muted }) }
     }
 }

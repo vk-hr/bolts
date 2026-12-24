@@ -1,0 +1,115 @@
+/// Non-blocking PipeWire socket with exponential backoff reconnect (1s..30s).
+namespace bolts.host
+
+struct AudioLink {
+    path: Option<str>
+    fd: i32 = -1
+    service: Option<bolts.services.Audio> = .None
+    retry_at: u64 = 0
+    wait: u64 = 1
+    said: bool = false
+}
+
+fn AudioLink.new() -> AudioLink needs { std.sys.Env } {
+    let path = pipewire.socket_path(
+        std.sys.Env.var_non_empty("XDG_RUNTIME_DIR")
+        std.sys.Env.var_non_empty("PIPEWIRE_RUNTIME_DIR")
+        std.sys.Env.var_non_empty("PIPEWIRE_REMOTE")
+    )
+    AudioLink { path }
+}
+
+fn AudioLink.wake_at(a: AudioLink) -> Option<u64> {
+    if a.fd < 0 {
+        if a.path.is_some() { .Some(a.retry_at) } else { .None }
+    } else if a.service is .Some(svc) {
+        svc.wake_at()
+    } else {
+        .None
+    }
+}
+
+/// Connects when due, and ticks the audio OSD timer. Returns whether state changed.
+fn AudioLink.wake(mut a: AudioLink, now: u64) -> bool needs { Native, std.os.Libc, std.sys.Stdio } {
+    if a.fd < 0 {
+        if a.path is .Some(path) && now >= a.retry_at {
+            a.fd = connect_socket(path) catch { std.os.Errno { code } => { a.fail_with(now, std.sys.io_of(code, "").kind.message()); return false } }
+            a.service = .Some(bolts.services.Audio.new("bolts"))
+            return true
+        }
+        return false
+    }
+    if a.service.take() is .Some(svc) {
+        let changed = svc.wake(now)
+        a.service = .Some(svc)
+        return changed
+    }
+    false
+}
+
+fn AudioLink.wants_write(a: AudioLink) -> bool {
+    a.fd >= 0 && a.service is .Some(svc) && !svc.output().is_empty()
+}
+
+fn AudioLink.send(mut a: AudioLink) needs { Native } {
+    if a.fd < 0 { return }
+    let .Some(svc) = a.service.take() else { return }
+    while !svc.output().is_empty() {
+        // MSG_NOSIGNAL | MSG_DONTWAIT
+        let n = Native.send(a.fd, svc.output().view_of(), 0x4040)
+        if n <= 0 { break }
+        svc.sent(n.to_u64())
+    }
+    a.service = .Some(svc)
+}
+
+/// Reads bytes from PipeWire and feeds them to `bolts.services.Audio`. Returns whether state changed.
+fn AudioLink.hear(mut a: AudioLink, now: u64) -> bool needs { Native, std.sys.Stdio } {
+    if a.fd < 0 { return false }
+    let bytes = std.bytes.Bytes.new()
+    let open = receive(a.fd, mut bytes)
+    if !open {
+        a.fail_with(now, "PipeWire closed the connection")
+        return true
+    }
+    a.wait = 1
+    a.said = false
+    let .Some(svc) = a.service.take() else { return false }
+    let changed = try {
+        svc.feed(bytes.view_of())?
+    } catch {
+        pipewire.Invalid { reason } => {
+            a.fail_with(now, reason)
+            return true
+        }
+    }
+    a.service = .Some(svc)
+    changed
+}
+
+fn AudioLink.act(mut a: AudioLink, action: bolts.Action, now: u64) -> bool {
+    let .Some(svc) = a.service.take() else { return false }
+    let changed = svc.act(action, now)
+    a.service = .Some(svc)
+    changed
+}
+
+fn AudioLink.fill(a: AudioLink, mut state: bolts.State) {
+    if a.service is .Some(svc) { svc.fill(mut state) } else { state.audio = bolts.Audio {} }
+}
+
+fn AudioLink.close(mut a: AudioLink) needs { Native } {
+    if a.fd >= 0 { let _ = Native.close(a.fd) }
+    a.fd = -1
+    a.service = .None
+}
+
+priv fn AudioLink.fail_with(mut a: AudioLink, now: u64, why: str) needs { Native, std.sys.Stdio } {
+    if a.fd >= 0 { let _ = Native.close(a.fd) }
+    a.fd = -1
+    a.service = .None
+    if !a.said { std.sys.Stdio.eprintln("no connection to PipeWire: $why") }
+    a.said = true
+    a.retry_at = now + a.wait * 1_000_000_000
+    a.wait = std.num.min(a.wait * 2, MAX_WAIT)
+}

@@ -1,0 +1,59 @@
+namespace bolts.host
+
+test "ctl.sock creates mode 0600 socket, checks SO_PEERCRED UID, and dispatches JSON actions" {
+    provide { std.sys.Host, std.os.Libc, Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts-ctl")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${t.path()}/bolts"
+        let path = "$dir/ctl.sock"
+
+        let srv = CtlServer.open(path)
+        defer srv.close()
+        assert srv.fd >= 0
+
+        let dstat = std.sys.Fs.stat(dir)?
+        assert (dstat.mode & 0o777) == 0o700
+        let sstat = std.sys.Fs.stat(path)?
+        assert (sstat.mode & 0o777) == 0o600
+
+        // Valid JSON action is accepted and enqueued.
+        let actions: std.VecDeque<bolts.Action> = std.VecDeque.new()
+        {
+            let client = std.sys.Unix.connect(path)?
+            defer std.sys.Net.close_quiet(move client)
+            srv.accept_all(100)
+            assert srv.clients.len() == 1
+            let line = "${std.json.encode(bolts.Action.ToggleOverlay { id: "launcher" })}\n"
+            std.sys.Net.send(client, std.bytes.of_str(line))?
+            srv.hear_clients([true], mut actions)
+            assert srv.clients.is_empty()
+            let resp = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(client, mut resp, 256)?
+            assert (resp.to_str() ?? "") == "{\"ok\":true}\n"
+        }
+        assert actions.pop_front() == .Some(.ToggleOverlay { id: "launcher" })
+
+        // Invalid JSON gets an error reply and enqueues nothing.
+        {
+            let client = std.sys.Unix.connect(path)?
+            defer std.sys.Net.close_quiet(move client)
+            srv.accept_all(200)
+            std.sys.Net.send(client, b"not valid json\n")?
+            srv.hear_clients([true], mut actions)
+            let resp = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(client, mut resp, 256)?
+            let text = resp.to_str() ?? ""
+            assert text.starts_with("{\"ok\":false,\"error\":")
+        }
+        assert actions.pop_front() is .None
+
+        // SO_PEERCRED UID mismatch is rejected.
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        let my_uid = std.os.current_euid() ?? 0
+        assert peer_uid_matches(a, .Some(my_uid))
+        assert !peer_uid_matches(a, .Some(my_uid.wrapping_add(1)))
+        assert !peer_uid_matches(a, .None)
+    }
+}

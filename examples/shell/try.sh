@@ -3,7 +3,7 @@
 # the screen. Usage, from the repository root:
 #   nix shell nixpkgs#{cage,sway-unwrapped,foot,wlrctl,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
 #
-# Parts: use, crashes, popups, popups_away, ends, monitors, services, switches (without arguments all of them, four at a time), and on an idle
+# Parts: use, crashes, popups, popups_away, ends, monitors, controls, services, switches (without arguments all of them, four at a time), and on an idle
 # machine, one at a time: harm, speed, idle. The parts services, switches, harm and idle download programs the first time.
 # Set BOLTS to a finished program to try that one, such as `result/bin/bolts`.
 # Set SHOTS to a folder to keep screenshots of the popups.
@@ -635,8 +635,50 @@ idle() {
   echo "      memory: shell $(memory "$shell")supervisor $(memory "$supervisor")GPU $(gpu "$shell") kB"
 }
 
+controls() {
+  local width height
+  mkdir -p "$here/backlight/intel_backlight" "$here/data/applications"
+  echo 1000 > "$here/backlight/intel_backlight/max_brightness"
+  echo 500 > "$here/backlight/intel_backlight/brightness"
+  printf '#!/bin/sh\necho launched > %s/launched\n' "$here" > "$here/demo.sh"
+  chmod +x "$here/demo.sh"
+  cat > "$here/data/applications/demo.desktop" <<K
+[Desktop Entry]
+Type=Application
+Name=DemoApp
+Exec=$here/demo.sh
+K
+  export BOLTS_BACKLIGHT_DIR=$here/backlight XDG_DATA_HOME=$here/data XDG_DATA_DIRS=$here/none
+  in_niri
+  config=$here/config; "$bolts" init --config "$config" 2>> "$here/log" || fail "init"
+  start; bar "the M3 example shell shows a bar"
+  width=$(grim - | magick - -format '%[fx:floor(w/1.5)]' info:)
+  height=$(grim - | magick - -format '%[fx:floor(h/1.5)]' info:)
+
+  until_true 5 test -S "$here/bolts/ctl.sock" && ok "ctl.sock is listening" || fail "no ctl.sock"
+  local mode; mode=$(stat -c '%a' "$here/bolts/ctl.sock")
+  [ "$mode" = "600" ] && ok "ctl.sock has mode 0600" || fail "ctl.sock mode is $mode, expected 600"
+
+  "$bolts" ctl brightness +10% || fail "ctl brightness +10%"
+  until_true 5 grep -qx '600' "$here/backlight/intel_backlight/brightness" && ok "ctl brightness +10% updates fake backlight" || fail "backlight is $(cat "$here/backlight/intel_backlight/brightness")"
+  colour "brightness OSD shows" $background $((width - 80)) $((height - 30)) 5
+  colour "brightness OSD clears after 1.5s" 204060 $((width - 80)) $((height - 30)) 5
+
+  "$bolts" ctl brightness 80% || fail "ctl brightness 80%"
+  until_true 5 grep -qx '800' "$here/backlight/intel_backlight/brightness" && ok "ctl brightness 80% sets fake backlight" || fail "backlight is $(cat "$here/backlight/intel_backlight/brightness")"
+
+  colour "no launcher overlay initially" 204060 $((width / 2)) $((height / 2))
+  "$bolts" ctl toggle launcher || fail "ctl toggle launcher open"
+  colour "ctl toggle launcher opens overlay" "$background|$panel" $((width / 2)) $((height / 2)) 5
+  "$bolts" ctl toggle launcher || fail "ctl toggle launcher close"
+  colour "ctl toggle launcher closes overlay" 204060 $((width / 2)) $((height / 2)) 5
+
+  "$bolts" ctl action '{"Invalid":true}' 2>/dev/null && fail "invalid ctl action succeeded" || ok "invalid ctl action exits non-zero"
+  grep -q 'ended with' "$here/log" && fail "the shell ended"; ok "all in one shell"
+}
+
 parts=("$@")
-[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors services switches)
+[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors controls services switches)
 if [[ " ${parts[*]} " =~ \ (services|switches|harm|idle)\  ]]; then
   programs=$(nix build --no-link --print-out-paths --impure --expr "import $PWD/examples/shell/programs.nix") || exit 1
 fi
@@ -646,8 +688,8 @@ for part in "${parts[@]}"; do
   while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 0.2; done
   mkdir -m 700 "$work/$part"
   (here=$work/$part; export XDG_RUNTIME_DIR=$here
-  # Never the user's own buses. Only `services` starts some, and elsewhere there are none.
-  export DBUS_SESSION_BUS_ADDRESS=unix:path=$here/session DBUS_SYSTEM_BUS_ADDRESS=unix:path=$here/system
+  # Never the user's own buses or real backlight. Only `services` starts buses, and only `controls` creates a fake backlight.
+  export DBUS_SESSION_BUS_ADDRESS=unix:path=$here/session DBUS_SYSTEM_BUS_ADDRESS=unix:path=$here/system BOLTS_BACKLIGHT_DIR=$here/no-backlight
   : > "$here/log"; "$part") > "$work/$part.out" 2>&1 &
   pids+=($!)
 done

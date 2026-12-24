@@ -38,6 +38,26 @@ priv struct Globals {
     fractional: Option<(wayland.protocols.WpFractionalScaleManagerV1, wayland.protocols.WpViewporter)>
     cursors: Option<wayland.protocols.WpCursorShapeManagerV1>
     text_input_manager: Option<wayland.protocols.ZwpTextInputManagerV3>
+    data_control: Option<wayland.protocols.ExtDataControlManagerV1>
+}
+
+/// A clipboard event from `ext_data_control_v1`.
+@derive(Eq, Show)
+pub enum ClipboardEvent {
+    /// A new selection offer arrived with these advertised MIME types.
+    Offer { mimes: Vec<str> }
+    /// Another client requested our offered clipboard text on `fd`. Write `text` and close `fd`.
+    Send { fd: i32, text: str }
+}
+
+priv struct ClipOffer {
+    offer: wayland.protocols.ExtDataControlOfferV1
+    mimes: Vec<str>
+}
+
+priv struct ClipSource {
+    source: wayland.protocols.ExtDataControlSourceV1
+    text: str
 }
 
 priv struct Screen { global: u32, output: wayland.protocols.WlOutput, logical: Option<ZxdgOutputV1>, details: Details }
@@ -109,6 +129,12 @@ pub linear struct Windows {
     priv ti_focus: Option<u64>
     priv ti_state: TextInputState
     raw_kb: std.VecDeque<RawKeyboard>
+    priv clip_enabled: bool
+    priv clip_device: Option<wayland.protocols.ExtDataControlDeviceV1>
+    priv clip_pending: Vec<ClipOffer>
+    priv clip_current: Option<wayland.protocols.ExtDataControlOfferV1>
+    priv clip_source: Option<ClipSource>
+    priv clip_events: std.VecDeque<ClipboardEvent>
 }
 
 /// Connects to the compositor and waits until it has described its monitors. `name` tells the
@@ -127,6 +153,7 @@ fn Windows.start(move conn: wayland.libwayland.Connection, name: str) -> Windows
         conn: move conn, namespace_: name.clone(), globals, screens: [], plan: Plan {}, windows: [], drawings: Vec.new_linear<Drawing>(), fonts: [], pictures: []
         pointer: Pointer {}, over: .None, mouse: .None, pressed: .None, moves: 0, cursor: .Arrow, events: std.VecDeque.new(), reading: false
         keyboard: .None, kb_focus: .None, text_input: .None, ti_focus: .None, ti_state: TextInputState {}, raw_kb: std.VecDeque.new()
+        clip_enabled: false, clip_device: .None, clip_pending: [], clip_current: .None, clip_source: .None, clip_events: std.VecDeque.new()
     }
     errdefer w.close()
     if w.globals.text_input_manager is .Some(manager) {
@@ -169,6 +196,7 @@ priv fn connect(mut conn: wayland.libwayland.Connection, registry: wayland.proto
         fractional: if scales is .Some(s) && viewports is .Some(v) { .Some((s, v)) } else { .None }
         cursors: bind(mut conn, registry, found)?
         text_input_manager: bind(mut conn, registry, found)?
+        data_control: bind(mut conn, registry, found)?
     }
 }
 
@@ -291,6 +319,53 @@ priv fn Windows.surface_id(w: Windows, key: u64) -> Option<str> {
     .Some(w.plan.shown[s].surface.id.clone())
 }
 
+// --- Clipboard (`ext_data_control_v1`) ---
+
+/// Enables or disables clipboard observation via `ext_data_control_v1`.
+pub fn Windows.set_clipboard_enabled(mut w: Windows, enabled: bool) fails { wayland.Error } {
+    if w.clip_enabled == enabled { return }
+    w.clip_enabled = enabled
+    if enabled {
+        if w.globals.data_control is .Some(mgr) && w.clip_device is .None {
+            w.clip_device = .Some(mgr.get_data_device(mut w.conn, w.globals.seat)?)
+        }
+    } else {
+        if std.mem.replace(mut w.clip_source, .None) is .Some(src) { src.source.destroy(mut w.conn)? }
+        if std.mem.replace(mut w.clip_current, .None) is .Some(offer) { offer.destroy(mut w.conn)? }
+        for pending in std.mem.take(mut w.clip_pending) { pending.offer.destroy(mut w.conn)? }
+        if std.mem.replace(mut w.clip_device, .None) is .Some(dev) { dev.destroy(mut w.conn)? }
+    }
+}
+
+/// The next clipboard event, if any.
+pub fn Windows.next_clipboard(mut w: Windows) -> Option<ClipboardEvent> { w.clip_events.pop_front() }
+
+/// Requests the current selection offer's payload for `mime` over `fd` (write end of a pipe).
+/// Returns whether an offer was active.
+pub fn Windows.receive_clipboard(mut w: Windows, mime: str, move fd: std.os.Fd) -> bool needs { Native } fails { wayland.Error } {
+    let .Some(offer) = w.clip_current else {
+        let _ = Native.close(std.os.into_raw(move fd))
+        return false
+    }
+    offer.receive(mut w.conn, mime, move fd)?
+    true
+}
+
+/// Sets the Wayland selection to `text` via `ext_data_control_source_v1`. Returns whether the
+/// data-control device is active.
+pub fn Windows.set_clipboard(mut w: Windows, text: str) -> bool fails { wayland.Error } {
+    let .Some(mgr) = w.globals.data_control else { return false }
+    let .Some(dev) = w.clip_device else { return false }
+    let source = mgr.create_data_source(mut w.conn)?
+    source.offer(mut w.conn, "text/plain;charset=utf-8")?
+    source.offer(mut w.conn, "text/plain")?
+    dev.set_selection(mut w.conn, .Some(source))?
+    if std.mem.replace(mut w.clip_source, .Some(ClipSource { source, text: text.clone() })) is .Some(old) {
+        old.source.destroy(mut w.conn)?
+    }
+    true
+}
+
 // --- Waiting ---
 
 /// The descriptor to wait on until it can be read. Leave reading to [[Windows.finish]].
@@ -325,7 +400,7 @@ pub fn Windows.prepare(mut w: Windows) -> bool needs { wayland.libwayland.Native
     }
     let quiet = w.conn.prepare()?
     w.reading = true
-    quiet && w.events.is_empty()
+    quiet && w.events.is_empty() && w.raw_kb.is_empty() && w.clip_events.is_empty()
 }
 
 /// Reads what the compositor sent, if the descriptor could be read. Then look at [[Windows.next]]
@@ -593,6 +668,7 @@ priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Nativ
     if w.mouse is .Some(mouse) && mouse.pointer.event(e) is .Some(event) { w.handle_pointer(mouse, event)?; return }
     if w.keyboard is .Some(kb) && kb.event(e) is .Some(event) { w.handle_keyboard(event); return }
     if w.text_input is .Some(ti) && ti.event(e) is .Some(event) { w.handle_text_input(event); return }
+    if w.handle_clipboard(e)? { return }
     for i in 0..w.windows.len() {
         let window = w.windows[i]
         match window.role {
@@ -815,4 +891,73 @@ priv fn Windows.handle_text_input(mut w: Windows, event: wayland.protocols.ZwpTe
         }
         .DeleteSurroundingText { .. } | .Action { .. } | .Language { .. } | .PreeditHint { .. } => ()
     }
+}
+
+priv const MAX_CLIP_OFFERS: u64 = 16
+priv const MAX_CLIP_MIMES: u64 = 64
+
+priv fn Windows.handle_clipboard(mut w: Windows, e: wayland.Event) -> bool fails { wayland.Error } {
+    if w.clip_device is .Some(dev) && dev.event(e) is .Some(event) {
+        match event {
+            .DataOffer { id } => {
+                if w.clip_pending.len() < MAX_CLIP_OFFERS {
+                    w.clip_pending.push(ClipOffer { offer: id, mimes: [] })
+                } else {
+                    id.destroy(mut w.conn)?
+                }
+            }
+            .Selection { id } => {
+                if std.mem.replace(mut w.clip_current, id) is .Some(prev) {
+                    prev.destroy(mut w.conn)?
+                }
+                if id is .Some(offer) {
+                    let mimes: Vec<str> = []
+                    if w.clip_pending.find_index({ p => p.offer == offer }) is .Some(idx) {
+                        let taken = w.clip_pending.remove(idx) catch { std.NotFound { .. } => ClipOffer { offer, mimes: [] } }
+                        mimes = taken.mimes
+                    }
+                    if w.clip_enabled {
+                        w.clip_events.push_back(.Offer { mimes })
+                    }
+                }
+            }
+            .PrimarySelection { id } => {
+                if id is .Some(offer) {
+                    w.clip_pending.retain { p => p.offer != offer }
+                    offer.destroy(mut w.conn)?
+                }
+            }
+            .Finished => {
+                w.clip_device = .None
+                dev.destroy(mut w.conn)?
+            }
+        }
+        return true
+    }
+    for i in 0..w.clip_pending.len() {
+        if w.clip_pending[i].offer.event(e) is .Some(.Offer { mime_type }) {
+            if w.clip_pending[i].mimes.len() < MAX_CLIP_MIMES {
+                w.clip_pending[i].mimes.push(mime_type)
+            }
+            return true
+        }
+    }
+    let src_ev: Option<(wayland.protocols.ExtDataControlSourceV1, str, wayland.protocols.ExtDataControlSourceV1.Event)> = .None
+    if w.clip_source is .Some(src) && src.source.event(e) is .Some(event) {
+        src_ev = .Some((src.source, src.text.clone(), event))
+    }
+    if src_ev is .Some((source, src_text, event)) {
+        match event {
+            .Send { mime_type, fd } => {
+                let text = if mime_type == "text/plain;charset=utf-8" || mime_type == "text/plain" { src_text } else { "" }
+                w.clip_events.push_back(.Send { fd, text })
+            }
+            .Cancelled => {
+                w.clip_source = .None
+                source.destroy(mut w.conn)?
+            }
+        }
+        return true
+    }
+    false
 }
