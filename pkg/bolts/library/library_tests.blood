@@ -341,6 +341,7 @@ test "configs are built, used and replaced" {
         example(fonts)?
         popups(fonts)?
         m3_widgets(fonts)?
+        m6_io(fonts)?
         replacing(fonts)?
     } }
 }

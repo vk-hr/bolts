@@ -32,6 +32,7 @@ pub fn copies(bolts: str) -> Vec<Copy> {
 /// of the user's `shell` folder, with paths relative to that. They end up in `shell/`.
 pub fn prepare(config: Vec<File>) -> Vec<File> fails { Error } {
     let names = Names {}
+    let on_io: Found = .Missing
     let files: Vec<File> = []
     let packaged = false
     for f in config {
@@ -39,15 +40,20 @@ pub fn prepare(config: Vec<File>) -> Vec<File> fails { Error } {
         if f.path.starts_with("/") || f.path.split("/").any({ part => part == ".." }) {
             fail Error { message: "${f.path} is not inside the config" }
         }
-        if f.path == "package.blood" { packaged = true } else { names.read(f.text) }
+        if f.path == "package.blood" { packaged = true } else {
+            names.read(f.text)
+            let found = scan_on_io(f.text)
+            if !(found is .Missing) { on_io = found }
+        }
         files.push(File { path: "shell/${f.path}", text: f.text.clone() })
     }
     let own = names.check()?
+    if on_io is .Hidden { fail Error { message: "`on_io` is private. Write `pub fn on_io`." } }
     if !packaged { files.push(File { path: "shell/package.blood", text: SHELL_PACKAGE }) }
     files.push(File { path: "workspace.blood", text: WORKSPACE })
     files.push(File { path: "bolts/settings/package.blood", text: SETTINGS_PACKAGE })
     files.push(File { path: "glue/package.blood", text: GLUE_PACKAGE })
-    files.push(File { path: "glue/glue.blood", text: glue(own) })
+    files.push(File { path: "glue/glue.blood", text: glue(own, on_io is .Public) })
     files
 }
 
@@ -91,13 +97,98 @@ priv const GLUE_PACKAGE: str = r#"Package {
 }
 "#
 
-priv fn glue(own: bool) -> str {
+priv fn glue(own: bool, has_on_io: bool) -> str {
     let types = if own { "shell.State, shell.Msg" } else { "bolts.boundary.Nothing, ()" }
     let state = if own { "shell.State" } else { "bolts.boundary.Nothing" }
     let draw = if own { "{ move s, move my, mut v => shell.shell(s, my, mut v) }" } else { "{ move s, move _my, mut v => shell.shell(s, mut v) }" }
     let update = if own { "{ mut my, move msg, mut cmds => shell.update(mut my, move msg, mut cmds) }" } else { "{ mut _my, move _msg, mut _cmds => () }" }
-    GLUE.replace("@TYPES", types).replace("@STATE", state).replace("@DRAW", draw).replace("@UPDATE", update)
+    let on_io = if !has_on_io {
+        "{ mut _my, move _ev, mut _cmds => () }"
+    } else if own {
+        "{ mut my, move ev, mut cmds => shell.on_io(mut my, move ev, mut cmds) }"
+    } else {
+        "{ mut _my, move ev, mut cmds => shell.on_io(move ev, mut cmds) }"
+    }
+    GLUE.replace("@TYPES", types).replace("@STATE", state).replace("@DRAW", draw).replace("@UPDATE", update).replace("@ON_IO", on_io)
 }
+
+/// Scans top-level declarations in `namespace shell` for an optional `fn on_io`.
+priv fn scan_on_io(source: str) -> Found {
+    let s: [u8] = source
+    let words: Vec<str> = []
+    // 0 = brackets, 1 = short string, 2 = triple-quoted string.
+    let stack: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        let top = if stack.is_empty() { 0u8 } else { stack[stack.len() - 1] }
+        if top == 1 || top == 2 {
+            let long = top == 2
+            let nxt = if i + 1 < s.len() { s[i + 1] } else { 0u8 }
+            if c == '\\' || c == '$' && nxt == '$' { i += 2 } else if c == '$' && nxt == '{' {
+                stack.push(0)
+                i += 2
+            } else if c == '"' && !long || long && i + 2 < s.len() && c == '"' && s[i + 1] == '"' && s[i + 2] == '"' {
+                stack.truncate(stack.len() - 1)
+                i += if long { 3 } else { 1 }
+            } else { i += 1 }
+            continue
+        }
+        let nxt = if i + 1 < s.len() { s[i + 1] } else { 0u8 }
+        if c == '/' && nxt == '/' {
+            i = std.bytes.find_byte2(s, i, s.len(), '\n', '\r')
+        } else if c == '"' {
+            let long = i + 2 < s.len() && s[i + 1] == '"' && s[i + 2] == '"'
+            stack.push(if long { 2 } else { 1 })
+            i += if long { 3 } else { 1 }
+        } else if c == '\'' {
+            i += 1
+            while i < s.len() && s[i] != '\'' { i += if s[i] == '\\' { 2 } else { 1 } }
+            i += 1
+        } else if c == 'r' && (nxt == '"' || nxt == '#') {
+            let at = i + 1
+            while at < s.len() && s[at] == '#' { at += 1 }
+            if at < s.len() && s[at] == '"' {
+                let hashes = at - i - 1
+                i = at + 1
+                while i < s.len() {
+                    if s[i] == '"' {
+                        let n: u64 = 0
+                        while n < hashes && i + 1 + n < s.len() && s[i + 1 + n] == '#' { n += 1 }
+                        if n == hashes {
+                            i = i + 1 + n
+                            break
+                        }
+                    }
+                    i += 1
+                }
+            } else {
+                let start = i
+                while i < s.len() && is_word_byte(s[i]) { i += 1 }
+                if stack.is_empty() { words.push(source[start..i].clone()) }
+            }
+        } else if is_word_byte(c) {
+            let start = i
+            while i < s.len() && is_word_byte(s[i]) { i += 1 }
+            if stack.is_empty() { words.push(source[start..i].clone()) }
+        } else {
+            if c == '(' || c == '[' || c == '{' { stack.push(0) }
+            if c == ')' || c == ']' || c == '}' { stack.truncate(stack.len().saturating_sub(1)) }
+            i += 1
+        }
+    }
+    let at = words.find_index({ w => w == "namespace" }) ?? return .Missing
+    if words.len() < at + 2 || words[at + 1] != "shell" { return .Missing }
+    let out: Found = .Missing
+    for k in 1..words.len() {
+        if words[k - 1] == "fn" && words[k] == "on_io" {
+            out = if k > 1 && words[k - 2] == "pub" { .Public } else { .Hidden }
+        }
+    }
+    out
+}
+
+priv fn is_word_byte(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' }
 
 /// `ui` finds its measuring functions by name, and here it finds these. So nothing is left for the
 /// linker to look for in the shell process.
@@ -152,7 +243,7 @@ pub fn state(handle: u64, ctx: u64, state: [u8]) {
 @export("bolts_config_input")
 pub fn input(handle: u64, ctx: u64, bytes: [u8]) {
     provide { std.Unsafe } { provide { bolts.boundary.Calls, ui.WindowHost } {
-        bolts.boundary.input<@TYPES>(handle, ctx, bytes, @DRAW, @UPDATE)
+        bolts.boundary.input<@TYPES>(handle, ctx, bytes, @DRAW, @UPDATE, @ON_IO)
     } }
 }
 

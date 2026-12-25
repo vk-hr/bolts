@@ -1,0 +1,103 @@
+/// End-to-end tests for Milestone 6 `Cmds` I/O (`exec`, `watch_file`, `every`, `on_io`) and
+/// Milestone 7 `Shell.window` built and run through `bolts.library`.
+namespace bolts.library
+
+priv const IO_CONFIG: str = r#"namespace shell
+
+@derive(std.Json)
+pub struct State {
+    output: str = "idle"
+    ipc: str = "none"
+    ticks: u64 = 0
+}
+
+pub enum Msg { RunIo }
+
+pub fn update(mut my: State, move msg: Msg, mut cmds: bolts.Cmds<Msg>) {
+    match msg {
+        .RunIo => {
+            my.output = "running"
+            cmds.exec("uname", ["uname", "-s"])
+            cmds.watch_file("cfg", "/tmp/bolts-test.conf")
+            cmds.every("poll", 5000)
+        }
+    }
+}
+
+pub fn on_io(mut my: State, move ev: bolts.IoEvent, mut cmds: bolts.Cmds<Msg>) {
+    match ev {
+        .ExecDone { id, code, stdout, .. } if id == "uname" && code == 0 => {
+            my.output = stdout
+            cmds.cancel_timer("poll")
+        }
+        .Ipc { target, payload } if target == "status" => {
+            my.ipc = payload
+            cmds.unwatch_file("cfg")
+        }
+        .Timer { id } if id == "poll" => {
+            my.ticks += 1
+        }
+        _ => ()
+    }
+}
+
+pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
+    v.bar(s.primary(), .Top, 32) { mut b =>
+        b.send("Run", .RunIo)
+        b.text(my.output)
+        b.text(my.ipc)
+        b.text("${my.ticks}")
+    }
+    v.window("inspector", "Bolts Inspector", 420, 300) { mut p =>
+        p.text("Window: ${my.output}")
+    }
+}
+"#
+
+/// Tests `Cmds` I/O (`exec`, `watch_file`, `every`, `cancel_timer`, `unwatch_file`), `on_io`
+/// event delivery (`ExecDone`, `Ipc`, `Timer`), state persistence, and `Shell.window`.
+fn m6_io(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, bolts.glue.Error } {
+    let path = build("m6_io", file(IO_CONFIG))?
+    let l = load(path, fonts.handle(NORMAL))?
+    defer l.close()
+    let s = state()
+
+    let r0 = l.open([], [], s)?
+    assert [x.id.clone() for x in r0.surfaces] == ["eDP-1:top", "window:inspector"]
+    assert r0.surfaces[1].place == .Window { title: "Bolts Inspector", width: 420, height: 300 }
+    assert r0.surfaces[1].keyboard == .OnDemand
+    assert r0.io.is_empty()
+    assert l.draw("eDP-1:top")?.words() == ["Run", "idle", "none", "0"]
+    assert l.draw("window:inspector")?.words() == ["Window: idle"]
+
+    // Clicking the button invokes `update`, emitting `IoCmd`s in `Reply.io`.
+    let r1 = l.click("eDP-1:top", "Run")?
+    assert r1.io == [
+        .Exec { id: "uname", command: ["uname", "-s"] }
+        .WatchFile { id: "cfg", path: "/tmp/bolts-test.conf" }
+        .Every { id: "poll", ms: 5000 }
+    ]
+    assert r1.surfaces[0].redraw && r1.surfaces[1].redraw
+    assert l.draw("eDP-1:top")?.words() == ["Run", "running", "none", "0"]
+    assert l.draw("window:inspector")?.words() == ["Window: running"]
+
+    // Feeding back `ExecDone` invokes `on_io`, updates state, redraws, and emits `CancelTimer`.
+    let r2 = l.input("", .Io { event: .ExecDone { id: "uname", code: 0, stdout: "Linux", stderr: "" } })?
+    assert r2.io == [.CancelTimer { id: "poll" }]
+    assert r2.surfaces[0].redraw && r2.surfaces[1].redraw
+    assert l.draw("eDP-1:top")?.words() == ["Run", "Linux", "none", "0"]
+    assert l.draw("window:inspector")?.words() == ["Window: Linux"]
+
+    // Feeding back `Ipc` updates state, redraws, and emits `UnwatchFile`.
+    let r3 = l.input("", .Io { event: .Ipc { target: "status", payload: "ready" } })?
+    assert r3.io == [.UnwatchFile { id: "cfg" }]
+    assert r3.surfaces[0].redraw
+    assert l.draw("eDP-1:top")?.words() == ["Run", "Linux", "ready", "0"]
+
+    // Feeding back `Timer` increments `ticks` and persists to saved state.
+    let r4 = l.input("", .Io { event: .Timer { id: "poll" } })?
+    assert r4.io.is_empty() && r4.surfaces[0].redraw
+    assert l.draw("eDP-1:top")?.words() == ["Run", "Linux", "ready", "1"]
+    let saved = std.text.from_utf8_lossy(l.save())
+    assert saved.contains("\"output\":\"Linux\"") && saved.contains("\"ipc\":\"ready\"") && saved.contains("\"ticks\":1")
+}
