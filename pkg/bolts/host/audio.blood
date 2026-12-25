@@ -1,13 +1,14 @@
-/// Non-blocking PipeWire socket with exponential backoff reconnect (1s..30s).
+/// Non-blocking PipeWire socket using [[SocketLink]], exposing audio nodes, streams, links, and OSD.
 namespace bolts.host
 
+priv const AUDIO_OSD_DURATION: u64 = 1_500_000_000
+priv const MAX_AUDIO_VOLUME: u32 = 150
+
 struct AudioLink {
-    path: Option<str>
-    fd: i32 = -1
-    service: Option<bolts.services.Audio> = .None
-    retry_at: u64 = 0
-    wait: u64 = 1
-    said: bool = false
+    socket: SocketLink
+    conn: Option<pipewire.Connection> = .None
+    osd: Option<bolts.Osd> = .None
+    osd_until: Option<u64> = .None
 }
 
 fn AudioLink.new() -> AudioLink needs { std.sys.Env } {
@@ -16,100 +17,217 @@ fn AudioLink.new() -> AudioLink needs { std.sys.Env } {
         std.sys.Env.var_non_empty("PIPEWIRE_RUNTIME_DIR")
         std.sys.Env.var_non_empty("PIPEWIRE_REMOTE")
     )
-    AudioLink { path }
+    AudioLink { socket: SocketLink.single("PipeWire", path) }
 }
 
+fn AudioLink.fd(a: AudioLink) -> i32 { a.socket.fd }
+
 fn AudioLink.wake_at(a: AudioLink) -> Option<u64> {
-    if a.fd < 0 {
-        if a.path.is_some() { .Some(a.retry_at) } else { .None }
-    } else if a.service is .Some(svc) {
-        svc.wake_at()
+    if !a.socket.is_connected() {
+        a.socket.wake_at()
     } else {
-        .None
+        a.osd_until
     }
 }
 
 /// Connects when due, and ticks the audio OSD timer. Returns whether state changed.
 fn AudioLink.wake(mut a: AudioLink, now: u64) -> bool needs { Native, std.os.Libc, std.sys.Stdio } {
-    if a.fd < 0 {
-        if a.path is .Some(path) && now >= a.retry_at {
-            a.fd = connect_socket(path) catch { std.os.Errno { code } => { a.fail_with(now, std.sys.io_of(code, "").kind.message()); return false } }
-            a.service = .Some(bolts.services.Audio.new("bolts"))
+    if !a.socket.is_connected() {
+        if a.socket.connect(now) {
+            a.conn = .Some(pipewire.Connection.new("bolts"))
+            a.osd = .None
+            a.osd_until = .None
             return true
         }
         return false
     }
-    if a.service.take() is .Some(svc) {
-        let changed = svc.wake(now)
-        a.service = .Some(svc)
-        return changed
+    if a.osd_until is .Some(until) && now >= until {
+        a.osd = .None
+        a.osd_until = .None
+        return true
     }
     false
 }
 
 fn AudioLink.wants_write(a: AudioLink) -> bool {
-    a.fd >= 0 && a.service is .Some(svc) && !svc.output().is_empty()
+    a.socket.is_connected() && a.conn is .Some(c) && !c.output().is_empty()
 }
 
 fn AudioLink.send(mut a: AudioLink) needs { Native } {
-    if a.fd < 0 { return }
-    let .Some(svc) = a.service.take() else { return }
-    while !svc.output().is_empty() {
+    if !a.socket.is_connected() { return }
+    let .Some(c) = a.conn.take() else { return }
+    while !c.output().is_empty() {
         // MSG_NOSIGNAL | MSG_DONTWAIT
-        let n = Native.send(a.fd, svc.output().view_of(), 0x4040)
+        let n = Native.send(a.socket.fd, c.output().view_of(), 0x4040)
         if n <= 0 { break }
-        svc.sent(n.to_u64())
+        c.sent(n.to_u64())
     }
-    a.service = .Some(svc)
+    a.conn = .Some(c)
 }
 
-/// Reads bytes from PipeWire and feeds them to `bolts.services.Audio`. Returns whether state changed.
+/// Reads bytes from PipeWire and feeds them to `pipewire.Connection`. Returns whether state changed.
 fn AudioLink.hear(mut a: AudioLink, now: u64) -> bool needs { Native, std.sys.Stdio } {
-    if a.fd < 0 { return false }
+    if !a.socket.is_connected() { return false }
     let bytes = std.bytes.Bytes.new()
-    let open = receive(a.fd, mut bytes)
-    if !open {
-        a.fail_with(now, "PipeWire closed the connection")
+    if !a.socket.recv(now, mut bytes) {
+        a.conn = .None
+        a.osd = .None
+        a.osd_until = .None
         return true
     }
-    a.wait = 1
-    a.said = false
-    let .Some(svc) = a.service.take() else { return false }
-    let changed = try {
-        svc.feed(bytes.view_of())?
-    } catch {
-        pipewire.Invalid { reason } => {
-            a.fail_with(now, reason)
-            return true
+    a.socket.mark_healthy()
+    let .Some(c) = a.conn.take() else { return false }
+    c.feed(bytes.view_of())
+    let changed = false
+    loop {
+        let ev = try {
+            c.next()?
+        } catch {
+            pipewire.Invalid { reason } => {
+                a.socket.fail_with(now, reason)
+                a.conn = .None
+                a.osd = .None
+                a.osd_until = .None
+                return true
+            }
+        }
+        let .Some(event) = ev else { break }
+        match event {
+            .NodeChanged { .. } | .NodeRemoved { .. } | .LinkChanged { .. } | .LinkRemoved { .. }
+            | .DefaultChanged | .Synced { .. } => changed = true
+            _ => ()
         }
     }
-    a.service = .Some(svc)
+    a.conn = .Some(c)
     changed
 }
 
 fn AudioLink.act(mut a: AudioLink, action: bolts.Action, now: u64) -> bool {
-    let .Some(svc) = a.service.take() else { return false }
-    let changed = svc.act(action, now)
-    a.service = .Some(svc)
+    let .Some(c) = a.conn.take() else { return false }
+    let changed = match action {
+        .SetVolume { node, percent } => {
+            if resolve_audio_target(c, node) is .Some(target) {
+                let clamped = std.num.min(percent, MAX_AUDIO_VOLUME)
+                if c.set_volume(target.id, clamped) {
+                    a.set_osd(target, clamped, target.muted, now)
+                    true
+                } else { false }
+            } else { false }
+        }
+        .StepVolume { delta } => {
+            if resolve_audio_target(c, 0) is .Some(target) {
+                let next = clamp_audio_step(target.volume, delta)
+                if c.set_volume(target.id, next) {
+                    a.set_osd(target, next, target.muted, now)
+                    true
+                } else { false }
+            } else { false }
+        }
+        .ToggleMute { node } => {
+            if resolve_audio_target(c, node) is .Some(target) {
+                let muted = !target.muted
+                if c.set_mute(target.id, muted) {
+                    a.set_osd(target, target.volume, muted, now)
+                    true
+                } else { false }
+            } else { false }
+        }
+        .SetDefaultSink { node } => c.set_default_sink(node)
+        .SetDefaultSource { node } => c.set_default_source(node)
+        .SetStreamVolume { id, percent } => {
+            let clamped = std.num.min(percent, MAX_AUDIO_VOLUME)
+            c.set_volume(id, clamped)
+        }
+        .ToggleStreamMute { id } => {
+            if c.node(id) is .Some(n) { c.set_mute(id, !n.muted) } else { false }
+        }
+        .CreateAudioLink { output_node, input_node } => {
+            c.create_link(output_node, input_node)
+            true
+        }
+        .RemoveAudioLink { id } => {
+            c.destroy_link(id)
+            true
+        }
+        _ => false
+    }
+    a.conn = .Some(c)
     changed
 }
 
 fn AudioLink.fill(a: AudioLink, mut state: bolts.State) {
-    if a.service is .Some(svc) { svc.fill(mut state) } else { state.audio = bolts.Audio {} }
+    let .Some(c) = a.conn else { state.audio = bolts.Audio {}; return }
+    let default_sink_name = c.default_sink_name()
+    let default_source_name = c.default_source_name()
+
+    let sinks: Vec<bolts.AudioNode> = []
+    let sink: Option<bolts.AudioNode> = .None
+    for n in c.sinks() {
+        let is_default = default_sink_name is .Some(name) && name == n.name
+        let node = to_audio_node(n, is_default)
+        if is_default { sink = .Some(node.clone()) }
+        sinks.push(node)
+    }
+    if sink is .None && !sinks.is_empty() { sink = .Some(sinks[0].clone()) }
+
+    let sources: Vec<bolts.AudioNode> = []
+    let source: Option<bolts.AudioNode> = .None
+    for n in c.sources() {
+        let is_default = default_source_name is .Some(name) && name == n.name
+        let node = to_audio_node(n, is_default)
+        if is_default { source = .Some(node.clone()) }
+        sources.push(node)
+    }
+    if source is .None && !sources.is_empty() { source = .Some(sources[0].clone()) }
+
+    let streams: Vec<bolts.AudioStream> = [
+        bolts.AudioStream { id: n.id, name: n.description.clone(), app: n.app.clone(), volume: n.volume, muted: n.muted }
+        for n in c.streams()
+    ]
+    let links: Vec<bolts.AudioLink> = [
+        bolts.AudioLink { id: l.id, output_node: l.output_node, input_node: l.input_node }
+        for l in c.links()
+    ]
+
+    state.audio = bolts.Audio { sink, source, sinks, sources, streams, links }
+    if a.osd is .Some(o) { state.osd = .Some(o.clone()) }
 }
 
 fn AudioLink.close(mut a: AudioLink) needs { Native } {
-    if a.fd >= 0 { let _ = Native.close(a.fd) }
-    a.fd = -1
-    a.service = .None
+    a.socket.close()
+    a.conn = .None
+    a.osd = .None
+    a.osd_until = .None
 }
 
-priv fn AudioLink.fail_with(mut a: AudioLink, now: u64, why: str) needs { Native, std.sys.Stdio } {
-    if a.fd >= 0 { let _ = Native.close(a.fd) }
-    a.fd = -1
-    a.service = .None
-    if !a.said { std.sys.Stdio.eprintln("no connection to PipeWire: $why") }
-    a.said = true
-    a.retry_at = now + a.wait * 1_000_000_000
-    a.wait = std.num.min(a.wait * 2, MAX_WAIT)
+priv fn AudioLink.set_osd(mut a: AudioLink, node: pipewire.Node, percent: u32, muted: bool, now: u64) {
+    let kind: bolts.OsdKind = if node.kind == .Source { .Mic } else { .Volume }
+    let label = if !node.description.is_empty() { node.description.clone() } else { node.name.clone() }
+    a.osd = .Some(bolts.Osd { kind, label, percent, muted })
+    a.osd_until = .Some(now + AUDIO_OSD_DURATION)
+}
+
+priv fn resolve_audio_target(c: pipewire.Connection, node_id: u32) -> Option<pipewire.Node> {
+    if node_id != 0 { return c.node(node_id) }
+    if c.default_sink() is .Some(s) { return .Some(s) }
+    let sinks = c.sinks()
+    if !sinks.is_empty() { .Some(sinks[0].clone()) } else { .None }
+}
+
+priv fn to_audio_node(n: pipewire.Node, is_default: bool) -> bolts.AudioNode {
+    bolts.AudioNode {
+        id: n.id
+        name: n.name.clone()
+        description: n.description.clone()
+        volume: n.volume
+        muted: n.muted
+        default: is_default
+    }
+}
+
+priv fn clamp_audio_step(current: u32, delta: i32) -> u32 {
+    let next = current.to_i64() + delta.to_i64()
+    if next < 0 { 0 }
+    else if next > MAX_AUDIO_VOLUME.to_i64() { MAX_AUDIO_VOLUME }
+    else { next.to_u32() }
 }

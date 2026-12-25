@@ -33,7 +33,7 @@ struct Host {
     /// Whether we last enabled IME text input on `windows`.
     text_input_enabled: bool = false
     problems: Problems = Problems {}
-    link: Link
+    wm: WmLink
     services: Services
     ctl: CtlServer = CtlServer {}
     clip_io: ClipboardIo = ClipboardIo {}
@@ -58,11 +58,10 @@ pub fn run(config: str) needs {
     if std.sys.Env.var("BOLTS_COPY_FALLBACK") == .Some("1") { windows.set_copy_fallback(true) }
     let keyboard = bolts.windows.Keyboard.new()
     defer keyboard.close()
-    let path = std.sys.Env.var("NIRI_SOCKET")
-    if path is .None { std.sys.Stdio.eprintln("NIRI_SOCKET isn't set, so there are no workspaces") }
+    let wm = WmLink.detect()
     let ctl = if ctl_socket_path() is .Some(p) { CtlServer.open(p) } else { CtlServer.none() }
     let h = Host {
-        config: config.clone(), library: bolts.library.Library.none(), actions: std.VecDeque.new(), link: Link.new(path)
+        config: config.clone(), library: bolts.library.Library.none(), actions: std.VecDeque.new(), wm
         services: Services.new(), ctl, clip_io: ClipboardIo.new(), inbox: bolts.control.Reader.new()
         state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
     }
@@ -77,6 +76,7 @@ priv fn Host.close(mut h: Host) needs { Native, std.sys.Fs, std.sys.ProcSys } {
     h.polkit_helper.cancel()
     h.ctl.close()
     h.clip_io.close()
+    h.wm.close()
     h.services.close()
 }
 
@@ -115,7 +115,8 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     while h.services.next_session_event() is .Some(sev) { h.handle_session(sev, now) }
     let wall = std.sys.Clock.wall()
     if bolts.services.set_clock(mut h.state, wall, std.sys.Clock.zone_offset(wall) ?? h.state.clock.offset) { h.news = true }
-    if h.link.connect(now, mut h.state) { h.changed() }
+    if h.wm.connect(now, mut h.state) { h.changed() }
+    if h.wm.sync_wayland(mut windows, mut h.state) { h.changed() }
     h.services.wake(now)
     h.ctl.expire(now)
     h.clip_io.expire(now)
@@ -153,6 +154,7 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     // Drawing can change where popups go. It can also crash the config, which may want others then.
     windows.want(wanted(h.surfaces, h.problems.lines().len(), h.state))
     let quiet = windows.prepare()? && !h.news && h.redraw.is_empty() && h.actions.is_empty()
+    h.wm.send()
     h.services.system.send()
     h.services.session.send()
     h.services.audio.send()
@@ -160,16 +162,16 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     let fds: Vec<Wait> = [
         Wait { fd: SUPERVISOR }
         Wait { fd: windows.poll_fd(), write: windows.wants_write() }
-        Wait { fd: h.link.events }
-        Wait { fd: h.services.system.fd, write: h.services.system.wants_write() }
-        Wait { fd: h.services.session.fd, write: h.services.session.wants_write() }
-        Wait { fd: h.services.audio.fd, write: h.services.audio.wants_write() }
+        Wait { fd: h.wm.poll_fd(), write: h.wm.wants_write() }
+        Wait { fd: h.services.system.fd(), write: h.services.system.wants_write() }
+        Wait { fd: h.services.session.fd(), write: h.services.session.wants_write() }
+        Wait { fd: h.services.audio.fd(), write: h.services.audio.wants_write() }
         Wait { fd: h.ctl.fd }
         Wait { fd: h.polkit_helper.poll_fd() }
         Wait { fd: h.sleep.poll_fd() }
     ]
     let asked_start = fds.len()
-    for a in h.link.asked { fds.push(Wait { fd: a.fd }) }
+    h.wm.asked_fds(mut fds)
     let ctl_start = fds.len()
     for c in h.ctl.clients { fds.push(Wait { fd: c.fd }) }
     let clip_start = fds.len()
@@ -178,15 +180,15 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     let ready = wait_any(fds, if quiet { h.patience(keyboard) } else { 0 })
     windows.finish(ready[1])?
     let now = std.sys.Clock.now()
-    if ready[2] && h.link.hear(now, mut h.state) { h.changed() }
-    if ready[3] { h.services.hear_system(now) }
+    if ready[2] && h.wm.hear(now, mut h.state) { h.changed() }
+    if ready[3] { h.services.hear_system(now, mut h.sleep) }
     if ready[4] { h.services.hear_session(now) }
     if ready[5] { h.services.hear_audio(now) }
     if ready[7] {
         if h.polkit_helper.hear(now) is .Some(done) { h.services.finish_polkit_helper(done.cookie, done.ok) }
     }
     if ready[8] { h.sleep.hear() }
-    h.link.hear_answers(ready[asked_start..ctl_start])
+    if h.wm.hear_answers(ready[asked_start..ctl_start], mut h.state) { h.changed() }
     h.ctl.hear_clients(ready[ctl_start..clip_start], mut h.actions)
     if ready[6] { h.ctl.accept_all(now) }
     if h.clip_io.hear(ready[clip_start..clip_start + clip_reads], mut h.services.clipboard) {
@@ -228,7 +230,7 @@ priv fn Host.changed(mut h: Host) {
 /// How long to wait, in milliseconds: until the next second, or until something is due before that.
 priv fn Host.patience(h: Host, keyboard: bolts.windows.Keyboard) -> i32 needs { std.sys.Clock } {
     let left = bolts.services.until_tick(std.sys.Clock.wall()).ns.to_u64()
-    for due in [h.link.wake_at(), h.services.wake_at(), h.ctl.wake_at(), h.clip_io.wake_at(), h.polkit_helper.wake_at(), h.sleep.wake_at(), keyboard.next_repeat_at()] {
+    for due in [h.wm.wake_at(), h.services.wake_at(), h.ctl.wake_at(), h.clip_io.wake_at(), h.polkit_helper.wake_at(), h.sleep.wake_at(), keyboard.next_repeat_at()] {
         if due is .Some(at) { left = std.num.min(left, at.saturating_sub(std.sys.Clock.now())) }
     }
     // Rounded up, so that it is time when we wake.
@@ -383,10 +385,10 @@ fn translate(i: bolts.windows.Input) -> bolts.boundary.Input {
 priv fn same_button(b: bolts.windows.Button) -> bolts.boundary.MouseButton { match b { .Left => .Left, .Middle => .Middle, .Right => .Right } }
 
 priv fn Host.act(mut h: Host, action: bolts.Action, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs {
-    Native, bolts.library.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
+    Native, bolts.library.Native, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
 } {
     let now = std.sys.Clock.now()
-    if bolts.services.niri_request(action) is .Some(request) { h.link.ask(request) }
+    h.wm.act(action, mut windows)
     let polkit_effect = h.services.act(action, now, h.state.brightness)
     if polkit_effect is .RunHelper { cookie, user, password } {
         if h.polkit_helper.start(HelperRequest { cookie, user, password }, now) is .Some(done) {
@@ -455,7 +457,7 @@ priv fn Host.handle_session(mut h: Host, ev: bolts.services.SessionEvent, now: u
         .Lock => h.spawn_lock()
         .LidClosed => if h.idle.lock_on_lid { h.spawn_lock() }
         .PrepareForSleep { going: true } => if h.idle.lock_on_sleep { h.sleep.on_sleep(h.config, now) }
-        .PrepareForSleep { going: false } => h.sleep.on_resume()
+        .PrepareForSleep { going: false } => h.sleep.on_resume_dbus(mut h.services.system.connection)
     }
 }
 
@@ -562,7 +564,7 @@ priv fn Host.read_settings(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows:
     if !services.polkit_agent { h.polkit_helper.cancel() }
     h.services.use(services)
     h.idle = idle
-    h.sleep.set_enabled(idle.lock_on_sleep)
+    h.sleep.set_enabled_dbus(idle.lock_on_sleep, mut h.services.system)
     windows.set_idle_timeouts(idle.dim_seconds, idle.lock_seconds) catch { e => std.sys.Stdio.eprintln("idle notifier setup failed: $e") }
     windows.set_clipboard_enabled(services.clipboard_history) catch { e => std.sys.Stdio.eprintln("clipboard toggle failed: $e") }
     h.state.theme = theme

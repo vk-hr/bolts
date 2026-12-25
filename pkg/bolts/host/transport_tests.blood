@@ -1,0 +1,63 @@
+/// Unit tests for [[SocketLink]] connect, exponential backoff, buffered send/recv, and reconnect.
+namespace bolts.host
+
+test "SocketLink backs off exponentially from 1s to 30s and resets on mark_healthy" {
+    provide { std.sys.Host, std.os.Libc, Native } {
+        let t = std.r#test.TempDir.with_prefix("sock")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let missing = "${t.path()}/missing.sock"
+        let s = SocketLink.single("test", .Some(missing))
+        let now: u64 = 0
+        for wait in [1u64, 2, 4, 8, 16, 30, 30] {
+            assert s.wake_at() == .Some(now)
+            assert !s.connect(now)
+            assert s.wake_at() == .Some(now + wait * SECOND_NS)
+            assert !s.connect(now + wait * SECOND_NS - 1)
+            now += wait * SECOND_NS
+        }
+        // Empty paths never schedule reconnects.
+        let none = SocketLink.single("none", .None)
+        assert none.wake_at() is .None
+        assert !none.connect(now)
+    }
+}
+
+test "SocketLink connects, queues/flushes bytes, receives, and reconnects after EOF" {
+    provide { std.sys.Host, std.os.Libc, Native } {
+        let t = std.r#test.TempDir.with_prefix("sock")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/peer.sock"
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let s = SocketLink.new("peer", ["${t.path()}/nope.sock", path.clone()])
+        defer s.close()
+        assert s.connect(0)
+        assert s.is_connected() && s.wake_at() is .None
+
+        s.queue(b"hello")
+        assert s.wants_write()
+        s.flush()
+        assert !s.wants_write()
+
+        {
+            let peer = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let got = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(peer, mut got, 16)?
+            assert (got.to_str() ?? "") == "hello"
+
+            std.sys.Net.send(peer, b"world")?
+            let incoming = std.bytes.Bytes.new()
+            assert s.recv(10 * SECOND_NS, mut incoming)
+            assert (incoming.to_str() ?? "") == "world"
+            s.mark_healthy()
+        }
+
+        // Peer closed -> recv returns false, schedules 1s retry since mark_healthy reset backoff.
+        let eof = std.bytes.Bytes.new()
+        assert !s.recv(20 * SECOND_NS, mut eof)
+        assert !s.is_connected()
+        assert s.wake_at() == .Some(21 * SECOND_NS)
+    }
+}

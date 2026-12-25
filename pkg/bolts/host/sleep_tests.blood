@@ -52,3 +52,76 @@ test "SleepInhibitor releases hold_fd when lock signals fd 3 and on 2s timeout" 
         assert Native.read(hold2[0], mut eof_buf) == 0
     }
 }
+
+test "SleepInhibitor acquires hold_fd via D-Bus SCM_RIGHTS Inhibit and closes it on release" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("slpbus")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/sys.sock"
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let bus = Bus.new("system", "unix:path=$path")
+        bus.unix_fds = true
+        assert bus.connect(0)
+        bus.send()
+
+        let peer = std.sys.Unix.accept(listener)?
+        let peer_fd = std.os.into_raw(move peer)
+        defer { let _ = Native.close(peer_fd) }
+
+        // Complete SASL auth with NEGOTIATE_UNIX_FD -> AGREE_UNIX_FD and Hello reply.
+        let dummy = std.bytes.Bytes.new()
+        let _ = wait_any([Wait { fd: peer_fd }], 100)
+        let _ = receive(peer_fd, mut dummy)
+        assert send_all(peer_fd, b"OK 1234\r\n")
+        let _ = bus.hear(0)
+        bus.send()
+        let _ = wait_any([Wait { fd: peer_fd }], 100)
+        let _ = receive(peer_fd, mut dummy)
+        assert send_all(peer_fd, b"AGREE_UNIX_FD\r\n")
+        let _ = bus.hear(0)
+        bus.send()
+        assert bus.connection.unix_fds_enabled()
+
+        // Send Hello reply (serial 1).
+        let hello_reply = dbus.Message {
+            kind: .Return, serial: 1, reply_to: 1, sender: "org.freedesktop.DBus", to: ":1.1", body: [.Str(":1.1")]
+        }.encode(.Little)?
+        assert send_all(peer_fd, hello_reply.view_of())
+
+        let sleep = SleepInhibitor { enabled: true }
+        defer sleep.close()
+        let heard1 = bus.hear(0)
+        for ev in heard1.events { sleep.handle_dbus(mut bus.connection, ev) }
+        assert sleep.inhibit_serial != 0
+        bus.send()
+
+        // Create a pipe and send its write end back as the Inhibit reply FD via SCM_RIGHTS.
+        let p: [i32; 2] = [-1, -1]
+        assert Native.pipe2(mut p, O_CLOEXEC | O_NONBLOCK) == 0
+        defer { let _ = Native.close(p[0]) }
+        let inhibit_reply = dbus.Message {
+            kind: .Return
+            serial: 2
+            reply_to: sleep.inhibit_serial
+            sender: "org.freedesktop.login1"
+            to: ":1.1"
+            body: [.Fd(0)]
+            fds: [p[1]]
+        }.encode(.Little)?
+        assert send_once_with_fds(peer_fd, inhibit_reply.view_of(), [p[1]]) > 0
+        let _ = Native.close(p[1])
+
+        let heard2 = bus.hear(0)
+        for ev in heard2.events { sleep.handle_dbus(mut bus.connection, ev) }
+        assert sleep.inhibit_serial == 0
+        assert sleep.hold_fd >= 0
+
+        // Closing the inhibitor closes hold_fd, causing EOF on p[0].
+        sleep.close()
+        assert sleep.hold_fd == -1
+        let eof_buf: [u8; 4] = [0; 4]
+        assert Native.read(p[0], mut eof_buf) == 0
+    }
+}

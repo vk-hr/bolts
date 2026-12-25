@@ -1,0 +1,112 @@
+/// Shared non-blocking Unix-socket transport with exponential-backoff reconnect (`1s..30s`)
+/// and buffered send/recv helpers.
+namespace bolts.host
+
+/// Maximum reconnect backoff in seconds.
+const MAX_WAIT: u64 = 30
+/// Nanoseconds in one second.
+const SECOND_NS: u64 = 1_000_000_000
+
+struct SocketLink {
+    /// Human-readable name for log messages (e.g. `PipeWire`, `Sway`, `system bus`).
+    name: str
+    /// Candidate Unix socket paths in order to try. Empty means disabled.
+    paths: Vec<str>
+    /// Connected socket descriptor, or `-1`.
+    fd: i32 = -1
+    /// Buffered outgoing bytes waiting to be flushed.
+    out: std.bytes.Bytes
+    /// Monotonic timestamp (ns) when the next connect attempt is allowed.
+    retry_at: u64 = 0
+    /// Next backoff duration in seconds (1, 2, 4, 8, 16, 30).
+    wait: u64 = 1
+    /// Whether the current disconnection has already been logged.
+    said: bool = false
+}
+
+fn SocketLink.new(name: str, paths: Vec<str>) -> SocketLink {
+    SocketLink { name: name.clone(), paths: paths.clone(), out: std.bytes.Bytes.new() }
+}
+
+fn SocketLink.single(name: str, path: Option<str>) -> SocketLink {
+    let paths: Vec<str> = match path {
+        .Some(p) if !p.is_empty() => [p.clone()]
+        _ => []
+    }
+    SocketLink.new(name, paths)
+}
+
+fn SocketLink.is_connected(s: SocketLink) -> bool { s.fd >= 0 }
+
+/// When [[SocketLink.connect]] should next be called, if disconnected and configured.
+fn SocketLink.wake_at(s: SocketLink) -> Option<u64> {
+    if s.fd < 0 && !s.paths.is_empty() { .Some(s.retry_at) } else { .None }
+}
+
+/// Attempts a non-blocking connect if disconnected and due. Returns `true` on a fresh connection.
+fn SocketLink.connect(mut s: SocketLink, now: u64) -> bool needs { Native, std.os.Libc, std.sys.Stdio } {
+    if !(s.wake_at() is .Some(at) && at <= now) { return false }
+    let why: i32 = 0
+    for path in s.paths {
+        s.fd = connect_socket(path) catch { std.os.Errno { code } => { why = code; -1 } }
+        if s.fd >= 0 { break }
+    }
+    if s.fd < 0 {
+        s.fail_with(now, std.sys.io_of(why, "").kind.message())
+        return false
+    }
+    s.out.clear()
+    true
+}
+
+/// Resets reconnect backoff once the peer has responded usefully.
+fn SocketLink.mark_healthy(mut s: SocketLink) {
+    s.wait = 1
+    s.said = false
+}
+
+/// Queues outgoing bytes to be sent non-blockingly via [[SocketLink.flush]].
+fn SocketLink.queue(mut s: SocketLink, bytes: [u8]) {
+    if s.fd >= 0 { s.out.push_bytes(bytes) }
+}
+
+fn SocketLink.wants_write(s: SocketLink) -> bool {
+    s.fd >= 0 && !s.out.is_empty()
+}
+
+/// Flushes queued outgoing bytes non-blockingly (`MSG_NOSIGNAL | MSG_DONTWAIT`).
+fn SocketLink.flush(mut s: SocketLink) needs { Native } {
+    while s.wants_write() {
+        let n = Native.send(s.fd, s.out.view_of(), 0x4040)
+        if n <= 0 { return }
+        s.out.consume(n.to_u64())
+    }
+}
+
+/// Reads available bytes non-blockingly. On EOF/error, closes and schedules reconnect, returning `false`.
+fn SocketLink.recv(mut s: SocketLink, now: u64, mut into: std.bytes.Bytes) -> bool needs { Native, std.sys.Stdio } {
+    if s.fd < 0 { return false }
+    if !receive(s.fd, mut into) {
+        s.fail_with(now, "it closed the connection")
+        return false
+    }
+    true
+}
+
+/// Closes the socket, logs once per outage, and advances the exponential backoff (`1s..30s`).
+fn SocketLink.fail_with(mut s: SocketLink, now: u64, why: str) needs { Native, std.sys.Stdio } {
+    if s.fd >= 0 { let _ = Native.close(s.fd) }
+    s.fd = -1
+    s.out.clear()
+    if !s.said { std.sys.Stdio.eprintln("no connection to ${s.name}: $why") }
+    s.said = true
+    s.retry_at = now + s.wait * SECOND_NS
+    s.wait = std.num.min(s.wait * 2, MAX_WAIT)
+}
+
+/// Closes the socket without scheduling a reconnect log.
+fn SocketLink.close(mut s: SocketLink) needs { Native } {
+    if s.fd >= 0 { let _ = Native.close(s.fd) }
+    s.fd = -1
+    s.out.clear()
+}

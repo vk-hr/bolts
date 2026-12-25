@@ -6,6 +6,8 @@ pub extern service Native {
     priv fn poll(@ptr mut fds: [u32], n: u64, timeout_ms: i32) -> i32 = "poll"
     priv fn recv(fd: i32, mut to: [u8], flags: i32) -> i64 = "recv"
     priv fn send(fd: i32, from: [u8], flags: i32) -> i64 = "send"
+    priv fn recvmsg(fd: i32, @ptr mut message: [u64], flags: i32) -> i64 = "recvmsg"
+    priv fn sendmsg(fd: i32, @ptr message: [u64], flags: i32) -> i64 = "sendmsg"
     priv fn close(fd: i32) -> i32 = "close"
     priv fn prctl(option: i32, value: u64) -> i32 = "prctl"
     priv fn actions_close_from(mut actions: std.sys.SpawnActions, first: i32) -> i32 = "posix_spawn_file_actions_addclosefrom_np"
@@ -14,6 +16,10 @@ pub extern service Native {
     priv fn read(fd: i32, mut to: [u8]) -> i64 = "read"
     priv fn write(fd: i32, from: [u8]) -> i64 = "write"
     priv fn explicit_bzero(@ptr mut buf: [u8], len: u64) = "explicit_bzero"
+    priv fn malloc(size: u64) -> u64 = "malloc"
+    priv fn free(at: u64) = "free"
+    priv fn read_bytes(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
+    priv fn write_bytes(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
 }
 
 /// Overwrites `buf` with zeroes using `explicit_bzero` so sensitive bytes do not linger in memory.
@@ -66,3 +72,92 @@ fn send_all(fd: i32, bytes: [u8]) -> bool needs { Native } {
 
 /// Without this a config that loops forever would outlive a supervisor that was killed.
 fn die_with_parent() needs { Native } { let _ = Native.prctl(1, std.sys.SIGKILL.to_u64()) }
+
+priv const CMSG_HEAD: u64 = 16
+priv const SCM_RIGHTS_HDR: u64 = 0x100000001
+priv const FDS_PER_RECV: u64 = 64
+priv const MSG_CTRUNC_FLAG: u64 = 0x8
+priv const MSG_DONTWAIT_FLAG: i32 = 0x40
+priv const MSG_NOSIGNAL_FLAG: i32 = 0x4000
+priv const MSG_CMSG_CLOEXEC_FLAG: i32 = 0x40000000
+
+/// Receives bytes and any `SCM_RIGHTS` file descriptors non-blockingly (`MSG_DONTWAIT | MSG_CMSG_CLOEXEC`).
+/// Returns whether the socket is still connected.
+fn receive_with_fds(fd: i32, mut into: std.bytes.Bytes, mut fds: Vec<i32>) -> bool needs { Native } {
+    let room = CMSG_HEAD + (FDS_PER_RECV * 4 + 7) / 8 * 8
+    let read_size: u64 = 65_536
+    let block = Native.malloc(16 + room + read_size)
+    if block == 0 { return false }
+    defer Native.free(block)
+
+    let iov = std.bytes.Bytes.with_capacity(16)
+    iov.push_u64_le(block + 16 + room)
+    iov.push_u64_le(read_size)
+    let _ = Native.write_bytes(block, iov.view_of(), 16)
+
+    let message: Vec<u64> = [0, 0, block, 1, block + 16, room, 0]
+    let n = Native.recvmsg(fd, mut message, MSG_DONTWAIT_FLAG | MSG_CMSG_CLOEXEC_FLAG)
+    if n <= 0 { return false }
+
+    let cmsg_len = std.num.min(message[5], room)
+    let received_fds: Vec<i32> = if cmsg_len >= CMSG_HEAD {
+        let ctrl: Vec<u8> = [0 for _ in 0..cmsg_len]
+        let _ = Native.read_bytes(mut ctrl, block + 16, cmsg_len)
+        parse_scm_rights(ctrl)
+    } else { [] }
+
+    if (message[6] & MSG_CTRUNC_FLAG) != 0 {
+        for rfd in received_fds { let _ = Native.close(rfd) }
+        return false
+    }
+
+    let chunk: Vec<u8> = [0 for _ in 0..n.to_u64()]
+    let _ = Native.read_bytes(mut chunk, block + 16 + room, n.to_u64())
+    into.push_bytes(chunk.view_of())
+    for rfd in received_fds { fds.push(rfd) }
+    true
+}
+
+/// Sends bytes with attached `SCM_RIGHTS` file descriptors non-blockingly. Returns bytes sent, or `<= 0`.
+fn send_once_with_fds(fd: i32, bytes: [u8], fds: [i32]) -> i64 needs { Native } {
+    let head = CMSG_HEAD + fds.len() * 4
+    let room = if fds.is_empty() { 0 } else { (head + 7) / 8 * 8 }
+    let block = Native.malloc(16 + room + bytes.len())
+    if block == 0 { return -1 }
+    defer Native.free(block)
+
+    let iov = std.bytes.Bytes.with_capacity(16)
+    iov.push_u64_le(block + 16 + room)
+    iov.push_u64_le(bytes.len())
+    let _ = Native.write_bytes(block, iov.view_of(), 16)
+
+    if !fds.is_empty() {
+        let control = std.bytes.Bytes.with_capacity(room)
+        control.push_u64_le(head)
+        control.push_u64_le(SCM_RIGHTS_HDR)
+        for f in fds { control.push_u32_le(f.to_u32()) }
+        control.resize(room, 0)
+        let _ = Native.write_bytes(block + 16, control.view_of(), room)
+    }
+    if !bytes.is_empty() {
+        let _ = Native.write_bytes(block + 16 + room, bytes, bytes.len())
+    }
+    let message: Vec<u64> = [0, 0, block, 1, if room == 0 { 0 } else { block + 16 }, room, 0]
+    Native.sendmsg(fd, message, MSG_DONTWAIT_FLAG | MSG_NOSIGNAL_FLAG)
+}
+
+priv fn parse_scm_rights(control: Vec<u8>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let at: u64 = 0
+    while at + CMSG_HEAD <= control.len() {
+        let len = std.bytes.load_u64_le(control, at)
+        if len < CMSG_HEAD || len > control.len() - at { break }
+        if std.bytes.load_u64_le(control, at + 8) == SCM_RIGHTS_HDR {
+            for i in 0..(len - CMSG_HEAD) / 4 {
+                out.push(std.bytes.load_i32_le(control, at + CMSG_HEAD + i * 4))
+            }
+        }
+        at += (len + 7) / 8 * 8
+    }
+    out
+}

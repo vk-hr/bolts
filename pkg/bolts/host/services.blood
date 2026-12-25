@@ -13,6 +13,7 @@ struct Services {
     battery: Option<bolts.services.Battery> = .None
     network: Option<bolts.services.Network> = .None
     bluetooth: Option<bolts.services.Bluetooth> = .None
+    power_profiles: Option<bolts.services.PowerProfiles> = .None
     polkit: Option<bolts.services.Polkit> = .None
     logind: Option<bolts.services.Session> = .None
     session_id: str = ""
@@ -93,6 +94,10 @@ fn Services.close(mut s: Services) needs { Native } {
         sess.close(mut s.system.connection)
         s.system.send()
     }
+    if s.power_profiles.take() is .Some(pp) {
+        pp.close(mut s.system.connection)
+        s.system.send()
+    }
     if s.bluetooth.take() is .Some(bt) {
         bt.close(mut s.system.connection)
         s.system.send()
@@ -110,6 +115,7 @@ fn Services.wake(mut s: Services, now: u64) needs { Native, std.os.Libc, std.sys
         s.battery = started("battery", try { bolts.services.Battery.new(mut s.system.connection)? })
         s.network = started("network", try { bolts.services.Network.new(mut s.system.connection)? })
         s.bluetooth = started("bluetooth", try { bolts.services.Bluetooth.new(mut s.system.connection)? })
+        s.power_profiles = started("power_profiles", try { bolts.services.PowerProfiles.new(mut s.system.connection)? })
         s.logind = started("session", try { bolts.services.Session.new(mut s.system.connection, s.session_id)? })
         s.start_system()
     }
@@ -163,8 +169,8 @@ fn Services.use(mut s: Services, enabled: bolts.settings.Services) needs { std.s
     if !enabled.tray_watcher && s.tray.take() is .Some(t) { t.close(mut s.session.connection); s.stale = true }
     if !enabled.polkit_agent && s.polkit.take() is .Some(pk) { pk.close(mut s.system.connection); s.stale = true }
     if s.clipboard.set_enabled(enabled.clipboard_history) { s.stale = true }
-    if s.session.fd >= 0 { s.start() }
-    if s.system.fd >= 0 { s.start_system() }
+    if s.session.fd() >= 0 { s.start() }
+    if s.system.fd() >= 0 { s.start_system() }
 }
 
 /// Starts session-bus services that should run and don't.
@@ -189,7 +195,7 @@ priv fn started<T>(name: str, move service: Result<T, dbus.Invalid>) -> Option<T
 }
 
 /// Reads what arrived on the system bus.
-fn Services.hear_system(mut s: Services, now: u64) needs { Native, std.sys.Stdio } {
+fn Services.hear_system(mut s: Services, now: u64, mut sleep: SleepInhibitor) needs { Native, std.sys.Env, std.sys.ProcSys, std.sys.Stdio } {
     let heard = s.system.hear(now)
     if s.battery.take() is .Some(b) {
         for e in heard.events { if b.handle(mut s.system.connection, e, now) { s.stale = true } }
@@ -202,6 +208,10 @@ fn Services.hear_system(mut s: Services, now: u64) needs { Native, std.sys.Stdio
     if s.bluetooth.take() is .Some(bt) {
         for e in heard.events { if bt.handle(mut s.system.connection, e, now) { s.stale = true } }
         s.bluetooth = .Some(bt)
+    }
+    if s.power_profiles.take() is .Some(pp) {
+        for e in heard.events { if pp.handle(mut s.system.connection, e, now) { s.stale = true } }
+        s.power_profiles = .Some(pp)
     }
     if s.polkit.take() is .Some(pk) {
         for e in heard.events { if pk.handle(mut s.system.connection, e, now) { s.stale = true } }
@@ -217,13 +227,16 @@ fn Services.hear_system(mut s: Services, now: u64) needs { Native, std.sys.Stdio
     }
     for e in heard.events {
         if s.brightness.handle(mut s.system.connection, e, now) { s.stale = true }
+        sleep.handle_dbus(mut s.system.connection, e)
     }
     if heard.lost {
         s.battery = .None
         if s.network.take() is .Some(net) { net.close(mut s.system.connection) }
         if s.bluetooth.take() is .Some(bt) { bt.close(mut s.system.connection) }
+        if s.power_profiles.take() is .Some(pp) { pp.close(mut s.system.connection) }
         if s.polkit.take() is .Some(pk) { pk.close(mut s.system.connection) }
         if s.logind.take() is .Some(sess) { sess.close(mut s.system.connection) }
+        sleep.on_dbus_lost()
         s.stale = true
     }
 }
@@ -283,6 +296,14 @@ fn Services.act(mut s: Services, action: bolts.Action, now: u64, current_brightn
         if bt.act(mut s.system.connection, action, now) { s.stale = true }
         s.bluetooth = .Some(bt)
     }
+    if s.power_profiles.take() is .Some(pp) {
+        if pp.act(mut s.system.connection, action) { s.stale = true }
+        s.power_profiles = .Some(pp)
+    }
+    if s.logind.take() is .Some(sess) {
+        let _ = sess.act(mut s.system.connection, action)
+        s.logind = .Some(sess)
+    }
     let polkit_effect = bolts.services.PolkitEffect.None
     if s.polkit.take() is .Some(pk) {
         polkit_effect = pk.act(mut s.system.connection, action, now)
@@ -315,7 +336,7 @@ fn Services.act_brightness(mut s: Services, action: bolts.Action, now: u64, curr
         }
         _ => .None
     }
-    if s.custom_backlight || s.system.fd < 0 {
+    if s.custom_backlight || s.system.fd() < 0 {
         let .Some(pct) = target else { return false }
         return s.brightness.write_sysfs_with(pct, now, |path, content| {
             try { std.sys.write_text(path, content)?; true } catch { std.sys.IoError { .. } => false }
@@ -384,6 +405,7 @@ priv fn Services.round(mut s: Services, now: u64, mut state: bolts.State, mut wi
     if s.tray is .Some(t) { t.fill(mut s.pictures, mut state) } else { state.tray = [] }
     if s.network is .Some(net) { net.fill(mut s.pictures, mut state) } else { state.network = bolts.Network {} }
     if s.bluetooth is .Some(bt) { bt.fill(mut s.pictures, mut state) } else { state.bluetooth = bolts.Bluetooth {} }
+    if s.power_profiles is .Some(pp) { pp.fill(mut s.pictures, mut state) } else { state.power_profiles = .None }
     if s.polkit is .Some(pk) { pk.fill(mut s.pictures, mut state) } else { state.polkit = .None }
 
     // Coordinate OSD between Audio and Brightness: most recent wins, clears after 1.5s.

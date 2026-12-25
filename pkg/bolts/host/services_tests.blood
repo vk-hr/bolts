@@ -31,12 +31,12 @@ test "a bus may be missing, refuse us, and come back" {
         assert b.connect(now)
         let daemon = std.sys.Unix.accept(listener)?
         std.sys.Net.close_quiet(move daemon)
-        assert b.hear(now).lost && b.fd == -1
+        assert b.hear(now).lost && b.fd() == -1
 
         // Nobody accepts, and there is no more room to wait. That must not make us wait either.
         let others: Vec<i32> = [connect_socket(path)?]
         while try { others.push(connect_socket(path)?); true } catch { std.os.Errno { .. } => false } {}
-        assert !b.connect(now + 30 * SECOND) && b.fd == -1
+        assert !b.connect(now + 30 * SECOND) && b.fd() == -1
         for fd in others { let _ = Native.close(fd) }
     }
 }
@@ -90,7 +90,7 @@ test "programs can name pictures, and nothing else" {
 test "a menu that closes is told to its program" {
     provide { std.sys.Host } {
         let h = Host {
-            config: "", library: bolts.library.Library.none(), actions: std.VecDeque.new(), link: Link.new(.None), services: Services.new(), inbox: bolts.control.Reader.new()
+            config: "", library: bolts.library.Library.none(), actions: std.VecDeque.new(), wm: WmLink.from_backend(.Wayland), services: Services.new(), inbox: bolts.control.Reader.new()
             state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
         }
         h.take(bolts.boundary.Reply { surfaces: [], actions: [.OpenMenu { item: "a" }], menus: ["a"] })

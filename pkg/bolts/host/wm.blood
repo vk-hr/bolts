@@ -1,0 +1,498 @@
+/// Multi-WM IPC and Wayland workspace/toplevel integration:
+/// auto-detects Niri (`$NIRI_SOCKET`), Sway/i3 (`$SWAYSOCK`), Hyprland (`$HYPRLAND_INSTANCE_SIGNATURE`),
+/// or falls back to generic Wayland `ext_workspace_v1` / `ext_foreign_toplevel_list_v1`.
+namespace bolts.host
+
+priv const WM_MAX_TEXT: u64 = 512
+
+@derive(Eq, Show)
+enum WmBackend {
+    Niri { path: str }
+    Sway { path: str }
+    Hyprland { event_path: str, cmd_path: str }
+    Wayland
+}
+
+/// Auto-detects the active window manager backend from environment values.
+fn detect_wm(niri_socket: Option<str>, sway_sock: Option<str>, hypr_sig: Option<str>, xdg_runtime: Option<str>) -> WmBackend {
+    if niri_socket is .Some(path) && !path.is_empty() {
+        return .Niri { path: path.clone() }
+    }
+    if sway_sock is .Some(path) && !path.is_empty() {
+        return .Sway { path: path.clone() }
+    }
+    if hypr_sig is .Some(sig) && !sig.is_empty() && xdg_runtime is .Some(dir) && !dir.is_empty() {
+        let base = std.path.join(std.path.join(dir, "hypr"), sig)
+        return .Hyprland {
+            event_path: std.path.join(base, ".socket2.sock")
+            cmd_path: std.path.join(base, ".socket.sock")
+        }
+    }
+    .Wayland
+}
+
+fn detect_wm_env() -> WmBackend needs { std.sys.Env } {
+    detect_wm(
+        std.sys.Env.var_non_empty("NIRI_SOCKET")
+        std.sys.Env.var_non_empty("SWAYSOCK")
+        std.sys.Env.var_non_empty("HYPRLAND_INSTANCE_SIGNATURE")
+        std.sys.Env.var_non_empty("XDG_RUNTIME_DIR")
+    )
+}
+
+/// Sway/i3 IPC link over [[SocketLink]].
+struct SwayLink {
+    socket: SocketLink
+    reader: sway.Reader
+    state: sway.State
+}
+
+fn SwayLink.new(path: str) -> SwayLink {
+    SwayLink {
+        socket: SocketLink.single("sway", .Some(path.clone()))
+        reader: sway.Reader.new()
+        state: sway.State {}
+    }
+}
+
+fn SwayLink.connect(mut l: SwayLink, now: u64, mut s: bolts.State) -> bool needs { Native, std.os.Libc, std.sys.Stdio } {
+    if !l.socket.connect(now) { return false }
+    l.reader = sway.Reader.new()
+    l.state = sway.State {}
+    l.socket.queue(sway.encode_get_workspaces().view_of())
+    l.socket.queue(sway.encode_get_tree().view_of())
+    l.socket.queue(sway.encode_subscribe(["workspace", "window"]).view_of())
+    l.socket.flush()
+    map_sway_state(l.state, mut s)
+}
+
+fn SwayLink.hear(mut l: SwayLink, now: u64, mut s: bolts.State) -> bool needs { Native, std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    if !l.socket.recv(now, mut bytes) {
+        l.reader = sway.Reader.new()
+        l.state = sway.State {}
+        return map_sway_state(l.state, mut s)
+    }
+    l.reader.feed(bytes.view_of())
+    while l.reader.next() is .Some(pkt) {
+        match move pkt {
+            .Invalid { reason } => {
+                l.socket.fail_with(now, reason)
+                l.reader = sway.Reader.new()
+                l.state = sway.State {}
+                return map_sway_state(l.state, mut s)
+            }
+            .Frame { kind, payload } => {
+                l.socket.mark_healthy()
+                try {
+                    l.state.apply_frame(kind, payload)?
+                } catch {
+                    std.json.Bad { .. } => std.sys.Stdio.eprintln("sway sent invalid JSON for frame $kind")
+                }
+            }
+        }
+    }
+    map_sway_state(l.state, mut s)
+}
+
+fn SwayLink.focus_workspace(mut l: SwayLink, id: u64) needs { Native } {
+    if !l.socket.is_connected() { return }
+    let cmd = sway_focus_command(l.state, id)
+    l.socket.queue(sway.encode_command(cmd).view_of())
+    l.socket.flush()
+}
+
+fn SwayLink.close(mut l: SwayLink) needs { Native } {
+    l.socket.close()
+}
+
+@derive(Copy, Eq)
+priv enum HyprQueryKind { Workspaces, Monitors, ActiveWindow, Dispatch }
+
+priv struct HyprAsked {
+    fd: i32
+    kind: HyprQueryKind
+    answer: std.bytes.Bytes
+}
+
+/// Hyprland IPC link: `.socket2.sock` via [[SocketLink]] for events + `.socket.sock` for queries/dispatches.
+struct HyprlandLink {
+    events: SocketLink
+    cmd_path: str
+    reader: hyprland.Reader
+    state: hyprland.State
+    asked: Vec<HyprAsked> = []
+}
+
+fn HyprlandLink.new(event_path: str, cmd_path: str) -> HyprlandLink {
+    HyprlandLink {
+        events: SocketLink.single("hyprland", .Some(event_path.clone()))
+        cmd_path: cmd_path.clone()
+        reader: hyprland.Reader.new()
+        state: hyprland.State {}
+    }
+}
+
+fn HyprlandLink.connect(mut l: HyprlandLink, now: u64, mut s: bolts.State) -> bool needs { Native, std.os.Libc, std.sys.Stdio } {
+    if !l.events.connect(now) { return false }
+    l.reader = hyprland.Reader.new()
+    l.state = hyprland.State {}
+    l.query(hyprland.encode_workspaces(), .Workspaces)
+    l.query(hyprland.encode_monitors(), .Monitors)
+    l.query(hyprland.encode_active_window(), .ActiveWindow)
+    map_hyprland_state(l.state, mut s)
+}
+
+fn HyprlandLink.hear(mut l: HyprlandLink, now: u64, mut s: bolts.State) -> bool needs { Native, std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    if !l.events.recv(now, mut bytes) {
+        l.reader = hyprland.Reader.new()
+        l.state = hyprland.State {}
+        return map_hyprland_state(l.state, mut s)
+    }
+    l.reader.feed(bytes.view_of())
+    while l.reader.next() is .Some(msg) {
+        match move msg {
+            .Event { event } => {
+                l.events.mark_healthy()
+                l.state.apply(move event)
+            }
+            .Invalid { reason, .. } => std.sys.Stdio.eprintln("hyprland sent an invalid event: $reason")
+            .Unknown { .. } => ()
+        }
+    }
+    map_hyprland_state(l.state, mut s)
+}
+
+priv fn HyprlandLink.query(mut l: HyprlandLink, request: str, kind: HyprQueryKind) needs { Native, std.os.Libc, std.sys.Stdio } {
+    let fd = connect_socket(l.cmd_path) catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("can't connect to hyprland command socket: ${std.sys.io_of(code, "").kind.message()}")
+            return
+        }
+    }
+    if send_all(fd, std.bytes.of_str(request)) {
+        l.asked.push(HyprAsked { fd, kind, answer: std.bytes.Bytes.new() })
+    } else {
+        let _ = Native.close(fd)
+    }
+}
+
+fn HyprlandLink.hear_answers(mut l: HyprlandLink, ready: [bool], mut s: bolts.State) -> bool needs { Native, std.sys.Stdio } {
+    let waiting: Vec<HyprAsked> = []
+    let any_applied = false
+    let i: u64 = 0
+    for a in mut l.asked {
+        let open = !ready[i] || receive(a.fd, mut a.answer)
+        i += 1
+        if open {
+            waiting.push(HyprAsked { fd: a.fd, kind: a.kind, answer: a.answer.clone() })
+            continue
+        }
+        let _ = Native.close(a.fd)
+        let bytes = a.answer.view_of()
+        match a.kind {
+            .Workspaces => {
+                try {
+                    l.state.apply_workspaces(hyprland.decode_workspaces(bytes)?)
+                    any_applied = true
+                } catch { std.json.Bad { .. } => std.sys.Stdio.eprintln("hyprland sent invalid workspaces JSON") }
+            }
+            .Monitors => {
+                try {
+                    l.state.apply_monitors(hyprland.decode_monitors(bytes)?)
+                    any_applied = true
+                } catch { std.json.Bad { .. } => std.sys.Stdio.eprintln("hyprland sent invalid monitors JSON") }
+            }
+            .ActiveWindow => {
+                try {
+                    l.state.apply_active_window(hyprland.decode_active_window(bytes)?)
+                    any_applied = true
+                } catch { std.json.Bad { .. } => std.sys.Stdio.eprintln("hyprland sent invalid activewindow JSON") }
+            }
+            .Dispatch => ()
+        }
+    }
+    l.asked = move waiting
+    if any_applied { map_hyprland_state(l.state, mut s) } else { false }
+}
+
+fn HyprlandLink.focus_workspace(mut l: HyprlandLink, id: u64) needs { Native, std.os.Libc, std.sys.Stdio } {
+    l.query(hyprland.encode_dispatch_workspace(id.to_i64()), .Dispatch)
+}
+
+fn HyprlandLink.close(mut l: HyprlandLink) needs { Native } {
+    l.events.close()
+    for a in std.mem.take(mut l.asked) { let _ = Native.close(a.fd) }
+}
+
+@derive(Copy, Eq, Show)
+priv enum WmKind { Niri, Sway, Hyprland, Wayland }
+
+/// Unified window-manager IPC + Wayland protocol link.
+struct WmLink {
+    kind: WmKind = .Wayland
+    niri: Option<Link> = .None
+    sway: Option<SwayLink> = .None
+    hyprland: Option<HyprlandLink> = .None
+}
+
+fn WmLink.detect() -> WmLink needs { std.sys.Env } {
+    WmLink.from_backend(detect_wm_env())
+}
+
+fn WmLink.from_backend(backend: WmBackend) -> WmLink {
+    match backend {
+        .Niri { path } => WmLink { kind: .Niri, niri: .Some(Link.new(.Some(path.clone()))) }
+        .Sway { path } => WmLink { kind: .Sway, sway: .Some(SwayLink.new(path)) }
+        .Hyprland { event_path, cmd_path } => WmLink { kind: .Hyprland, hyprland: .Some(HyprlandLink.new(event_path, cmd_path)) }
+        .Wayland => WmLink { kind: .Wayland }
+    }
+}
+
+fn WmLink.wake_at(w: WmLink) -> Option<u64> {
+    if w.niri is .Some(l) { return l.wake_at() }
+    if w.sway is .Some(l) { return l.socket.wake_at() }
+    if w.hyprland is .Some(l) { return l.events.wake_at() }
+    .None
+}
+
+fn WmLink.poll_fd(w: WmLink) -> i32 {
+    if w.niri is .Some(l) { return l.events }
+    if w.sway is .Some(l) { return l.socket.fd }
+    if w.hyprland is .Some(l) { return l.events.fd }
+    -1
+}
+
+fn WmLink.wants_write(w: WmLink) -> bool {
+    if w.sway is .Some(l) { return l.socket.wants_write() }
+    false
+}
+
+fn WmLink.send(mut w: WmLink) needs { Native } {
+    if w.sway.take() is .Some(l) {
+        l.socket.flush()
+        w.sway = .Some(l)
+    }
+}
+
+fn WmLink.connect(mut w: WmLink, now: u64, mut s: bolts.State) -> bool needs { Native, std.os.Libc, std.sys.Unix, std.sys.Stdio } {
+    if w.niri.take() is .Some(l) {
+        let changed = l.connect(now, mut s)
+        w.niri = .Some(l)
+        return changed
+    }
+    if w.sway.take() is .Some(l) {
+        let changed = l.connect(now, mut s)
+        w.sway = .Some(l)
+        return changed
+    }
+    if w.hyprland.take() is .Some(l) {
+        let changed = l.connect(now, mut s)
+        w.hyprland = .Some(l)
+        return changed
+    }
+    false
+}
+
+fn WmLink.hear(mut w: WmLink, now: u64, mut s: bolts.State) -> bool needs { Native, std.sys.Stdio } {
+    if w.niri.take() is .Some(l) {
+        let changed = l.hear(now, mut s)
+        w.niri = .Some(l)
+        return changed
+    }
+    if w.sway.take() is .Some(l) {
+        let changed = l.hear(now, mut s)
+        w.sway = .Some(l)
+        return changed
+    }
+    if w.hyprland.take() is .Some(l) {
+        let changed = l.hear(now, mut s)
+        w.hyprland = .Some(l)
+        return changed
+    }
+    false
+}
+
+fn WmLink.asked_fds(w: WmLink, mut fds: Vec<Wait>) {
+    if w.niri is .Some(l) {
+        for a in l.asked { fds.push(Wait { fd: a.fd }) }
+    } else if w.hyprland is .Some(l) {
+        for a in l.asked { fds.push(Wait { fd: a.fd }) }
+    }
+}
+
+fn WmLink.hear_answers(mut w: WmLink, ready: [bool], mut s: bolts.State) -> bool needs { Native, std.sys.Stdio } {
+    if w.niri.take() is .Some(l) {
+        l.hear_answers(ready)
+        w.niri = .Some(l)
+        return false
+    }
+    if w.hyprland.take() is .Some(l) {
+        let changed = l.hear_answers(ready, mut s)
+        w.hyprland = .Some(l)
+        return changed
+    }
+    false
+}
+
+fn WmLink.act(mut w: WmLink, action: bolts.Action, mut windows: bolts.windows.Windows) needs { Native, std.os.Libc, std.sys.Unix, std.sys.Stdio } {
+    if w.niri.take() is .Some(l) {
+        if bolts.services.niri_request(action) is .Some(request) { l.ask(request) }
+        w.niri = .Some(l)
+        return
+    }
+    if w.sway.take() is .Some(l) {
+        if action is .FocusWorkspace { id } { l.focus_workspace(id) }
+        w.sway = .Some(l)
+        return
+    }
+    if w.hyprland.take() is .Some(l) {
+        if action is .FocusWorkspace { id } { l.focus_workspace(id) }
+        w.hyprland = .Some(l)
+        return
+    }
+    if action is .FocusWorkspace { id } {
+        windows.activate_wm_workspace(id) catch {
+            e => std.sys.Stdio.eprintln("workspace activation failed: $e")
+        }
+    }
+}
+
+/// Syncs `state.toplevels` from `ext_foreign_toplevel_list_v1` (always, for every backend),
+/// and `state.workspaces` from `ext_workspace_v1` when using the Wayland fallback backend.
+fn WmLink.sync_wayland(w: WmLink, mut windows: bolts.windows.Windows, mut s: bolts.State) -> bool {
+    let _ = windows.wm_changed()
+    let changed = false
+    if w.kind == .Wayland && windows.has_wm_workspaces() {
+        if map_wayland_workspaces(windows.wm_workspaces(), mut s) { changed = true }
+    }
+    if map_wayland_toplevels(windows.wm_toplevels(), mut s) { changed = true }
+    changed
+}
+
+fn WmLink.close(mut w: WmLink) needs { Native } {
+    if w.niri.take() is .Some(l) {
+        if l.events >= 0 { let _ = Native.close(l.events) }
+        for a in std.mem.take(mut l.asked) { let _ = Native.close(a.fd) }
+    }
+    if w.sway.take() is .Some(l) { l.close() }
+    if w.hyprland.take() is .Some(l) { l.close() }
+}
+
+/// Maps `sway.State` into `bolts.State.workspaces` and `bolts.State.window`.
+fn map_sway_state(sway_state: sway.State, mut s: bolts.State) -> bool {
+    let workspaces: Vec<bolts.Workspace> = []
+    let i: u64 = 0
+    for w in sway_state.workspaces {
+        let index: u64 = if w.num > 0 { w.num.to_u64() } else { i + 1 }
+        let id: u64 = if w.num > 0 { w.num.to_u64() } else { 1_000_000 + i + 1 }
+        workspaces.push(bolts.Workspace {
+            id
+            index
+            name: if !w.name.is_empty() { .Some(cut_wm_text(w.name)) } else { .None }
+            output: if !w.output.is_empty() { .Some(w.output.clone()) } else { .None }
+            active: w.visible
+            focused: w.focused
+            urgent: w.urgent
+        })
+        i += 1
+    }
+    let window: Option<bolts.Window> = if sway_state.focused_window is .Some(w) {
+        .Some(bolts.Window {
+            title: cut_wm_text(w.name.clone() ?? "")
+            app: cut_wm_text(w.app_id.clone() ?? "")
+        })
+    } else { .None }
+    if s.workspaces == workspaces && s.window == window { return false }
+    s.workspaces = workspaces
+    s.window = window
+    true
+}
+
+/// Builds the Sway `RUN_COMMAND` string for focusing workspace `id`.
+fn sway_focus_command(sway_state: sway.State, id: u64) -> str {
+    let i: u64 = 0
+    for w in sway_state.workspaces {
+        let ws_id: u64 = if w.num > 0 { w.num.to_u64() } else { 1_000_000 + i + 1 }
+        if ws_id == id {
+            if w.num >= 0 { return "workspace number ${w.num}" }
+            return "workspace \"${w.name.replace("\"", "\\\"")}\""
+        }
+        i += 1
+    }
+    "workspace number $id"
+}
+
+/// Maps `hyprland.State` into `bolts.State.workspaces` and `bolts.State.window`.
+fn map_hyprland_state(hypr_state: hyprland.State, mut s: bolts.State) -> bool {
+    let workspaces: Vec<bolts.Workspace> = []
+    let i: u64 = 0
+    for w in hypr_state.workspaces {
+        let id: u64 = if w.id > 0 { w.id.to_u64() } else { 1_000_000 + i + 1 }
+        let index: u64 = if w.id > 0 { w.id.to_u64() } else { i + 1 }
+        workspaces.push(bolts.Workspace {
+            id
+            index
+            name: if !w.name.is_empty() { .Some(cut_wm_text(w.name)) } else { .None }
+            output: if !w.monitor.is_empty() { .Some(w.monitor.clone()) } else { .None }
+            active: w.focused
+            focused: w.focused
+            urgent: w.urgent
+        })
+        i += 1
+    }
+    let window: Option<bolts.Window> = if hypr_state.active_window is .Some(w) {
+        .Some(bolts.Window {
+            title: cut_wm_text(w.title)
+            app: cut_wm_text(w.class)
+        })
+    } else { .None }
+    if s.workspaces == workspaces && s.window == window { return false }
+    s.workspaces = workspaces
+    s.window = window
+    true
+}
+
+/// Maps generic Wayland `ext_workspace_v1` workspaces into `bolts.State.workspaces`.
+fn map_wayland_workspaces(wms: Vec<bolts.windows.WmWorkspace>, mut s: bolts.State) -> bool {
+    let workspaces: Vec<bolts.Workspace> = []
+    let idx: u64 = 1
+    for ws in wms {
+        if ws.hidden { continue }
+        workspaces.push(bolts.Workspace {
+            id: ws.id
+            index: idx
+            name: if !ws.name.is_empty() { .Some(cut_wm_text(ws.name)) } else { .None }
+            output: ws.output.clone()
+            active: ws.active
+            focused: ws.active
+            urgent: ws.urgent
+        })
+        idx += 1
+    }
+    if s.workspaces == workspaces { return false }
+    s.workspaces = workspaces
+    true
+}
+
+/// Maps `ext_foreign_toplevel_list_v1` toplevels into `bolts.State.toplevels`,
+/// marking a toplevel focused when it matches `s.window`.
+fn map_wayland_toplevels(tls: Vec<bolts.windows.WmToplevel>, mut s: bolts.State) -> bool {
+    let out: Vec<bolts.Toplevel> = []
+    for tl in tls {
+        let title = cut_wm_text(tl.title)
+        let app = cut_wm_text(tl.app)
+        let focused = if s.window is .Some(w) {
+            (!w.title.is_empty() || !w.app.is_empty()) && w.title == title && w.app == app
+        } else { false }
+        out.push(bolts.Toplevel { id: tl.id.clone(), title, app, focused })
+    }
+    if s.toplevels == out { return false }
+    s.toplevels = out
+    true
+}
+
+priv fn cut_wm_text(text: str) -> str {
+    text[0..text.floor_char_boundary(WM_MAX_TEXT)].clone()
+}
