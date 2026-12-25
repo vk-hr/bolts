@@ -13,10 +13,20 @@ const UPOWER_PATH: str = "/org/freedesktop/UPower"
 
 // --- Fake bus for unit tests ---
 
+@derive(Eq, Show)
+struct CallRecord {
+    to: str
+    path: str
+    interface: str
+    member: str
+    body: Vec<dbus.Value>
+}
+
 struct FakeBus {
     bus: dbus.Connection
     owners: Vec<(str, str)> = []
     upower_lid: Option<bool> = .None
+    calls: Vec<CallRecord> = []
 }
 
 fn FakeBus.new() -> FakeBus fails { dbus.Ended } {
@@ -89,7 +99,10 @@ priv fn FakeBus.answer(mut f: FakeBus, m: dbus.Message) fails { dbus.Invalid } {
                 ok = false
             }
         }
-        _ => ok = false
+        _ => {
+            f.calls.push(CallRecord { to: m.to.clone(), path: m.path.clone(), interface: m.interface.clone(), member: m.member.clone(), body: m.body.clone() })
+            ok = true
+        }
     }
     let reply = dbus.Message {
         kind: if ok { .Return } else { .Error }
@@ -193,11 +206,58 @@ test "initial LidIsClosed=true does not spuriously emit LidClosed, and services 
     let _ = f.events()?
 }
 
+test "Session.act calls login1.Manager power methods only when login1 is owned" {
+    let f = FakeBus.new()?
+    let s = bolts.services.Session.new(mut f.bus)?
+    let _ = drain(mut f, mut s)?
+
+    // login1 not owned -> all power actions return false and send nothing.
+    assert !s.act(mut f.bus, .Suspend)
+    assert !s.act(mut f.bus, .Hibernate)
+    assert !s.act(mut f.bus, .Reboot)
+    assert !s.act(mut f.bus, .PowerOff)
+    assert !s.act(mut f.bus, .Lock)
+    let _ = drain(mut f, mut s)?
+    assert f.calls.is_empty()
+
+    // login1 appears -> Suspend, Hibernate, Reboot, PowerOff send Manager.<Method>(true).
+    f.own(LOGIN1, ":1.77")?
+    let _ = drain(mut f, mut s)?
+
+    assert s.act(mut f.bus, .Suspend)
+    assert s.act(mut f.bus, .Hibernate)
+    assert s.act(mut f.bus, .Reboot)
+    assert s.act(mut f.bus, .PowerOff)
+    assert !s.act(mut f.bus, .Lock)
+    let _ = drain(mut f, mut s)?
+
+    assert f.calls == [
+        CallRecord { to: ":1.77", path: LOGIN1_PATH.clone(), interface: LOGIN1_MANAGER.clone(), member: "Suspend", body: [.Bool(true)] }
+        CallRecord { to: ":1.77", path: LOGIN1_PATH.clone(), interface: LOGIN1_MANAGER.clone(), member: "Hibernate", body: [.Bool(true)] }
+        CallRecord { to: ":1.77", path: LOGIN1_PATH.clone(), interface: LOGIN1_MANAGER.clone(), member: "Reboot", body: [.Bool(true)] }
+        CallRecord { to: ":1.77", path: LOGIN1_PATH.clone(), interface: LOGIN1_MANAGER.clone(), member: "PowerOff", body: [.Bool(true)] }
+    ]
+
+    // login1 disappears -> rejected again.
+    f.calls.clear()
+    f.own(LOGIN1, "")?
+    let _ = drain(mut f, mut s)?
+    assert !s.act(mut f.bus, .PowerOff)
+    let _ = drain(mut f, mut s)?
+    assert f.calls.is_empty()
+}
+
 // --- Real dbus-daemon integration test ---
 
 priv fn serve_login1(mut c: bolts.services.battery_tests.Client) fails { dbus.Invalid } {
     c.bus.export(LOGIN1_PATH, dbus.Interface {
         name: LOGIN1_MANAGER.clone()
+        methods: [
+            dbus.Method { name: "Suspend", takes: [("interactive", "b")] }
+            dbus.Method { name: "Hibernate", takes: [("interactive", "b")] }
+            dbus.Method { name: "Reboot", takes: [("interactive", "b")] }
+            dbus.Method { name: "PowerOff", takes: [("interactive", "b")] }
+        ]
         signals: [dbus.SignalSpec { name: "PrepareForSleep", args: [("start", "b")] }]
     })?
     c.bus.export(SESSION_PATH, dbus.Interface {
@@ -302,5 +362,20 @@ test "real dbus-daemon: logind PrepareForSleep/Lock, UPower LidIsClosed, spoof r
         upower_new.bus.set_property(UPOWER_PATH, UPOWER, "LidIsClosed", .Bool(true))?
         let evs = pump_session(mut shell, mut login1_new, mut upower_new, mut svc)?
         assert evs.contains(.Lock) && evs.contains(.LidClosed)
+
+        // Session.act sends Suspend/Reboot to the restarted logind over the real bus.
+        assert svc.act(mut shell.bus, .Suspend)
+        assert svc.act(mut shell.bus, .Reboot)
+        let received: Vec<(str, Vec<dbus.Value>)> = []
+        for _ in 0..6 {
+            for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e) }
+            for e in login1_new.settle()? {
+                if e is .Call { message } {
+                    received.push((message.member.clone(), message.body.clone()))
+                    login1_new.bus.reply(message, [])?
+                }
+            }
+        }
+        assert received == [("Suspend", [.Bool(true)]), ("Reboot", [.Bool(true)])]
     }
 }

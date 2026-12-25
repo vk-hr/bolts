@@ -1,0 +1,117 @@
+/// Power profile control from `org.freedesktop.UPower.PowerProfiles` (falling back to
+/// `net.hadess.PowerProfiles`).
+namespace bolts.services
+
+priv const PPD_UPOWER_NAME: str = "org.freedesktop.UPower.PowerProfiles"
+priv const PPD_UPOWER_PATH: str = "/org/freedesktop/UPower/PowerProfiles"
+priv const PPD_HADESS_NAME: str = "net.hadess.PowerProfiles"
+priv const PPD_HADESS_PATH: str = "/net/hadess/PowerProfiles"
+priv const PPD_PROPERTIES: str = "org.freedesktop.DBus.Properties"
+
+/// Owns `power_profiles` in [[bolts.State]]. Make a new one on every connection to the system bus.
+pub struct PowerProfiles {
+    priv upower: dbus.Remote
+    priv hadess: dbus.Remote
+    priv shown: Option<bolts.PowerProfiles> = .None
+}
+
+/// Follows `org.freedesktop.UPower.PowerProfiles` and falls back to `net.hadess.PowerProfiles`
+/// when only the legacy bus name is present.
+pub fn PowerProfiles.new(mut bus: dbus.Connection) -> PowerProfiles fails { dbus.Invalid } {
+    let upower = dbus.Remote.new(mut bus, PPD_UPOWER_NAME, PPD_UPOWER_PATH, PPD_UPOWER_NAME)?
+    let hadess = dbus.Remote.new(mut bus, PPD_HADESS_NAME, PPD_HADESS_PATH, PPD_HADESS_NAME)?
+    PowerProfiles { upower, hadess }
+}
+
+/// Stops following both power-profiles-daemon bus names.
+pub fn PowerProfiles.close(move p: PowerProfiles, mut bus: dbus.Connection) {
+    p.upower.close(mut bus)
+    p.hadess.close(mut bus)
+}
+
+/// Takes in an event of the connection. Returns whether [[PowerProfiles.fill]] gives something else now.
+pub fn PowerProfiles.handle(mut p: PowerProfiles, mut bus: dbus.Connection, event: dbus.Event, _now: u64) -> bool {
+    let u_changed = p.upower.handle(mut bus, event)
+    let h_changed = p.hadess.handle(mut bus, event)
+    if !u_changed && !h_changed { return false }
+    if event is .Signal { .. } {
+        if u_changed && p.upower.failure() is .Some(_) { p.upower.refresh(mut bus) }
+        if h_changed && p.hadess.failure() is .Some(_) { p.hadess.refresh(mut bus) }
+    }
+    let now: Option<bolts.PowerProfiles> = match read_profiles(p.upower) {
+        .Some(v) => .Some(v)
+        .None => read_profiles(p.hadess)
+    }
+    if now == p.shown { return false }
+    p.shown = move now
+    true
+}
+
+pub fn PowerProfiles.fill(p: PowerProfiles, mut _pictures: Pictures, mut state: bolts.State) {
+    state.power_profiles = p.shown.clone()
+}
+
+/// Handles [[bolts.Action.SetPowerProfile]] via `org.freedesktop.DBus.Properties.Set`.
+/// Returns `true` if a D-Bus request was sent.
+pub fn PowerProfiles.act(mut p: PowerProfiles, mut bus: dbus.Connection, action: bolts.Action) -> bool {
+    let .SetPowerProfile { profile } = action else { return false }
+    let (to, path, iface) = if p.upower.is_ready() && p.upower.failure() is .None && p.upower.owner() is .Some(owner) {
+        (owner.to_owned(), PPD_UPOWER_PATH.clone(), PPD_UPOWER_NAME.clone())
+    } else if p.hadess.is_ready() && p.hadess.failure() is .None && p.hadess.owner() is .Some(owner) {
+        (owner.to_owned(), PPD_HADESS_PATH.clone(), PPD_HADESS_NAME.clone())
+    } else {
+        return false
+    }
+    let serial = bus.call(dbus.Call {
+        to
+        path
+        interface: PPD_PROPERTIES.clone()
+        member: "Set"
+        body: [
+            .Str(iface)
+            .Str("ActiveProfile")
+            dbus.variant(.Str(profile_name(profile)))
+        ]
+    }) catch { dbus.Invalid { .. } => return false }
+    bus.forget(serial)
+    true
+}
+
+priv fn read_profiles(remote: dbus.Remote) -> Option<bolts.PowerProfiles> {
+    if !remote.is_ready() || remote.failure() is .Some(_) { return .None }
+    let active_str = remote.get("ActiveProfile")?.str()?
+    let active = parse_profile(active_str)?
+    let available: Vec<bolts.PowerProfile> = []
+    if remote.get("Profiles") is .Some(v) && v.items() is .Some(items) {
+        for item in items {
+            if item.get("Profile") is .Some(pv) && pv.str() is .Some(name) {
+                if parse_profile(name) is .Some(prof) && !available.contains(prof) {
+                    available.push(prof)
+                }
+            }
+        }
+    }
+    let degraded: Option<str> = if remote.get("PerformanceDegraded") is .Some(v) && v.str() is .Some(reason) && !reason.is_empty() {
+        .Some(reason.to_owned())
+    } else {
+        .None
+    }
+    .Some(bolts.PowerProfiles { active, available, degraded })
+}
+
+priv fn parse_profile(name: str) -> Option<bolts.PowerProfile> {
+    match name {
+        "power-saver" => .Some(.PowerSaver)
+        "balanced" => .Some(.Balanced)
+        "performance" => .Some(.Performance)
+        _ => .None
+    }
+}
+
+priv fn profile_name(profile: bolts.PowerProfile) -> str {
+    match profile {
+        .PowerSaver => "power-saver"
+        .Balanced => "balanced"
+        .Performance => "performance"
+    }
+}

@@ -32,6 +32,15 @@ pub struct Node {
     pub channels: u32
 }
 
+/// A tracked PipeWire link between two nodes.
+@derive(Eq, Show, Copy)
+pub struct LinkInfo {
+    /// Global PipeWire object ID of the link.
+    pub id: u32
+    pub output_node: u32
+    pub input_node: u32
+}
+
 /// High-level events produced by [[Connection.next]].
 @derive(Eq, Show)
 pub enum Event {
@@ -43,6 +52,10 @@ pub enum Event {
     NodeChanged { id: u32 }
     /// A tracked node was removed.
     NodeRemoved { id: u32 }
+    /// A tracked link was added or updated.
+    LinkChanged { id: u32 }
+    /// A tracked link was removed.
+    LinkRemoved { id: u32 }
     /// The default sink or source changed.
     DefaultChanged
     /// The server reported a protocol error on an object.
@@ -98,6 +111,7 @@ pub struct Connection {
     initial_sync_seq: u32
     synced: bool
     nodes: Map<u32, Node>
+    links: Map<u32, LinkInfo>
     proxy_to_global: Map<u32, u32>
     global_to_proxy: Map<u32, u32>
     metadata_global_id: Option<u32>
@@ -120,6 +134,7 @@ pub fn Connection.new(app_name: str) -> Connection {
         initial_sync_seq: 0
         synced: false
         nodes: Map.new()
+        links: Map.new()
         proxy_to_global: Map.new()
         global_to_proxy: Map.new()
         metadata_global_id: .None
@@ -204,6 +219,45 @@ pub fn Connection.sources(c: Connection) -> Vec<Node> {
 /// Returns a snapshot of all tracked playback streams, ordered by global ID.
 pub fn Connection.streams(c: Connection) -> Vec<Node> {
     c.nodes_of_kind(.Stream)
+}
+
+/// Returns a snapshot of all tracked PipeWire links, ordered by global ID.
+pub fn Connection.links(c: Connection) -> Vec<LinkInfo> {
+    let out: Vec<LinkInfo> = []
+    for k in c.links.keys_view() {
+        if c.links.lookup(k) is .Some(link) {
+            out.push(link)
+        }
+    }
+    out.sort_by { a, b =>
+        if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+/// Queues a `Core.CreateObject("link-factory", "PipeWire:Interface:Link", 3, props, new_id)`
+/// request to connect `output_node` to `input_node`.
+pub fn Connection.create_link(mut c: Connection, output_node: u32, input_node: u32) {
+    let proxy_id = c.alloc_proxy()
+    let props = encode_dict([
+        ("link.output.node", "$output_node")
+        ("link.input.node", "$input_node")
+        ("object.linger", "false")
+    ])
+    c.send_frame(ID_CORE, CORE_METHOD_CREATE_OBJECT, .Struct([
+        .String("link-factory")
+        .String(INTERFACE_LINK.clone())
+        .Int(VERSION_LINK.to_i32())
+        props
+        .Int(proxy_id.to_i32())
+    ]))
+}
+
+/// Queues a `Registry.DestroyGlobal(id)` request to remove a PipeWire link by its global ID.
+pub fn Connection.destroy_link(mut c: Connection, id: u32) {
+    c.send_frame(c.registry_id, REGISTRY_METHOD_DESTROY, .Struct([.Int(id.to_i32())]))
 }
 
 /// Looks up a tracked node by its global ID.
@@ -420,6 +474,17 @@ priv fn Connection.handle_registry(mut c: Connection, frame: Frame) -> Option<Ev
                 ]))
                 return .Some(.NodeChanged { id: global_id })
             }
+            if iface == INTERFACE_LINK {
+                let out_s = props.lookup("link.output.node") ?? ""
+                let in_s = props.lookup("link.input.node") ?? ""
+                if parse_u32_str(out_s) is .Some(output_node) && parse_u32_str(in_s) is .Some(input_node) {
+                    if c.links.len() < 512 || c.links.contains(global_id) {
+                        c.links.insert(global_id, LinkInfo { id: global_id, output_node, input_node })
+                        return .Some(.LinkChanged { id: global_id })
+                    }
+                }
+                return .None
+            }
             if iface == INTERFACE_METADATA {
                 let meta_name = props.lookup("metadata.name") ?? ""
                 if meta_name == "default" && c.metadata_proxy_id.is_none() {
@@ -459,6 +524,9 @@ priv fn Connection.handle_registry(mut c: Connection, frame: Frame) -> Option<Ev
                     c.send_frame(ID_CORE, CORE_METHOD_DESTROY, .Struct([.Int(proxy_id.to_i32())]))
                 }
                 return .Some(.NodeRemoved { id: global_id })
+            }
+            if c.links.remove(global_id).is_some() {
+                return .Some(.LinkRemoved { id: global_id })
             }
             .None
         }
@@ -677,4 +745,14 @@ priv fn parse_default_json_name(raw: str) -> Option<str> {
         std.json.Bad { .. } => return .None
     }
     if decoded.name.is_empty() { .None } else { .Some(decoded.name) }
+}
+
+priv fn parse_u32_str(raw: str) -> Option<u32> {
+    if raw.is_empty() { return .None }
+    let val = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if val > std.u32.MAX.to_u64() { return .None }
+    .Some(val.to_u32())
 }

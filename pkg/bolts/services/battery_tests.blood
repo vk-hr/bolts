@@ -20,6 +20,10 @@ struct Fake {
     owners: Vec<(str, str)> = []
     /// What `GetAll` says, by owner and interface. An error if it isn't here.
     objects: Vec<(str, str, dbus.Value)> = []
+    /// What `GetAll` says for a specific `(owner, path, interface)`. Checked before `objects`.
+    path_objects: Vec<(str, str, str, dbus.Value)> = []
+    /// Paths returned by `org.freedesktop.UPower.EnumerateDevices`.
+    device_paths: Vec<str> = []
     /// All other calls, with who gets them.
     calls: Vec<str> = []
 }
@@ -63,8 +67,16 @@ priv fn Fake.answer(mut f: Fake, m: dbus.Message) fails { dbus.Invalid } {
             known = !body.is_empty()
         }
         "GetAll" => {
-            for (owner, interface, properties) in f.objects { if owner == m.to && interface == first { body.push(properties.clone()) } }
+            for (owner, path, interface, properties) in f.path_objects {
+                if owner == m.to && path == m.path && interface == first { body.push(properties.clone()) }
+            }
+            if body.is_empty() {
+                for (owner, interface, properties) in f.objects { if owner == m.to && interface == first { body.push(properties.clone()) } }
+            }
             known = !body.is_empty()
+        }
+        "EnumerateDevices" => {
+            body.push(.Array { of: "o", items: [.Path(p.clone()) for p in f.device_paths] })
         }
         member => {
             f.calls.push("${m.to} $member ${[(v.str() ?? "").to_owned() for v in m.body]}")
@@ -86,6 +98,12 @@ fn Fake.own(mut f: Fake, name: str, owner: str) fails { dbus.Invalid } {
 /// A program says what changed.
 fn Fake.change(mut f: Fake, owner: str, path: str, interface: str, move changed: Vec<(str, dbus.Value)>) fails { dbus.Invalid } {
     let m = dbus.Message { kind: .Signal, serial: 1, sender: owner.clone(), path: path.clone(), interface: PROPERTIES.clone(), member: "PropertiesChanged", body: [.Str(interface.clone()), dbus.dict(move changed), dbus.strs([])] }
+    f.bus.feed(m.encode(.Little)?.view_of())
+}
+
+/// Emits a signal from `owner` on `path`/`interface`/`member`.
+fn Fake.signal(mut f: Fake, owner: str, path: str, interface: str, member: str, move body: Vec<dbus.Value>) fails { dbus.Invalid } {
+    let m = dbus.Message { kind: .Signal, serial: 1, sender: owner.clone(), path: path.clone(), interface: interface.clone(), member: member.clone(), body }
     f.bus.feed(m.encode(.Little)?.view_of())
 }
 
@@ -168,6 +186,13 @@ fn shown(b: bolts.services.Battery) -> Option<bolts.Battery> {
     let pictures = bolts.services.Pictures.new()
     b.fill(mut pictures, mut s)
     s.battery
+}
+
+fn shown_devices(b: bolts.services.Battery) -> Vec<bolts.PowerDevice> {
+    let s = empty()
+    let pictures = bolts.services.Pictures.new()
+    b.fill(mut pictures, mut s)
+    s.power_devices
 }
 
 /// The shown battery after UPower says this.
@@ -278,4 +303,72 @@ test "a real bus: UPower comes, changes, ends and returns, and so does the bus" 
             }
         }
     }
+}
+
+priv fn power_dev_props(dev_type: u32, present: bool, model: str, native_path: str, percent: f64, state: u32) -> Vec<(str, dbus.Value)> {
+    [
+        ("Type", .Uint32(dev_type))
+        ("IsPresent", .Bool(present))
+        ("Model", .Str(model.clone()))
+        ("NativePath", .Str(native_path.clone()))
+        ("Percentage", .Double(percent))
+        ("State", .Uint32(state))
+    ]
+}
+
+test "tracks individual power_devices alongside aggregated battery and filters LinePower/absent" {
+    let f = Fake.new()?
+    f.owners.push((UPOWER.clone(), ":1.5"))
+    let ac_path = "/org/freedesktop/UPower/devices/line_power_AC"
+    let bat_path = "/org/freedesktop/UPower/devices/battery_BAT0"
+    let mouse_path = "/org/freedesktop/UPower/devices/mouse_hidpp_0"
+    let kb_path = "/org/freedesktop/UPower/devices/keyboard_0"
+    let headset_path = "/org/freedesktop/UPower/devices/headset_0"
+    let absent_path = "/org/freedesktop/UPower/devices/battery_BAT1"
+
+    f.device_paths = [ac_path.clone(), bat_path.clone(), mouse_path.clone(), kb_path.clone(), absent_path.clone()]
+    f.path_objects = [
+        (":1.5", AT.clone(), DEVICE.clone(), dbus.dict(device(80.0, 2, 3600, 0)))
+        (":1.5", ac_path.clone(), DEVICE.clone(), dbus.dict(power_dev_props(1, true, "AC", "AC0", 100.0, 4)))
+        (":1.5", bat_path.clone(), DEVICE.clone(), dbus.dict(power_dev_props(2, true, "L19C4P71", "BAT0", 80.0, 2)))
+        (":1.5", mouse_path.clone(), DEVICE.clone(), dbus.dict(power_dev_props(5, true, "MX Master 3S", "hidpp_battery_0", 65.4, 2)))
+        (":1.5", kb_path.clone(), DEVICE.clone(), dbus.dict(power_dev_props(6, true, "", "hid-kb0", 92.6, 1)))
+        (":1.5", absent_path.clone(), DEVICE.clone(), dbus.dict(power_dev_props(2, false, "EmptySlot", "BAT1", 0.0, 0)))
+    ]
+
+    let b = bolts.services.Battery.new(mut f.bus)?
+    assert run(mut f, mut b)?
+    assert shown(b) == .Some(bolts.Battery { percent: 80, charge: .Discharging, minutes: .Some(60) })
+    assert shown_devices(b) == [
+        bolts.PowerDevice { id: bat_path.clone(), name: "L19C4P71", kind: "battery", percent: 80, charge: .Discharging }
+        bolts.PowerDevice { id: kb_path.clone(), name: "hid-kb0", kind: "keyboard", percent: 93, charge: .Charging }
+        bolts.PowerDevice { id: mouse_path.clone(), name: "MX Master 3S", kind: "mouse", percent: 65, charge: .Discharging }
+    ]
+
+    // Hotplug a headset via DeviceAdded and update mouse percentage.
+    f.path_objects.push((":1.5", headset_path.clone(), DEVICE.clone(), dbus.dict(power_dev_props(17, true, "WH-1000XM5", "bluez_0", 40.0, 2))))
+    f.signal(":1.5", "/org/freedesktop/UPower", UPOWER, "DeviceAdded", [.Path(headset_path.clone())])?
+    f.change(":1.5", mouse_path, DEVICE, [("Percentage", .Double(60.0))])?
+    assert run(mut f, mut b)?
+    assert shown_devices(b) == [
+        bolts.PowerDevice { id: bat_path.clone(), name: "L19C4P71", kind: "battery", percent: 80, charge: .Discharging }
+        bolts.PowerDevice { id: headset_path.clone(), name: "WH-1000XM5", kind: "headset", percent: 40, charge: .Discharging }
+        bolts.PowerDevice { id: kb_path.clone(), name: "hid-kb0", kind: "keyboard", percent: 93, charge: .Charging }
+        bolts.PowerDevice { id: mouse_path.clone(), name: "MX Master 3S", kind: "mouse", percent: 60, charge: .Discharging }
+    ]
+
+    // Unplug keyboard via DeviceRemoved.
+    f.signal(":1.5", "/org/freedesktop/UPower", UPOWER, "DeviceRemoved", [.Path(kb_path.clone())])?
+    assert run(mut f, mut b)?
+    assert shown_devices(b) == [
+        bolts.PowerDevice { id: bat_path.clone(), name: "L19C4P71", kind: "battery", percent: 80, charge: .Discharging }
+        bolts.PowerDevice { id: headset_path.clone(), name: "WH-1000XM5", kind: "headset", percent: 40, charge: .Discharging }
+        bolts.PowerDevice { id: mouse_path.clone(), name: "MX Master 3S", kind: "mouse", percent: 60, charge: .Discharging }
+    ]
+
+    // UPower leaves the bus -> both battery and power_devices clear.
+    f.own(UPOWER, "")?
+    assert run(mut f, mut b)?
+    assert shown(b) is .None
+    assert shown_devices(b).is_empty()
 }

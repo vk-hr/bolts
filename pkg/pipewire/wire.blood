@@ -10,11 +10,13 @@ pub const INTERFACE_REGISTRY: str = "PipeWire:Interface:Registry"
 pub const INTERFACE_CLIENT: str = "PipeWire:Interface:Client"
 pub const INTERFACE_NODE: str = "PipeWire:Interface:Node"
 pub const INTERFACE_METADATA: str = "PipeWire:Interface:Metadata"
+pub const INTERFACE_LINK: str = "PipeWire:Interface:Link"
 
 pub const VERSION_CORE: u32 = 4
 pub const VERSION_REGISTRY: u32 = 3
 pub const VERSION_NODE: u32 = 3
 pub const VERSION_METADATA: u32 = 3
+pub const VERSION_LINK: u32 = 3
 
 /// Core method opcodes (`pipewire/core.h`).
 pub const CORE_METHOD_HELLO: u8 = 1
@@ -22,6 +24,7 @@ pub const CORE_METHOD_SYNC: u8 = 2
 pub const CORE_METHOD_PONG: u8 = 3
 pub const CORE_METHOD_ERROR: u8 = 4
 pub const CORE_METHOD_GET_REGISTRY: u8 = 5
+pub const CORE_METHOD_CREATE_OBJECT: u8 = 6
 pub const CORE_METHOD_DESTROY: u8 = 7
 
 /// Core event opcodes (`pipewire/core.h`).
