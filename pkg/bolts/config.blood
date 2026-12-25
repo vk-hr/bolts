@@ -50,7 +50,7 @@ pub fn open<My: std.Json + std.Clone + std.Storable, Msg: std.Clone + std.Storab
     let open = std.json.decode_bytes<Vec<str>>(popups) catch { std.json.Bad { .. } => broken() }
     let c = Config<My, Msg> { state: read_state(state), my: move my, open: move open, fields: Map.new(), drawn: [], canvases: [] }
     c.refresh(measuring, draw)
-    c.answer(h, ctx, [], move reset)
+    c.answer(h, ctx, [], [], move reset)
     let kept = std.hot.box_new<My>(c.my.clone())
     std.hot.box_new<Handles>(Handles { host: measuring, config: std.hot.box_new<Config<My, Msg>>(move c), kept })
 }
@@ -61,7 +61,7 @@ pub fn set_state<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(ha
     let c = std.hot.box_take<Config<My, Msg>>(at.config)
     c.state = read_state(state)
     c.refresh(at.host, draw)
-    c.answer(host_of(at), ctx, [], [])
+    c.answer(host_of(at), ctx, [], [], [])
     std.hot.box_put<Config<My, Msg>>(at.config, move c)
 }
 
@@ -69,6 +69,7 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
     handle: u64, ctx: u64, bytes: [u8]
     draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()
     update: |mut My, move Msg, mut bolts.Cmds<Msg>| -> ()
+    on_io: |mut My, move bolts.IoEvent, mut bolts.Cmds<Msg>| -> ()
 ) needs { Calls, ui.WindowHost } {
     let at = handles(handle)
     let e = std.json.decode_bytes<SurfaceInput>(bytes) catch { std.json.Bad { .. } => broken() }
@@ -84,7 +85,10 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
             c.toggle_overlay(id)
             dirty = true
         }
-        .Io { .. } => ()
+        .Io { event } => {
+            on_io(mut c.my, event.clone(), mut cmds)
+            sent = true
+        }
         .Dismissed => {
             if c.drawn.find_index({ d => d.id == e.surface }) is .Some(i) && c.drawn[i].shape is .Overlay { overlay_id, .. } {
                 c.close_overlay(overlay_id)
@@ -256,7 +260,8 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
     }
     if c.open != before { c.clear_closed_popup_fields(before) }
     if sent || dirty || c.open != before || c.overlays != before_overlays || c.fields.len() != before_fields { c.refresh(at.host, draw) } else { c.settle(at.host) }
-    c.answer(host_of(at), ctx, cmds.into_actions(), [])
+    let (actions, io) = cmds.into_parts()
+    c.answer(host_of(at), ctx, move actions, move io, [])
     // Only a state that could be shown is worth keeping.
     if sent { std.hot.with_box_mut<My, ()>(at.kept, |mut kept| { kept = c.my.clone() }) }
     std.hot.box_put<Config<My, Msg>>(at.config, move c)
@@ -594,7 +599,7 @@ priv fn Config.button<My, Msg>(c: Config<My, Msg>, p: u64, id: str, side: bolts.
     if side is .Top | .Bottom { Area { y: 0, height: height.to_u32(), ..out } } else { Area { x: 0, width: width.to_u32(), ..out } }
 }
 
-priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move actions: Vec<bolts.Action>, move reset: Vec<str>) needs { Calls } {
+priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move actions: Vec<bolts.Action>, move io: Vec<bolts.IoCmd>, move reset: Vec<str>) needs { Calls } {
     let surfaces: Vec<Surface> = []
     for i in 0..c.drawn.len() {
         let Extent { width, height } = c.canvases[i].wanted()
@@ -619,7 +624,7 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
         surfaces.push(Surface { id: c.drawn[i].id.clone(), output: c.drawn[i].output.clone(), place, redraw: c.canvases[i].needs_drawing(), keyboard })
     }
     let text_input = if c.focused_field is .Some(fid) { any_has_field(c.drawn, fid) } else { false }
-    Calls.reply(host.reply, ctx, std.json.encode(Reply { surfaces, actions: move actions, menus: c.menus(), reset: move reset, text_input }))
+    Calls.reply(host.reply, ctx, std.json.encode(Reply { surfaces, actions: move actions, menus: c.menus(), reset: move reset, text_input, io: move io }))
 }
 
 priv fn Config.has_open_popup_child<My, Msg>(c: Config<My, Msg>, bar_id: str) -> bool {

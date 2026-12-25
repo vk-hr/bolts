@@ -60,3 +60,20 @@ test "what is wrong with a config is said in words" {
     let outside = try { let _ = prepare([File { path: "../x.blood", text: "" }])?; "" } catch { e => e.message.clone() }
     assert outside == "../x.blood is not inside the config"
 }
+
+test "optional on_io is detected when public and rejected when private" {
+    let without = prepare([File { path: "shell.blood", text: SIMPLE }])?
+    assert !glue_of(without).contains("shell.on_io") && glue_of(without).contains("{ mut _my, move _ev, mut _cmds => () }")
+
+    let with_state = prepare([
+        File { path: "shell.blood", text: "namespace shell\n@derive(std.Json)\npub struct State { x: u64 = 0 }\npub enum Msg { A }\npub fn update(mut my: State, move msg: Msg, mut cmds: bolts.Cmds<Msg>) {}\npub fn on_io(mut my: State, move ev: bolts.IoEvent, mut cmds: bolts.Cmds<Msg>) {}\npub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {}\n" }
+    ])?
+    assert glue_of(with_state).contains("shell.on_io(mut my, move ev, mut cmds)")
+
+    let priv_io = "namespace shell\nfn on_io() {}\npub fn shell(s: bolts.State, mut v: bolts.Shell) {}\n"
+    assert message([priv_io]) == "`on_io` is private. Write `pub fn on_io`."
+
+    let ignored = "namespace shell\n// fn on_io() {}\nconst S: str = \"fn on_io()\"\nfn helper() { fn on_io() {} }\npub fn shell(s: bolts.State, mut v: bolts.Shell) {}\n"
+    let b = prepare([File { path: "shell.blood", text: ignored }])?
+    assert !glue_of(b).contains("shell.on_io")
+}

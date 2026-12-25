@@ -16,15 +16,55 @@ pub struct Shell<Msg = ()> {
     priv surfaces: Vec<bolts.boundary.Drawn<Msg>>
 }
 
-/// Collects what `update` asks for.
+/// Collects what `update` or `on_io` asks for.
 pub struct Cmds<Msg = ()> {
     priv actions: Vec<Action>
+    priv io: Vec<IoCmd> = []
     // Keeps `Msg` in the type, for commands that answer with a message.
     priv messages: Vec<Msg>
 }
 
 /// Has Bolts do something, after `update` returns.
 pub fn Cmds.run<Msg>(mut c: Cmds<Msg>, move action: Action) { c.actions.push(move action) }
+
+/// Runs `command` to completion and delivers [[IoEvent.ExecDone]] to `on_io`.
+pub fn Cmds.exec<Msg>(mut c: Cmds<Msg>, id: str, command: Vec<str>) { c.io.push(.Exec { id: id.clone(), command: command.clone() }) }
+
+/// Runs `command` and streams stdout/stderr lines as [[IoEvent.StreamLine]] until [[IoEvent.StreamEnded]].
+pub fn Cmds.stream<Msg>(mut c: Cmds<Msg>, id: str, command: Vec<str>) { c.io.push(.Stream { id: id.clone(), command: command.clone() }) }
+
+/// Terminates a running `exec` or `stream` child by `id`.
+pub fn Cmds.kill<Msg>(mut c: Cmds<Msg>, id: str) { c.io.push(.Kill { id: id.clone() }) }
+
+/// Reads a regular file and delivers [[IoEvent.FileRead]] to `on_io`.
+pub fn Cmds.read_file<Msg>(mut c: Cmds<Msg>, id: str, path: str) { c.io.push(.ReadFile { id: id.clone(), path: path.clone() }) }
+
+/// Atomically writes `content` to `path` and delivers [[IoEvent.FileWritten]] to `on_io`.
+pub fn Cmds.write_file<Msg>(mut c: Cmds<Msg>, id: str, path: str, content: str) { c.io.push(.WriteFile { id: id.clone(), path: path.clone(), content: content.clone() }) }
+
+/// Watches `path` and delivers [[IoEvent.FileChanged]] on modifications.
+pub fn Cmds.watch_file<Msg>(mut c: Cmds<Msg>, id: str, path: str) { c.io.push(.WatchFile { id: id.clone(), path: path.clone() }) }
+
+/// Stops watching a file registered under `id`.
+pub fn Cmds.unwatch_file<Msg>(mut c: Cmds<Msg>, id: str) { c.io.push(.UnwatchFile { id: id.clone() }) }
+
+/// Fires [[IoEvent.Timer]] once after `ms` milliseconds.
+pub fn Cmds.after<Msg>(mut c: Cmds<Msg>, id: str, ms: u64) { c.io.push(.After { id: id.clone(), ms }) }
+
+/// Fires [[IoEvent.Timer]] every `ms` milliseconds until cancelled or reloaded.
+pub fn Cmds.every<Msg>(mut c: Cmds<Msg>, id: str, ms: u64) { c.io.push(.Every { id: id.clone(), ms }) }
+
+/// Cancels a timer by `id`.
+pub fn Cmds.cancel_timer<Msg>(mut c: Cmds<Msg>, id: str) { c.io.push(.CancelTimer { id: id.clone() }) }
+
+/// Connects a streaming Unix socket at `path`, delivering [[IoEvent.SocketLine]] to `on_io`.
+pub fn Cmds.connect_socket<Msg>(mut c: Cmds<Msg>, id: str, path: str) { c.io.push(.ConnectSocket { id: id.clone(), path: path.clone() }) }
+
+/// Writes `data` to an open Unix socket registered under `id`.
+pub fn Cmds.send_socket<Msg>(mut c: Cmds<Msg>, id: str, data: str) { c.io.push(.SendSocket { id: id.clone(), data: data.clone() }) }
+
+/// Closes an open Unix socket registered under `id`.
+pub fn Cmds.close_socket<Msg>(mut c: Cmds<Msg>, id: str) { c.io.push(.CloseSocket { id: id.clone() }) }
 
 /// The first monitor. If none is connected it has no name, and nothing opens on it.
 pub fn State.primary(s: State) -> Output {
@@ -75,6 +115,15 @@ pub fn Shell.background<Msg>(mut v: Shell<Msg>, id: str, output: Output, body: |
     let panel = Panel<Msg> { sheet: Sheet.new<Msg>(std.mem.take(mut v.known), own, output.name, .Right) }
     body(mut panel)
     v.add(move panel.sheet, .Background { width: output.width, height: output.height })
+}
+
+/// A movable/resizable floating window (`xdg_toplevel`) with `title` and initial logical size
+/// `width` × `height`. `id` identifies it across redraws and reloads.
+pub fn Shell.window<Msg>(mut v: Shell<Msg>, id: str, title: str, width: u32, height: u32, body: |mut Panel<Msg>| -> ()) {
+    let own = v.free_id("window:$id")
+    let panel = Panel<Msg> { sheet: Sheet.new<Msg>(std.mem.take(mut v.known), own, "", .Right) }
+    body(mut panel)
+    v.add(move panel.sheet, .Window { title: title.clone(), width, height })
 }
 
 /// Shows [[State.osd]] when present, as a non-interactive floating panel with icon/label, progress
@@ -147,5 +196,5 @@ fn Shell.new_with<Msg>(state: State, open: Vec<str>, overlays: Vec<str>, fields:
     Shell<Msg> { known, surfaces: [] }
 }
 fn Shell.into_surfaces<Msg>(move v: Shell<Msg>) -> Vec<bolts.boundary.Drawn<Msg>> { move v.surfaces }
-fn Cmds.new<Msg>() -> Cmds<Msg> { Cmds<Msg> { actions: [], messages: [] } }
-fn Cmds.into_actions<Msg>(move c: Cmds<Msg>) -> Vec<Action> { move c.actions }
+fn Cmds.new<Msg>() -> Cmds<Msg> { Cmds<Msg> { actions: [], io: [], messages: [] } }
+fn Cmds.into_parts<Msg>(move c: Cmds<Msg>) -> (Vec<Action>, Vec<IoCmd>) { (move c.actions, move c.io) }
