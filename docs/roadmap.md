@@ -6,9 +6,11 @@ Milestones 1 to 3 are prototype quality. Milestone 4 must be production grade be
 
 | Work | Status |
 |---|---|
-| Design and documents | Written |
-| Experiments 1, 2 and 3 | Passed. Editing `State` takes 1.03 s, just over the target |
-| Which kind of config library | [`cdylib`](decisions/0004-processes-and-reload.md) |
+| Toolchain & packaging | Blood `0.0.22` (via [`blood-nix`](https://github.com/grisetio/blood-nix) `v0.3.0`) + pinned `blood-dev`, NixOS & Home Manager modules (`nixosModules.default`, `homeManagerModules.default`) |
+| Milestones 1–3 (Bar, D-Bus, Controls) | Implemented and verified (prototype quality). [`examples/shell/shell.blood`](../examples/shell/shell.blood) is 238 lines (target: < 330) |
+| Milestone 4 (Security) | Implemented, independently security-audited (all 14 findings fixed), and verified in KVM NixOS VM (`nix build .#vm-lock-test`) — **production grade** |
+| Polish & remaining features | Completed: `wl_shm` copy fallback, `v.background` layer, `zwp_idle_inhibit_manager_v1` (`bolts ctl inhibit`), systemd session-ID fallback, architecture Mermaid diagrams |
+| Next | Live dogfooding in a nested session, real-hardware monitor unplug/replug, and multi-day desktop use |
 
 ## First three experiments
 
@@ -72,17 +74,18 @@ A bar on niri with workspaces, the focused window's title and a clock, from a ho
 - [x] Keyboard input, text fields and a launcher
 - [x] Optional clipboard history
 
-**Done when:** the `screws` top line is rebuilt in clearly fewer than 330 lines, tray menu included ([`examples/shell/shell.blood`](../examples/shell/shell.blood) is 225 lines). This decides whether the config design succeeded.
+**Done when:** the `screws` top line is rebuilt in clearly fewer than 330 lines, tray menu included ([`examples/shell/shell.blood`](../examples/shell/shell.blood) is 238 lines, including Polkit prompt and lock button). This decides whether the config design succeeded.
 
 ## Milestone 4: Security
 
 - [x] Lock screen (`bolts.lock`, `pam`, `bolts lock`, `bolts ctl lock`)
 - [x] Polkit agent (`bolts.services.Polkit`, `polkit-agent-helper-1` runner)
-- [x] Idle, sleep and lid handling (`bolts.services.Session`, `ext_idle_notifier_v1`, `logind` sleep delay inhibitor)
+- [x] Idle, sleep and lid handling (`bolts.services.Session`, `ext_idle_notifier_v1`, `zwp_idle_inhibit_manager_v1`, `logind` sleep delay inhibitor)
+- [x] Packaging & deployment ([`nix/nixos-module.nix`](../nix/nixos-module.nix), [`nix/hm-module.nix`](../nix/hm-module.nix), [`docs/systemd/bolts-lock.service`](systemd/bolts-lock.service))
 
 **Done when:**
 
-- [x] Virtual machine tests ([`tests/vm-lock.nix`](../tests/vm-lock.nix)) cover a wrong password, a right password, a crash while locked, a monitor added while locked, `bolts ctl lock`, `loginctl lock-session`, `--ready-fd` readiness, and the `logind` sleep delay inhibitor.
+- [x] Virtual machine tests ([`tests/vm-lock.nix`](../tests/vm-lock.nix)) cover a wrong password, a right password, a crash while locked, a monitor added while locked, `bolts ctl lock`, `bolts ctl inhibit`, `loginctl lock-session`, `--ready-fd` readiness, `logind` sleep delay inhibitor, `polkitd` agent registration, `BOLTS_COPY_FALLBACK=1`, and `nixosModules.default`.
 - [x] Killing any Bolts process while locked never shows the desktop.
 - [x] A review has looked at only this milestone's code (and all 14 findings were fixed).
 - [ ] It has been used in a nested session before a real one.
@@ -97,7 +100,7 @@ X11, other architectures, other compositors, portal backends and a graphical set
 |---|---|
 | Every change | Protocol tests on recorded bytes. UI tests that compare rendered images. No GPU or display needed for protocol tests |
 | Before merging | The real shell in a niri without a screen, with a private D-Bus |
-| Milestone 4 | Lock and Polkit in a NixOS virtual machine |
+| Milestone 4 | Lock, Polkit, sleep inhibitor, copy fallback, and NixOS module in a NixOS KVM VM (`nix build .#vm-lock-test`) |
 
 `nix flake check` checks, tests and lints everything with both compilers. A failure only on `dev` is a possible Blood regression and gets a draft in [upstream](upstream/README.md).
 
