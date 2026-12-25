@@ -1,0 +1,105 @@
+/// Session lifecycle signals from `org.freedesktop.login1` and lid state from `org.freedesktop.UPower`.
+/// See docs/specs/security.md and docs/specs/services.md.
+namespace bolts.services
+
+priv const LOGIN1: str = "org.freedesktop.login1"
+priv const LOGIN1_PATH: str = "/org/freedesktop/login1"
+priv const LOGIN1_MANAGER: str = "org.freedesktop.login1.Manager"
+priv const LOGIN1_SESSION: str = "org.freedesktop.login1.Session"
+priv const UPOWER_PATH: str = "/org/freedesktop/UPower"
+
+/// A security-relevant session event emitted by [[Session.handle]].
+@derive(Eq, Show, Copy)
+pub enum SessionEvent {
+    /// `org.freedesktop.login1.Manager.PrepareForSleep(going)`.
+    PrepareForSleep { going: bool }
+    /// `org.freedesktop.login1.Session.Lock()`.
+    Lock
+    /// `org.freedesktop.UPower` `LidIsClosed` transitioned `false -> true`.
+    LidClosed
+}
+
+/// Follows `org.freedesktop.login1` and `org.freedesktop.UPower` on the system bus, validating
+/// signal senders against their current bus owners so unprivileged peers cannot spoof events.
+pub struct Session {
+    priv login1_owner: str = ""
+    priv finding_login1: u32 = 0
+    priv upower: dbus.Remote
+    priv lid_closed: Option<bool> = .None
+}
+
+/// Starts following `org.freedesktop.login1` and `org.freedesktop.UPower` on the system bus.
+pub fn Session.new(mut bus: dbus.Connection) -> Session fails { dbus.Invalid } {
+    let upower = dbus.Remote.new(mut bus, UPOWER, UPOWER_PATH, UPOWER)?
+    bus.add_match(login1_owner_rule())?
+    bus.add_match(login1_sleep_rule())?
+    bus.add_match(login1_lock_rule())?
+    let finding_login1 = bus.call(dbus.Call {
+        to: DBUS_NAME.clone(), path: DBUS_PATH.clone(), interface: DBUS_NAME.clone()
+        member: "GetNameOwner", body: [.Str(LOGIN1.clone())]
+    })?
+    Session { finding_login1, upower }
+}
+
+/// Stops following `logind` and `UPower` and removes match rules.
+pub fn Session.close(move s: Session, mut bus: dbus.Connection) {
+    bus.forget(s.finding_login1)
+    bus.remove_match(login1_owner_rule()) ?? ()
+    bus.remove_match(login1_sleep_rule()) ?? ()
+    bus.remove_match(login1_lock_rule()) ?? ()
+    s.upower.close(mut bus)
+}
+
+/// Whether UPower currently reports the laptop lid as closed.
+pub fn Session.lid_closed(s: Session) -> bool { s.lid_closed == .Some(true) }
+
+/// Takes in an event of the connection. Returns a [[SessionEvent]] when a validated signal
+/// arrives or `LidIsClosed` transitions `false -> true`.
+pub fn Session.handle(mut s: Session, mut bus: dbus.Connection, event: dbus.Event) -> Option<SessionEvent> {
+    if s.upower.handle(mut bus, event) {
+        if !s.upower.is_ready() || s.upower.failure() is .Some(_) {
+            s.lid_closed = .None
+            return .None
+        }
+        if s.upower.get("LidIsClosed") is .Some(v) && v.bool() is .Some(closed) {
+            let was_open = s.lid_closed == .Some(false)
+            s.lid_closed = .Some(closed)
+            if was_open && closed { return .Some(.LidClosed) }
+        }
+        return .None
+    }
+    match event {
+        .Reply { serial, result } if serial == s.finding_login1 => {
+            s.finding_login1 = 0
+            s.login1_owner = match result { .Ok(body) if body.len() == 1 => (body[0].str() ?? "").to_owned(), _ => "" }
+            .None
+        }
+        .Signal { message } if message.sender == DBUS_NAME && message.named(DBUS_NAME, "NameOwnerChanged") => {
+            if message.signature() == "sss" && message.body[0].str() == .Some(LOGIN1) {
+                s.login1_owner = (message.body[2].str() ?? "").to_owned()
+            }
+            .None
+        }
+        .Signal { message } if s.login1_owner != "" && message.sender == s.login1_owner => {
+            if message.path == LOGIN1_PATH && message.named(LOGIN1_MANAGER, "PrepareForSleep") && message.signature() == "b" {
+                if message.body[0].bool() is .Some(going) { return .Some(.PrepareForSleep { going }) }
+            } else if message.named(LOGIN1_SESSION, "Lock") && message.signature() == "" {
+                return .Some(.Lock)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn login1_owner_rule() -> dbus.Match {
+    dbus.Match { sender: DBUS_NAME.clone(), path: DBUS_PATH.clone(), interface: DBUS_NAME.clone(), member: "NameOwnerChanged", arg0: LOGIN1.clone() }
+}
+
+priv fn login1_sleep_rule() -> dbus.Match {
+    dbus.Match { sender: LOGIN1.clone(), path: LOGIN1_PATH.clone(), interface: LOGIN1_MANAGER.clone(), member: "PrepareForSleep" }
+}
+
+priv fn login1_lock_rule() -> dbus.Match {
+    dbus.Match { sender: LOGIN1.clone(), interface: LOGIN1_SESSION.clone(), member: "Lock" }
+}

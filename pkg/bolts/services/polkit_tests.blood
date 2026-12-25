@@ -1,0 +1,511 @@
+/// Unit and private dbus-daemon tests for [[bolts.services.Polkit]].
+namespace bolts.services.polkit_tests
+
+const BUS: str = "org.freedesktop.DBus"
+const POLKIT: str = "org.freedesktop.PolicyKit1"
+const POLKIT_AUTHORITY_PATH: str = "/org/freedesktop/PolicyKit1/Authority"
+const POLKIT_AUTHORITY_IFACE: str = "org.freedesktop.PolicyKit1.Authority"
+const POLKIT_AGENT_IFACE: str = "org.freedesktop.PolicyKit1.AuthenticationAgent"
+const POLKIT_AGENT_PATH: str = "/org/bolts/PolkitAgent"
+const ERR_CANCELLED: str = "org.freedesktop.PolicyKit1.Error.Cancelled"
+const ERR_ACCESS_DENIED: str = "org.freedesktop.DBus.Error.AccessDenied"
+const ERR_UNKNOWN_METHOD: str = "org.freedesktop.DBus.Error.UnknownMethod"
+
+fn empty_state() -> bolts.State {
+    bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+}
+
+fn shown(p: bolts.services.Polkit) -> (Option<bolts.PolkitPrompt>, Vec<bolts.services.Load>) {
+    let s = empty_state()
+    let pictures = bolts.services.Pictures.new()
+    pictures.begin()
+    p.fill(mut pictures, mut s)
+    let _ = pictures.end()
+    let loads: Vec<bolts.services.Load> = []
+    while pictures.next() is .Some(l) {
+        pictures.done(l.id, true)
+        loads.push(l)
+    }
+    (s.polkit, loads)
+}
+
+fn empty_details() -> dbus.Value {
+    .Dict { key: "s", value: "s", entries: [] }
+}
+
+fn unix_user_uid(uid: u32) -> dbus.Value {
+    .Struct { fields: [.Str("unix-user"), dbus.dict([("uid", .Uint32(uid))])] }
+}
+
+fn unix_user_name(name: str, uid: u32) -> dbus.Value {
+    .Struct { fields: [.Str("unix-user"), dbus.dict([("name", .Str(name.clone())), ("uid", .Uint32(uid))])] }
+}
+
+fn unix_group(gid: u32) -> dbus.Value {
+    .Struct { fields: [.Str("unix-group"), dbus.dict([("gid", .Uint32(gid))])] }
+}
+
+fn identities(move items: Vec<dbus.Value>) -> dbus.Value {
+    .Array { of: "(sa{sv})", items }
+}
+
+fn begin_body(action_id: str, message: str, icon: str, cookie: str, move ids: Vec<dbus.Value>) -> Vec<dbus.Value> {
+    [
+        .Str(action_id.clone())
+        .Str(message.clone())
+        .Str(icon.clone())
+        empty_details()
+        .Str(cookie.clone())
+        identities(move ids)
+    ]
+}
+
+// --- Fake Polkit bus for unit tests ---
+
+struct FakeCall {
+    path: str
+    interface: str
+    member: str
+    body: Vec<dbus.Value>
+}
+
+struct FakeReply {
+    reply_to: u32
+    error: str
+    body: Vec<dbus.Value>
+}
+
+struct FakePolkit {
+    bus: dbus.Connection
+    owner: str = ""
+    calls: Vec<FakeCall> = []
+    replies: Vec<FakeReply> = []
+    next_serial: u32 = 100
+}
+
+fn FakePolkit.new() -> FakePolkit fails { dbus.Ended } {
+    let bus = dbus.Connection.new()
+    bus.feed(std.bytes.of_str("DATA\r\nOK 0123456789abcdef0123456789abcdef\r\n"))
+    assert bus.next()? is .None
+    bus.sent(bus.output().len())
+    FakePolkit { bus }
+}
+
+fn FakePolkit.own(mut f: FakePolkit, owner: str) fails { dbus.Invalid } {
+    let old = f.owner.clone()
+    f.owner = owner.clone()
+    let m = dbus.Message {
+        kind: .Signal, serial: 1, sender: BUS.clone(), path: "/org/freedesktop/DBus"
+        interface: BUS.clone(), member: "NameOwnerChanged"
+        body: [.Str(POLKIT.clone()), .Str(old), .Str(owner.clone())]
+    }
+    f.bus.feed(m.encode(.Little)?.view_of())
+}
+
+fn FakePolkit.call_agent(mut f: FakePolkit, sender: str, member: str, move body: Vec<dbus.Value>) -> u32 fails { dbus.Invalid } {
+    let serial = f.next_serial
+    f.next_serial += 1
+    let m = dbus.Message {
+        kind: .Call, serial, sender: sender.clone(), path: POLKIT_AGENT_PATH.clone()
+        interface: POLKIT_AGENT_IFACE.clone(), member: member.clone(), body
+    }
+    f.bus.feed(m.encode(.Little)?.view_of())
+    serial
+}
+
+fn FakePolkit.events(mut f: FakePolkit) -> Vec<dbus.Event> fails { dbus.Ended, dbus.Invalid } {
+    let sent = f.bus.output().view_of().to_vec()
+    f.bus.sent(sent.len())
+    let at: u64 = 0
+    while at < sent.len() {
+        let size = dbus.Message.size(sent[at..])? ?? sent.len()
+        if dbus.Message.decode(sent[at..at + size])? is .Some(m) {
+            if m.kind == .Call {
+                f.answer(m)?
+            } else if m.kind == .Return || m.kind == .Error {
+                f.replies.push(FakeReply { reply_to: m.reply_to, error: m.error.clone(), body: m.body.clone() })
+            }
+        }
+        at += size
+    }
+    let out: Vec<dbus.Event> = []
+    while f.bus.next()? is .Some(e) { out.push(e) }
+    out
+}
+
+priv fn FakePolkit.answer(mut f: FakePolkit, m: dbus.Message) fails { dbus.Invalid } {
+    let first = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    let body: Vec<dbus.Value> = []
+    let err: Option<(str, str)> = .None
+    match m.member {
+        "AddMatch" | "RemoveMatch" => ()
+        "GetNameOwner" => {
+            if first == POLKIT && f.owner != "" { body.push(.Str(f.owner.clone())) }
+            else { err = .Some(("org.freedesktop.DBus.Error.NameHasNoOwner", "no owner")) }
+        }
+        _ => {
+            f.calls.push(FakeCall { path: m.path.clone(), interface: m.interface.clone(), member: m.member.clone(), body: m.body.clone() })
+        }
+    }
+    let reply = match err {
+        .None => dbus.Message { kind: .Return, serial: 1, reply_to: m.serial, sender: m.to.clone(), body }
+        .Some((name, msg)) => dbus.Message { kind: .Error, serial: 1, reply_to: m.serial, sender: m.to.clone(), error: name, body: [.Str(msg)] }
+    }
+    f.bus.feed(reply.encode(.Little)?.view_of())
+}
+
+fn run(mut f: FakePolkit, mut p: bolts.services.Polkit, now: u64) -> bool fails { dbus.Ended, dbus.Invalid } {
+    let changed = false
+    loop {
+        let events = f.events()?
+        if events.is_empty() {
+            if f.bus.output().is_empty() { return changed }
+            continue
+        }
+        for e in events { if p.handle(mut f.bus, e, now) { changed = true } }
+    }
+}
+
+// --- Unit tests ---
+
+test "registers agent, handles BeginAuthentication, helper retry, and success" {
+    let f = FakePolkit.new()?
+    f.owner = ":1.10"
+    let p = bolts.services.Polkit.new(mut f.bus, "session-42")?
+    let _ = run(mut f, mut p, 1000)?
+
+    // Verify RegisterAuthenticationAgent((s, a{sv}), s, s).
+    assert f.calls.len() == 1
+    let reg = f.calls[0]
+    assert reg.path == POLKIT_AUTHORITY_PATH && reg.interface == POLKIT_AUTHORITY_IFACE && reg.member == "RegisterAuthenticationAgent"
+    assert reg.body.len() == 3
+    assert reg.body[0].at(0) is .Some(kind) && kind.str() == .Some("unix-session")
+    assert reg.body[0].at(1) is .Some(details) && details.get("session-id") is .Some(sid) && sid.str() == .Some("session-42")
+    assert reg.body[1].str() == .Some("en_US.UTF-8")
+    assert reg.body[2].str() == .Some(POLKIT_AGENT_PATH)
+
+    // BeginAuthentication skips unix-group and extracts first unix-user uid.
+    let s1 = f.call_agent(":1.10", "BeginAuthentication", begin_body(
+        "org.freedesktop.systemd1.manage-units"
+        "Authentication is required to restart nginx.service."
+        "dialog-password"
+        "cookie-abc-123"
+        [unix_group(10), unix_user_uid(1000), unix_user_uid(0)]
+    ))?
+    assert run(mut f, mut p, 2000)?
+
+    let (prompt, loads) = shown(p)
+    assert prompt == .Some(bolts.PolkitPrompt {
+        cookie: "cookie-abc-123"
+        action_id: "org.freedesktop.systemd1.manage-units"
+        message: "Authentication is required to restart nginx.service."
+        user: "1000"
+        error: .None
+    })
+    assert loads == [bolts.services.Load { id: 1, source: .Icon { name: "dialog-password", app: false }, size: 48 }]
+    assert f.replies.is_empty()
+
+    // Submit password -> returns RunHelper, blocks duplicate submit while in flight.
+    let eff = p.act(mut f.bus, .RespondPolkit { cookie: "cookie-abc-123", accept: true, password: "wrong" }, 3000)
+    assert eff == .RunHelper { cookie: "cookie-abc-123", user: "1000", password: "wrong" }
+    assert p.act(mut f.bus, .RespondPolkit { cookie: "cookie-abc-123", accept: true, password: "dup" }, 3100) == .None
+
+    // Helper fails -> error set, prompt remains open for retry, no D-Bus reply yet.
+    assert p.finish_helper(mut f.bus, "cookie-abc-123", false)
+    let _ = run(mut f, mut p, 3500)?
+    assert f.replies.is_empty()
+    assert shown(p).0 == .Some(bolts.PolkitPrompt {
+        cookie: "cookie-abc-123"
+        action_id: "org.freedesktop.systemd1.manage-units"
+        message: "Authentication is required to restart nginx.service."
+        user: "1000"
+        error: .Some("Authentication failed")
+    })
+
+    // Retry with right password -> error clears, RunHelper emitted.
+    let eff2 = p.act(mut f.bus, .RespondPolkit { cookie: "cookie-abc-123", accept: true, password: "secret" }, 4000)
+    assert eff2 == .RunHelper { cookie: "cookie-abc-123", user: "1000", password: "secret" }
+    assert shown(p).0 is .Some(pr) && pr.error is .None
+
+    // Helper succeeds -> replies [] to BeginAuthentication and clears state.polkit.
+    assert p.finish_helper(mut f.bus, "cookie-abc-123", true)
+    assert shown(p).0 is .None
+    let _ = run(mut f, mut p, 4500)?
+    assert f.replies.any({ r => r.reply_to == s1 && r.error == "" && r.body.is_empty() })
+}
+
+test "spoofed callers get AccessDenied and unknown methods get UnknownMethod" {
+    let f = FakePolkit.new()?
+    f.owner = ":1.10"
+    let p = bolts.services.Polkit.new(mut f.bus, "c1")?
+    let _ = run(mut f, mut p, 0)?
+    f.replies.clear()
+
+    // Spoofed BeginAuthentication is rejected with AccessDenied and does not set prompt.
+    let spoof1 = f.call_agent(":1.999", "BeginAuthentication", begin_body(
+        "org.example.evil", "Evil prompt", "", "cookie-evil", [unix_user_uid(0)]
+    ))?
+    assert !run(mut f, mut p, 100)?
+    assert shown(p).0 is .None
+    assert f.replies.any({ r => r.reply_to == spoof1 && r.error == ERR_ACCESS_DENIED })
+    f.replies.clear()
+
+    // Legitimate prompt active -> spoofed CancelAuthentication is rejected and prompt stays.
+    let legit = f.call_agent(":1.10", "BeginAuthentication", begin_body(
+        "org.example.ok", "Legit", "", "cookie-ok", [unix_user_name("alice", 1000)]
+    ))?
+    assert run(mut f, mut p, 200)?
+    assert shown(p).0 is .Some(pr) && pr.user == "alice"
+
+    let spoof2 = f.call_agent(":1.999", "CancelAuthentication", [.Str("cookie-ok")])?
+    assert !run(mut f, mut p, 300)?
+    assert shown(p).0.is_some()
+    assert f.replies.any({ r => r.reply_to == spoof2 && r.error == ERR_ACCESS_DENIED })
+    f.replies.clear()
+
+    // Unknown method on /org/bolts/PolkitAgent returns UnknownMethod.
+    let unk = f.call_agent(":1.10", "BogusMethod", [])?
+    let _ = run(mut f, mut p, 400)?
+    assert f.replies.any({ r => r.reply_to == unk && r.error == ERR_UNKNOWN_METHOD })
+
+    // Clean up held prompt via user cancel.
+    assert p.act(mut f.bus, .RespondPolkit { cookie: "cookie-ok", accept: false, password: "" }, 500) == .Changed
+    let _ = run(mut f, mut p, 500)?
+    assert f.replies.any({ r => r.reply_to == legit && r.error == ERR_CANCELLED })
+}
+
+test "CancelAuthentication, 60s timeout, cookie sanitization, restart, and close" {
+    let f = FakePolkit.new()?
+    f.owner = ":1.10"
+    let p = bolts.services.Polkit.new(mut f.bus, "c2")?
+    let _ = run(mut f, mut p, 0)?
+    f.replies.clear()
+
+    // 1. CancelAuthentication with wrong cookie does not cancel; matching cookie cancels.
+    let s1 = f.call_agent(":1.10", "BeginAuthentication", begin_body(
+        "org.example.a", "Msg", "", "cookie-1", [unix_user_uid(1000)]
+    ))?
+    assert run(mut f, mut p, 1000)?
+    let c_wrong = f.call_agent(":1.10", "CancelAuthentication", [.Str("other")])?
+    assert !run(mut f, mut p, 1100)?
+    assert shown(p).0.is_some()
+    assert f.replies.any({ r => r.reply_to == c_wrong && r.error == "" })
+
+    let c_right = f.call_agent(":1.10", "CancelAuthentication", [.Str("cookie-1")])?
+    assert run(mut f, mut p, 1200)?
+    assert shown(p).0 is .None
+    assert f.replies.any({ r => r.reply_to == c_right && r.error == "" })
+    assert f.replies.any({ r => r.reply_to == s1 && r.error == ERR_CANCELLED })
+    f.replies.clear()
+
+    // 2. 60-second timeout via wake_at / wake.
+    let start: u64 = 10_000_000_000
+    let s2 = f.call_agent(":1.10", "BeginAuthentication", begin_body(
+        "org.example.b", "Timeout test", "", "cookie-2", [unix_user_uid(1000)]
+    ))?
+    assert run(mut f, mut p, start)?
+    assert p.wake_at() == .Some(start + 60_000_000_000)
+    assert !p.wake(mut f.bus, start + 59_999_999_999)
+    assert shown(p).0.is_some()
+    assert p.wake(mut f.bus, start + 60_000_000_000)
+    assert shown(p).0 is .None
+    let _ = run(mut f, mut p, start + 60_000_000_000)?
+    assert f.replies.any({ r => r.reply_to == s2 && r.error == ERR_CANCELLED })
+    f.replies.clear()
+
+    // 3. Rejects newline-injected cookie and unsafe icon path.
+    let bad = f.call_agent(":1.10", "BeginAuthentication", begin_body(
+        "org.example.c", "Bad", "../etc/passwd", "cookie\ninjected", [unix_user_uid(1000)]
+    ))?
+    assert !run(mut f, mut p, start + 70_000_000_000)?
+    assert shown(p).0 is .None
+    assert f.replies.any({ r => r.reply_to == bad && r.error == "org.freedesktop.PolicyKit1.Error.Failed" })
+    f.replies.clear()
+
+    // 4. polkitd restart cancels active prompt and re-registers on new owner.
+    let s3 = f.call_agent(":1.10", "BeginAuthentication", begin_body(
+        "org.example.d", "Restart test", "../bad", "cookie-3", [unix_user_uid(1000)]
+    ))?
+    assert run(mut f, mut p, start + 80_000_000_000)?
+    assert shown(p).1.is_empty()
+    f.calls.clear()
+    f.own("")?
+    assert run(mut f, mut p, start + 81_000_000_000)?
+    assert shown(p).0 is .None
+    assert f.replies.any({ r => r.reply_to == s3 && r.error == ERR_CANCELLED })
+
+    f.own(":1.20")?
+    let _ = run(mut f, mut p, start + 82_000_000_000)?
+    assert f.calls.any({ c => c.member == "RegisterAuthenticationAgent" })
+
+    // 5. close() unregisters agent and cancels pending prompt.
+    let s4 = f.call_agent(":1.20", "BeginAuthentication", begin_body(
+        "org.example.e", "Close test", "", "cookie-4", [unix_user_uid(1000)]
+    ))?
+    assert run(mut f, mut p, start + 83_000_000_000)?
+    f.calls.clear()
+    f.replies.clear()
+    p.close(mut f.bus)
+    let _ = f.events()?
+    assert f.calls.any({ c => c.member == "UnregisterAuthenticationAgent" })
+    assert f.replies.any({ r => r.reply_to == s4 && r.error == ERR_CANCELLED })
+}
+
+// --- Real dbus-daemon integration test ---
+
+priv fn serve_polkit(mut c: bolts.services.battery_tests.Client) fails { dbus.Invalid } {
+    c.bus.export(POLKIT_AUTHORITY_PATH, dbus.Interface {
+        name: POLKIT_AUTHORITY_IFACE.clone()
+        methods: [
+            dbus.Method {
+                name: "RegisterAuthenticationAgent"
+                takes: [("subject", "(sa{sv})"), ("locale", "s"), ("object_path", "s")]
+            }
+            dbus.Method {
+                name: "UnregisterAuthenticationAgent"
+                takes: [("subject", "(sa{sv})"), ("object_path", "s")]
+            }
+        ]
+    })?
+    c.bus.request_name(POLKIT, dbus.NameOptions {})?
+}
+
+priv fn pump_polkit(
+    mut shell: bolts.services.battery_tests.Client
+    mut polkitd: bolts.services.battery_tests.Client
+    mut svc: bolts.services.Polkit
+    mut registered_path: str
+    mut agent_replies: Vec<str>
+    now: u64
+) -> bool needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let changed = false
+    for _ in 0..8 {
+        for e in polkitd.settle()? {
+            match e {
+                .Call { message } => {
+                    if message.member == "RegisterAuthenticationAgent" {
+                        if message.arg(2) is .Some(v) && v.str() is .Some(p) { registered_path = p.to_owned() }
+                    }
+                    polkitd.bus.reply(message, [])?
+                }
+                .Reply { result: .Ok(_), .. } => agent_replies.push("ok")
+                .Reply { result: .Err(f), .. } => agent_replies.push(f.name.clone())
+                _ => ()
+            }
+        }
+        for e in shell.settle()? {
+            if svc.handle(mut shell.bus, e, now) { changed = true }
+        }
+    }
+    changed
+}
+
+test "real dbus-daemon: Polkit registration, spoof rejection, helper roundtrip, and restart" {
+    provide { std.sys.Host } {
+        let d = bolts.services.battery_tests.Daemon.start()?
+        defer d.stop()
+        let shell = d.join()?
+        defer shell.leave()
+        let shell_name = ""
+        for e in shell.settle()? {
+            if e is .Connected { name } { shell_name = name.clone() }
+        }
+        assert shell_name != ""
+
+        let svc = bolts.services.Polkit.new(mut shell.bus, "99")?
+        for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 0) }
+        assert shown(svc).0 is .None
+
+        let polkitd = d.join()?
+        defer polkitd.leave()
+        serve_polkit(mut polkitd)?
+        let reg_path = ""
+        let replies: Vec<str> = []
+        let _ = pump_polkit(mut shell, mut polkitd, mut svc, mut reg_path, mut replies, 1000)?
+        assert reg_path == POLKIT_AGENT_PATH
+
+        // Another peer tries to spoof BeginAuthentication -> AccessDenied!
+        let spoofer = d.join()?
+        defer spoofer.leave()
+        let _ = spoofer.settle()?
+        let spoof_serial = spoofer.bus.call(dbus.Call {
+            to: shell_name.clone(), path: POLKIT_AGENT_PATH.clone(), interface: POLKIT_AGENT_IFACE.clone()
+            member: "BeginAuthentication"
+            body: begin_body("org.evil.action", "Give password", "", "evil-cookie", [unix_user_uid(0)])
+        })?
+        let spoof_err = ""
+        for _ in 0..8 {
+            for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 1500) }
+            for e in spoofer.settle()? {
+                if e is .Reply { serial, result: .Err(f) } && serial == spoof_serial { spoof_err = f.name.clone() }
+            }
+        }
+        assert spoof_err == ERR_ACCESS_DENIED
+        assert shown(svc).0 is .None
+
+        // Unknown method on /org/bolts/PolkitAgent -> UnknownMethod.
+        let unk_serial = polkitd.bus.call(dbus.Call {
+            to: shell_name.clone(), path: POLKIT_AGENT_PATH.clone(), interface: POLKIT_AGENT_IFACE.clone()
+            member: "BogusMethod", body: []
+        })?
+        let unk_err = ""
+        for _ in 0..8 {
+            for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 1600) }
+            for e in polkitd.settle()? {
+                if e is .Reply { serial, result: .Err(f) } && serial == unk_serial { unk_err = f.name.clone() }
+            }
+        }
+        assert unk_err == ERR_UNKNOWN_METHOD
+
+        // Real polkitd calls BeginAuthentication -> helper fails -> retry -> helper succeeds.
+        let _ = polkitd.bus.call(dbus.Call {
+            to: shell_name.clone(), path: POLKIT_AGENT_PATH.clone(), interface: POLKIT_AGENT_IFACE.clone()
+            member: "BeginAuthentication"
+            body: begin_body("org.freedesktop.policykit.exec", "Run root shell", "system-lock-screen", "real-cookie", [unix_user_uid(1000)])
+        })?
+        assert pump_polkit(mut shell, mut polkitd, mut svc, mut reg_path, mut replies, 2000)?
+        assert shown(svc).0 == .Some(bolts.PolkitPrompt {
+            cookie: "real-cookie"
+            action_id: "org.freedesktop.policykit.exec"
+            message: "Run root shell"
+            user: "1000"
+            error: .None
+        })
+        assert replies.is_empty()
+
+        assert svc.act(mut shell.bus, .RespondPolkit { cookie: "real-cookie", accept: true, password: "bad" }, 2100)
+            == .RunHelper { cookie: "real-cookie", user: "1000", password: "bad" }
+        assert svc.finish_helper(mut shell.bus, "real-cookie", false)
+        assert shown(svc).0 is .Some(pr) && pr.error == .Some("Authentication failed")
+
+        assert svc.act(mut shell.bus, .RespondPolkit { cookie: "real-cookie", accept: true, password: "good" }, 2200)
+            == .RunHelper { cookie: "real-cookie", user: "1000", password: "good" }
+        assert svc.finish_helper(mut shell.bus, "real-cookie", true)
+        assert shown(svc).0 is .None
+        let _ = pump_polkit(mut shell, mut polkitd, mut svc, mut reg_path, mut replies, 2300)?
+        assert replies == ["ok"]
+
+        // polkitd crashes while prompt is open -> prompt cleared -> new polkitd starts -> re-registered!
+        let _ = polkitd.bus.call(dbus.Call {
+            to: shell_name.clone(), path: POLKIT_AGENT_PATH.clone(), interface: POLKIT_AGENT_IFACE.clone()
+            member: "BeginAuthentication"
+            body: begin_body("org.example.restart", "Wait", "", "cookie-restart", [unix_user_uid(1000)])
+        })?
+        assert pump_polkit(mut shell, mut polkitd, mut svc, mut reg_path, mut replies, 3000)?
+        assert shown(svc).0.is_some()
+
+        polkitd.crash()?
+        while shown(svc).0.is_some() {
+            for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 3100) }
+        }
+        assert shown(svc).0 is .None
+
+        let polkitd2 = d.join()?
+        defer polkitd2.leave()
+        serve_polkit(mut polkitd2)?
+        let reg_path2 = ""
+        let replies2: Vec<str> = []
+        let _ = pump_polkit(mut shell, mut polkitd2, mut svc, mut reg_path2, mut replies2, 3200)?
+        assert reg_path2 == POLKIT_AGENT_PATH
+    }
+}
