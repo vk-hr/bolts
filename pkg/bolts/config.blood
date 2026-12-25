@@ -78,6 +78,7 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
     let dirty = false
     let before = c.open.clone()
     let before_overlays = c.overlays.clone()
+    let before_fields = c.fields.len()
     match e.input {
         .ToggleOverlay { id } => {
             c.toggle_overlay(id)
@@ -253,7 +254,7 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
         }
     }
     if c.open != before { c.clear_closed_popup_fields(before) }
-    if sent || dirty || c.open != before || c.overlays != before_overlays { c.refresh(at.host, draw) } else { c.settle(at.host) }
+    if sent || dirty || c.open != before || c.overlays != before_overlays || c.fields.len() != before_fields { c.refresh(at.host, draw) } else { c.settle(at.host) }
     c.answer(host_of(at), ctx, cmds.into_actions(), [])
     // Only a state that could be shown is worth keeping.
     if sent { std.hot.with_box_mut<My, ()>(at.kept, |mut kept| { kept = c.my.clone() }) }
@@ -375,7 +376,7 @@ priv fn Config.run_action<My, Msg>(mut c: Config<My, Msg>, surface_idx: u64, act
         c.toggle_overlay(id)
         return
     }
-    if action is .CancelWifiPrompt | .RespondBluetooth { .. } {
+    if action is .CancelWifiPrompt | .RespondBluetooth { .. } | .RespondPolkit { .. } {
         for t in c.drawn[surface_idx].targets { if t is .TextField { id, .. } { c.clear_field(id) } }
     }
     if action.closes_popup() {
@@ -398,6 +399,10 @@ priv fn Config.submit_field<My, Msg>(mut c: Config<My, Msg>, fid: str, action: b
         .RespondBluetooth { accept, .. } => {
             c.clear_field(fid)
             .RespondBluetooth { accept, text }
+        }
+        .RespondPolkit { cookie, accept, .. } => {
+            c.clear_field(fid)
+            .RespondPolkit { cookie: cookie.clone(), accept, password: text }
         }
         other => other.clone()
     }

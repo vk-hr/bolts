@@ -39,6 +39,16 @@ priv struct Globals {
     cursors: Option<wayland.protocols.WpCursorShapeManagerV1>
     text_input_manager: Option<wayland.protocols.ZwpTextInputManagerV3>
     data_control: Option<wayland.protocols.ExtDataControlManagerV1>
+    idle_notifier: Option<wayland.protocols.ExtIdleNotifierV1>
+}
+
+/// An idle notification event from `ext_idle_notifier_v1`.
+@derive(Copy, Eq, Show)
+pub enum IdleEvent {
+    DimIdle
+    DimResumed
+    LockIdle
+    LockResumed
 }
 
 /// A clipboard event from `ext_data_control_v1`.
@@ -135,6 +145,11 @@ pub linear struct Windows {
     priv clip_current: Option<wayland.protocols.ExtDataControlOfferV1>
     priv clip_source: Option<ClipSource>
     priv clip_events: std.VecDeque<ClipboardEvent>
+    priv idle_dim_secs: u32
+    priv idle_lock_secs: u32
+    priv idle_dim: Option<wayland.protocols.ExtIdleNotificationV1>
+    priv idle_lock: Option<wayland.protocols.ExtIdleNotificationV1>
+    priv idle_events: std.VecDeque<IdleEvent>
 }
 
 /// Connects to the compositor and waits until it has described its monitors. `name` tells the
@@ -143,8 +158,7 @@ pub fn Windows.open(name: str) -> Windows needs { wayland.libwayland.Native, bol
     Windows.start(wayland.libwayland.Connection.open()?, name)?
 }
 
-fn Windows.start(move conn: wayland.libwayland.Connection, name: str) -> Windows needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, Missing } {
-    let found: Vec<(str, u32, u32)> = []
+fn Windows.connect(move conn: wayland.libwayland.Connection, name: str, mut found: Vec<(str, u32, u32)>) -> Windows needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, Missing } {
     let registry = conn.display().get_registry(mut conn)?
     let globals = connect(mut conn, registry, mut found) catch {
         e => { conn.close(); fail e }
@@ -154,11 +168,19 @@ fn Windows.start(move conn: wayland.libwayland.Connection, name: str) -> Windows
         pointer: Pointer {}, over: .None, mouse: .None, pressed: .None, moves: 0, cursor: .Arrow, events: std.VecDeque.new(), reading: false
         keyboard: .None, kb_focus: .None, text_input: .None, ti_focus: .None, ti_state: TextInputState {}, raw_kb: std.VecDeque.new()
         clip_enabled: false, clip_device: .None, clip_pending: [], clip_current: .None, clip_source: .None, clip_events: std.VecDeque.new()
+        idle_dim_secs: 0, idle_lock_secs: 0, idle_dim: .None, idle_lock: .None, idle_events: std.VecDeque.new()
     }
     errdefer w.close()
     if w.globals.text_input_manager is .Some(manager) {
         w.text_input = .Some(manager.get_text_input(mut w.conn, w.globals.seat)?)
     }
+    w
+}
+
+fn Windows.start(move conn: wayland.libwayland.Connection, name: str) -> Windows needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, Missing } {
+    let found: Vec<(str, u32, u32)> = []
+    let w = Windows.connect(move conn, name, mut found)?
+    errdefer w.close()
     for (interface, global, version) in found { if interface == "wl_output" { w.add_screen(global, version)? } }
     let described = w.conn.display().sync(mut w.conn)?
     let waiting = true
@@ -197,6 +219,7 @@ priv fn connect(mut conn: wayland.libwayland.Connection, registry: wayland.proto
         cursors: bind(mut conn, registry, found)?
         text_input_manager: bind(mut conn, registry, found)?
         data_control: bind(mut conn, registry, found)?
+        idle_notifier: bind(mut conn, registry, found)?
     }
 }
 
@@ -215,9 +238,18 @@ priv fn require<T: wayland.Object>(move bound: Option<T>) -> T fails { Missing }
 
 /// Closes everything and ends the connection.
 pub fn Windows.close(move w: Windows) needs { wayland.libwayland.Native, bolts.gfx.Native } {
-    let Windows { conn, drawings, .. } = move w
+    let Windows { conn, drawings, idle_dim, idle_lock, .. } = move w
+    if idle_dim is .Some(n) { destroy_idle_quiet(mut conn, n) }
+    if idle_lock is .Some(n) { destroy_idle_quiet(mut conn, n) }
     drawings.drain_with { move d => d.close() }
     conn.close()
+}
+
+priv fn destroy_idle_quiet(mut conn: wayland.libwayland.Connection, n: wayland.protocols.ExtIdleNotificationV1) {
+    let _ = try { n.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
 }
 
 priv fn Drawing.close(move d: Drawing) needs { bolts.gfx.Native } {
@@ -366,6 +398,36 @@ pub fn Windows.set_clipboard(mut w: Windows, text: str) -> bool fails { wayland.
     true
 }
 
+// --- Idle notifications (`ext_idle_notifier_v1`) ---
+
+priv fn idle_timeout_ms(seconds: u32) -> u32 {
+    let ms = seconds.to_u64() * 1000
+    if ms > std.u32.MAX.to_u64() { std.u32.MAX } else { ms.to_u32() }
+}
+
+/// Configures idle notification timeouts in seconds via `ext_idle_notifier_v1`. A timeout of 0
+/// disables that notification. Existing notification objects are destroyed when their timeout
+/// changes.
+pub fn Windows.set_idle_timeouts(mut w: Windows, dim_seconds: u32, lock_seconds: u32) fails { wayland.Error } {
+    if w.idle_dim_secs != dim_seconds {
+        w.idle_dim_secs = dim_seconds
+        if std.mem.replace(mut w.idle_dim, .None) is .Some(n) { n.destroy(mut w.conn)? }
+        if dim_seconds > 0 && w.globals.idle_notifier is .Some(notifier) {
+            w.idle_dim = .Some(notifier.get_idle_notification(mut w.conn, idle_timeout_ms(dim_seconds), w.globals.seat)?)
+        }
+    }
+    if w.idle_lock_secs != lock_seconds {
+        w.idle_lock_secs = lock_seconds
+        if std.mem.replace(mut w.idle_lock, .None) is .Some(n) { n.destroy(mut w.conn)? }
+        if lock_seconds > 0 && w.globals.idle_notifier is .Some(notifier) {
+            w.idle_lock = .Some(notifier.get_idle_notification(mut w.conn, idle_timeout_ms(lock_seconds), w.globals.seat)?)
+        }
+    }
+}
+
+/// The next idle notification event, if any.
+pub fn Windows.next_idle(mut w: Windows) -> Option<IdleEvent> { w.idle_events.pop_front() }
+
 // --- Waiting ---
 
 /// The descriptor to wait on until it can be read. Leave reading to [[Windows.finish]].
@@ -400,7 +462,7 @@ pub fn Windows.prepare(mut w: Windows) -> bool needs { wayland.libwayland.Native
     }
     let quiet = w.conn.prepare()?
     w.reading = true
-    quiet && w.events.is_empty() && w.raw_kb.is_empty() && w.clip_events.is_empty()
+    quiet && w.events.is_empty() && w.raw_kb.is_empty() && w.clip_events.is_empty() && w.idle_events.is_empty()
 }
 
 /// Reads what the compositor sent, if the descriptor could be read. Then look at [[Windows.next]]
@@ -669,6 +731,20 @@ priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Nativ
     if w.keyboard is .Some(kb) && kb.event(e) is .Some(event) { w.handle_keyboard(event); return }
     if w.text_input is .Some(ti) && ti.event(e) is .Some(event) { w.handle_text_input(event); return }
     if w.handle_clipboard(e)? { return }
+    if w.idle_dim is .Some(n) && n.event(e) is .Some(event) {
+        match event {
+            .Idled => w.idle_events.push_back(.DimIdle)
+            .Resumed => w.idle_events.push_back(.DimResumed)
+        }
+        return
+    }
+    if w.idle_lock is .Some(n) && n.event(e) is .Some(event) {
+        match event {
+            .Idled => w.idle_events.push_back(.LockIdle)
+            .Resumed => w.idle_events.push_back(.LockResumed)
+        }
+        return
+    }
     for i in 0..w.windows.len() {
         let window = w.windows[i]
         match window.role {
