@@ -231,13 +231,47 @@ test "recorded messages" {
     assert m.arg(14) is .Some(v) && v.str() == .Some("inside")
 }
 
+fn invalid_with_fds(bytes: [u8], fds: [i32]) -> bool { try { let _ = dbus.Message.decode_with_fds(bytes, fds)?; false } catch { dbus.Invalid { .. } => true } }
+
+test "unix file descriptors roundtrip and bounds validation" {
+    let m = dbus.Message {
+        kind: .Call, serial: 42, to: "a.b", path: "/a", interface: "a.b", member: "Open"
+        body: [.Fd(0), .Str("pipe"), .Array { of: "h", items: [.Fd(1), .Fd(0)] }, dbus.variant(.Fd(1))]
+        fds: [11, 22]
+    }
+    for order in [dbus.Order.Little, .Big] {
+        let raw = m.encode(order)?
+        let decoded = dbus.Message.decode_with_fds(raw, [11, 22])? ?? { fail std.NotFound {} }
+        assert decoded == m
+        assert decoded.fds == [11, 22]
+        assert decoded.arg(0) is .Some(v0) && v0.fd() == .Some(0)
+        assert decoded.arg(3) is .Some(v3) && v3.fd() == .Some(1)
+        // Missing fds or fewer fds than UNIX_FDS header field 9 must fail cleanly.
+        assert invalid(raw)
+        assert invalid_with_fds(raw, [11])
+        // Extra trailing fds in a stream buffer: only the exact UNIX_FDS prefix is attached.
+        let from_stream = dbus.Message.decode_with_fds(raw, [11, 22, 33])? ?? { fail std.NotFound {} }
+        assert from_stream.fds == [11, 22]
+    }
+    // Encoding rejects out-of-bounds Value.Fd indices (both top-level and nested).
+    assert refused(dbus.Message { kind: .Signal, serial: 1, path: "/a", interface: "a.b", member: "X", body: [.Fd(1)], fds: [11] })
+    assert refused(dbus.Message { kind: .Signal, serial: 1, path: "/a", interface: "a.b", member: "X", body: [dbus.variant(.Fd(2))], fds: [11, 22] })
+    // Decoding rejects out-of-bounds Value.Fd index even if available_fds has extra entries.
+    let raw_oob = dbus.Message { kind: .Signal, serial: 1, path: "/a", interface: "a.b", member: "X", body: [.Fd(0)], fds: [11] }.encode(.Little)?
+    // Patch the body u32 (last 4 bytes) from index 0 to index 1 while header UNIX_FDS stays 1.
+    let patched = raw_oob.view_of().to_vec()
+    patched.put_u32_le(patched.len() - 4, 1)
+    assert invalid_with_fds(patched, [11, 22])
+    // Explicit UNIX_FDS = 0 with a body containing Value.Fd(0) is rejected.
+    let raw_zero = with_body("h", "00000000")?
+    assert invalid_with_fds(raw_zero, [11])
+}
+
 /// Whether reading this is an error, or gives a message that survives writing and reading.
 fn survives(bytes: [u8]) -> bool fails { dbus.Invalid } {
     let _ = dbus.Message.size(bytes) catch { dbus.Invalid { .. } => return true }
     let read = dbus.Message.decode(bytes) catch { dbus.Invalid { .. } => return true }
     let .Some(m) = read else { return true }
-    // Descriptors can be read, but not written.
-    if m.signature().contains("h") { return true }
     let once = m.encode(.Big) catch { dbus.Invalid { reason } => return reason == "a reserved name" }
     let second = dbus.Message.decode(once)? ?? { return false }
     // Not the messages, because a number can be NaN, which isn't equal to itself.

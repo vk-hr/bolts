@@ -32,6 +32,8 @@ struct Reader {
     at: u64
     /// How many more values it may read. In memory a value is far bigger than in a message.
     left: u64
+    /// Number of file descriptors announced by header field 9 (`UNIX_FDS`).
+    unix_fds: u64 = 0
 }
 
 fn Reader.take(mut r: Reader, len: u64) -> [u8] fails { Invalid } {
@@ -121,7 +123,11 @@ fn Reader.value(mut r: Reader, sig: [u8], mut at: u64, depth: u64) -> Value fail
             .Path(path)
         }
         'g' => .Signature(r.signature()?)
-        'h' => .Fd(r.u32()?)
+        'h' => {
+            let index = r.u32()?
+            if index.to_u64() >= r.unix_fds { fail bad("a descriptor index $index out of range") }
+            .Fd(index)
+        }
         'v' => {
             let inner = r.signature()?
             if count_types(inner) != .Some(1) { fail bad("a variant that doesn't have one type") }
@@ -174,7 +180,7 @@ fn text_of(sig: [u8]) -> str { std.text.from_utf8_lossy(sig) }
 // --- Writing ---
 
 /// Writes one whole message.
-struct Writer { out: std.bytes.Bytes, order: Order }
+struct Writer { out: std.bytes.Bytes, order: Order, unix_fds: u64 = 0 }
 
 fn Writer.align(mut w: Writer, to: u64) {
     for _ in 0..(to - w.out.len() % to) % to { w.out.push_byte(0) }
@@ -293,7 +299,10 @@ fn Writer.value(mut w: Writer, v: Value, sig: [u8], mut at: u64, depth: u64) fai
             }
             w.end_array(a)?
         }
-        .Fd { .. } => fail bad("descriptors can't be sent yet")
+        .Fd { index } if code == 'h' => {
+            if index.to_u64() >= w.unix_fds { fail bad("a descriptor index $index out of range") }
+            w.u32(index)
+        }
         _ => fail bad("a ${v.signature()} where ${text_of(sig[start - 1..at])} should be")
     }
 }

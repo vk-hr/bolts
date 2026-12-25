@@ -31,7 +31,7 @@ pub enum Value {
     Path { value: str }
     /// `g`, the types of some values, such as `a{sv}`.
     Signature { value: str }
-    /// `h`, a place in the message's list of descriptors. They can't be sent or received yet.
+    /// `h`, a place in the message's list of descriptors ([[Message.fds]]).
     Fd { index: u32 }
     /// `ay`. What arrives with this type is always `Bytes`, never an `Array`.
     Bytes { value: Vec<u8> }
@@ -127,6 +127,11 @@ pub fn Value.str(v: Value) -> Option<view str> {
 /// A `Bool`.
 pub fn Value.bool(v: Value) -> Option<bool> {
     match v.inner() { .Bool { value } => .Some(value), _ => .None }
+}
+
+/// An `h`, the index of a descriptor in [[Message.fds]].
+pub fn Value.fd(v: Value) -> Option<u32> {
+    match v.inner() { .Fd { index } => .Some(index), _ => .None }
 }
 
 /// An integer of any type, if it fits. Programs don't agree on which type to send.

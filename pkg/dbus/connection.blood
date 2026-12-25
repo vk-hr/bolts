@@ -16,22 +16,33 @@ pub struct Connection {
     priv arrived: std.bytes.Bytes
     /// Where in `arrived` the unread part starts.
     priv at: u64 = 0
+    /// Incoming file descriptors waiting to be attached to decoded messages.
+    priv arrived_fds: Vec<i32> = []
+    /// Where in `arrived_fds` the unread descriptors start.
+    priv fds_at: u64 = 0
     /// How many of the next bytes belong to a message that is too long.
     priv skipping: u64 = 0
     priv out: std.bytes.Bytes
+    /// Outgoing file descriptors queued for [[Connection.take_with_fds]].
+    priv out_fds: Vec<i32> = []
     /// Messages that wait until we are authenticated.
     priv held: std.bytes.Bytes
+    /// File descriptors for messages waiting in `held`.
+    priv held_fds: Vec<i32> = []
+    priv want_unix_fds: bool = false
+    priv fds_agreed: bool = false
     priv stage: Stage = .Greeted
     /// The number of the last message sent.
     priv serial: u32 = 0
     priv pending: Map<u32, Pending>
+    priv reply_fds: Map<u32, Vec<i32>>
     priv objects: Vec<Object> = []
     priv ended: Option<Ended> = .None
 }
 
-/// How far authentication is: `AUTH` was sent, then `DATA` was sent, then done.
+/// How far authentication is: `AUTH` was sent, then `DATA`, optionally `NEGOTIATE_UNIX_FD`, then done.
 @derive(Copy, Eq)
-priv enum Stage { Greeted, Answered, Open }
+priv enum Stage { Greeted, Answered, NegotiatingFd, Open }
 
 /// A call without an answer yet.
 priv struct Pending { to: str, purpose: Purpose }
@@ -89,6 +100,8 @@ pub struct Call {
     pub interface: str
     pub member: str
     pub body: Vec<Value> = []
+    /// File descriptors attached to the call, referenced by [[Value.Fd]].
+    pub fds: Vec<i32> = []
     /// Lets the bus start the program if nobody has the name.
     pub start: bool = true
 }
@@ -99,6 +112,8 @@ pub struct Signal {
     pub interface: str
     pub member: str
     pub body: Vec<Value> = []
+    /// File descriptors attached to the signal, referenced by [[Value.Fd]].
+    pub fds: Vec<i32> = []
     /// The only program that gets it. Empty for everyone who asked for it.
     pub to: str = ""
 }
@@ -139,12 +154,19 @@ const MAX_WAITING: u64 = 0x800_0000
 const MAX_LINE: u64 = 16384
 
 pub fn Connection.new() -> Connection {
-    let c = Connection { arrived: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), held: std.bytes.Bytes.new(), pending: Map.new() }
+    let c = Connection { arrived: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), held: std.bytes.Bytes.new(), pending: Map.new(), reply_fds: Map.new() }
     // Without a user name, the bus asks for one, and an empty answer means whoever opened the socket.
     c.out.push_str("\0AUTH EXTERNAL\r\n")
     let _ = c.ask_bus("Hello", [], .Hello)
     c
 }
+
+/// Asks the bus to negotiate Unix file descriptor passing during SASL authentication.
+/// Call this before feeding the bus's `OK` reply.
+pub fn Connection.enable_unix_fds(mut c: Connection) { c.want_unix_fds = true }
+
+/// Whether the bus agreed to Unix file descriptor passing during authentication.
+pub fn Connection.unix_fds_enabled(c: Connection) -> bool { c.fds_agreed }
 
 /// Adds bytes from the socket, in any pieces.
 pub fn Connection.feed(mut c: Connection, bytes: [u8]) {
@@ -153,11 +175,36 @@ pub fn Connection.feed(mut c: Connection, bytes: [u8]) {
     c.arrived.push_bytes(bytes)
 }
 
+/// Adds bytes and `SCM_RIGHTS` file descriptors received from the socket.
+pub fn Connection.feed_with_fds(mut c: Connection, bytes: [u8], fds: Vec<i32>) {
+    c.feed(bytes)
+    if c.fds_at > 0 {
+        let rest: Vec<i32> = []
+        for i in c.fds_at..c.arrived_fds.len() { rest.push(c.arrived_fds[i]) }
+        c.arrived_fds = move rest
+        c.fds_at = 0
+    }
+    for fd in fds { c.arrived_fds.push(fd) }
+}
+
 /// What to send. Tell [[Connection.sent]] how much of it you did.
 pub fn Connection.output(c: Connection) -> view std.bytes.Bytes { c.out }
 
 /// The first `len` bytes of [[Connection.output]] were sent.
 pub fn Connection.sent(mut c: Connection, len: u64) { c.out.consume(std.num.min(len, c.out.len())) }
+
+/// Takes all queued outgoing bytes and their attached file descriptors.
+pub fn Connection.take_with_fds(mut c: Connection) -> (Vec<u8>, Vec<i32>) {
+    let bytes = c.out.view_of().to_vec()
+    c.out = std.bytes.Bytes.new()
+    let fds = std.mem.take(mut c.out_fds)
+    (bytes, fds)
+}
+
+/// Takes the file descriptors attached to the reply for `serial`, if any.
+pub fn Connection.take_reply_fds(mut c: Connection, serial: u32) -> Vec<i32> {
+    c.reply_fds.remove(serial) ?? []
+}
 
 /// The next event, or `.None` until more bytes arrive.
 ///
@@ -195,8 +242,13 @@ priv fn Connection.receive(mut c: Connection) -> Received fails { Invalid } {
         return .Skipped
     }
     if bytes.len() < size { return .Nothing }
-    let m = Message.decode_some(bytes[..size], c.max_values)?
+    let (m, used_fds) = Message.decode_some(bytes[..size], c.max_values, c.arrived_fds[c.fds_at..])?
     c.at += size
+    c.fds_at += used_fds
+    if c.fds_at == c.arrived_fds.len() {
+        c.arrived_fds = []
+        c.fds_at = 0
+    }
     if move m is .Some(message) { .Arrived(message) } else { .Skipped }
 }
 
@@ -221,18 +273,40 @@ priv fn Connection.authenticate(mut c: Connection) -> bool {
             c.out.push_str("DATA\r\n")
             c.stage = .Answered
         }
-        "OK" => {
-            // To pass descriptors, NEGOTIATE_UNIX_FD and its answer go here.
-            c.out.push_str("BEGIN\r\n")
-            c.out.push_bytes(c.held)
-            c.held = std.bytes.Bytes.new()
-            c.stage = .Open
+        "OK" if c.stage != .NegotiatingFd => {
+            if c.want_unix_fds {
+                c.out.push_str("NEGOTIATE_UNIX_FD\r\n")
+                c.stage = .NegotiatingFd
+            } else {
+                c.open()
+            }
         }
-        "REJECTED" | "ERROR" | "DATA" => c.end("the bus doesn't let us in: $line")
+        "AGREE_UNIX_FD" if c.stage == .NegotiatingFd => {
+            c.fds_agreed = true
+            c.open()
+        }
+        "ERROR" if c.stage == .NegotiatingFd => {
+            c.fds_agreed = false
+            if !c.held_fds.is_empty() {
+                c.end("the bus doesn't support passing descriptors")
+            } else {
+                c.open()
+            }
+        }
+        "REJECTED" | "ERROR" | "DATA" | "OK" | "AGREE_UNIX_FD" => c.end("the bus doesn't let us in: $line")
         // The specification wants this answer, for commands that later versions add.
         _ => c.out.push_str("ERROR\r\n")
     }
     true
+}
+
+priv fn Connection.open(mut c: Connection) {
+    c.out.push_str("BEGIN\r\n")
+    c.out.push_bytes(c.held)
+    c.held = std.bytes.Bytes.new()
+    for fd in c.held_fds { c.out_fds.push(fd) }
+    c.held_fds = []
+    c.stage = .Open
 }
 
 priv fn Connection.handle(mut c: Connection, move m: Message) -> Option<Event> {
@@ -250,7 +324,10 @@ priv fn Connection.handle(mut c: Connection, move m: Message) -> Option<Event> {
         .Return | .Error => {
             if c.pending.get_view(m.reply_to) is .Some(p) && !p.accepts(m.sender) { return .None }
             let p = c.pending.remove(m.reply_to)?
-            let result: Result<Vec<Value>, Failure> = if m.kind == .Return { .Ok(std.mem.take(mut m.body)) } else {
+            let result: Result<Vec<Value>, Failure> = if m.kind == .Return {
+                if !m.fds.is_empty() { c.reply_fds.insert(m.reply_to, std.mem.take(mut m.fds)) }
+                .Ok(std.mem.take(mut m.body))
+            } else {
                 let text = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
                 .Err(Failure { name: std.mem.take(mut m.error), message: move text })
             }
@@ -290,18 +367,26 @@ priv fn Connection.answered(mut c: Connection, serial: u32, move purpose: Purpos
 pub fn Connection.call(mut c: Connection, move call: Call) -> u32 fails { Invalid } { c.call_for(move call, .Yours)? }
 
 /// Doesn't wait for the answer to a call any more. If it still comes, you won't see it.
-pub fn Connection.forget(mut c: Connection, serial: u32) { let _ = c.pending.remove(serial) }
+pub fn Connection.forget(mut c: Connection, serial: u32) {
+    let _ = c.pending.remove(serial)
+    let _ = c.reply_fds.remove(serial)
+}
 
 /// Sends a signal.
 pub fn Connection.emit(mut c: Connection, move signal: Signal) fails { Invalid } {
-    let Signal { path, interface, member, body, to } = move signal
-    let _ = c.send(Message { kind: .Signal, serial: 0, path, interface, member, body, to })?
+    let Signal { path, interface, member, body, fds, to } = move signal
+    let _ = c.send(Message { kind: .Signal, serial: 0, path, interface, member, body, fds, to })?
 }
 
 /// Answers a call from [[Event.Call]]. Fails, and sends nothing, if a value isn't allowed.
 pub fn Connection.reply(mut c: Connection, call: Message, move body: Vec<Value>) fails { Invalid } {
+    c.reply_with_fds(call, move body, [])?
+}
+
+/// Answers a call from [[Event.Call]], attaching file descriptors referenced by [[Value.Fd]].
+pub fn Connection.reply_with_fds(mut c: Connection, call: Message, move body: Vec<Value>, move fds: Vec<i32>) fails { Invalid } {
     if call.no_reply { return }
-    let _ = c.send(Message { kind: .Return, serial: 0, reply_to: call.serial, to: call.sender.clone(), body })?
+    let _ = c.send(Message { kind: .Return, serial: 0, reply_to: call.serial, to: call.sender.clone(), body, fds })?
 }
 
 /// Answers a call with an error. `name` is like the name of an interface.
@@ -340,9 +425,9 @@ pub fn Connection.release_name(mut c: Connection, name: str) fails { Invalid } {
 }
 
 priv fn Connection.call_for(mut c: Connection, move call: Call, move purpose: Purpose) -> u32 fails { Invalid } {
-    let Call { to, path, interface, member, body, start } = move call
+    let Call { to, path, interface, member, body, fds, start } = move call
     if to == "" { fail Invalid { reason: "a call to nobody" } }
-    let serial = c.send(Message { kind: .Call, serial: 0, to: to.clone(), path, interface, member, body, no_start: !start })?
+    let serial = c.send(Message { kind: .Call, serial: 0, to: to.clone(), path, interface, member, body, fds, no_start: !start })?
     c.pending.insert(serial, Pending { to, purpose })
     serial
 }
@@ -358,6 +443,10 @@ fn Connection.ask(mut c: Connection, move call: Call) -> u32 { c.call(move call)
 
 /// Gives the message a number and queues it.
 priv fn Connection.send(mut c: Connection, move m: Message) -> u32 fails { Invalid } {
+    if !m.fds.is_empty() {
+        if c.stage == .Open && !c.fds_agreed { fail Invalid { reason: "the bus doesn't support passing descriptors" } }
+        if c.stage != .Open && !c.want_unix_fds { fail Invalid { reason: "unix fd passing isn't enabled" } }
+    }
     // They start again after 4 billion. A call can still be waiting then.
     let serial = c.serial
     loop {
@@ -369,7 +458,13 @@ priv fn Connection.send(mut c: Connection, move m: Message) -> u32 fails { Inval
     c.serial = serial
     if c.out.len() + c.held.len() > MAX_WAITING { c.end("the bus doesn't read what we send") }
     if c.ended is .Some(_) { return serial }
-    if c.stage == .Open { c.out.push_bytes(bytes) } else { c.held.push_bytes(bytes) }
+    if c.stage == .Open {
+        c.out.push_bytes(bytes)
+        for fd in m.fds { c.out_fds.push(fd) }
+    } else {
+        c.held.push_bytes(bytes)
+        for fd in m.fds { c.held_fds.push(fd) }
+    }
     serial
 }
 
