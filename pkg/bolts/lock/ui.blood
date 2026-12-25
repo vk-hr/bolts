@@ -126,6 +126,37 @@ pub fn render_frame(view: View, theme: bolts.settings.Theme, size: bolts.gfx.Siz
     Frame { buffers: move b, text: text.view_of().to_vec() }
 }
 
+/// Turns the commands of a custom lock screen into a frame.
+pub fn render_custom(cmds: [kit.Cmd], theme: bolts.settings.Theme, size: bolts.gfx.Size) -> Frame {
+    let b = ui.engine.FrameBuffers.empty()
+    let text = std.bytes.Bytes.new()
+    let w = std.f32.max(size.width.to_f32(), 1.0)
+    let h = std.f32.max(size.height.to_f32(), 1.0)
+    let face = if theme.font is .Some(_) { THEME_FACE } else { ui.FACE_REGULAR }
+    // Start from an opaque backdrop, so that the desktop never shows through.
+    push_quad(mut b, ui.Rect.new(0.0, 0.0, w, h), 0.0, 0.0, color_of(theme.bg(), 1.0), ui.Color.clear(), 0.0, 0.0, 0.0)
+    for cmd in cmds {
+        match cmd {
+            .Fill { r, g, b: blue, a } => {
+                push_quad(mut b, ui.Rect.new(0.0, 0.0, w, h), 0.0, 0.0, ui.Color.srgb(r, g, blue, a.to_f32() / 255.0), ui.Color.clear(), 0.0, 0.0, 0.0)
+            }
+            .Rect { x, y, w: rw, h: rh, radius, r, g, b: blue, a } => {
+                let rect = ui.Rect.new(x, y, std.f32.max(rw, 0.0), std.f32.max(rh, 0.0))
+                push_quad(mut b, rect, std.f32.max(radius, 0.0), 0.0, ui.Color.srgb(r, g, blue, a.to_f32() / 255.0), ui.Color.clear(), 0.0, 0.0, 0.0)
+            }
+            .Text { x, y, w: rw, h: rh, size: pt, text: content, r, g, b: blue, a } => {
+                if !content.is_empty() {
+                    let rect = ui.Rect.new(x, y, std.f32.max(rw, 1.0), std.f32.max(rh, 1.0))
+                    let off = text.len().to_u32()
+                    text.push_str(content)
+                    b.runs.push(ui.engine.text_run(rect, ui.Rect.new(0.0, 0.0, w, h), off, content.len().to_u32(), std.f32.max(pt, 1.0), face, ALIGN_CENTER, r, g, blue, a))
+                }
+            }
+        }
+    }
+    Frame { buffers: move b, text: text.view_of().to_vec() }
+}
+
 priv fn color_of(c: bolts.settings.Color, alpha: f32) -> ui.Color {
     ui.Color.srgb(c.red, c.green, c.blue, alpha)
 }

@@ -1,0 +1,80 @@
+/// The part of `bolts.lock` that a custom `lock/lock.blood` is built against: the password-free
+/// [[LockState]] and a small drawing API. It does no I/O and depends on nothing but `bolts.settings`.
+namespace bolts.lock.kit
+
+/// Version of the custom lock ABI. A cached library with another value is never loaded.
+pub const LOCK_ABI: u64 = 1
+/// Most drawing commands one frame may hold. Extra commands are dropped.
+pub const MAX_COMMANDS: u64 = 512
+/// Most dots [[LockState.entered_dots]] ever reports.
+pub const MAX_DOTS: u32 = 32
+
+/// Where authentication stands.
+@derive(Eq, Show, Copy, std.Json)
+pub enum LockAuth {
+    Idle
+    Checking
+    Denied
+    Error
+}
+
+/// All that a custom lock screen may know. There is no password, no PAM handle and no way to
+/// unlock in it.
+@derive(Eq, Show, std.Json)
+pub struct LockState {
+    pub user: str
+    /// `HH:MM`.
+    pub clock_hm: str
+    /// Number of typed characters, at most 32.
+    pub entered_dots: u32
+    pub auth: LockAuth = .Idle
+    /// A sentence for the user, such as `Wrong password`. Empty when there is nothing to say.
+    pub status: str = ""
+    /// The output (monitor) that is being drawn.
+    pub output: str = ""
+    pub width: u32
+    pub height: u32
+    pub theme: bolts.settings.Theme
+}
+
+/// One drawing command, as it travels from a custom lock to the lock screen.
+@derive(Eq, Show, std.Json)
+pub enum Cmd {
+    Fill { r: u8, g: u8, b: u8, a: u8 }
+    Rect { x: f32, y: f32, w: f32, h: f32, radius: f32, r: u8, g: u8, b: u8, a: u8 }
+    Text { x: f32, y: f32, w: f32, h: f32, size: f32, text: str, r: u8, g: u8, b: u8, a: u8 }
+}
+
+/// What a custom `draw` paints on. Coordinates are logical pixels from the top left.
+@derive(Eq, Show)
+pub struct LockView {
+    pub cmds: Vec<Cmd> = []
+}
+
+/// A new empty view.
+pub fn LockView.new() -> LockView { LockView {} }
+
+/// Covers the whole surface with one color.
+pub fn LockView.fill(mut v: LockView, r: u8, g: u8, b: u8, a: u8) {
+    if v.cmds.len() < MAX_COMMANDS { v.cmds.push(.Fill { r, g, b, a }) }
+}
+
+/// Draws a rounded rectangle.
+pub fn LockView.rect(mut v: LockView, x: f32, y: f32, w: f32, h: f32, radius: f32, r: u8, g: u8, b: u8, a: u8) {
+    if v.cmds.len() < MAX_COMMANDS { v.cmds.push(.Rect { x, y, w, h, radius, r, g, b, a }) }
+}
+
+/// Draws one line of text, centered in the box.
+pub fn LockView.text(mut v: LockView, x: f32, y: f32, w: f32, h: f32, size: f32, text: str, r: u8, g: u8, b: u8, a: u8) {
+    if v.cmds.len() < MAX_COMMANDS { v.cmds.push(.Text { x, y, w, h, size, text: text.clone(), r, g, b, a }) }
+}
+
+/// The commands as JSON.
+pub fn LockView.encode(v: LockView) -> str { std.json.encode(v.cmds) }
+
+/// Reads commands that [[LockView.encode]] wrote. Anything else is `.None`.
+pub fn decode_cmds(bytes: [u8]) -> Option<Vec<Cmd>> {
+    let cmds = std.json.decode_bytes<Vec<Cmd>>(bytes) catch { std.json.Bad { .. } => return .None }
+    if cmds.len() > MAX_COMMANDS { return .None }
+    .Some(move cmds)
+}

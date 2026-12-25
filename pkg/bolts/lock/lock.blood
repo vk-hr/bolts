@@ -286,7 +286,7 @@ pub fn run(config_dir: str, ready_fd: Option<i32> = .None) -> u8 needs {
     }
     defer conn.close()
 
-    run_locked(mut conn, settings.theme, settings.lock.pam_service, user, background, mut pending_ready) catch {
+    run_locked(mut conn, config_dir, settings.theme, settings.lock.pam_service, user, background, mut pending_ready) catch {
         e => {
             std.sys.Stdio.eprintln("bolts lock: Wayland error: $e")
             1
@@ -296,6 +296,7 @@ pub fn run(config_dir: str, ready_fd: Option<i32> = .None) -> u8 needs {
 
 priv fn run_locked(
     mut conn: wayland.libwayland.Connection
+    config_dir: str
     theme: bolts.settings.Theme
     pam_service: str
     user: str
@@ -303,7 +304,7 @@ priv fn run_locked(
     mut pending_ready: Option<i32>
 ) -> u8 needs {
     Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native
-    std.sys.Clock, std.sys.Stdio
+    std.sys.Clock, std.sys.Fs, std.sys.Stdio
 } fails { wayland.Error } {
     let found: Vec<(str, u32, u32)> = []
     let registry = conn.display().get_registry(mut conn)?
@@ -321,7 +322,12 @@ priv fn run_locked(
     let is_locked = false
     let any_drawn = false
 
+    // An optional custom lock screen. It never sees the password or the PAM handle, and any
+    // failure of it falls back to the built-in screen below.
+    let custom = CustomLock.open(config_dir)
+
     defer {
+        custom.close()
         lock_state.password.wipe()
         auth.close()
         xkb_states.drain_with { move s => s.close() }
@@ -359,6 +365,9 @@ priv fn run_locked(
             mark_all_dirty(mut surfaces)
         }
 
+        // 2b. A custom lock that finished building takes over.
+        if custom.poll() { mark_all_dirty(mut surfaces) }
+
         // 3. Draw every configured dirty lock surface immediately.
         let view = View {
             time_text: clock_text.clone()
@@ -369,7 +378,11 @@ priv fn run_locked(
         }
         for i in 0..surfaces.len() {
             if surfaces[i].configured && surfaces[i].dirty {
-                if draw_surface(mut conn, surfaces[i], view, theme, background, mut renderers)? {
+                let was_custom = custom.is_ready()
+                let drawn = draw_surface(mut conn, surfaces[i], view, user, theme, background, mut renderers, mut custom)?
+                // The custom lock failed: every surface shows the built-in one from now on.
+                if was_custom && !custom.is_ready() { mark_all_dirty(mut surfaces) }
+                if drawn {
                     surfaces[i].dirty = false
                     any_drawn = true
                 }
@@ -389,7 +402,7 @@ priv fn run_locked(
             PollWait { fd: conn.poll_fd(), write: conn.wants_write() }
             PollWait { fd: auth.poll_fd(), write: false }
         ]
-        let timeout = if quiet { 1000 } else { 0 }
+        let timeout = if !quiet { 0 } else if custom.is_building() { 100 } else { 1000 }
         let ready = poll_fds(fds, timeout)
         conn.finish(ready[0])?
 
@@ -634,10 +647,12 @@ priv fn draw_surface(
     mut conn: wayland.libwayland.Connection
     s: OutputSurface
     view: View
+    user: str
     theme: bolts.settings.Theme
     background: Option<bolts.pictures.Pixels>
     mut renderers: Vec<SurfaceRenderer>
-) -> bool needs { wayland.libwayland.Native, bolts.gfx.Native, std.sys.Stdio } fails { wayland.Error } {
+    mut custom: CustomLock
+) -> bool needs { Native, wayland.libwayland.Native, bolts.gfx.Native, std.sys.Stdio } fails { wayland.Error } {
     if find_renderer(renderers, s.global) is .None {
         let target = bolts.gfx.Target.Window {
             display: conn.raw_display()
@@ -667,7 +682,7 @@ priv fn draw_surface(
     }
     conn.submit()?
 
-    let frame = render_frame(view, theme, s.size)
+    let frame = draw_frame(view, user, theme, s, mut custom)
     if find_renderer(renderers, s.global) is .Some(idx) {
         renderers[idx].renderer.resize(s.size, s.scale)
         let ok = try { renderers[idx].renderer.draw(frame.buffers, frame.text)? }
@@ -678,6 +693,32 @@ priv fn draw_surface(
         return true
     }
     false
+}
+
+/// The custom lock screen's frame if there is one and it works; otherwise the built-in one.
+priv fn draw_frame(view: View, user: str, theme: bolts.settings.Theme, s: OutputSurface, mut custom: CustomLock) -> Frame needs { Native, std.sys.Stdio } {
+    if custom.is_ready() {
+        let (auth, status) = match view.status {
+            .Idle => (kit.LockAuth.Idle, "")
+            .Checking => (kit.LockAuth.Checking, "Checking...")
+            .Denied => (kit.LockAuth.Denied, "Wrong password")
+            .AuthError => (kit.LockAuth.Error, "Authentication error")
+        }
+        // Only what is safe to show: the number of dots, never the password.
+        let state = kit.LockState {
+            user: user.clone()
+            clock_hm: view.time_text.clone()
+            entered_dots: std.num.min(view.bullet_count, MAX_VISIBLE_BULLETS).to_u32()
+            auth
+            status: status.clone()
+            output: "output-${s.global}"
+            width: s.size.width
+            height: s.size.height
+            theme: theme.clone()
+        }
+        if custom.draw(state) is .Some(cmds) { return render_custom(cmds, theme, s.size) }
+    }
+    render_frame(view, theme, s.size)
 }
 
 priv fn find_renderer(renderers: Vec<SurfaceRenderer>, global: u32) -> Option<u64> {

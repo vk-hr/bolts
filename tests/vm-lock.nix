@@ -1,6 +1,7 @@
 # NixOS VM test for Milestone 4 (Security): NixOS module, standalone `bolts lock`,
 # `ext_session_lock_v1` invariants, dynamic outputs, `bolts ctl lock` / `inhibit`,
 # `polkitd` agent registration, and `systemd-logind` session lock / sleep inhibitor.
+# Session 3 covers the optional custom `lock/lock.blood` screen and its automatic fail-safe fallback.
 { pkgs, bolts, nixosModule }:
 pkgs.testers.runNixOSTest {
   name = "bolts-lock";
@@ -296,5 +297,146 @@ pkgs.testers.runNixOSTest {
         timeout=15.0,
         desc="HEADLESS-1 unlocked after --ready-fd lock",
     )
+
+    # --- Session 3: optional custom lock screen (`<config>/lock/lock.blood`) and its fail-safe fallback ---
+    machine.execute("pkill -u alice -x bolts")
+    machine.execute("pkill -9 -u alice sway")
+    time.sleep(0.5)
+    rt3 = "/tmp/bolts-rt3"
+    sock3 = f"{rt3}/sway.sock"
+    wd3 = start_sway(rt3, sock3)
+    env3 = alice_env(rt3, wd3, sock3) + f" XDG_CACHE_HOME={rt3}/cache"
+
+    def color_pct(output, hex_color):
+        out = as_alice(
+            f"{alice_env(rt3, wd3, sock3)} grim -o {output} - | "
+            f"magick - -alpha off -fuzz 2% -fill black +opaque '{hex_color}' "
+            f"-fill white -opaque '{hex_color}' -format '%[fx:mean*100]' info:"
+        ).strip()
+        return float(out)
+
+    def write_custom_lock(cfg, source):
+        as_alice(f"mkdir -p {cfg}/lock")
+        machine.succeed(f"cat > {cfg}/lock/lock.blood <<'BLOOD_EOF'\n{source}\nBLOOD_EOF")
+        machine.succeed(f"chown -R alice:users {cfg}")
+
+    def start_lock(cfg, tag):
+        as_alice(
+            f"({env3} bolts lock --config {cfg} > {rt3}/{tag}.log 2>&1; echo $? > {rt3}/{tag}.rc) "
+            f"</dev/null >/dev/null 2>&1 &"
+        )
+
+    def lock_log(tag):
+        return machine.execute(f"cat {rt3}/{tag}.log")[1]
+
+    def finish_unlock(tag):
+        as_alice(f"{env3} wtype -k Escape")
+        time.sleep(0.2)
+        as_alice(f"{env3} wtype -s 50 'correct-horse-battery-staple' -k Return")
+        wait_until(
+            lambda: machine.execute(f"test -s {rt3}/{tag}.rc")[0] == 0,
+            timeout=15.0,
+            desc=f"bolts lock ({tag}) exits after right password",
+            on_fail=lambda: lock_log(tag),
+        )
+        assert machine.succeed(f"cat {rt3}/{tag}.rc").strip() == "0", f"{tag}: bolts lock did not exit 0"
+        wait_until(
+            lambda: green_pct(rt3, wd3, sock3, "HEADLESS-1") > 90.0,
+            timeout=10.0,
+            desc=f"#00ff00 desktop visible again after {tag} unlock",
+        )
+
+    # 3a. A valid custom lock.blood is built in the background, then takes over from the built-in
+    # screen. The desktop stays hidden throughout, wrong passwords are rejected, and a monitor that
+    # is added while locked is covered too.
+    cfg3a = f"{rt3}/config-a"
+    write_custom_lock(cfg3a, """namespace lock
+
+pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
+    v.fill(0, 0, 255, 255)
+    v.text(0.0, 20.0, 300.0, 40.0, 24.0, state.clock_hm, 255, 255, 255, 255)
+}""")
+    start_lock(cfg3a, "lock3a")
+    wait_until(
+        lambda: green_pct(rt3, wd3, sock3, "HEADLESS-1") < 0.1,
+        timeout=15.0,
+        desc="HEADLESS-1 locked (built-in screen while the custom one builds)",
+        on_fail=lambda: lock_log("lock3a"),
+    )
+    wait_until(
+        lambda: color_pct("HEADLESS-1", "#0000ff") > 80.0,
+        timeout=180.0,
+        interval=1.0,
+        desc="HEADLESS-1 shows the custom #0000ff lock screen",
+        on_fail=lambda: lock_log("lock3a"),
+    )
+    assert green_pct(rt3, wd3, sock3, "HEADLESS-1") < 0.1, "Desktop leaked behind the custom lock!"
+    as_alice(f"{env3} wtype -s 50 'wrong-password' -k Return")
+    time.sleep(1.5)
+    machine.succeed("pgrep -u alice -f 'bolts lock'")
+    assert green_pct(rt3, wd3, sock3, "HEADLESS-1") < 0.1, "Desktop leaked after wrong password on custom lock!"
+    assert color_pct("HEADLESS-1", "#0000ff") > 80.0, "Custom lock vanished after a wrong password"
+    as_alice(f"{env3} swaymsg create_output")
+    wait_until(
+        lambda: "HEADLESS-2" in as_alice(f"{env3} swaymsg -t get_outputs | jq -r '.[].name'"),
+        timeout=10.0,
+        desc="HEADLESS-2 created",
+    )
+    wait_until(
+        lambda: color_pct("HEADLESS-2", "#0000ff") > 80.0,
+        timeout=15.0,
+        desc="HEADLESS-2 covered by the custom lock screen",
+        on_fail=lambda: lock_log("lock3a"),
+    )
+    assert green_pct(rt3, wd3, sock3, "HEADLESS-2") < 0.1, "HEADLESS-2 leaked the desktop"
+    finish_unlock("lock3a")
+
+    # 3b. A crashing lock.blood is caught and the built-in screen takes over. Zero lockout risk.
+    cfg3b = f"{rt3}/config-b"
+    write_custom_lock(cfg3b, """namespace lock
+
+pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
+    assert state.width == 12345
+    v.fill(0, 0, 255, 255)
+}""")
+    start_lock(cfg3b, "lock3b")
+    wait_until(
+        lambda: "custom lock disabled" in lock_log("lock3b"),
+        timeout=180.0,
+        interval=1.0,
+        desc="crashing custom lock is caught and disabled",
+        on_fail=lambda: lock_log("lock3b"),
+    )
+    time.sleep(0.5)
+    machine.succeed("pgrep -u alice -f 'bolts lock'")
+    assert green_pct(rt3, wd3, sock3, "HEADLESS-1") < 0.1, "Desktop leaked after the custom lock crashed!"
+    assert green_pct(rt3, wd3, sock3, "HEADLESS-2") < 0.1, "HEADLESS-2 leaked after the custom lock crashed!"
+    assert color_pct("HEADLESS-1", "#0000ff") < 1.0, "Built-in lock screen did not replace the crashed custom one"
+    finish_unlock("lock3b")
+
+    # 3c. A hanging lock.blood is stopped by the 500 ms watchdog, then the built-in screen takes over.
+    cfg3c = f"{rt3}/config-c"
+    write_custom_lock(cfg3c, """namespace lock
+
+pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
+    let n: u64 = 0
+    while state.width != 12345 { n += 1 }
+    v.fill(0, 0, 255, 255)
+}""")
+    start_lock(cfg3c, "lock3c")
+    wait_until(
+        lambda: "custom lock disabled" in lock_log("lock3c"),
+        timeout=180.0,
+        interval=1.0,
+        desc="hanging custom lock is stopped by the watchdog",
+        on_fail=lambda: lock_log("lock3c"),
+    )
+    assert "500 ms" in lock_log("lock3c"), f"Expected a watchdog diagnostic:\n{lock_log('lock3c')}"
+    time.sleep(0.5)
+    machine.succeed("pgrep -u alice -f 'bolts lock'")
+    assert green_pct(rt3, wd3, sock3, "HEADLESS-1") < 0.1, "Desktop leaked after the custom lock hung!"
+    assert green_pct(rt3, wd3, sock3, "HEADLESS-2") < 0.1, "HEADLESS-2 leaked after the custom lock hung!"
+    assert color_pct("HEADLESS-1", "#0000ff") < 1.0, "Built-in lock screen did not replace the hung custom one"
+    finish_unlock("lock3c")
   '';
 }
