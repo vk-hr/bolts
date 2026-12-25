@@ -8,6 +8,7 @@ pub fn shell(s: bolts.State, mut v: bolts.Shell) {
     let out = s.primary()
     v.bar(out, .Top, 32) { mut b =>
         b.button("Apps", .ToggleOverlay { id: "launcher" })
+        b.button("Lock", .Lock)
         b.popup("menu", "Menu") { mut p =>
             p.button("First", .FocusWorkspace { id: 1 })
             p.button("Second", .FocusWorkspace { id: 2 })
@@ -30,6 +31,13 @@ pub fn shell(s: bolts.State, mut v: bolts.Shell) {
     }
     v.overlay("bt", out, 360) { mut p =>
         p.text_field_with("bt-pin", "PIN...", false, .RespondBluetooth { accept: true })
+    }
+    if s.polkit is .Some(pk) {
+        v.panel("polkit", out, .TopRight, 360) { mut p =>
+            p.text(pk.message)
+            p.password_field("polkit-pw", "Password...", .RespondPolkit { cookie: pk.cookie.clone(), accept: true })
+            p.button("Cancel", .RespondPolkit { cookie: pk.cookie.clone(), accept: false })
+        }
     }
     v.osd(out, .BottomRight)
 }
@@ -189,4 +197,48 @@ fn m3_widgets(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Fs, std.sys.Proces
     let _ = l.input(bt, .Key { sym: 0x0034, text: "4" })?
     let bt_sub = l.input(bt, .Key { sym: bolts.boundary.KEY_RETURN, text: "" })?
     assert bt_sub.actions == [.RespondBluetooth { accept: true, text: "1234" }]
+    let _ = l.input(bt, .Key { sym: bolts.boundary.KEY_ESCAPE, text: "" })?
+
+    // --- Action.Lock ---
+    let lock_click = l.click("eDP-1:top", "Lock")?
+    assert lock_click.actions == [.Lock]
+
+    // --- Polkit prompt: password submit & Cancel both clear the password field ---
+    s.polkit = .Some(bolts.PolkitPrompt {
+        cookie: "cookie-1"
+        action_id: "org.freedesktop.policykit.exec"
+        message: "Authentication required"
+        user: "alice"
+    })
+    let pk_on = l.set_state(s)?
+    let pk = "eDP-1:panel:polkit"
+    assert [x.id.clone() for x in pk_on.surfaces] == ["eDP-1:top", pk.clone()]
+    assert pk_on.surfaces[1].keyboard == .OnDemand && pk_on.text_input
+
+    let _ = l.input(pk, .Key { sym: 0x0073, text: "s" })?
+    let _ = l.input(pk, .Key { sym: 0x0065, text: "e" })?
+    let _ = l.input(pk, .Key { sym: 0x0063, text: "c" })?
+    let pk_words = l.draw(pk)?.words()
+    assert pk_words.contains("•••|") && !pk_words.any({ w => w.contains("sec") })
+
+    // Submit attaches password and immediately clears the field.
+    let pk_sub = l.input(pk, .Key { sym: bolts.boundary.KEY_RETURN, text: "" })?
+    assert pk_sub.actions == [.RespondPolkit { cookie: "cookie-1", accept: true, password: "sec" }]
+    assert !l.draw(pk)?.words().any({ w => w.contains("•") })
+    let pk_empty = l.input(pk, .Key { sym: bolts.boundary.KEY_RETURN, text: "" })?
+    assert pk_empty.actions == [.RespondPolkit { cookie: "cookie-1", accept: true, password: "" }]
+
+    // Typing again and clicking Cancel emits accept=false and clears the field.
+    let _ = l.input(pk, .Key { sym: 0x0078, text: "x" })?
+    let _ = l.input(pk, .Key { sym: 0x0079, text: "y" })?
+    assert l.draw(pk)?.words().contains("••|")
+    let pk_cancel = l.click(pk, "Cancel")?
+    assert pk_cancel.actions == [.RespondPolkit { cookie: "cookie-1", accept: false, password: "" }]
+    assert !l.draw(pk)?.words().any({ w => w.contains("•") })
+    let pk_after_cancel = l.input(pk, .Key { sym: bolts.boundary.KEY_RETURN, text: "" })?
+    assert pk_after_cancel.actions == [.RespondPolkit { cookie: "cookie-1", accept: true, password: "" }]
+
+    s.polkit = .None
+    let pk_off = l.set_state(s)?
+    assert [x.id.clone() for x in pk_off.surfaces] == ["eDP-1:top"]
 }

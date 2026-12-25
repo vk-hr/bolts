@@ -43,3 +43,148 @@ test "a compositor without a global we need is an error that names it" {
         assert missing(["wl_compositor", "zwlr_layer_shell_v1", "wl_seat"])? == "xdg_wm_base"
     }
 }
+
+priv fn push_globals(mut out: std.bytes.Bytes, globals: Vec<str>) {
+    for i in 0..globals.len() {
+        let name = globals[i]
+        let padded = (name.len() + 4) / 4 * 4
+        // wl_registry is object 2, event 0 (global).
+        for word in [2u32, (20 + padded).to_u32() << 16, (i + 1).to_u32(), (name.len() + 1).to_u32()] { out.push_u32_le(word) }
+        out.push_str(name)
+        for _ in name.len()..padded { out.push_byte(0) }
+        out.push_u32_le(1)
+    }
+    // wl_callback.done for object 3 (sync).
+    for word in [3u32, 12 << 16, 0] { out.push_u32_le(word) }
+}
+
+priv fn read_words(fd: std.os.Fd) -> Vec<u32> needs { std.os.Libc } fails { std.os.Errno } {
+    let raw: Vec<u8> = [0 for _ in 0..8192]
+    let n = fd.read(mut raw)?
+    [raw[i * 4].to_u32() | raw[i * 4 + 1].to_u32() << 8 | raw[i * 4 + 2].to_u32() << 16 | raw[i * 4 + 3].to_u32() << 24 for i in 0..n / 4]
+}
+
+priv fn has_message(words: Vec<u32>, expected: Vec<u32>) -> bool {
+    let i: u64 = 0
+    while i + 2 <= words.len() {
+        let size_words = (words[i + 1] >> 16).to_u64() / 4
+        if size_words < 2 || i + size_words > words.len() { break }
+        if size_words == expected.len() {
+            let ok = true
+            for j in 0..size_words {
+                if words[i + j] != expected[j] { ok = false; break }
+            }
+            if ok { return true }
+        }
+        i += size_words
+    }
+    false
+}
+
+test "idle_timeout_ms converts seconds to milliseconds and saturates at u32::MAX" {
+    assert idle_timeout_ms(0) == 0
+    assert idle_timeout_ms(120) == 120_000
+    assert idle_timeout_ms(4_294_967) == 4_294_967_000
+    assert idle_timeout_ms(4_294_968) == std.u32.MAX
+    assert idle_timeout_ms(std.u32.MAX) == std.u32.MAX
+}
+
+test "ext_idle_notifier_v1 sets timeouts, delivers Idled/Resumed, and disables on 0s" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, ["wl_compositor", "zwlr_layer_shell_v1", "wl_seat", "xdg_wm_base", "ext_idle_notifier_v1"])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        let .Some(notifier) = w.globals.idle_notifier else { assert false; return }
+        let notifier_id = notifier.id.raw.to_u32()
+        let seat_id = w.globals.seat.id.raw.to_u32()
+        // Drain initial registry/bind requests from the compositor side.
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        // Configure dim (120s) and lock (300s) timeouts.
+        w.set_idle_timeouts(120, 300)?
+        let .Some(dim_n) = w.idle_dim else { assert false; return }
+        let .Some(lock_n) = w.idle_lock else { assert false; return }
+        let dim_id = dim_n.id.raw.to_u32()
+        let lock_id = lock_n.id.raw.to_u32()
+        assert w.prepare()?
+        w.finish(false)?
+        let reqs = read_words(theirs)?
+        assert has_message(reqs, [notifier_id, 20 << 16 | 1, dim_id, 120_000, seat_id])
+        assert has_message(reqs, [notifier_id, 20 << 16 | 1, lock_id, 300_000, seat_id])
+
+        // Re-applying identical timeouts is a no-op (keeps the same notification objects).
+        w.set_idle_timeouts(120, 300)?
+        assert w.idle_dim == .Some(dim_n) && w.idle_lock == .Some(lock_n)
+
+        // Deliver Idled and Resumed events for both dim and lock notifications.
+        let evs = std.bytes.Bytes.new()
+        for word in [dim_id, 8 << 16 | 0, dim_id, 8 << 16 | 1, lock_id, 8 << 16 | 0, lock_id, 8 << 16 | 1] {
+            evs.push_u32_le(word)
+        }
+        std.os.write_all(theirs, evs.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+
+        // Pending idle events make prepare() return false so the event loop wakes immediately.
+        assert !w.prepare()?
+        w.finish(false)?
+        assert w.next_idle() == .Some(.DimIdle)
+        assert w.next_idle() == .Some(.DimResumed)
+        assert w.next_idle() == .Some(.LockIdle)
+        assert w.next_idle() == .Some(.LockResumed)
+        assert w.next_idle() == .None
+        assert w.prepare()?
+        w.finish(false)?
+
+        // Disable dim (0s) and update lock (600s): destroys old notifications and creates new lock.
+        w.set_idle_timeouts(0, 600)?
+        assert w.idle_dim == .None
+        let .Some(lock_n2) = w.idle_lock else { assert false; return }
+        let lock2_id = lock_n2.id.raw.to_u32()
+        assert lock_n2 != lock_n
+        assert w.prepare()?
+        w.finish(false)?
+        let upd = read_words(theirs)?
+        assert has_message(upd, [dim_id, 8 << 16 | 0])
+        assert has_message(upd, [lock_id, 8 << 16 | 0])
+        assert has_message(upd, [notifier_id, 20 << 16 | 1, lock2_id, 600_000, seat_id])
+
+        // Disable lock (0s): destroys lock_n2.
+        w.set_idle_timeouts(0, 0)?
+        assert w.idle_dim == .None && w.idle_lock == .None
+        assert w.prepare()?
+        w.finish(false)?
+        let dis = read_words(theirs)?
+        assert has_message(dis, [lock2_id, 8 << 16 | 0])
+    }
+}
+
+test "set_idle_timeouts is a safe no-op when ext_idle_notifier_v1 is absent" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, ["wl_compositor", "zwlr_layer_shell_v1", "wl_seat", "xdg_wm_base"])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        assert w.globals.idle_notifier == .None
+        w.set_idle_timeouts(60, 120)?
+        assert w.idle_dim == .None && w.idle_lock == .None
+        assert w.next_idle() == .None
+    }
+}
