@@ -403,3 +403,17 @@ test "names with a prefix" {
         assert a.settle()? == []
     }
 }
+
+test "real dbus-daemon agrees to NEGOTIATE_UNIX_FD" {
+    provide { std.sys.Host } {
+        let d = Daemon.start()?
+        defer d.stop()
+        let bus = dbus.Connection.new()
+        bus.enable_unix_fds()
+        let c = Client { socket: std.sys.Unix.connect(d.path)?, bus, name: "" }
+        defer c.leave()
+        let first = c.settle()?
+        assert c.bus.unix_fds_enabled()
+        assert first.len() == 1 && first[0] is .Connected(name) && std.text.starts_with(name, ":1.")
+    }
+}

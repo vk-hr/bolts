@@ -238,3 +238,88 @@ test "random answers from a bus" (seed: u64) {
         let _ = try { while c.next()? is .Some(e) { let _ = r.handle(mut c, e); let _ = n.handle(e) } }
     }
 }
+
+test "SASL NEGOTIATE_UNIX_FD agrees and exchanges fds" {
+    let c = dbus.Connection.new()
+    c.enable_unix_fds()
+    assert !c.unix_fds_enabled()
+    let (greet, greet_fds) = c.take_with_fds()
+    assert std.bytes.eq(greet, std.bytes.of_str("\0AUTH EXTERNAL\r\n")) && greet_fds.is_empty()
+
+    c.feed(std.bytes.of_str("DATA\r\n"))
+    assert c.next()? is .None
+    let (data, data_fds) = c.take_with_fds()
+    assert std.bytes.eq(data, std.bytes.of_str("DATA\r\n")) && data_fds.is_empty()
+
+    c.feed(std.bytes.of_str("OK 0123456789abcdef\r\n"))
+    assert c.next()? is .None
+    assert !c.unix_fds_enabled()
+    let (neg, neg_fds) = c.take_with_fds()
+    assert std.bytes.eq(neg, std.bytes.of_str("NEGOTIATE_UNIX_FD\r\n")) && neg_fds.is_empty()
+
+    c.feed(std.bytes.of_str("AGREE_UNIX_FD\r\n"))
+    assert c.next()? is .None
+    assert c.unix_fds_enabled()
+    let (begin_and_hello, hello_fds) = c.take_with_fds()
+    assert std.bytes.eq(begin_and_hello[..7], std.bytes.of_str("BEGIN\r\n")) && hello_fds.is_empty()
+
+    c.feed(from([answer(BUS, 1, [.Str(":1.1")])])?)
+    assert c.next()? == .Some(.Connected(":1.1"))
+
+    // Send a call with attached fds and verify take_with_fds returns wire bytes + fds.
+    let serial = c.call(dbus.Call { to: ":1.2", path: "/a", interface: "a.b", member: "Pass", body: [.Fd(0), .Fd(1)], fds: [10, 20] })?
+    let (call_bytes, call_fds) = c.take_with_fds()
+    assert call_fds == [10, 20]
+    let decoded_call = dbus.Message.decode_with_fds(call_bytes, call_fds)? ?? { fail std.NotFound {} }
+    assert decoded_call.serial == serial && decoded_call.fds == [10, 20] && decoded_call.body == [.Fd(0), .Fd(1)]
+
+    // Receive a reply with fds and two consecutive signals carrying fds in one feed_with_fds call.
+    let rep = dbus.Message { kind: .Return, serial: 10, reply_to: serial, sender: ":1.2", body: [.Fd(0)], fds: [30] }
+    let s1 = dbus.Message { kind: .Signal, serial: 11, sender: ":1.2", path: "/a", interface: "a.b", member: "S1", body: [.Fd(0)], fds: [40] }
+    let s2 = dbus.Message { kind: .Signal, serial: 12, sender: ":1.2", path: "/a", interface: "a.b", member: "S2", body: [.Fd(0), .Fd(1)], fds: [50, 60] }
+    let wire = from([rep, s1.clone(), s2.clone()])?
+    // Split bytes across two feed_with_fds calls, delivering all fds with the first chunk.
+    c.feed_with_fds(wire[..10], [30, 40, 50, 60])
+    assert c.next()? is .None
+    c.feed_with_fds(wire[10..], [])
+    let got = events(mut c)?
+    assert got == [
+        .Reply { serial, result: .Ok([.Fd(0)]) }
+        .Signal(s1)
+        .Signal(s2)
+    ]
+    assert c.take_reply_fds(serial) == [30]
+    assert c.take_reply_fds(serial) == []
+}
+
+test "SASL NEGOTIATE_UNIX_FD falls back cleanly on ERROR" {
+    let c = dbus.Connection.new()
+    c.enable_unix_fds()
+    let _ = c.take_with_fds()
+    c.feed(std.bytes.of_str("DATA\r\nOK 0123456789abcdef\r\n"))
+    assert c.next()? is .None
+    let (neg, _) = c.take_with_fds()
+    assert std.bytes.eq(neg, std.bytes.of_str("DATA\r\nNEGOTIATE_UNIX_FD\r\n"))
+
+    c.feed(std.bytes.of_str("ERROR \"not supported\"\r\n"))
+    assert c.next()? is .None
+    assert !c.unix_fds_enabled()
+    let (begin_and_hello, _) = c.take_with_fds()
+    assert std.bytes.eq(begin_and_hello[..7], std.bytes.of_str("BEGIN\r\n"))
+
+    c.feed(from([answer(BUS, 1, [.Str(":1.9")])])?)
+    assert c.next()? == .Some(.Connected(":1.9"))
+    // Sending fds when the bus didn't agree fails cleanly with Invalid.
+    assert try {
+        let _ = c.call(dbus.Call { to: ":1.2", path: "/a", interface: "a.b", member: "Pass", body: [.Fd(0)], fds: [7] })?
+        false
+    } catch { dbus.Invalid { .. } => true }
+}
+
+test "incoming message missing fds ends the connection" {
+    let c = open()?
+    let s = dbus.Message { kind: .Signal, serial: 5, sender: ":1.2", path: "/a", interface: "a.b", member: "S", body: [.Fd(0)], fds: [9] }
+    // Feed the wire bytes without the descriptor.
+    c.feed_with_fds(from([s])?, [])
+    assert ends(mut c) == "the bus sent a message needs 1 descriptors, only 0 arrived"
+}

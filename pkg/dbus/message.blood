@@ -28,6 +28,8 @@ pub struct Message {
     /// The bus shouldn't start a program to answer this call.
     pub no_start: bool = false
     pub body: Vec<Value> = []
+    /// File descriptors attached to the message, owned by the host transport layer.
+    pub fds: Vec<i32> = []
 }
 
 /// The most that the specification allows, in bytes.
@@ -61,10 +63,14 @@ priv fn order_of(b: u8) -> Order fails { Invalid } {
 
 /// Reads exactly one message. `.None` is a kind that this version of D-Bus doesn't have. The
 /// specification wants those skipped.
-pub fn Message.decode(bytes: [u8]) -> Option<Message> fails { Invalid } { Message.decode_some(bytes, bytes.len())? }
+pub fn Message.decode(bytes: [u8]) -> Option<Message> fails { Invalid } { Message.decode_some(bytes, bytes.len(), [])?.0 }
 
-/// Like `decode`, and `.None` too when it has more than `most` values.
-fn Message.decode_some(bytes: [u8], most: u64) -> Option<Message> fails { Invalid } {
+/// Reads one message together with its attached file descriptors.
+pub fn Message.decode_with_fds(bytes: [u8], fds: [i32]) -> Option<Message> fails { Invalid } { Message.decode_some(bytes, bytes.len(), fds)?.0 }
+
+/// Like `decode_with_fds`, and `.None` too when it has more than `most` values.
+/// Also returns how many descriptors from `available_fds` belonged to this message.
+fn Message.decode_some(bytes: [u8], most: u64, available_fds: [i32]) -> (Option<Message>, u64) fails { Invalid } {
     if Message.size(bytes)? != .Some(bytes.len()) { fail Invalid { reason: "a message that is cut off" } }
     let r = Reader { bytes, order: order_of(bytes[0])?, at: 1, left: most + HEADER_VALUES }
     let kind = r.u8()?
@@ -76,6 +82,7 @@ fn Message.decode_some(bytes: [u8], most: u64) -> Option<Message> fails { Invali
     if m.serial == 0 || kind == 0 { fail Invalid { reason: "a message without a number or a kind" } }
 
     let signature = ""
+    let unix_fds: u64 = 0
     let seen: u64 = 0
     let len = r.array('(')?
     let end = r.at + len
@@ -101,25 +108,27 @@ fn Message.decode_some(bytes: [u8], most: u64) -> Option<Message> fails { Invali
             .Str { value } if field == 6 && is_bus_name(value) => m.to = move value
             .Str { value } if field == 7 && is_bus_name(value) => m.sender = move value
             .Signature { value } if field == 8 => signature = move value
-            // How many descriptors come with it.
-            .Uint32 { .. } if field == 9 => ()
+            .Uint32 { value } if field == 9 => unix_fds = value.to_u64()
             _ => fail Invalid { reason: "an invalid header field $field" }
         }
     }
     if r.at != end { fail Invalid { reason: "a header that doesn't end where it says" } }
     r.align(8)?
     if r.bytes.len() - r.at != body_size { fail Invalid { reason: "a message that doesn't end where it says" } }
+    if unix_fds > available_fds.len() { fail Invalid { reason: "a message needs $unix_fds descriptors, only ${available_fds.len()} arrived" } }
+    r.unix_fds = unix_fds
     let at: u64 = 0
-    while at < signature.len() { 
+    while at < signature.len() {
         m.body.push(r.value(signature, mut at, 0) catch { Invalid { reason } => {
-            if r.left == 0 { return .None }
+            if r.left == 0 { return (.None, unix_fds) }
             fail Invalid { reason }
         } })
     }
     if r.at != r.bytes.len() { fail Invalid { reason: "a body that is longer than its values" } }
-    m.kind = match kind { 1 => .Call, 2 => .Return, 3 => .Error, 4 => .Signal, _ => return .None }
+    m.kind = match kind { 1 => .Call, 2 => .Return, 3 => .Error, 4 => .Signal, _ => return (.None, unix_fds) }
+    m.fds = available_fds[..unix_fds].to_vec()
     m.check()?
-    .Some(m)
+    (.Some(m), unix_fds)
 }
 
 /// More than any header has.
@@ -150,8 +159,9 @@ pub fn Message.encode(m: Message, order: Order) -> std.bytes.Bytes fails { Inval
     // Buses close the connection of whoever sends these.
     if m.path == "/org/freedesktop/DBus/Local" || m.interface == "org.freedesktop.DBus.Local" { fail Invalid { reason: "a reserved name" } }
     if m.serial == 0 { fail Invalid { reason: "a message without a number" } }
+    if m.fds.len() > std.u32.MAX.to_u64() { fail Invalid { reason: "too many descriptors" } }
 
-    let w = Writer { out: std.bytes.Bytes.new(), order }
+    let w = Writer { out: std.bytes.Bytes.new(), order, unix_fds: m.fds.len() }
     w.out.push_byte(if order is .Little { 'l' } else { 'B' })
     w.out.push_byte(match m.kind { .Call => 1, .Return => 2, .Error => 3, .Signal => 4 })
     w.out.push_byte((if m.no_reply { NO_REPLY } else { 0 }) | (if m.no_start { NO_START } else { 0 }))
@@ -168,6 +178,7 @@ pub fn Message.encode(m: Message, order: Order) -> std.bytes.Bytes fails { Inval
     if m.sender != "" { w.field(7, .Str(m.sender.clone()))? }
     let signature = m.signature()
     if signature != "" { w.field(8, .Signature(signature.clone()))? }
+    if !m.fds.is_empty() { w.field(9, .Uint32(m.fds.len().to_u32()))? }
     w.end_array(fields)?
     w.align(8)
     let start = w.out.len()
