@@ -12,6 +12,12 @@ pub struct State {
     pub window: Option<Window> = .None
     /// All batteries together. `None` on a machine without one.
     pub battery: Option<Battery> = .None
+    /// Individual UPower battery devices (mice, keyboards, headsets, pens, laptops).
+    pub power_devices: Vec<PowerDevice> = []
+    /// Active power profile from `power-profiles-daemon`, if present.
+    pub power_profiles: Option<PowerProfiles> = .None
+    /// Open toplevel windows reported by the compositor, if available.
+    pub toplevels: Vec<Toplevel> = []
     /// The one that last started playing is first.
     pub players: Vec<Player> = []
     /// Newest first. Only with `services.notifications`.
@@ -61,6 +67,36 @@ pub struct Workspace {
 /// The text comes from the program, so it can be anything.
 @derive(Eq, Show, std.Json)
 pub struct Window { pub title: str, pub app: str }
+
+/// An open toplevel window reported by the compositor.
+@derive(Eq, Show, std.Json)
+pub struct Toplevel {
+    pub id: str
+    pub title: str
+    pub app: str = ""
+    pub focused: bool = false
+}
+
+/// An individual UPower battery device (e.g. wireless mouse, headset, or laptop battery).
+@derive(Eq, Show, std.Json)
+pub struct PowerDevice {
+    pub id: str
+    pub name: str
+    pub kind: str = ""
+    pub percent: u32 = 0
+    pub charge: Charge = .Waiting
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum PowerProfile { PowerSaver, Balanced, Performance }
+
+/// Power profile state from `net.hadess.PowerProfiles` / `org.freedesktop.UPower.PowerProfiles`.
+@derive(Eq, Show, std.Json)
+pub struct PowerProfiles {
+    pub active: PowerProfile = .Balanced
+    pub available: Vec<PowerProfile> = []
+    pub degraded: Option<str> = .None
+}
 
 /// An image that the shell process holds, by number. 0 is none.
 @derive(Eq, Show, Copy, std.Json)
@@ -168,6 +204,14 @@ pub struct Audio {
     pub sinks: Vec<AudioNode> = []
     pub sources: Vec<AudioNode> = []
     pub streams: Vec<AudioStream> = []
+    pub links: Vec<AudioLink> = []
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub struct AudioLink {
+    pub id: u32
+    pub output_node: u32
+    pub input_node: u32
 }
 
 @derive(Eq, Show, std.Json)
@@ -179,6 +223,8 @@ pub struct AudioNode {
     pub volume: u32 = 0
     pub muted: bool = false
     pub default: bool = false
+    /// Normalized peak level (0.0 to 1.0) when peak monitoring is active.
+    pub peak: f32 = 0.0
 }
 
 @derive(Eq, Show, std.Json)
@@ -384,4 +430,16 @@ pub enum Action {
     SetIdleInhibit { active: bool }
     /// Toggles compositor idle inhibition on or off.
     ToggleIdleInhibit
+    /// Switches the active `power-profiles-daemon` profile.
+    SetPowerProfile { profile: PowerProfile }
+    /// Session power actions via `org.freedesktop.login1.Manager`.
+    Suspend
+    Hibernate
+    Reboot
+    PowerOff
+    /// Focuses an open toplevel window by [[Toplevel.id]].
+    FocusToplevel { id: str }
+    /// Creates or removes a PipeWire graph link between nodes.
+    CreateAudioLink { output_node: u32, input_node: u32 }
+    RemoveAudioLink { id: u32 }
 }

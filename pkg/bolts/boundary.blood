@@ -3,7 +3,7 @@
 namespace bolts.boundary
 
 /// Goes up when the functions below change in a way that [[abi]] can't see.
-priv const VERSION: u64 = 7
+priv const VERSION: u64 = 8
 
 /// The face number that `State.theme.font` is registered under, with the renderer and for
 /// measuring. Without a font in the theme, text uses face 0.
@@ -116,12 +116,16 @@ pub fn abi() -> u64 {
         workspaces: [bolts.Workspace { id: 0, index: 0 }]
         window: .Some(bolts.Window { title: "", app: "" })
         battery: .Some(bolts.Battery { percent: 0, charge: .Full, minutes: .Some(0) })
+        power_devices: [bolts.PowerDevice { id: "", name: "", kind: "", percent: 0, charge: .Waiting }]
+        power_profiles: .Some(bolts.PowerProfiles { active: .Balanced, available: [.PowerSaver, .Balanced, .Performance], degraded: .Some("") })
+        toplevels: [bolts.Toplevel { id: "", title: "", app: "", focused: false }]
         players: [bolts.Player { id: "", name: "", playback: .Playing }]
         notifications: [bolts.Notification { id: 0, app: "", title: "", choices: [bolts.Choice { key: "", label: "" }], unix: 0 }]
         tray: [bolts.TrayItem { id: "", title: "", menu: [bolts.MenuItem { id: 0, label: "", checked: .Some(false) }] }]
         audio: bolts.Audio {
-            sink: .Some(bolts.AudioNode { id: 0, name: "", description: "" })
+            sink: .Some(bolts.AudioNode { id: 0, name: "", description: "", peak: 0.0 })
             streams: [bolts.AudioStream { id: 0, name: "" }]
+            links: [bolts.AudioLink { id: 0, output_node: 0, input_node: 0 }]
         }
         network: bolts.Network {
             active: [bolts.ActiveNet { id: "", name: "", kind: .Wifi, strength: .Some(0) }]
@@ -161,6 +165,8 @@ pub fn abi() -> u64 {
             .CopyClipboard { id: 0 }, .ClearClipboard, .ToggleOverlay { id: "" }
             .Lock, .RespondPolkit { cookie: "", accept: false, password: "" }
             .SetIdleInhibit { active: false }, .ToggleIdleInhibit
+            .SetPowerProfile { profile: .Balanced }, .Suspend, .Hibernate, .Reboot, .PowerOff
+            .FocusToplevel { id: "" }, .CreateAudioLink { output_node: 0, input_node: 0 }, .RemoveAudioLink { id: 0 }
         ]
         text_input: true
     }
