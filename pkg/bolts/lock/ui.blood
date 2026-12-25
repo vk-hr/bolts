@@ -1,0 +1,187 @@
+/// Lock screen layout and GPU frame generation using `ui` and `bolts.settings`.
+namespace bolts.lock
+
+/// Image slot used for an optional `[lock].background` wallpaper.
+pub const BG_IMAGE_ID: u32 = 1
+/// Maximum number of masked bullet dots shown inside the password field.
+pub const MAX_VISIBLE_BULLETS: u64 = 32
+/// Font face slot registered when `theme.font` is set.
+pub const THEME_FACE: u8 = ui.FACE_USER
+
+priv const ALIGN_CENTER: u8 = 1
+
+/// Visual status shown below the password field.
+@derive(Eq, Show, Copy)
+pub enum Status {
+    Idle
+    Checking
+    Denied
+    AuthError
+}
+
+/// Pure view model for rendering a lock screen frame.
+@derive(Eq, Show)
+pub struct View {
+    pub time_text: str
+    pub user: str
+    pub bullet_count: u64
+    pub status: Status = .Idle
+    pub has_background: bool = false
+}
+
+/// Encoded GPU primitives and UTF-8 text buffer for one lock screen frame.
+pub struct Frame {
+    pub buffers: ui.engine.FrameBuffers
+    pub text: Vec<u8>
+}
+
+/// Formats `unix` seconds at `offset` seconds from UTC as `HH:MM`.
+pub fn format_clock(unix: i64, offset: i64) -> str {
+    let seconds = std.num.clamp(unix, -9_000_000_000, 9_000_000_000)
+    let clamped_offset = std.num.clamp(offset, -86_400, 86_400)
+    let civil = std.time.at_offset(std.time.Timestamp { ns: seconds * 1_000_000_000 }, clamped_offset)
+    std.time.format_civil(civil, "%H:%M")
+}
+
+/// Builds a centered lock card frame using the Base16 colors in `theme`.
+pub fn render_frame(view: View, theme: bolts.settings.Theme, size: bolts.gfx.Size) -> Frame {
+    let b = ui.engine.FrameBuffers.empty()
+    let text = std.bytes.Bytes.new()
+
+    let w = std.f32.max(size.width.to_f32(), 1.0)
+    let h = std.f32.max(size.height.to_f32(), 1.0)
+    let full = ui.Rect.new(0.0, 0.0, w, h)
+    let zero_clip = ui.Rect.zero()
+
+    let c_bg = color_of(theme.bg(), 1.0)
+    let c_card = color_of(theme.colors[1], if view.has_background { 0.92 } else { 0.98 })
+    let c_border = color_of(theme.colors[2], 1.0)
+    let c_input_bg = color_of(theme.colors[0], 1.0)
+    let c_input_border = match view.status {
+        .Denied | .AuthError => color_of(theme.urgent(), 1.0)
+        .Checking => color_of(theme.accent(), 1.0)
+        .Idle => if view.bullet_count > 0 { color_of(theme.accent(), 1.0) } else { c_border }
+    }
+
+    // Full-screen solid backdrop.
+    push_quad(mut b, full, 0.0, 0.0, c_bg, ui.Color.clear(), 0.0, 0.0, 0.0)
+
+    // Optional background image with a subtle dark scrim for contrast.
+    if view.has_background {
+        b.images.push(ui.engine.image_inst(full, zero_clip, ui.ImageId { raw: BG_IMAGE_ID }, 0, 1.0))
+        push_quad(mut b, full, 0.0, 0.0, ui.Color.srgb(0, 0, 0, 0.35), ui.Color.clear(), 0.0, 0.0, 0.0)
+    }
+
+    // Centered card geometry.
+    let card_w = std.f32.min(380.0, std.f32.max(w - 32.0, 120.0))
+    let card_h = std.f32.min(256.0, std.f32.max(h - 32.0, 120.0))
+    let card_x = (w - card_w) * 0.5
+    let card_y = (h - card_h) * 0.5
+    let card_rect = ui.Rect.new(card_x, card_y, card_w, card_h)
+
+    push_quad(mut b, card_rect, 16.0, 1.0, c_card, c_border, 24.0, 8.0, 0.45)
+
+    let face = if theme.font is .Some(_) { THEME_FACE } else { ui.FACE_REGULAR }
+    let pad: f32 = 28.0
+    let inner_x = card_x + pad
+    let inner_w = std.f32.max(card_w - pad * 2.0, 1.0)
+
+    // Clock (HH:MM).
+    let clock_rect = ui.Rect.new(inner_x, card_y + 24.0, inner_w, 56.0)
+    push_text(mut b, mut text, clock_rect, card_rect, view.time_text, 44.0, face, ALIGN_CENTER, theme.fg())
+
+    // Username.
+    let user_rect = ui.Rect.new(inner_x, card_y + 88.0, inner_w, 24.0)
+    push_text(mut b, mut text, user_rect, card_rect, view.user, 15.0, face, ALIGN_CENTER, theme.muted())
+
+    // Password input pill.
+    let pill_h: f32 = 44.0
+    let pill_y = card_y + 128.0
+    let pill_rect = ui.Rect.new(inner_x, pill_y, inner_w, pill_h)
+    push_quad(mut b, pill_rect, 10.0, 1.5, c_input_bg, c_input_border, 0.0, 0.0, 0.0)
+
+    let field_rect = ui.Rect.new(inner_x + 12.0, pill_y + 10.0, std.f32.max(inner_w - 24.0, 1.0), 24.0)
+    if view.bullet_count > 0 {
+        let shown = std.num.min(view.bullet_count, MAX_VISIBLE_BULLETS)
+        let dots = std.bytes.Bytes.new()
+        for _ in 0..shown { dots.push_str("•") }
+        let mask = dots.to_str() ?? ""
+        push_text(mut b, mut text, field_rect, pill_rect, mask, 18.0, face, ALIGN_CENTER, theme.fg())
+    } else if view.status is .Idle {
+        push_text(mut b, mut text, field_rect, pill_rect, "Password", 14.0, face, ALIGN_CENTER, theme.colors[3])
+    }
+
+    // Status message.
+    let (status_text, status_color) = match view.status {
+        .Idle => ("", theme.muted())
+        .Checking => ("Checking...", theme.accent())
+        .Denied => ("Wrong password", theme.urgent())
+        .AuthError => ("Authentication error", theme.urgent())
+    }
+    if !status_text.is_empty() {
+        let status_rect = ui.Rect.new(inner_x, pill_y + pill_h + 18.0, inner_w, 24.0)
+        push_text(mut b, mut text, status_rect, card_rect, status_text, 14.0, face, ALIGN_CENTER, status_color)
+    }
+
+    Frame { buffers: move b, text: text.view_of().to_vec() }
+}
+
+priv fn color_of(c: bolts.settings.Color, alpha: f32) -> ui.Color {
+    ui.Color.srgb(c.red, c.green, c.blue, alpha)
+}
+
+priv fn push_quad(
+    mut b: ui.engine.FrameBuffers
+    rect: ui.Rect
+    radius: f32
+    border_w: f32
+    fill: ui.Color
+    border: ui.Color
+    shadow_blur: f32
+    shadow_dy: f32
+    shadow_alpha: f32
+) {
+    b.quads.push(ui.engine.quad(
+        rect
+        ui.Rect.zero()
+        ui.engine.QUAD_RECT
+        0
+        radius
+        border_w
+        fill
+        border
+        shadow_blur
+        shadow_dy
+        shadow_alpha
+        1.0
+    ))
+}
+
+priv fn push_text(
+    mut b: ui.engine.FrameBuffers
+    mut text: std.bytes.Bytes
+    rect: ui.Rect
+    clip: ui.Rect
+    content: str
+    size_pt: f32
+    face: u8
+    align: u8
+    color: bolts.settings.Color
+) {
+    if content.is_empty() { return }
+    let off = text.len().to_u32()
+    text.push_str(content)
+    b.runs.push(ui.engine.text_run(
+        rect
+        clip
+        off
+        content.len().to_u32()
+        size_pt
+        face
+        align
+        color.red
+        color.green
+        color.blue
+        255
+    ))
+}

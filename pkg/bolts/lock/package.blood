@@ -1,0 +1,20 @@
+/// `bolts.lock`: standalone Wayland `ext_session_lock_v1` lock screen.
+Package {
+    name: "bolts.lock"
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bolts.gfx", allow_ffi: true }
+        Dep { name: "bolts.pictures" }
+        Dep { name: "bolts.settings" }
+        Dep { name: "pam", allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "wayland" }
+        Dep { name: "wayland.libwayland", allow_ffi: true }
+        Dep { name: "wayland.protocols" }
+        Dep { name: "xkb", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["mmap", "munmap", "lseek", "memcpy", "close", "poll", "write", "setenv"]
+    }
+}
