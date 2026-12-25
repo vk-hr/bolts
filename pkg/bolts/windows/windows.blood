@@ -40,6 +40,8 @@ priv struct Globals {
     text_input_manager: Option<wayland.protocols.ZwpTextInputManagerV3>
     data_control: Option<wayland.protocols.ExtDataControlManagerV1>
     idle_notifier: Option<wayland.protocols.ExtIdleNotifierV1>
+    idle_inhibit: Option<wayland.protocols.ZwpIdleInhibitManagerV1>
+    shm: Option<wayland.protocols.WlShm>
 }
 
 /// An idle notification event from `ext_idle_notifier_v1`.
@@ -103,8 +105,9 @@ priv struct Window {
     frame: Option<wayland.protocols.WlCallback>
 }
 
-/// `pictures` are the numbers of those that its renderer has.
-priv linear struct Drawing { key: u64, transparent: bool, pictures: Vec<u32>, renderer: bolts.gfx.Renderer }
+/// `pictures` are the numbers of those that its renderer has. `copy` is true when presenting via
+/// offscreen rendering + `wl_shm` copy fallback.
+priv linear struct Drawing { key: u64, transparent: bool, copy: bool, pictures: Vec<u32>, renderer: bolts.gfx.Renderer }
 
 @derive(Eq, Show)
 priv struct Font { face: u8, name: str, weight: u8 }
@@ -150,15 +153,20 @@ pub linear struct Windows {
     priv idle_dim: Option<wayland.protocols.ExtIdleNotificationV1>
     priv idle_lock: Option<wayland.protocols.ExtIdleNotificationV1>
     priv idle_events: std.VecDeque<IdleEvent>
+    priv idle_inhibited: bool
+    priv idle_inhibitor: Option<(u64, wayland.protocols.ZwpIdleInhibitorV1)>
+    priv copy_pool: CopyPool
+    priv force_copy: bool
+    priv copy_reason: Option<str>
 }
 
 /// Connects to the compositor and waits until it has described its monitors. `name` tells the
 /// compositor whose surfaces these are, for its layer rules.
-pub fn Windows.open(name: str) -> Windows needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, Missing } {
+pub fn Windows.open(name: str) -> Windows needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error, Missing } {
     Windows.start(wayland.libwayland.Connection.open()?, name)?
 }
 
-fn Windows.connect(move conn: wayland.libwayland.Connection, name: str, mut found: Vec<(str, u32, u32)>) -> Windows needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, Missing } {
+fn Windows.connect(move conn: wayland.libwayland.Connection, name: str, mut found: Vec<(str, u32, u32)>) -> Windows needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error, Missing } {
     let registry = conn.display().get_registry(mut conn)?
     let globals = connect(mut conn, registry, mut found) catch {
         e => { conn.close(); fail e }
@@ -169,6 +177,7 @@ fn Windows.connect(move conn: wayland.libwayland.Connection, name: str, mut foun
         keyboard: .None, kb_focus: .None, text_input: .None, ti_focus: .None, ti_state: TextInputState {}, raw_kb: std.VecDeque.new()
         clip_enabled: false, clip_device: .None, clip_pending: [], clip_current: .None, clip_source: .None, clip_events: std.VecDeque.new()
         idle_dim_secs: 0, idle_lock_secs: 0, idle_dim: .None, idle_lock: .None, idle_events: std.VecDeque.new()
+        idle_inhibited: false, idle_inhibitor: .None, copy_pool: CopyPool.new(), force_copy: false, copy_reason: .None
     }
     errdefer w.close()
     if w.globals.text_input_manager is .Some(manager) {
@@ -177,7 +186,7 @@ fn Windows.connect(move conn: wayland.libwayland.Connection, name: str, mut foun
     w
 }
 
-fn Windows.start(move conn: wayland.libwayland.Connection, name: str) -> Windows needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, Missing } {
+fn Windows.start(move conn: wayland.libwayland.Connection, name: str) -> Windows needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error, Missing } {
     let found: Vec<(str, u32, u32)> = []
     let w = Windows.connect(move conn, name, mut found)?
     errdefer w.close()
@@ -220,6 +229,8 @@ priv fn connect(mut conn: wayland.libwayland.Connection, registry: wayland.proto
         text_input_manager: bind(mut conn, registry, found)?
         data_control: bind(mut conn, registry, found)?
         idle_notifier: bind(mut conn, registry, found)?
+        idle_inhibit: bind(mut conn, registry, found)?
+        shm: bind(mut conn, registry, found)?
     }
 }
 
@@ -237,12 +248,21 @@ priv fn require<T: wayland.Object>(move bound: Option<T>) -> T fails { Missing }
 }
 
 /// Closes everything and ends the connection.
-pub fn Windows.close(move w: Windows) needs { wayland.libwayland.Native, bolts.gfx.Native } {
-    let Windows { conn, drawings, idle_dim, idle_lock, .. } = move w
+pub fn Windows.close(move w: Windows) needs { wayland.libwayland.Native, bolts.gfx.Native, Native } {
+    let Windows { conn, drawings, idle_dim, idle_lock, idle_inhibitor, copy_pool, .. } = move w
     if idle_dim is .Some(n) { destroy_idle_quiet(mut conn, n) }
     if idle_lock is .Some(n) { destroy_idle_quiet(mut conn, n) }
+    if idle_inhibitor is .Some((_, inh)) { destroy_inhibitor_quiet(mut conn, inh) }
+    copy_pool.close_all(mut conn)
     drawings.drain_with { move d => d.close() }
     conn.close()
+}
+
+priv fn destroy_inhibitor_quiet(mut conn: wayland.libwayland.Connection, inh: wayland.protocols.ZwpIdleInhibitorV1) {
+    let _ = try { inh.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
 }
 
 priv fn destroy_idle_quiet(mut conn: wayland.libwayland.Connection, n: wayland.protocols.ExtIdleNotificationV1) {
@@ -428,6 +448,45 @@ pub fn Windows.set_idle_timeouts(mut w: Windows, dim_seconds: u32, lock_seconds:
 /// The next idle notification event, if any.
 pub fn Windows.next_idle(mut w: Windows) -> Option<IdleEvent> { w.idle_events.pop_front() }
 
+// --- Idle inhibitor (`zwp_idle_inhibit_manager_v1`) ---
+
+/// Enables or disables inhibiting compositor idle timers ("caffeinate") via `zwp_idle_inhibit_manager_v1`.
+/// Attaches the inhibitor to an open surface and automatically moves it if that surface closes.
+pub fn Windows.set_idle_inhibited(mut w: Windows, inhibited: bool) fails { wayland.Error } {
+    w.idle_inhibited = inhibited
+    w.sync_idle_inhibitor()?
+}
+
+/// Whether idle inhibition is currently requested.
+pub fn Windows.idle_inhibited(w: Windows) -> bool { w.idle_inhibited }
+
+priv fn Windows.sync_idle_inhibitor(mut w: Windows) fails { wayland.Error } {
+    if !w.idle_inhibited {
+        if std.mem.replace(mut w.idle_inhibitor, .None) is .Some((_, inh)) { inh.destroy(mut w.conn)? }
+        return
+    }
+    if w.idle_inhibitor is .Some((key, _)) && w.windows.any({ x => x.key == key }) { return }
+    if std.mem.replace(mut w.idle_inhibitor, .None) is .Some((_, inh)) { inh.destroy(mut w.conn)? }
+    let .Some(mgr) = w.globals.idle_inhibit else { return }
+    // Prefer a layer surface so popups closing do not churn the inhibitor.
+    let target: Option<Window> = .None
+    for x in w.windows {
+        if x.role is .Layer { .. } { target = .Some(x); break }
+    }
+    if target is .None && !w.windows.is_empty() { target = .Some(w.windows[0]) }
+    if target is .Some(win) {
+        let inh = mgr.create_inhibitor(mut w.conn, win.surface)?
+        w.idle_inhibitor = .Some((win.key, inh))
+    }
+}
+
+/// Forces the offscreen + `wl_shm` copy fallback for all surfaces (useful for testing or drivers
+/// where direct Vulkan presentation is broken).
+pub fn Windows.set_copy_fallback(mut w: Windows, enabled: bool) { w.force_copy = enabled }
+
+/// If a surface fell back to offscreen + `wl_shm` copy presentation, returns and clears the reason.
+pub fn Windows.take_copy_fallback_reason(mut w: Windows) -> Option<str> { w.copy_reason.take() }
+
 // --- Waiting ---
 
 /// The descriptor to wait on until it can be read. Leave reading to [[Windows.finish]].
@@ -439,7 +498,7 @@ pub fn Windows.wants_write(w: Windows) -> bool { w.conn.wants_write() }
 /// Opens, changes and closes surfaces, sends all that to the compositor and gets ready to wait.
 /// Returns whether to wait: if not, something is already here, so only look at your other
 /// descriptors. After it succeeds, always call [[Windows.finish]].
-pub fn Windows.prepare(mut w: Windows) -> bool needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error } {
+pub fn Windows.prepare(mut w: Windows) -> bool needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error } {
     w.stop_reading()?
     for step in std.mem.take(mut w.plan.todo) {
         match step {
@@ -467,7 +526,7 @@ pub fn Windows.prepare(mut w: Windows) -> bool needs { wayland.libwayland.Native
 
 /// Reads what the compositor sent, if the descriptor could be read. Then look at [[Windows.next]]
 /// and [[Windows.ready]].
-pub fn Windows.finish(mut w: Windows, readable: bool) needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error } {
+pub fn Windows.finish(mut w: Windows, readable: bool) needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error } {
     if w.reading {
         w.reading = false
         w.conn.finish(readable)?
@@ -498,7 +557,7 @@ pub fn Windows.ready(w: Windows) -> Vec<Ready> { w.plan.ready() }
 /// The first frame of a surface takes much longer than the others, about 50 ms. A frame that isn't
 /// shown is no error, because the surface may be going away. It becomes ready again, and only the
 /// third failure in a row is reported.
-pub fn Windows.draw(mut w: Windows, id: str, frame: ui.engine.FrameBuffers, text: [u8]) needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, bolts.gfx.Error } {
+pub fn Windows.draw(mut w: Windows, id: str, frame: ui.engine.FrameBuffers, text: [u8]) needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error, bolts.gfx.Error } {
     let ready = w.plan.ready()
     let .Some(r) = ready.find_index({ r => r.id == id }) else { return }
     let .Some(s) = w.plan.shown.find_index({ s => s.surface.id == id }) else { return }
@@ -515,30 +574,79 @@ pub fn Windows.draw(mut w: Windows, id: str, frame: ui.engine.FrameBuffers, text
     w.plan.drew(key)
 }
 
-/// Returns why the frame can't be shown, if so.
-priv fn Windows.present(mut w: Windows, i: u64, r: Ready, transparent: bool, frame: ui.engine.FrameBuffers, text: [u8]) -> Option<bolts.gfx.Error> needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error } {
+/// Returns why the frame can't be shown, if so. Falls back to offscreen rendering + `wl_shm` copy
+/// when direct window presentation fails and `wl_shm` is available.
+priv fn Windows.present(mut w: Windows, i: u64, r: Ready, transparent: bool, frame: ui.engine.FrameBuffers, text: [u8]) -> Option<bolts.gfx.Error> needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error } {
     let window = w.windows[i]
-    if w.drawing(window.key) is .Some(d) && w.drawings[d].transparent != transparent { w.close_drawing(window.key) }
+    let use_copy = w.force_copy || (w.drawing(window.key) is .Some(d) && w.drawings[d].copy)
+    if !use_copy {
+        match w.present_direct(i, r, transparent, frame, text)? {
+            .None => return .None
+            .Some(err) => {
+                if w.globals.shm is .None { return .Some(err) }
+                w.close_drawing(window.key)
+                w.copy_reason = .Some("direct presentation failed ($err); switched to wl_shm copy fallback")
+            }
+        }
+    }
+    w.present_copy(i, r, transparent, frame, text)?
+}
+
+priv fn Windows.present_direct(mut w: Windows, i: u64, r: Ready, transparent: bool, frame: ui.engine.FrameBuffers, text: [u8]) -> Option<bolts.gfx.Error> needs { wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error } {
+    let window = w.windows[i]
+    if w.drawing(window.key) is .Some(d) && (w.drawings[d].transparent != transparent || w.drawings[d].copy) { w.close_drawing(window.key) }
     if w.drawing(window.key) is .None {
         let target = bolts.gfx.Target.Window { display: w.conn.raw_display(), surface: w.conn.raw_object(window.surface.id)? }
         let renderer = bolts.gfx.Renderer.open(target, r.size, r.scale, transparent) catch { e => return .Some(e) }
         for f in w.fonts { let _ = renderer.use_font(f.face, f.name, f.weight) }
-        w.drawings.push_linear(Drawing { key: window.key, transparent, pictures: [], renderer: move renderer })
+        w.drawings.push_linear(Drawing { key: window.key, transparent, copy: false, pictures: [], renderer: move renderer })
     }
-    // Each renderer has a copy of what it shows, and of nothing else.
-    if w.drawing(window.key) is .Some(d) {
-        for shown in frame.images {
-            if w.drawings[d].pictures.any({ p => p == shown.image }) { continue }
-            let .Some(p) = w.pictures.find_index({ p => p.id == shown.image }) else { continue }
-            w.drawings[d].renderer.put_image(ui.ImageId { raw: shown.image }, w.pictures[p].size, w.pictures[p].rgba) catch { e => return .Some(e) }
-            w.drawings[d].pictures.push(shown.image)
-        }
-    }
+    if w.upload_images(window.key, frame) is .Some(e) { return .Some(e) }
     w.windows[i].frame = .Some(window.begin(mut w.conn, r)?)
     w.conn.submit()?
     if w.drawing(window.key) is .Some(d) {
         w.drawings[d].renderer.resize(r.size, r.scale)
         w.drawings[d].renderer.draw(frame, text) catch { e => return .Some(e) }
+    }
+    .None
+}
+
+priv fn Windows.present_copy(mut w: Windows, i: u64, r: Ready, transparent: bool, frame: ui.engine.FrameBuffers, text: [u8]) -> Option<bolts.gfx.Error> needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error } {
+    let .Some(shm) = w.globals.shm else { return .Some(.NotDrawn) }
+    let window = w.windows[i]
+    if w.drawing(window.key) is .Some(d) && (w.drawings[d].transparent != transparent || !w.drawings[d].copy) { w.close_drawing(window.key) }
+    if w.drawing(window.key) is .None {
+        let renderer = bolts.gfx.Renderer.open(.Offscreen, r.size, r.scale, transparent) catch { e => return .Some(e) }
+        for f in w.fonts { let _ = renderer.use_font(f.face, f.name, f.weight) }
+        w.drawings.push_linear(Drawing { key: window.key, transparent, copy: true, pictures: [], renderer: move renderer })
+    }
+    if w.upload_images(window.key, frame) is .Some(e) { return .Some(e) }
+    let px = r.size.at(r.scale)
+    let len = px.width.to_u64() * px.height.to_u64() * 4
+    let pixels: Vec<u8> = [0u8 for _ in 0..len]
+    if w.drawing(window.key) is .Some(d) {
+        w.drawings[d].renderer.resize(r.size, r.scale)
+        w.drawings[d].renderer.draw(frame, text) catch { e => return .Some(e) }
+        w.drawings[d].renderer.read_pixels(mut pixels) catch { e => return .Some(e) }
+    }
+    let .Some(buffer) = w.copy_pool.upload(window.key, px.width, px.height, pixels, shm, mut w.conn)? else {
+        return .Some(.NotDrawn)
+    }
+    w.windows[i].frame = .Some(window.begin(mut w.conn, r)?)
+    window.surface.attach(mut w.conn, .Some(buffer), 0, 0)?
+    window.surface.damage_buffer(mut w.conn, 0, 0, px.width.to_i32(), px.height.to_i32())?
+    window.surface.commit(mut w.conn)?
+    w.conn.submit()?
+    .None
+}
+
+priv fn Windows.upload_images(mut w: Windows, key: u64, frame: ui.engine.FrameBuffers) -> Option<bolts.gfx.Error> needs { bolts.gfx.Native } {
+    let .Some(d) = w.drawing(key) else { return .None }
+    for shown in frame.images {
+        if w.drawings[d].pictures.any({ p => p == shown.image }) { continue }
+        let .Some(p) = w.pictures.find_index({ p => p.id == shown.image }) else { continue }
+        w.drawings[d].renderer.put_image(ui.ImageId { raw: shown.image }, w.pictures[p].size, w.pictures[p].rgba) catch { e => return .Some(e) }
+        w.drawings[d].pictures.push(shown.image)
     }
     .None
 }
@@ -571,7 +679,7 @@ priv fn Windows.open_window(mut w: Windows, key: u64, global: u32, wanted: Surfa
     let output = w.screens[s].output
     let surface = w.globals.compositor.create_surface(mut w.conn)?
     let role = if wanted.place is .Popup { parent, .. } { w.open_popup(surface, parent, wanted.place)? ?? { surface.destroy(mut w.conn)?; return } } else {
-        let layer = w.globals.shell.get_layer_surface(mut w.conn, surface, .Some(output), if wanted.above || wanted.place is .Overlay { .. } { .Overlay } else { .Top }, w.namespace_)?
+        let layer = w.globals.shell.get_layer_surface(mut w.conn, surface, .Some(output), layer_kind(wanted), w.namespace_)?
         lay_out(layer, mut w.conn, wanted)?
         Role.Layer { layer }
     }
@@ -584,6 +692,13 @@ priv fn Windows.open_window(mut w: Windows, key: u64, global: u32, wanted: Surfa
     // Nothing may be drawn before the compositor answers this with `configure`.
     surface.commit(mut w.conn)?
     w.windows.push(window)
+    w.sync_idle_inhibitor()?
+}
+
+priv fn layer_kind(s: Surface) -> wayland.protocols.ZwlrLayerShellV1.Layer {
+    if s.place is .Background { .Background }
+    else if s.above || s.place is .Overlay { .. } { .Overlay }
+    else { .Top }
 }
 
 /// Takes effect with the next commit.
@@ -606,11 +721,12 @@ priv fn lay_out(layer: wayland.protocols.ZwlrLayerSurfaceV1, mut conn: wayland.l
             (anchor, width, height, 0i32, margin.to_i32())
         }
         .Overlay { width, height } => (wayland.protocols.ZwlrLayerSurfaceV1.Anchor { bits: 0 }, width, height, 0i32, 0i32)
+        .Background => (top.with(bottom).with(left).with(right), 0u32, 0u32, -1i32, 0i32)
         .Popup { .. } => return
     }
     let version = wayland.Backend.version(conn, layer.id) ?? 1
     if version >= 2 {
-        layer.set_layer(mut conn, if s.above || s.place is .Overlay { .. } { .Overlay } else { .Top })?
+        layer.set_layer(mut conn, layer_kind(s))?
     }
     layer.set_anchor(mut conn, anchor)?
     layer.set_size(mut conn, width, height)?
@@ -678,10 +794,11 @@ priv fn Windows.position(mut w: Windows, place: Place) -> wayland.protocols.XdgP
     p
 }
 
-priv fn Windows.close_window(mut w: Windows, key: u64) needs { bolts.gfx.Native } fails { wayland.Error } {
+priv fn Windows.close_window(mut w: Windows, key: u64) needs { bolts.gfx.Native, Native } fails { wayland.Error } {
     let .Some(i) = w.windows.find_index({ x => x.key == key }) else { return }
     let window = w.windows[i]
     w.windows.retain { x => x.key != key }
+    w.sync_idle_inhibitor()?
     if w.over == .Some(key) { w.over = .None; w.pointer.leave(); w.push_inputs() }
     if w.kb_focus == .Some(key) {
         let id = w.surface_id(key) ?? ""
@@ -697,6 +814,7 @@ priv fn Windows.close_window(mut w: Windows, key: u64) needs { bolts.gfx.Native 
         w.ti_focus = .None
     }
     w.close_drawing(key)
+    w.copy_pool.close_surface(key, mut w.conn)?
     if window.fractional is .Some((scaler, viewport)) {
         scaler.destroy(mut w.conn)?
         viewport.destroy(mut w.conn)?
@@ -713,7 +831,8 @@ priv fn Windows.close_window(mut w: Windows, key: u64) needs { bolts.gfx.Native 
 
 // --- Events ---
 
-priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Native } fails { wayland.Error } {
+priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Native, Native } fails { wayland.Error } {
+    if w.copy_pool.handle_event(e, mut w.conn)? { return }
     if w.globals.registry.event(e) is .Some(event) {
         match event {
             .Global { name, interface, version } => if interface == "wl_output" { w.add_screen(name, version)? }
@@ -803,7 +922,7 @@ priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Nativ
 }
 
 /// The compositor closed a surface, and its popups go with it.
-priv fn Windows.closed(mut w: Windows, key: u64) needs { bolts.gfx.Native } fails { wayland.Error } {
+priv fn Windows.closed(mut w: Windows, key: u64) needs { bolts.gfx.Native, Native } fails { wayland.Error } {
     for k in w.plan.closed(key) {
         for s in w.plan.shown { if s.key == k && s.surface.place is .Popup { .. } { w.events.push_back(.Dismissed { id: s.surface.id.clone() }) } }
         w.close_window(k)?

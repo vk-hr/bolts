@@ -25,7 +25,7 @@ Already known, from tests on 2026-12-23:
 - Hot reload works with a real `ui` config, and a changed line shows in about 0.4 seconds. Results are in [the experiment](../experiments/hot-reload/README.md#results).
 - One prototype passed experiments 2 and 3, on Blood 0.0.19 only. Results, and what it didn't cover, are in [decision 6](decisions/0006-gpu-rendering.md#the-prototype).
 - The renderer builds through Blood on NixOS when its C files are in our own package. A plain debug build took under 1 second. The compiler needs help to find two headers, described in the [rendering spec](specs/rendering.md#building-on-nixos).
-- The copy fallback works offscreen. Its last step, showing the copied pixels in a window, is untested.
+- The copy fallback works offscreen and presents via double/triple-buffered `wl_shm` pools in `bolts.windows` (`BOLTS_COPY_FALLBACK=1` forces it for testing).
 
 ## Milestone 1: Bar
 
@@ -36,7 +36,7 @@ A bar on niri with workspaces, the focused window's title and a clock, from a ho
 - [x] The Blood backend and [`fdio`](../pkg/fdio/README.md), with a fake compositor for tests
 - [x] [`niri`](specs/niri.md) library
 - [x] [`bolts.gfx`](specs/rendering.md). Frame times with layout aren't measured yet
-- [x] `bolts.windows`: bars per monitor, scale and the pointer. The [copy fallback](specs/rendering.md#failures) is still missing
+- [x] `bolts.windows`: bars, panels, popups, overlays, background layer, scale, pointer, keyboard/IME, idle notifications/inhibitor, and `wl_shm` [copy fallback](specs/rendering.md#fallback-copying)
 - [x] [Supervisor](specs/reload.md#crashes): building, crashes and configs that hang
 - [x] [Library boundary](specs/reload.md#boundary) and switching between libraries
 - [x] [`bolts` API](config.md) for bars, text, buttons and workspaces

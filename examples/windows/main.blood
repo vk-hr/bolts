@@ -19,7 +19,7 @@ const WAYLAND: std.sys.Token = std.sys.Token { raw: 1 }
 const COMMANDS: std.sys.Token = std.sys.Token { raw: 2 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { wayland.Error, bolts.gfx.Error, bolts.windows.Missing, std.sys.IoError, std.Malformed } {
-    provide { wayland.libwayland.Native, bolts.gfx.Native } {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
         let demo = Demo {}
         let windows = bolts.windows.Windows.open("windows-demo")?
         defer windows.close()
@@ -40,7 +40,7 @@ priv struct Demo {
 
 priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
 
-priv fn Demo.run(mut demo: Demo, mut windows: bolts.windows.Windows) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, bolts.gfx.Error, std.sys.IoError, std.Malformed } {
+priv fn Demo.run(mut demo: Demo, mut windows: bolts.windows.Windows) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } fails { wayland.Error, bolts.gfx.Error, std.sys.IoError, std.Malformed } {
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not close the poller") } }
     let readable = std.sys.Interest.of(.Readable)
@@ -151,7 +151,7 @@ priv fn Demo.open_cycle(mut demo: Demo, windows: bolts.windows.Windows) {
     }
 }
 
-priv fn Demo.draw(mut demo: Demo, mut windows: bolts.windows.Windows, r: bolts.windows.Ready) needs { std.sys.Stdio, std.sys.Clock, wayland.libwayland.Native, bolts.gfx.Native } fails { wayland.Error, bolts.gfx.Error, std.sys.IoError } {
+priv fn Demo.draw(mut demo: Demo, mut windows: bolts.windows.Windows, r: bolts.windows.Ready) needs { std.sys.Stdio, std.sys.Clock, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } fails { wayland.Error, bolts.gfx.Error, std.sys.IoError } {
     let (width, height) = (r.size.width.to_f32(), r.size.height.to_f32())
     let frame = ui.engine.FrameBuffers.empty()
     let orange = demo.orange.any { o => o == r.id }

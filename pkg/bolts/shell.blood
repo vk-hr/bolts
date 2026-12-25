@@ -67,6 +67,16 @@ pub fn Shell.overlay<Msg>(mut v: Shell<Msg>, id: str, output: Output, width: u32
     v.add(move panel.sheet, .Overlay { overlay_id: id.clone(), width: own_width })
 }
 
+/// A full-output surface behind normal windows on the background layer (e.g. desktop widgets or
+/// wallpaper elements). `id` identifies it on its monitor.
+pub fn Shell.background<Msg>(mut v: Shell<Msg>, id: str, output: Output, body: |mut Panel<Msg>| -> ()) {
+    if output.name.is_empty() { return }
+    let own = v.free_id("${output.name}:bg:$id")
+    let panel = Panel<Msg> { sheet: Sheet.new<Msg>(std.mem.take(mut v.known), own, output.name, .Right) }
+    body(mut panel)
+    v.add(move panel.sheet, .Background { width: output.width, height: output.height })
+}
+
 /// Shows [[State.osd]] when present, as a non-interactive floating panel with icon/label, progress
 /// bar, and percentage (or "Muted").
 pub fn Shell.osd<Msg>(mut v: Shell<Msg>, output: Output, corner: Corner) {

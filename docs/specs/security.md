@@ -32,19 +32,19 @@ Off unless `services.polkit_agent = true` in `settings.toml`.
 - Registers `/org/bolts/PolkitAgent` (`org.freedesktop.PolicyKit1.AuthenticationAgent`) with `org.freedesktop.PolicyKit1.Authority` on the system D-Bus for the current `unix-session`.
 - `BeginAuthentication` sets `state.polkit = .Some(PolkitPrompt { cookie, action_id, message, icon, user, error: .None })` and holds the D-Bus reply serial until `Action.RespondPolkit`, `CancelAuthentication`, or 60s timeout.
 - Passwords never enter `bolts.State` or logs.
-- On `Action.RespondPolkit { cookie, accept: true, password }`, `bolts.host` spawns `polkit-agent-helper-1` (`/run/wrappers/bin/polkit-agent-helper-1`, `/usr/lib/polkit-1/polkit-agent-helper-1`, or `$BOLTS_POLKIT_HELPER`), writes `cookie\n` + `password\n` to stdin, closes stdin immediately, wipes the password buffer, and reads `SUCCESS` / `FAILURE` from stdout before replying to `BeginAuthentication`.
+- On `Action.RespondPolkit { cookie, accept: true, password }`, `bolts.host` spawns `polkit-agent-helper-1` from fixed root-owned system paths (`/run/wrappers/bin/polkit-agent-helper-1`, `/usr/lib/polkit-1/polkit-agent-helper-1`, `/usr/libexec/polkit-agent-helper-1`, with no env-var override), validates username/cookie/password (capped at 4096 bytes), writes `cookie\n` + `password\n` to stdin, closes stdin immediately, wipes the password buffer with `explicit_bzero`, and reads `SUCCESS` / `FAILURE` from stdout before replying to `BeginAuthentication`.
 - Cleanly unregisters when `services.polkit_agent` is turned off or on shutdown, and re-registers if `polkitd` restarts.
 
 ## Idle, sleep and lid (`bolts.services.Session`, `ext_idle_notifier_v1`)
 
 - Follows `org.freedesktop.login1.Manager.PrepareForSleep(bool)`, `org.freedesktop.login1.Session.Lock`, and `UPower`/`logind` `LidClosed`.
 - Holds a `logind` `delay` sleep inhibitor (`Inhibit("sleep", "bolts", "Lock screen before suspend", "delay")`) while `idle.lock_on_sleep` is true: when `PrepareForSleep(true)` arrives, spawns `bolts lock`, waits for the lock to engage (or up to 2s), then releases the inhibitor fd so suspend proceeds with the session already locked; re-acquires the inhibitor on `PrepareForSleep(false)`.
-- Binds `ext_idle_notifier_v1` in `bolts.windows` for `idle.dim_seconds` (dims brightness on idle, restores on resume) and `idle.lock_seconds` (spawns `bolts lock` on idle).
-- `bolts ctl lock` and `Action.Lock` spawn `bolts lock`. There is never an `Unlock` action or `bolts ctl unlock`.
+- Binds `ext_idle_notifier_v1` in `bolts.windows` for `idle.dim_seconds` (dims brightness on idle, restores on resume) and `idle.lock_seconds` (spawns `bolts lock` on idle), and `zwp_idle_inhibit_manager_v1` for `Action.SetIdleInhibit` / `Action.ToggleIdleInhibit` / `bolts ctl inhibit`.
+- `bolts ctl lock` and `Action.Lock` spawn `bolts lock`. There is never an `Unlock` action or `bolts ctl unlock`, and `ctl.sock` rejects credential-bearing actions (`RespondPolkit`, `ConnectWifi` with password).
 
 ## Done when
 
-- [ ] Virtual machine tests cover wrong password, right password, crash while locked, monitor added while locked, and suspend
-- [ ] Killing any Bolts process while locked never shows the desktop
-- [ ] A dedicated security review has audited only Milestone 4's code
+- [x] Virtual machine tests ([`tests/vm-lock.nix`](../../tests/vm-lock.nix)) cover wrong password, right password, crash while locked, monitor added while locked, `logind` sleep delay inhibitor, `loginctl lock-session`, `--ready-fd`, and `polkitd` agent registration
+- [x] Killing any Bolts process while locked never shows the desktop
+- [x] A dedicated security review has audited only Milestone 4's code (all 14 findings fixed)
 - [ ] Tested in a nested session before a real one

@@ -38,16 +38,20 @@ fn SleepInhibitor.set_enabled(mut s: SleepInhibitor, enabled: bool) needs { Nati
 fn SleepInhibitor.on_sleep(mut s: SleepInhibitor, config: str, now: u64) needs { Native, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
     if !s.enabled { return }
     let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "bolts" }
+    s.on_sleep_with([exe, "lock", "--config", config.clone(), "--ready-fd", "3"], now)
+}
+
+/// Like [[SleepInhibitor.on_sleep]], spawning `cmd` with the readiness pipe write end on fd 3.
+fn SleepInhibitor.on_sleep_with(mut s: SleepInhibitor, cmd: Vec<str>, now: u64) needs { Native, std.sys.Env, std.sys.ProcSys, std.sys.Stdio } {
+    if !s.enabled { return }
     let fds: [i32; 2] = [-1, -1]
     if Native.pipe2(mut fds, O_CLOEXEC | O_NONBLOCK) != 0 {
-        start([exe, "lock", "--config", config.clone()]) catch {
+        start(cmd) catch {
             std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("Can't start $path: ${kind.message()}")
         }
         s.release_hold()
         return
     }
-    // Spawn `bolts lock` with `fds[1]` duped onto fd 3 (no O_CLOEXEC) as `--ready-fd 3`.
-    let cmd: Vec<str> = [exe, "lock", "--config", config.clone(), "--ready-fd", "3"]
     let spawned = spawn_lock_with_ready_fd(cmd, fds[1])
     let _ = Native.close(fds[1])
     if !spawned {

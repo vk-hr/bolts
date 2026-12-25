@@ -89,10 +89,9 @@ Blood closures can only be passed directly to a call. They can't be kept in a va
 | `v.toasts(output, corner)` | Notifications, until their time is up. Many at once take turns |
 | `v.overlay(id, output, width)` | A centered overlay with keyboard focus, toggled by `.ToggleOverlay` or `bolts ctl toggle <id>` |
 | `v.osd(output, corner)` | An on-screen display when `s.osd` is set (after volume or brightness changes) |
+| `v.background(id, output)` | A full-output layer behind normal windows (wallpaper / desktop widgets) |
 
-Inside panels, popups and overlays, you can also use `p.volume_slider`, `p.stream_slider`, `p.brightness_slider`, `p.text_field`, `p.text_field_with`, `p.password_field`, `v.field_text(id)` / `p.field_text(id)`, and `bolts.filter_apps(s.apps, query)`.
-
-A layer behind windows comes later.
+Inside panels, popups, overlays and backgrounds, you can also use `p.volume_slider`, `p.stream_slider`, `p.brightness_slider`, `p.text_field`, `p.text_field_with`, `p.password_field`, `v.field_text(id)` / `p.field_text(id)`, and `bolts.filter_apps(s.apps, query)`.
 
 A surface's id is its identity. Keep it stable across redraws and reloads.
 
@@ -141,8 +140,9 @@ What Bolts can do when a button is clicked, or when `update` calls `cmds.run`:
 | `.ToggleOverlay { id }` | Opens or closes a `v.overlay` by id |
 | `.Lock` | Launches `bolts lock` to lock the session |
 | `.RespondPolkit { cookie, accept, password }` | Submits or cancels an active Polkit authorization prompt |
+| `.SetIdleInhibit { active }`, `.ToggleIdleInhibit` | Inhibits or allows compositor idle timers (`zwp_idle_inhibit_manager_v1`), reflected in `s.idle_inhibited` |
 
-`bolts ctl` sends actions on this same path from the command line (`bolts ctl volume +5%`, `bolts ctl mute`, `bolts ctl brightness -10%`, `bolts ctl toggle launcher`, `bolts ctl lock`, `bolts ctl action '<json>'`). There is no `unlock` action or subcommand, and `ctl.sock` rejects credential-bearing actions.
+`bolts ctl` sends actions on this same path from the command line (`bolts ctl volume +5%`, `bolts ctl mute`, `bolts ctl brightness -10%`, `bolts ctl toggle launcher`, `bolts ctl inhibit [on|off|toggle]`, `bolts ctl lock`, `bolts ctl action '<json>'`). There is no `unlock` action or subcommand, and `ctl.sock` rejects credential-bearing actions.
 
 An action keeps what you give it, so copy text out of the state with `.clone()`: `.PlayPause { player: p.id.clone() }`. Without that, the compiler says something about `BorrowedWrite`.
 

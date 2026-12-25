@@ -72,4 +72,19 @@ test "Shell.osd, Shell.overlay, sliders, text fields, and navigable_targets" {
     let v2 = bolts.Shell.new<()>(s2, [])
     v2.osd(s2.primary(), .BottomRight)
     assert v2.into_surfaces().is_empty()
+
+    // Shell.background creates a full-output background surface behind windows.
+    let s3 = test_state()
+    s3.idle_inhibited = true
+    let v3 = bolts.Shell.new<()>(s3, [])
+    v3.background("clock", s3.primary()) { mut p =>
+        p.text("12:00")
+        p.button("Awake", .ToggleIdleInhibit)
+    }
+    let bg = v3.into_surfaces()
+    assert bg.len() == 1
+    assert bg[0].id == "eDP-1:bg:clock"
+    assert bg[0].shape == .Background { width: s3.primary().width, height: s3.primary().height }
+    assert Place.same_size(.Background, .Background)
+    assert !Place.same_size(.Background, .Overlay { width: 100, height: 100 })
 }

@@ -2,19 +2,46 @@
 namespace bolts.windows
 
 priv const PROT_READ: i32 = 1
+priv const PROT_WRITE: i32 = 2
+priv const MAP_SHARED: i32 = 1
 priv const MAP_PRIVATE: i32 = 2
 priv const MAP_FAILED: u64 = 0xffffffffffffffff
 priv const SEEK_END: i32 = 2
+priv const MFD_CLOEXEC: u32 = 1
 /// Maximum keymap size we will map (4 MiB).
 priv const MAX_KEYMAP_BYTES: u32 = 4_194_304
+/// Maximum single `wl_shm` copy-fallback buffer size (64 MiB: e.g. 4K RGBA is ~33 MiB).
+priv const MAX_SHM_BYTES: u64 = 67_108_864
 
-/// Libc `mmap`/`munmap`/`lseek`/`close` service for reading Wayland keymap shared memory.
+/// Libc memory/fd service for reading Wayland keymaps and allocating `wl_shm` fallback buffers.
 pub extern service Native {
     priv fn mmap(addr: u64, length: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
     priv fn munmap(addr: u64, length: u64) -> i32 = "munmap"
     priv fn lseek(fd: i32, offset: i64, whence: i32) -> i64 = "lseek"
     priv fn read_bytes(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
+    priv fn write_bytes(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
     priv fn close(fd: i32) -> i32 = "close"
+    priv fn memfd_create(@ptr name: [u8], flags: u32) -> i32 = "memfd_create"
+    priv fn ftruncate(fd: i32, length: i64) -> i32 = "ftruncate"
+}
+
+/// Allocates a `MFD_CLOEXEC` shared-memory file of `len` bytes and maps it read-write.
+/// Returns `(fd, ptr)` on success, or `.None` on invalid size / OS failure.
+priv fn alloc_shm(len: u64) -> Option<(i32, u64)> needs { Native } {
+    if len == 0 || len > MAX_SHM_BYTES { return .None }
+    let name: [u8; 10] = [98, 111, 108, 116, 115, 45, 115, 104, 109, 0] // "bolts-shm\0"
+    let fd = Native.memfd_create(name, MFD_CLOEXEC)
+    if fd < 0 { return .None }
+    if Native.ftruncate(fd, len.to_i64()) != 0 {
+        let _ = Native.close(fd)
+        return .None
+    }
+    let ptr = Native.mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+    if ptr == 0 || ptr == MAP_FAILED {
+        let _ = Native.close(fd)
+        return .None
+    }
+    .Some((fd, ptr))
 }
 
 /// Maps `fd` with `MAP_PRIVATE`, copies `size` bytes, unmaps, and closes `fd`.

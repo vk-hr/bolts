@@ -4,7 +4,7 @@
 
 A toolkit for building status bars, widgets, lock screens and other desktop components on Wayland, written in [Blood](https://github.com/anomalyco/blood). You write your desktop in Blood, and it reloads when you save.
 
-> **Prototype.** A bar with workspaces, the window's title, a clock, popups, battery, media, the tray and notifications works on [niri](https://github.com/YaLTeR/niri). It has only been tested without a screen, and nobody has used it for a full day yet. Everything else is [planned](docs/roadmap.md).
+> **Status.** All four roadmap milestones are implemented (bars, popups, panels, overlays, background layers, battery, media, tray, notifications, PipeWire audio, NetworkManager, BlueZ, brightness/OSD, keyboard/IME, app launcher, clipboard history, `bolts ctl`, standalone PAM/`ext_session_lock_v1` lock screen, Polkit agent, and `logind`/idle handling). Milestones 1–3 are prototype quality; Milestone 4 (Security) is production grade and verified in a NixOS KVM VM test. See the [roadmap](docs/roadmap.md).
 
 Bolts has two goals:
 
@@ -21,7 +21,10 @@ With Nix on x86-64 Linux, inside niri:
 nix build
 result/bin/bolts init     # writes an example to ~/.config/bolts, unless there is one
 result/bin/bolts run      # shows it, until Ctrl+C
+result/bin/bolts lock     # standalone ext_session_lock_v1 lock screen (needs PAM service `bolts`)
 ```
+
+On NixOS / Home Manager, the flake also exports `nixosModules.default` (`programs.bolts.enable = true;` configures PAM and installs `bolts`) and `homeManagerModules.default` (`programs.bolts` with `settings` and systemd user units).
 
 Then edit `~/.config/bolts/shell/shell.blood` and save. The bar changes within a second. If there is a mistake, the bar stays and the message shows below it. `result/bin/bolts check` prints the same message. [Config](docs/config.md) says what works already.
 

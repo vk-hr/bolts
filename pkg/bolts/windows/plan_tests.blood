@@ -300,3 +300,14 @@ test "overlay placement clamps to output and keyboard interactivity changes trig
     p.want([Surface { keyboard: .OnDemand, ..ov }])
     assert done(mut p) == ["change 1"]
 }
+
+test "background placement covers the full output" {
+    let p = Plan {}
+    let _ = p.connect(7, output("A"))
+    let bg = Surface { id: "wall", output: "A", place: .Background }
+    p.want([bg])
+    assert p.todo[0] is .Open { surface: Surface { place: .Background, .. }, .. }
+    let _ = done(mut p)
+    p.configure(1, 0, 0)
+    assert p.ready()[0].size == bolts.gfx.Size { width: 1920, height: 1080 }
+}

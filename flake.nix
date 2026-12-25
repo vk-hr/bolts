@@ -283,10 +283,16 @@
           '';
     in
     {
+      nixosModules.default = import ./nix/nixos-module.nix { inherit self; };
+      homeManagerModules.default = import ./nix/hm-module.nix { inherit self; };
+
       packages.${system} = {
         inherit blood blood-dev bolts;
         default = bolts;
-        vm-lock-test = import ./tests/vm-lock.nix { inherit pkgs bolts; };
+        vm-lock-test = import ./tests/vm-lock.nix {
+          inherit pkgs bolts;
+          nixosModule = self.nixosModules.default;
+        };
       };
 
       devShells.${system} = {

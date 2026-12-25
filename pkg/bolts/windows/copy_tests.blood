@@ -1,0 +1,68 @@
+/// Tests for the `wl_shm` offscreen copy fallback pool.
+namespace bolts.windows
+
+test "CopyPool double-buffers, allows a third buffer when busy, reuses on release, and retires on resize" {
+    provide { wayland.libwayland.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, ["wl_shm"])
+        std.os.write_all(theirs, out.view_of())?
+
+        let registry = conn.display().get_registry(mut conn)?
+        let listed = conn.display().sync(mut conn)?
+        let shm: Option<wayland.protocols.WlShm> = .None
+        let waiting = true
+        while waiting {
+            conn.wait(-1)?
+            while conn.next()? is .Some(e) {
+                if registry.event(e) is .Some(.Global { name, interface, .. }) && interface == "wl_shm" {
+                    shm = .Some(registry.bind(mut conn, name, 1)?)
+                }
+                if listed.event(e) is .Some(_) { waiting = false }
+            }
+        }
+        let .Some(wl_shm) = shm else { assert false; conn.close(); return }
+
+        let cp = CopyPool.new()
+        defer { cp.close_all(mut conn); conn.close() }
+
+        let px4: Vec<u8> = [0x11, 0x22, 0x33, 0xff, 0x44, 0x55, 0x66, 0xff, 0x77, 0x88, 0x99, 0xff, 0xaa, 0xbb, 0xcc, 0xff]
+        // Up to 3 concurrent busy buffers for one surface; 4th returns None until released.
+        let .Some(b1) = cp.upload(1, 2, 2, px4, wl_shm, mut conn)? else { assert false; return }
+        let .Some(b2) = cp.upload(1, 2, 2, px4, wl_shm, mut conn)? else { assert false; return }
+        let .Some(b3) = cp.upload(1, 2, 2, px4, wl_shm, mut conn)? else { assert false; return }
+        assert b1 != b2 && b2 != b3 && b1 != b3
+        assert cp.upload(1, 2, 2, px4, wl_shm, mut conn)? is .None
+        assert cp.slots.len() == 3
+
+        // Releasing b1 makes it reusable on the next upload.
+        let rel = wayland.Event { target: b1.id, opcode: 0, args: [] }
+        assert cp.handle_event(rel, mut conn)?
+        let .Some(b_reused) = cp.upload(1, 2, 2, px4, wl_shm, mut conn)? else { assert false; return }
+        assert b_reused == b1
+        assert cp.slots.len() == 3
+
+        // Resizing retires old slots: idle ones (none yet) free immediately, busy ones free on release.
+        let px1: Vec<u8> = [0xfe, 0xed, 0xfa, 0xce]
+        let .Some(b_new) = cp.upload(1, 1, 1, px1, wl_shm, mut conn)? else { assert false; return }
+        assert b_new != b1 && b_new != b2 && b_new != b3
+        assert cp.slots.len() == 4
+        assert cp.handle_event(wayland.Event { target: b1.id, opcode: 0, args: [] }, mut conn)?
+        assert cp.slots.len() == 3
+        assert cp.handle_event(wayland.Event { target: b2.id, opcode: 0, args: [] }, mut conn)?
+        assert cp.handle_event(wayland.Event { target: b3.id, opcode: 0, args: [] }, mut conn)?
+        assert cp.slots.len() == 1
+        assert cp.slots[0].buffer == b_new
+
+        // Verify pixels written into mapped memory match `px1`.
+        let got: Vec<u8> = [0, 0, 0, 0]
+        let _ = Native.read_bytes(mut got, cp.slots[0].ptr, 4)
+        assert got == px1
+
+        // Closing the surface destroys and frees its remaining slots.
+        cp.close_surface(1, mut conn)?
+        assert cp.slots.is_empty()
+    }
+}

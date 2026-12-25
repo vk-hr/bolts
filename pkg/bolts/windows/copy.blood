@@ -1,0 +1,148 @@
+/// Shared-memory (`wl_shm`) buffer pool for the offscreen copy fallback.
+///
+/// Implements `docs/specs/rendering.md#fallback-copying`:
+/// - Uses `ARGB8888` buffers matching `ui_gpu_read_pixels` (BGRA byte order on x86-64).
+/// - Keeps up to 2 buffers per surface, allocating a 3rd only if both are busy.
+/// - Never writes to a buffer until the compositor sends `wl_buffer.release`.
+/// - On resize, retires old-sized buffers and destroys/unmaps them once released.
+namespace bolts.windows
+
+priv const MAX_SHM_SLOTS_PER_SURFACE: u64 = 3
+
+@derive(Copy)
+priv struct ShmSlot {
+    key: u64
+    width: u32
+    height: u32
+    len: u64
+    ptr: u64
+    pool: wayland.protocols.WlShmPool
+    buffer: wayland.protocols.WlBuffer
+    busy: bool
+    stale: bool
+}
+
+struct CopyPool {
+    priv slots: Vec<ShmSlot> = []
+}
+
+fn CopyPool.new() -> CopyPool { CopyPool {} }
+
+/// Acquires a free `wl_buffer` for `key` at pixel dimensions `(width, height)`, copies `pixels`
+/// (`ARGB8888`, `width * height * 4` bytes) into its mapped memory, marks it busy, and returns it.
+/// Returns `.None` if all 3 buffers are busy or allocation fails.
+fn CopyPool.upload<B: wayland.Backend>(
+    mut cp: CopyPool, key: u64, width: u32, height: u32, pixels: [u8]
+    shm: wayland.protocols.WlShm, mut conn: B
+) -> Option<wayland.protocols.WlBuffer> needs { Native } fails { wayland.Error } {
+    let needed = width.to_u64() * height.to_u64() * 4
+    if width == 0 || height == 0 || pixels.len() != needed || needed > MAX_SHM_BYTES { return .None }
+
+    // Retire slots of `key` with an old size; immediately free any that are not busy.
+    let i: u64 = 0
+    while i < cp.slots.len() {
+        let s = cp.slots[i]
+        if s.key == key && (s.width != width || s.height != height) {
+            if !s.busy {
+                let removed = cp.slots.remove(i) catch { std.NotFound { .. } => break }
+                destroy_slot(removed, mut conn)?
+                continue
+            }
+            cp.slots[i].stale = true
+        }
+        i += 1
+    }
+
+    // Reuse an idle, current-size slot if one is available.
+    let active_count: u64 = 0
+    for idx in 0..cp.slots.len() {
+        let s = cp.slots[idx]
+        if s.key == key && !s.stale {
+            active_count += 1
+            if !s.busy {
+                let _ = Native.write_bytes(s.ptr, pixels, needed)
+                cp.slots[idx].busy = true
+                return .Some(s.buffer)
+            }
+        }
+    }
+
+    // Allocate a new buffer (up to 3 per surface; 3rd only when 2 are already busy).
+    if active_count >= MAX_SHM_SLOTS_PER_SURFACE { return .None }
+    let .Some((fd, ptr)) = alloc_shm(needed) else { return .None }
+    let stride = (width * 4).to_i32()
+    let pool = shm.create_pool(mut conn, std.os.from_raw(fd), needed.to_i32()) catch {
+        e => {
+            let _ = Native.munmap(ptr, needed)
+            fail e
+        }
+    }
+    let buffer = pool.create_buffer(mut conn, 0, width.to_i32(), height.to_i32(), stride, .Argb8888) catch {
+        e => {
+            destroy_pool_quiet(mut conn, pool)
+            let _ = Native.munmap(ptr, needed)
+            fail e
+        }
+    }
+    let _ = Native.write_bytes(ptr, pixels, needed)
+    cp.slots.push(ShmSlot { key, width, height, len: needed, ptr, pool, buffer, busy: true, stale: false })
+    .Some(buffer)
+}
+
+/// Processes a `wl_buffer.release` event if it belongs to one of our slots.
+/// Frees stale buffers as soon as the compositor releases them.
+fn CopyPool.handle_event<B: wayland.Backend>(mut cp: CopyPool, e: wayland.Event, mut conn: B) -> bool needs { Native } fails { wayland.Error } {
+    for i in 0..cp.slots.len() {
+        if cp.slots[i].buffer.event(e) is .Some(.Release) {
+            cp.slots[i].busy = false
+            if cp.slots[i].stale {
+                let removed = cp.slots.remove(i) catch { std.NotFound { .. } => return true }
+                destroy_slot(removed, mut conn)?
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Destroys and unmaps all buffers belonging to `key` when a surface closes.
+fn CopyPool.close_surface<B: wayland.Backend>(mut cp: CopyPool, key: u64, mut conn: B) needs { Native } fails { wayland.Error } {
+    let i: u64 = 0
+    while i < cp.slots.len() {
+        if cp.slots[i].key == key {
+            let removed = cp.slots.remove(i) catch { std.NotFound { .. } => break }
+            destroy_slot(removed, mut conn)?
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Destroys and unmaps every slot on shutdown, ignoring Wayland errors on a closing connection.
+fn CopyPool.close_all<B: wayland.Backend>(mut cp: CopyPool, mut conn: B) needs { Native } {
+    for s in std.mem.take(mut cp.slots) {
+        destroy_buffer_quiet(mut conn, s.buffer)
+        destroy_pool_quiet(mut conn, s.pool)
+        let _ = Native.munmap(s.ptr, s.len)
+    }
+}
+
+priv fn destroy_buffer_quiet<B: wayland.Backend>(mut conn: B, b: wayland.protocols.WlBuffer) {
+    let _ = try { b.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
+}
+
+priv fn destroy_pool_quiet<B: wayland.Backend>(mut conn: B, p: wayland.protocols.WlShmPool) {
+    let _ = try { p.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
+}
+
+priv fn destroy_slot<B: wayland.Backend>(s: ShmSlot, mut conn: B) needs { Native } fails { wayland.Error } {
+    s.buffer.destroy(mut conn)?
+    s.pool.destroy(mut conn)?
+    let _ = Native.munmap(s.ptr, s.len)
+}

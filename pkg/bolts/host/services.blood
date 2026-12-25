@@ -46,13 +46,27 @@ fn Services.new() -> Services needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let brightness = bolts.services.Brightness.new(bl_root)
     let _ = scan_brightness(mut brightness)
     let apps = xdg.apps.discover()
-    let session_id = std.sys.Env.var("XDG_SESSION_ID") ?? ""
+    let session_id = detect_session_id()
     Services {
         system: system_bus(), session: session_bus(), audio: AudioLink.new()
         session_id, session_events: std.VecDeque.new()
         brightness, custom_backlight, apps, clipboard: bolts.services.Clipboard.new(false)
         pictures: bolts.services.Pictures.new(), loader: Loader.new(), stale: true
     }
+}
+
+priv fn detect_session_id() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("XDG_SESSION_ID") is .Some(sid) { return sid }
+    let .Some(uid) = std.os.current_euid() else { return "" }
+    let bytes = std.sys.Fs.read_regular_bounded("/run/systemd/users/$uid", 4096) catch { std.sys.IoError { .. } => return "" }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return "" }
+    for line in std.text.lines(text) {
+        if line.starts_with("DISPLAY=") {
+            let sid = line[8..line.len()].trim()
+            if !sid.is_empty() { return sid }
+        }
+    }
+    ""
 }
 
 priv fn scan_brightness(mut b: bolts.services.Brightness) -> bool needs { std.sys.Fs } {

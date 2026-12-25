@@ -1,0 +1,54 @@
+/// Unit tests for [[SleepInhibitor]] readiness pipe, timeout expiry, and hold release.
+namespace bolts.host
+
+test "SleepInhibitor releases hold_fd when lock signals fd 3 and on 2s timeout" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("slp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ready_script = make_script(t.path(), "ready.sh", "printf '\\001' >&3")?
+        let slow_script = make_script(t.path(), "slow.sh", "sleep 5")?
+
+        // Create a dummy hold pipe to observe when SleepInhibitor releases hold_fd.
+        let hold1: [i32; 2] = [-1, -1]
+        assert Native.pipe2(mut hold1, O_CLOEXEC | O_NONBLOCK) == 0
+        defer { let _ = Native.close(hold1[0]) }
+
+        let s = SleepInhibitor { enabled: true, hold_fd: hold1[1] }
+        defer s.close()
+        let now: u64 = 10_000_000_000
+        s.on_sleep_with([ready_script], now)
+        assert s.poll_fd() >= 0
+        assert s.wake_at() == .Some(now + SLEEP_LOCK_TIMEOUT)
+
+        // Wait until the fake lock writes byte 1 on fd 3.
+        let got_ready = false
+        for _ in 0..100 {
+            let ready = wait_any([Wait { fd: s.poll_fd() }], 50)
+            if ready[0] {
+                s.hear()
+                got_ready = true
+                break
+            }
+        }
+        assert got_ready
+        assert s.poll_fd() == -1
+        assert s.wake_at() is .None
+        assert s.hold_fd == -1
+        // Reading hold1[0] returns 0 (EOF) because hold1[1] was closed.
+        let eof_buf: [u8; 4] = [0; 4]
+        assert Native.read(hold1[0], mut eof_buf) == 0
+
+        // Timeout case: slow lock never writes to fd 3, so expire() releases hold_fd at 2s.
+        let hold2: [i32; 2] = [-1, -1]
+        assert Native.pipe2(mut hold2, O_CLOEXEC | O_NONBLOCK) == 0
+        defer { let _ = Native.close(hold2[0]) }
+        s.hold_fd = hold2[1]
+        s.on_sleep_with([slow_script], now)
+        assert s.poll_fd() >= 0
+        s.expire(now + SLEEP_LOCK_TIMEOUT - 1)
+        assert s.poll_fd() >= 0 && s.hold_fd >= 0
+        s.expire(now + SLEEP_LOCK_TIMEOUT)
+        assert s.poll_fd() == -1 && s.hold_fd == -1
+        assert Native.read(hold2[0], mut eof_buf) == 0
+    }
+}

@@ -55,6 +55,7 @@ pub fn run(config: str) needs {
     defer fonts.close()
     let windows = bolts.windows.Windows.open("bolts")?
     defer windows.close()
+    if std.sys.Env.var("BOLTS_COPY_FALLBACK") == .Some("1") { windows.set_copy_fallback(true) }
     let keyboard = bolts.windows.Keyboard.new()
     defer keyboard.close()
     let path = std.sys.Env.var("NIRI_SOCKET")
@@ -272,6 +273,7 @@ priv fn same_place(p: bolts.boundary.Place, all: Vec<bolts.boundary.Surface>) ->
             at: bolts.windows.Area { x: button.x, y: button.y, width: button.width, height: button.height }
         }
         .Overlay { width, height } => .Overlay { width, height }
+        .Background => .Background
     }
 }
 
@@ -407,7 +409,19 @@ priv fn Host.act(mut h: Host, action: bolts.Action, fonts: bolts.gfx.Fonts, mut 
             if h.alive { h.heard(try { h.library.input("", .ToggleOverlay { id: id.clone() })? }, fonts) }
         }
         .Lock => h.spawn_lock()
+        .SetIdleInhibit { active } => h.set_idle_inhibited(active, mut windows)
+        .ToggleIdleInhibit => h.set_idle_inhibited(!h.state.idle_inhibited, mut windows)
         _ => ()
+    }
+}
+
+priv fn Host.set_idle_inhibited(mut h: Host, active: bool, mut windows: bolts.windows.Windows) needs { std.sys.Stdio } {
+    windows.set_idle_inhibited(active) catch {
+        e => { std.sys.Stdio.eprintln("idle inhibitor failed: $e"); return }
+    }
+    if h.state.idle_inhibited != windows.idle_inhibited() {
+        h.state.idle_inhibited = windows.idle_inhibited()
+        h.changed()
     }
 }
 
@@ -472,11 +486,13 @@ priv fn Host.spawn_detached(mut h: Host, command: Vec<str>) needs { Native, std.
 }
 
 priv fn Host.draw(mut h: Host, r: bolts.windows.Ready, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs {
-    bolts.gfx.Native, bolts.library.Native, wayland.libwayland.Native, std.sys.Clock, std.sys.Stdio
+    bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, wayland.libwayland.Native, std.sys.Clock, std.sys.Stdio
 } fails { wayland.Error, bolts.gfx.Error } {
     if r.id.starts_with(PANEL) {
         let f = panel(h.problems.lines(), h.state.theme, r.size)
-        return windows.draw(r.id, f.buffers, f.text)?
+        windows.draw(r.id, f.buffers, f.text)?
+        if windows.take_copy_fallback_reason() is .Some(reason) { std.sys.Stdio.eprintln("bolts: $reason") }
+        return
     }
     if !h.alive { return }
     let frame = try {
@@ -488,6 +504,7 @@ priv fn Host.draw(mut h: Host, r: bolts.windows.Ready, fonts: bolts.gfx.Fonts, m
         h.library.draw(r.id)?
     } catch { e => return h.crashed(e, fonts) }
     windows.draw(r.id, frame.buffers, frame.text)?
+    if windows.take_copy_fallback_reason() is .Some(reason) { std.sys.Stdio.eprintln("bolts: $reason") }
 }
 
 // --- The supervisor and the settings ---

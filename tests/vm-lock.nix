@@ -1,13 +1,20 @@
-# NixOS VM test for Milestone 4 (Security): standalone `bolts lock`,
-# `ext_session_lock_v1` invariants, dynamic outputs, `bolts ctl lock`,
-# and `systemd-logind` session lock / sleep signals.
-{ pkgs, bolts }:
+# NixOS VM test for Milestone 4 (Security): NixOS module, standalone `bolts lock`,
+# `ext_session_lock_v1` invariants, dynamic outputs, `bolts ctl lock` / `inhibit`,
+# `polkitd` agent registration, and `systemd-logind` session lock / sleep inhibitor.
+{ pkgs, bolts, nixosModule }:
 pkgs.testers.runNixOSTest {
   name = "bolts-lock";
 
   nodes.machine = { pkgs, ... }: {
+    imports = [ nixosModule ];
+
     virtualisation.memorySize = 2048;
     virtualisation.cores = 2;
+
+    programs.bolts = {
+      enable = true;
+      package = bolts;
+    };
 
     users.users.alice = {
       isNormalUser = true;
@@ -16,13 +23,11 @@ pkgs.testers.runNixOSTest {
     };
 
     services.getty.autologinUser = "alice";
-    security.pam.services.bolts = { };
     security.polkit.enable = true;
 
     fonts.packages = [ pkgs.dejavu_fonts ];
 
     environment.systemPackages = [
-      bolts
       pkgs.sway
       pkgs.swaybg
       pkgs.grim
@@ -187,11 +192,21 @@ pkgs.testers.runNixOSTest {
     cfg2 = f"{rt2}/config"
     alice_sid = machine.succeed("loginctl list-sessions --no-legend | awk '/alice/{print $1; exit}'").strip()
     assert alice_sid, "alice logind session id not found"
+    alice_uid = machine.succeed("id -u alice").strip()
+    session_cgroup = f"/sys/fs/cgroup/user.slice/user-{alice_uid}.slice/session-{alice_sid}.scope/cgroup.procs"
+
+    def in_alice_session(cmd):
+        return machine.execute(
+            f"sh -c 'echo $$ > {session_cgroup} && exec su - alice -c \"$1\"' _ {shlex.quote(cmd)}"
+        )
+
     as_alice(f"{env2} bolts init --config {cfg2}")
-    as_alice(
+    as_alice(f"sed -i 's/^# *polkit_agent = true/polkit_agent = true/' {cfg2}/settings.toml && grep -q '^polkit_agent = true' {cfg2}/settings.toml")
+    rc_run, out_run = in_alice_session(
         f"{env2} XDG_SESSION_ID={alice_sid} XDG_CACHE_HOME={rt2}/cache "
-        f"bolts run --config {cfg2} > {rt2}/bolts.log 2>&1 &"
+        f"BOLTS_COPY_FALLBACK=1 bolts run --config {cfg2} > {rt2}/bolts.log 2>&1 &"
     )
+    assert rc_run == 0, f"failed to start bolts run in session: {out_run}"
     wait_until(
         lambda: machine.execute(f"test -S {rt2}/bolts/ctl.sock")[0] == 0,
         timeout=30.0,
@@ -208,6 +223,29 @@ pkgs.testers.runNixOSTest {
     assert any("bolts" in line and "sleep" in line and "delay" in line for line in inhibit_list.splitlines()), (
         f"Expected bolts sleep delay inhibitor in:\n{inhibit_list}"
     )
+
+    # 5a2. Polkit authentication agent registered with real polkitd for alice's session:
+    # probing RegisterAuthenticationAgent for the same session must fail with "already exists".
+    probe_cmd = (
+        f"busctl --system call org.freedesktop.PolicyKit1 "
+        f"/org/freedesktop/PolicyKit1/Authority org.freedesktop.PolicyKit1.Authority "
+        f"RegisterAuthenticationAgent '(sa{{sv}})ss' unix-session 1 session-id s {alice_sid} "
+        f"en_US.UTF-8 /org/bolts/Probe 2>&1"
+    )
+    def polkit_registered():
+        rc, out = in_alice_session(probe_cmd)
+        return rc != 0 and "already exists" in out
+
+    wait_until(
+        polkit_registered,
+        timeout=15.0,
+        desc="polkitd reports an authentication agent already exists for alice's session",
+        on_fail=lambda: f"probe={in_alice_session(probe_cmd)}\nbolts.log:\n{machine.execute(f'cat {rt2}/bolts.log')[1]}",
+    )
+
+    # 5a3. Idle inhibitor (`bolts ctl inhibit on` / `off`) succeeds over ctl.sock.
+    as_alice(f"{env2} bolts ctl inhibit on")
+    as_alice(f"{env2} bolts ctl inhibit off")
 
     # 5b. `bolts ctl lock` locks the session cleanly.
     as_alice(f"{env2} bolts ctl lock")

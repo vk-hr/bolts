@@ -14,7 +14,7 @@ test "xdg_output_unstable_v1.blood is what wayland.scan writes from xml/" {
 }
 
 /// Plays a compositor that has only these globals, and returns what is missing.
-priv fn missing(globals: Vec<str>) -> str needs { wayland.libwayland.Native, bolts.gfx.Native, std.os.Libc } fails { std.os.Errno, wayland.Error } {
+priv fn missing(globals: Vec<str>) -> str needs { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } fails { std.os.Errno, wayland.Error } {
     let (ours, theirs) = std.os.unix_pair()?
     defer std.os.close_quiet(move theirs)
     let conn = wayland.libwayland.Connection.from_fd(move ours)?
@@ -36,7 +36,7 @@ priv fn missing(globals: Vec<str>) -> str needs { wayland.libwayland.Native, bol
 }
 
 test "a compositor without a global we need is an error that names it" {
-    provide { wayland.libwayland.Native, bolts.gfx.Native, std.os.Libc } {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
         assert missing([])? == "wl_compositor"
         assert missing(["wl_compositor", "wl_seat"])? == "zwlr_layer_shell_v1"
         assert missing(["wl_compositor", "zwlr_layer_shell_v1"])? == "wl_seat"
@@ -90,7 +90,7 @@ test "idle_timeout_ms converts seconds to milliseconds and saturates at u32::MAX
 }
 
 test "ext_idle_notifier_v1 sets timeouts, delivers Idled/Resumed, and disables on 0s" {
-    provide { wayland.libwayland.Native, bolts.gfx.Native, std.os.Libc } {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
         let (ours, theirs) = std.os.unix_pair()?
         defer std.os.close_quiet(move theirs)
         let conn = wayland.libwayland.Connection.from_fd(move ours)?
@@ -170,7 +170,7 @@ test "ext_idle_notifier_v1 sets timeouts, delivers Idled/Resumed, and disables o
 }
 
 test "set_idle_timeouts is a safe no-op when ext_idle_notifier_v1 is absent" {
-    provide { wayland.libwayland.Native, bolts.gfx.Native, std.os.Libc } {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
         let (ours, theirs) = std.os.unix_pair()?
         defer std.os.close_quiet(move theirs)
         let conn = wayland.libwayland.Connection.from_fd(move ours)?
@@ -186,5 +186,40 @@ test "set_idle_timeouts is a safe no-op when ext_idle_notifier_v1 is absent" {
         w.set_idle_timeouts(60, 120)?
         assert w.idle_dim == .None && w.idle_lock == .None
         assert w.next_idle() == .None
+    }
+}
+
+test "zwp_idle_inhibit_manager_v1 creates, moves, and destroys inhibitor across surface lifecycle" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, ["wl_compositor", "zwlr_layer_shell_v1", "wl_seat", "xdg_wm_base", "zwp_idle_inhibit_manager_v1", "wl_output"])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        assert w.globals.idle_inhibit is .Some(_)
+        // Enabling before any surface exists remembers the request without creating an inhibitor yet.
+        w.set_idle_inhibited(true)?
+        assert w.idle_inhibited()
+        assert w.idle_inhibitor is .None
+
+        // Binding a real wl_output and opening a layer surface automatically creates the inhibitor.
+        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 6, 1)?
+        w.screens.push(Screen { global: 6, output, logical: .None, details: Details { name: "eDP-1" } })
+        let _ = w.plan.connect(6, Output { name: "eDP-1", width: 1920, height: 1080 })
+        w.want([Surface { id: "bar", output: "eDP-1", place: .Bar { edge: .Top, size: 32, reserve: true } }])
+        assert w.prepare()?
+        w.finish(false)?
+        assert w.idle_inhibitor is .Some((1, _))
+
+        // Turning inhibition off destroys the inhibitor.
+        w.set_idle_inhibited(false)?
+        assert !w.idle_inhibited()
+        assert w.idle_inhibitor is .None
     }
 }

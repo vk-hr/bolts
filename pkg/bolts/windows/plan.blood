@@ -40,6 +40,8 @@ pub enum Place {
     Popup { parent: str, at: Area, side: Edge, width: u32, height: u32, gap: u32 }
     /// Centered on the output on the overlay layer (e.g. launcher or modal).
     Overlay { width: u32, height: u32 }
+    /// Full-output surface behind normal windows on the background layer (e.g. wallpaper or desktop widgets).
+    Background
 }
 
 /// A surface that should exist while its output is connected.
@@ -207,6 +209,7 @@ priv fn Place.inside(p: Place, o: Output) -> Place {
             at: Area { width: std.num.max(at.width, 1), height: std.num.max(at.height, 1), ..at }
         }
         .Overlay { width, height } => .Overlay { width: within(width, o.width), height: within(height, o.height) }
+        .Background => .Background
     }
 }
 
@@ -237,6 +240,7 @@ fn Plan.configure(mut p: Plan, key: u64, width: u32, height: u32) {
         .Bar { edge: .Top | .Bottom, size, .. } => (output.width, size)
         .Bar { size, .. } => (size, output.height)
         .Corner { width: wide, height: high, .. } | .Popup { width: wide, height: high, .. } | .Overlay { width: wide, height: high } => (wide, high)
+        .Background => (output.width, output.height)
     }
     let size = bolts.gfx.Size { width: if width == 0 { w } else { width }, height: if height == 0 { h } else { height } }
     if p.shown[i].size == .Some(size) { return }

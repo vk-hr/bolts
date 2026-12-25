@@ -11,7 +11,7 @@ const USAGE: str = "usage: bolts COMMAND [--config DIR]
   check   builds the config once and prints what is wrong with it
   init    writes an example config, unless there is one
   lock    locks the session with the standalone ext_session_lock_v1 screen
-  ctl     sends a control action to the running shell (volume, mute, brightness, toggle, lock, action)
+  ctl     sends a control action to the running shell (volume, mute, brightness, toggle, inhibit, lock, action)
 
 The config is in $$XDG_CONFIG_HOME/bolts unless you name another folder."
 
@@ -21,6 +21,7 @@ const CTL_USAGE: str = "usage: bolts ctl SUBCOMMAND
   mute                toggle default audio mute
   brightness [+|-]N%  set or step screen brightness (0..100%)
   toggle ID           toggle an overlay by id (e.g. launcher)
+  inhibit [on|off|toggle]  inhibit compositor idle timers (default: toggle)
   lock                lock the session (starts bolts lock)
   action JSON         send a raw JSON bolts.Action"
 
@@ -86,6 +87,17 @@ fn parse_ctl(args: [str]) -> CtlParse {
         "toggle" => {
             if args.len() != 2 || args[1].is_empty() { return .Error("toggle expects an overlay id") }
             .Action(.ToggleOverlay { id: args[1].clone() })
+        }
+        "inhibit" => {
+            if args.len() == 1 || (args.len() == 2 && args[1] == "toggle") {
+                .Action(.ToggleIdleInhibit)
+            } else if args.len() == 2 && args[1] == "on" {
+                .Action(.SetIdleInhibit { active: true })
+            } else if args.len() == 2 && args[1] == "off" {
+                .Action(.SetIdleInhibit { active: false })
+            } else {
+                .Error("inhibit expects optional on, off, or toggle")
+            }
         }
         "lock" => {
             if args.len() != 1 { return .Error("lock takes no arguments") }
@@ -277,8 +289,20 @@ font_size = 14
 # notifications = true
 # Bolts shows the tray, in place of the one in a bar such as Waybar.
 # tray_watcher = true
+# Bolts handles Polkit authorization prompts on the system bus.
+# polkit_agent = true
 # Bolts tracks clipboard text history in memory via ext_data_control_v1.
 # clipboard_history = true
+
+[lock]
+# background = \"/path/to/wallpaper.png\"
+# pam_service = \"bolts\"
+
+[idle]
+# dim_seconds = 120
+# lock_seconds = 300
+# lock_on_sleep = true
+# lock_on_lid = false
 "
 
 /// Writes an example. It never changes what is there.

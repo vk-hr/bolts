@@ -3,7 +3,7 @@
 namespace bolts.boundary
 
 /// Goes up when the functions below change in a way that [[abi]] can't see.
-priv const VERSION: u64 = 6
+priv const VERSION: u64 = 7
 
 /// The face number that `State.theme.font` is registered under, with the renderer and for
 /// measuring. Without a font in the theme, text uses face 0.
@@ -43,6 +43,8 @@ pub enum Place {
     Popup { parent: str, button: Area, side: bolts.Edge, width: u32, height: u32 }
     /// Centered on the output on the overlay layer.
     Overlay { width: u32, height: u32 }
+    /// Full-output layer behind normal windows.
+    Background
 }
 
 /// Whether both have the same size, as far as the config decides it.
@@ -135,13 +137,14 @@ pub fn abi() -> u64 {
         clipboard: [bolts.ClipboardEntry { id: 0, text: "" }]
         osd: .Some(bolts.Osd { kind: .Volume, label: "", percent: 0 })
         polkit: .Some(bolts.PolkitPrompt { cookie: "", action_id: "", message: "", user: "", error: .Some("") })
+        idle_inhibited: true
         clock: bolts.Clock { unix: 0, offset: 0 }
         theme: bolts.settings.Theme { colors: [bolts.settings.Color { red: 0, green: 0, blue: 0 }] }
     }
-    let places: [Place; 4] = [
+    let places: [Place; 5] = [
         .Bar { edge: .Top, size: 0 }, .Panel { corner: .TopLeft, width: 0, height: 0 }
         .Popup { parent: "", button: Area { x: 0, y: 0, width: 0, height: 0 }, side: .Top, width: 0, height: 0 }
-        .Overlay { width: 0, height: 0 }
+        .Overlay { width: 0, height: 0 }, .Background
     ]
     let reply = Reply {
         surfaces: [Surface { id: "", output: "", place: place.clone(), redraw: false, keyboard: .Exclusive } for place in places]
@@ -157,6 +160,7 @@ pub fn abi() -> u64 {
             .SetBrightness { percent: 0 }, .StepBrightness { delta: 0 }, .LaunchApp { id: "" }
             .CopyClipboard { id: 0 }, .ClearClipboard, .ToggleOverlay { id: "" }
             .Lock, .RespondPolkit { cookie: "", accept: false, password: "" }
+            .SetIdleInhibit { active: false }, .ToggleIdleInhibit
         ]
         text_input: true
     }
@@ -262,6 +266,8 @@ pub enum Shape {
     Popup { parent: str, side: bolts.Edge, width: Option<u32> }
     /// Centered overlay on the output, toggled by `overlay_id`.
     Overlay { overlay_id: str, width: u32 }
+    /// Full-output layer behind normal windows.
+    Background { width: u32, height: u32 }
 }
 
 /// A surface as the config described it. Popups are here even when they are closed.

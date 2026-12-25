@@ -34,6 +34,8 @@ pub struct State {
     pub osd: Option<Osd> = .None
     /// Active Polkit authorization prompt. Only with `services.polkit_agent`.
     pub polkit: Option<PolkitPrompt> = .None
+    /// Whether Bolts is currently inhibiting compositor idle timers (`zwp_idle_inhibit_manager_v1`).
+    pub idle_inhibited: bool = false
     pub clock: Clock
     pub theme: bolts.settings.Theme
 }
@@ -378,4 +380,8 @@ pub enum Action {
     Lock
     /// Responds to the active Polkit authorization prompt.
     RespondPolkit { cookie: str, accept: bool, password: str = "" }
+    /// Enables or disables inhibiting compositor idle timers ("caffeinate").
+    SetIdleInhibit { active: bool }
+    /// Toggles compositor idle inhibition on or off.
+    ToggleIdleInhibit
 }
