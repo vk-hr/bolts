@@ -1,4 +1,5 @@
 .direnv/
 .blood/
+.agents/skills/blood
 /result
 /out/

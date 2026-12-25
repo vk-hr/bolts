@@ -157,6 +157,12 @@
             blood lint $(find pkg examples -name package.blood | xargs sed -n 's/^    name: "\(.*\)"/\1/p')
           '';
         };
+      skillHook = ''
+        if [ -n "''${BLOOD_NIX_SKILL:-}" ] && [ -e .git ]; then
+          mkdir -p .agents/skills
+          ln -sfn "$BLOOD_NIX_SKILL" .agents/skills/blood
+        fi
+      '';
     in
     {
       nixosModules.default = import ./nix/nixos-module.nix { inherit self; };
@@ -177,6 +183,7 @@
           buildInputs = libraries;
           packages = [ pkgs.dbus ];
           env = testEnv;
+          shellHook = skillHook;
         };
         dev = bloodLib.mkDevShell {
           src = self;
@@ -186,6 +193,7 @@
           env = testEnv // {
             BLOOD_CC = "${blood.cc}/bin/clang";
           };
+          shellHook = skillHook;
         };
       };
 
