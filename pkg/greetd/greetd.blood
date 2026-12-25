@@ -1,0 +1,295 @@
+/// greetd IPC binary framing (`u32` LE length <= 64 KiB + UTF-8 JSON), request/response codecs,
+/// and streaming reader. Pure Sans-I/O (`caps: []`).
+namespace greetd
+
+pub const HEADER_LEN: u64 = 4
+/// Maximum accepted payload length (64 KiB).
+pub const MAX_PAYLOAD_LEN: u64 = 65_536
+
+/// A client request sent to `greetd`.
+@derive(Eq, Show)
+pub enum Request {
+    CreateSession { username: str }
+    PostAuthMessageResponse { response: Option<str> }
+    StartSession { cmd: Vec<str>, env: Vec<str> }
+    CancelSession
+}
+
+/// Error category returned by `greetd`.
+@derive(Copy, Eq, Show)
+pub enum ErrorType {
+    AuthError
+    Error
+}
+
+/// PAM prompt/message category returned by `greetd`.
+@derive(Copy, Eq, Show)
+pub enum AuthMessageType {
+    Visible
+    Secret
+    Info
+    Error
+}
+
+/// A response sent by `greetd`.
+@derive(Eq, Show)
+pub enum Response {
+    Success
+    Error { error_type: ErrorType, description: str }
+    AuthMessage { auth_message_type: AuthMessageType, auth_message: str }
+}
+
+/// One decoded greetd response frame or a framing/JSON error.
+@derive(Eq, Show)
+pub enum Packet {
+    Response { response: Response }
+    Invalid { reason: str }
+}
+
+/// Wraps a JSON string in a greetd length-prefixed frame (`u32` LE length + UTF-8 payload).
+pub fn encode_frame(payload: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEADER_LEN + payload.len())
+    out.push_u32_le(payload.len().to_u32())
+    out.push_str(payload)
+    out.into_vec()
+}
+
+@derive(std.Json)
+priv struct CreateSessionWire {
+    @std.Json(rename: "type") kind: str
+    username: str
+}
+
+@derive(std.Json)
+priv struct PostAuthSomeWire {
+    @std.Json(rename: "type") kind: str
+    response: str
+}
+
+@derive(std.Json)
+priv struct TypeOnlyWire {
+    @std.Json(rename: "type") kind: str
+}
+
+@derive(std.Json)
+priv struct StartSessionWire {
+    @std.Json(rename: "type") kind: str
+    cmd: Vec<str>
+    env: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ErrorWire {
+    @std.Json(rename: "type") kind: str
+    error_type: str
+    description: str
+}
+
+@derive(std.Json)
+priv struct AuthMessageWire {
+    @std.Json(rename: "type") kind: str
+    auth_message_type: str
+    auth_message: str
+}
+
+@derive(std.Json)
+priv struct RequestEnvelope {
+    @std.Json(rename: "type") kind: str
+    username: Option<str>
+    response: Option<str>
+    cmd: Option<Vec<str>>
+    env: Option<Vec<str>>
+}
+
+@derive(std.Json)
+priv struct ResponseEnvelope {
+    @std.Json(rename: "type") kind: str
+    error_type: Option<str>
+    description: Option<str>
+    auth_message_type: Option<str>
+    auth_message: Option<str>
+}
+
+/// Encodes a [[Request]] as JSON (without the 4-byte length prefix).
+pub fn Request.encode_json(req: Request) -> str {
+    match req {
+        .CreateSession { username } => std.json.encode(CreateSessionWire {
+            kind: "create_session"
+            username: username.clone()
+        })
+        .PostAuthMessageResponse { response } => match response {
+            .Some(value) => std.json.encode(PostAuthSomeWire {
+                kind: "post_auth_message_response"
+                response: value.clone()
+            })
+            .None => std.json.encode(TypeOnlyWire { kind: "post_auth_message_response" })
+        }
+        .StartSession { cmd, env } => std.json.encode(StartSessionWire {
+            kind: "start_session"
+            cmd: cmd.clone()
+            env: env.clone()
+        })
+        .CancelSession => std.json.encode(TypeOnlyWire { kind: "cancel_session" })
+    }
+}
+
+/// Encodes a [[Request]] as a length-prefixed greetd IPC frame.
+pub fn encode_request(req: Request) -> Vec<u8> {
+    encode_frame(req.encode_json())
+}
+
+/// Encodes a [[Response]] as JSON (without the 4-byte length prefix).
+pub fn Response.encode_json(resp: Response) -> str {
+    match resp {
+        .Success => std.json.encode(TypeOnlyWire { kind: "success" })
+        .Error { error_type, description } => std.json.encode(ErrorWire {
+            kind: "error"
+            error_type: error_type_str(error_type)
+            description: description.clone()
+        })
+        .AuthMessage { auth_message_type, auth_message } => std.json.encode(AuthMessageWire {
+            kind: "auth_message"
+            auth_message_type: auth_message_type_str(auth_message_type)
+            auth_message: auth_message.clone()
+        })
+    }
+}
+
+/// Encodes a [[Response]] as a length-prefixed greetd IPC frame.
+pub fn encode_response(resp: Response) -> Vec<u8> {
+    encode_frame(resp.encode_json())
+}
+
+/// Decodes a [[Request]] from a JSON byte slice.
+pub fn decode_request(bytes: [u8]) -> Request fails { std.json.Bad } {
+    let env = std.json.decode_bytes<RequestEnvelope>(bytes)?
+    if env.kind == "create_session" {
+        let .Some(username) = move env.username else {
+            fail std.json.Bad { at: 0, expected: "username", found: .Missing }
+        }
+        .CreateSession { username: move username }
+    } else if env.kind == "post_auth_message_response" {
+        .PostAuthMessageResponse { response: move env.response }
+    } else if env.kind == "start_session" {
+        let .Some(cmd) = move env.cmd else {
+            fail std.json.Bad { at: 0, expected: "cmd", found: .Missing }
+        }
+        let env_vars = (move env.env).unwrap_or([])
+        .StartSession { cmd: move cmd, env: move env_vars }
+    } else if env.kind == "cancel_session" {
+        .CancelSession
+    } else {
+        fail std.json.Bad { at: 0, expected: "Request", found: .Str }
+    }
+}
+
+/// Decodes a [[Response]] from a JSON byte slice.
+pub fn decode_response(bytes: [u8]) -> Response fails { std.json.Bad } {
+    let env = std.json.decode_bytes<ResponseEnvelope>(bytes)?
+    if env.kind == "success" {
+        .Success
+    } else if env.kind == "error" {
+        let .Some(et_str) = move env.error_type else {
+            fail std.json.Bad { at: 0, expected: "error_type", found: .Missing }
+        }
+        let .Some(description) = move env.description else {
+            fail std.json.Bad { at: 0, expected: "description", found: .Missing }
+        }
+        let error_type = parse_error_type(et_str)?
+        .Error { error_type, description: move description }
+    } else if env.kind == "auth_message" {
+        let .Some(mt_str) = move env.auth_message_type else {
+            fail std.json.Bad { at: 0, expected: "auth_message_type", found: .Missing }
+        }
+        let .Some(auth_message) = move env.auth_message else {
+            fail std.json.Bad { at: 0, expected: "auth_message", found: .Missing }
+        }
+        let auth_message_type = parse_auth_message_type(mt_str)?
+        .AuthMessage { auth_message_type, auth_message: move auth_message }
+    } else {
+        fail std.json.Bad { at: 0, expected: "Response", found: .Str }
+    }
+}
+
+priv fn error_type_str(t: ErrorType) -> str {
+    match t {
+        .AuthError => "auth_error"
+        .Error => "error"
+    }
+}
+
+priv fn parse_error_type(s: str) -> ErrorType fails { std.json.Bad } {
+    if s == "auth_error" { .AuthError }
+    else if s == "error" { .Error }
+    else { fail std.json.Bad { at: 0, expected: "ErrorType", found: .Str } }
+}
+
+priv fn auth_message_type_str(t: AuthMessageType) -> str {
+    match t {
+        .Visible => "visible"
+        .Secret => "secret"
+        .Info => "info"
+        .Error => "error"
+    }
+}
+
+priv fn parse_auth_message_type(s: str) -> AuthMessageType fails { std.json.Bad } {
+    if s == "visible" { .Visible }
+    else if s == "secret" { .Secret }
+    else if s == "info" { .Info }
+    else if s == "error" { .Error }
+    else { fail std.json.Bad { at: 0, expected: "AuthMessageType", found: .Str } }
+}
+
+/// Streaming decoder for length-prefixed greetd [[Response]] frames. Make a new one after reconnecting.
+pub struct Reader {
+    priv buffer: std.bytes.Bytes
+    priv at: u64
+    priv failed: bool
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { buffer: std.bytes.Bytes.new(), at: 0, failed: false }
+}
+
+/// Appends bytes read from `$GREETD_SOCK`. Then call [[Reader.next]] until it returns `.None`.
+pub fn Reader.feed(mut r: Reader, bytes: [u8]) {
+    if r.failed { return }
+    if r.at > 0 {
+        r.buffer.consume(r.at)
+        r.at = 0
+    }
+    r.buffer.push_bytes(bytes)
+}
+
+/// Returns the next complete [[Packet]], or `.None` until more bytes arrive.
+pub fn Reader.next(mut r: Reader) -> Option<Packet> {
+    if r.failed { return .None }
+    let bytes = r.buffer.view_of()
+    let avail = bytes.len() - r.at
+    if avail < HEADER_LEN { return .None }
+
+    let payload_len = std.bytes.load_u32_le(bytes, r.at).to_u64()
+    if payload_len == 0 {
+        r.at += HEADER_LEN
+        return .Some(.Invalid { reason: "empty greetd frame" })
+    }
+    if payload_len > MAX_PAYLOAD_LEN {
+        r.failed = true
+        r.buffer.clear()
+        r.at = 0
+        return .Some(.Invalid { reason: "payload length $payload_len exceeds limit $MAX_PAYLOAD_LEN" })
+    }
+
+    let frame_len = HEADER_LEN + payload_len
+    if avail < frame_len { return .None }
+
+    let raw = bytes[r.at + HEADER_LEN .. r.at + frame_len]
+    let packet = try {
+        Packet.Response { response: decode_response(raw)? }
+    } catch {
+        b => Packet.Invalid { reason: b.format() }
+    }
+    r.at += frame_len
+    .Some(packet)
+}

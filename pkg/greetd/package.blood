@@ -1,0 +1,5 @@
+/// `greetd`: typed binary framing, requests and responses for the greetd IPC protocol. It does no I/O.
+Package {
+    name: "greetd"
+    caps: []
+}
