@@ -90,7 +90,7 @@ test "programs can name pictures, and nothing else" {
 test "a menu that closes is told to its program" {
     provide { std.sys.Host } {
         let h = Host {
-            config: "", library: bolts.library.Library.none(), actions: std.VecDeque.new(), wm: WmLink.from_backend(.Wayland), services: Services.new(), inbox: bolts.control.Reader.new()
+            config: "", library: bolts.library.Library.none(), actions: std.VecDeque.new(), io_cmds: std.VecDeque.new(), wm: WmLink.from_backend(.Wayland), services: Services.new(), io: IoRuntime.new(), inbox: bolts.control.Reader.new()
             state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
         }
         h.take(bolts.boundary.Reply { surfaces: [], actions: [.OpenMenu { item: "a" }], menus: ["a"] })
