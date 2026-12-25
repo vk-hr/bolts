@@ -22,6 +22,9 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 | [`xdg`](../pkg/xdg/README.md) | Icon themes, desktop entries and fuzzy app search | `std` | 2 (icons), 3 (apps) |
 | [`pipewire`](../pkg/pipewire/README.md) | Devices, volume, mute and streams in pure Blood. No audio processing | `std` | 3 |
 | [`pam`](../pkg/pam/README.md) | Password checks on a separate thread | C: `libpam` | 4 |
+| [`sway`](../pkg/sway/README.md) | Sway/i3 IPC framing, workspaces, tree and events (`caps: []`) | `std.json` | 5 |
+| [`hyprland`](../pkg/hyprland/README.md) | Hyprland IPC commands, events, workspaces and monitors (`caps: []`) | `std.json` | 5 |
+| [`greetd`](../pkg/greetd/README.md) | `greetd` length-prefixed JSON login greeter protocol (`caps: []`) | `std.json` | 5 |
 
 ## Bolts itself
 
@@ -81,6 +84,8 @@ Every protocol below was advertised by niri 26.04 on 2026-12-23.
 | `zwp_text_input_v3` | Input methods in text fields | 3 |
 | `ext_data_control_v1` | Clipboard history | 3 |
 | `ext_session_lock_v1`, `ext_idle_notifier_v1`, `zwp_idle_inhibit_manager_v1` | Lock and idle | 4 |
+| `ext_workspace_v1`, `ext_foreign_toplevel_list_v1` | Generic compositor workspaces and windows | 5 |
+| `wp_alpha_modifier_v1`, `zwp_keyboard_shortcuts_inhibit_manager_v1`, `ext_image_copy_capture_v1` | Opacity, shortcut inhibit, and live surface/output previews | 7 |
 | `zwp_linux_dmabuf_v1` | GPU buffers. The GPU driver speaks this itself, so we don't generate code for it | None |
 
 Workspaces and windows come from niri's own IPC. `ext_workspace_v1` and `ext_foreign_toplevel_list_v1` are the route to other compositors.

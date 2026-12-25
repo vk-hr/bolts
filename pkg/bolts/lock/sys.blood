@@ -8,7 +8,7 @@ priv const SEEK_END: i32 = 2
 /// Maximum keymap size we will map (4 MiB).
 priv const MAX_KEYMAP_BYTES: u32 = 4_194_304
 
-/// Libc `mmap`/`munmap`/`lseek`/`memcpy`/`close`/`poll`/`write` service.
+/// Libc `mmap`/`munmap`/`lseek`/`memcpy`/`close`/`poll`/`write` and `guard.c` service.
 pub extern service Native {
     priv fn mmap(addr: u64, length: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
     priv fn munmap(addr: u64, length: u64) -> i32 = "munmap"
@@ -17,10 +17,8 @@ pub extern service Native {
     priv fn close(fd: i32) -> i32 = "close"
     priv fn poll(@ptr mut fds: [u32], n: u64, timeout_ms: i32) -> i32 = "poll"
     priv fn write(fd: i32, @ptr from: [u8], len: u64) -> i64 = "write"
-    priv fn getenv(@ptr name: [u8]) -> u64 = "getenv"
-    priv fn strlen(text: u64) -> u64 = "strlen"
-    // guard.c: loading, guarded calls into, and building a custom lock library.
-    priv fn dlopen(@ptr path: [u8]) -> u64 = "bolts_lock_dlopen"
+    // guard.c: TOCTOU-free loading, guarded calls into, and building a custom lock library.
+    priv fn open_secure(@ptr cache_dir: [u8], @ptr so_name: [u8], timeout_ms: u32) -> u64 = "bolts_lock_open_secure"
     priv fn dlsym(library: u64, @ptr name: [u8]) -> u64 = "bolts_lock_dlsym"
     priv fn dlclose(library: u64) -> i32 = "bolts_lock_dlclose"
     priv fn dlerror(@ptr mut out: [u8], cap: u64) -> u64 = "bolts_lock_dlerror"
@@ -29,8 +27,11 @@ pub extern service Native {
     priv fn spawn(@ptr argv: [u8], @ptr cwd: [u8], @ptr log: [u8]) -> i64 = "bolts_lock_spawn"
     priv fn reap(pid: i64, wait_ms: u32) -> i32 = "bolts_lock_reap"
     priv fn kill_group(pid: i64) = "bolts_lock_kill"
-    priv fn uid() -> u32 = "bolts_lock_uid"
-    priv fn secure_path(@ptr path: [u8], want_dir: i32) -> i32 = "bolts_lock_secure_path"
+    priv fn pid() -> u64 = "bolts_lock_pid"
+    priv fn mkdir_private(@ptr path: [u8]) -> i32 = "bolts_lock_mkdir_private"
+    priv fn fsync_file(@ptr path: [u8]) -> i32 = "bolts_lock_fsync_file"
+    priv fn secure_root(@ptr path: [u8]) -> i32 = "bolts_lock_secure_root"
+    priv fn secure_exec(@ptr path: [u8]) -> i32 = "bolts_lock_secure_exec"
 }
 
 /// Maps `fd` with `MAP_PRIVATE`, copies `size` bytes, unmaps, and closes `fd`.
@@ -82,14 +83,4 @@ priv fn signal_ready_fd(fd: i32) needs { Native } {
 /// Closes `fd` without signaling readiness.
 priv fn close_fd(fd: i32) needs { Native } {
     if fd >= 0 { let _ = Native.close(fd) }
-}
-
-/// Reads an environment variable without needing the `Env` capability. `.None` if it is not set.
-priv fn env_var(name: str) -> Option<str> needs { Native } {
-    let at = Native.getenv("$name\0")
-    if at == 0 { return .None }
-    let len = Native.strlen(at)
-    let out: Vec<u8> = [0 for _ in 0..len]
-    let _ = Native.read_bytes(mut out, at, len)
-    .Some(std.text.from_utf8_lossy(out))
 }

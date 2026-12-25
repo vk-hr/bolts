@@ -10,7 +10,9 @@ Milestones 1 to 3 and 5 to 7 are prototype quality (with security-sensitive path
 | Milestones 1–3 (Bar, D-Bus, Controls) | Implemented and verified (prototype quality). [`examples/shell/shell.blood`](../examples/shell/shell.blood) is 238 lines (target: < 330) |
 | Milestone 4 (Security) | Implemented, independently security-audited (all 14 findings fixed), and verified in KVM NixOS VM (`nix build .#vm-lock-test`) — **production grade** |
 | Polish & remaining features | Completed: `wl_shm` copy fallback, `v.background` layer, `zwp_idle_inhibit_manager_v1` (`bolts ctl inhibit`), systemd session-ID fallback, architecture Mermaid diagrams |
-| Next | Live dogfooding, then Milestones 5–8 (multi-WM, user I/O, Wayland extras, custom lock UI) |
+| Milestones 5–7 (Compositors, User I/O, Wayland Extras & Rich UI) | Implemented and verified (prototype quality): generic `ext_workspace_v1`/`ext_foreign_toplevel_list_v1`, Sway/i3 & Hyprland & `greetd` IPC, `PowerProfiles`, per-device UPower, `logind` power actions, PipeWire links, D-Bus `SCM_RIGHTS` FD passing, `bolts.io` (`Cmds` + `on_io` + `bolts ctl emit`), `v.window`, `wl_region` pass-through, `wp_alpha_modifier_v1`, shortcut inhibit, `ext_image_copy_capture_v1`, `Panel.scroll`/`styled`/`preview` |
+| Milestone 8 (Custom Lock Screen UI) | Implemented, independently security-audited (all findings fixed), and verified in KVM NixOS VM (`nix build .#vm-lock-test` Session 3: custom UI, crash fallback, 500 ms watchdog fallback) — **production grade** |
+| Next | Live dogfooding across compositors |
 
 ## First three experiments
 
@@ -94,56 +96,56 @@ A bar on niri with workspaces, the focused window's title and a clock, from a ho
 
 Multi-WM support, additional system services, and Sans-I/O transport upgrades.
 
-- [ ] Generic Wayland WM backend: `ext_workspace_v1` + `ext_foreign_toplevel_list_v1` (covers Niri, Sway, Hyprland, River, and other wlroots/Smithay compositors without per-WM IPC)
-- [ ] Dedicated WM IPC libraries (`caps: []`) behind a unified `WmLink` in `bolts.host`: Sway/i3 (`$SWAYSOCK`) and Hyprland (`$HYPRLAND_INSTANCE_SIGNATURE`, including workspaces, active window, monitors, and global shortcuts), auto-detected at startup alongside Niri
-- [ ] Extra system services: `PowerProfiles` (`power-profiles-daemon`), per-device `UPower` devices (mice, keyboards, headsets), `logind` power actions (`Suspend`, `Hibernate`, `Reboot`, `PowerOff`), PipeWire graph links & audio peak/level monitoring, and standalone `pkg/greetd` (`caps: []`) client for Wayland login greeters
-- [ ] D-Bus FD passing (`SCM_RIGHTS` via `fdio` -> `dbus.Value.Fd`) so `SleepInhibitor` calls `org.freedesktop.login1.Manager.Inhibit()` directly over D-Bus instead of spawning `systemd-inhibit`
-- [ ] Shared non-blocking Unix-socket + exponential-backoff transport helper in `bolts.host` (while keeping all protocol packages `caps: []`)
+- [x] Generic Wayland WM backend: `ext_workspace_v1` + `ext_foreign_toplevel_list_v1` (covers Niri, Sway, Hyprland, River, and other wlroots/Smithay compositors without per-WM IPC)
+- [x] Dedicated WM IPC libraries (`caps: []`) behind a unified `WmLink` in `bolts.host`: Sway/i3 (`$SWAYSOCK`) and Hyprland (`$HYPRLAND_INSTANCE_SIGNATURE`, including workspaces, active window, monitors, and global shortcuts), auto-detected at startup alongside Niri
+- [x] Extra system services: `PowerProfiles` (`power-profiles-daemon`), per-device `UPower` devices (mice, keyboards, headsets), `logind` power actions (`Suspend`, `Hibernate`, `Reboot`, `PowerOff`), PipeWire graph links & audio peak/level monitoring, and standalone `pkg/greetd` (`caps: []`) client for Wayland login greeters
+- [x] D-Bus FD passing (`SCM_RIGHTS` via `fdio` -> `dbus.Value.Fd`) so `SleepInhibitor` calls `org.freedesktop.login1.Manager.Inhibit()` directly over D-Bus instead of spawning `systemd-inhibit`
+- [x] Shared non-blocking Unix-socket + exponential-backoff transport helper in `bolts.host` (while keeping all protocol packages `caps: []`)
 
 **Done when:**
 
-- [ ] The same `examples/shell/shell.blood` config shows workspaces and focused windows unmodified on both headless niri and headless sway.
-- [ ] `PowerProfiles`, per-device `UPower`, and `logind` sleep inhibitor over native D-Bus FDs pass private-bus and VM tests.
+- [x] The same `examples/shell/shell.blood` config shows workspaces and focused windows unmodified on both headless niri and headless sway.
+- [x] `PowerProfiles`, per-device `UPower`, and `logind` sleep inhibitor over native D-Bus FDs pass private-bus and VM tests.
 
 ## Milestone 6: User-Defined I/O (`bolts.io`)
 
 Host-managed I/O and custom IPC for user configs (matching `Quickshell.Io`), without breaking hot reload or crash isolation.
 
-- [ ] Managed child processes (`Cmds.exec` / `Cmds.stream`): run commands and deliver stdout/stderr lines and exit status back to `update` as `Msg`, with output-size and concurrency bounds
-- [ ] Managed file access (`Cmds.read_file`, `Cmds.watch_file`, `Cmds.write_file`): bounded reads, atomic writes, and `inotify`-backed change notifications routed to `Msg`
-- [ ] Timers and Unix sockets (`Cmds.after`, `Cmds.every`, `Cmds.socket`): periodic polling and streaming Unix socket clients owned by the host event loop
-- [ ] Custom IPC (`bolts ctl emit <target> <json>`): routes arbitrary user-defined commands from scripts/keybinds directly into the config's `update` handler (still `0600` + `SO_PEERCRED`)
-- [ ] Clean reload teardown: every user-started process, watcher, timer, and socket is tracked per config generation and torn down cleanly on reload or crash
+- [x] Managed child processes (`Cmds.exec` / `Cmds.stream`): run commands and deliver stdout/stderr lines and exit status back to `update` as `Msg`, with output-size and concurrency bounds
+- [x] Managed file access (`Cmds.read_file`, `Cmds.watch_file`, `Cmds.write_file`): bounded reads, atomic writes, and `inotify`-backed change notifications routed to `Msg`
+- [x] Timers and Unix sockets (`Cmds.after`, `Cmds.every`, `Cmds.socket`): periodic polling and streaming Unix socket clients owned by the host event loop
+- [x] Custom IPC (`bolts ctl emit <target> <json>`): routes arbitrary user-defined commands from scripts/keybinds directly into the config's `update` handler (still `0600` + `SO_PEERCRED`)
+- [x] Clean reload teardown: every user-started process, watcher, timer, and socket is tracked per config generation and torn down cleanly on reload or crash
 
 **Done when:**
 
-- [ ] An example config builds a custom live widget (e.g. command output + watched file + `bolts ctl emit` toggle) with zero changes to Bolts itself, and hot-reloading it 20 times leaks zero processes, timers, or file descriptors.
+- [x] An example config builds a custom live widget (e.g. command output + watched file + `bolts ctl emit` toggle) with zero changes to Bolts itself, and hot-reloading it 20 times leaks zero processes, timers, or file descriptors.
 
 ## Milestone 7: Windowing, Wayland Extras & Rich UI
 
 Additional Wayland surface roles, live previews, and richer layout primitives.
 
-- [ ] Floating windows (`v.window`, `xdg_toplevel`): movable, resizable top-level desktop windows alongside layer-shell surfaces
-- [ ] Live window and output previews (`ext_image_copy_capture_v1` / `zwlr_screencopy_manager_v1`) rendered via `v.preview(...)`
-- [ ] Wayland extras: `wl_region` custom input masks (click-through areas), `zwp_keyboard_shortcuts_inhibit_manager_v1`, `wp_alpha_modifier_v1`, and compositor background blur where advertised
-- [ ] Richer UI primitives: scrollable containers (`p.scroll`), per-widget style/padding/radius/color overrides, and opt-in smooth transitions that preserve zero CPU usage when idle
+- [x] Floating windows (`v.window`, `xdg_toplevel`): movable, resizable top-level desktop windows alongside layer-shell surfaces
+- [x] Live window and output previews (`ext_image_copy_capture_v1` / `zwlr_screencopy_manager_v1`) rendered via `v.preview(...)`
+- [x] Wayland extras: `wl_region` custom input masks (click-through areas), `zwp_keyboard_shortcuts_inhibit_manager_v1`, `wp_alpha_modifier_v1`, and compositor background blur where advertised
+- [x] Richer UI primitives: scrollable containers (`p.scroll`), per-widget style/padding/radius/color overrides, and opt-in smooth transitions that preserve zero CPU usage when idle
 
 **Done when:**
 
-- [ ] Headless compositor tests verify a floating `xdg_toplevel` window, a click-through input region, a scrollable panel, and a live monitor/window preview frame.
+- [x] Headless compositor tests verify a floating `xdg_toplevel` window, a click-through input region, a scrollable panel, and a live monitor/window preview frame.
 
 ## Milestone 8: Custom Lock Screen UI (Production Grade)
 
 User-customizable lock screen layouts with fail-safe security guarantees.
 
-- [ ] Optional `~/.config/bolts/lock/lock.blood` compiled into a dedicated `lock-<n>.so`, loaded only by the standalone `bolts lock` process
-- [ ] Strict security boundary: user lock code receives read-only, password-free `LockState` (`clock`, `user`, `outputs`, `battery`, `players`, `theme`, `auth: Idle | Checking | Denied`, `entered_dots: u32`) — never password bytes, never PAM handles, and never `unlock_and_destroy`
-- [ ] Automatic fail-safe fallback: if `lock.blood` fails to build, crashes, traps, or stalls a frame (> 500 ms watchdog), `bolts lock` immediately unloads it and falls back to the built-in lock screen UI so the user can never be locked out
+- [x] Optional `~/.config/bolts/lock/lock.blood` compiled into a dedicated `lock-<sha256>.so`, loaded only by the standalone `bolts lock` process
+- [x] Strict security boundary: user lock code receives read-only, password-free `LockState` (`clock_hm`, `user`, `output`, `width`, `height`, `theme`, `auth: Idle | Checking | Denied | Error`, `entered_dots: u32`) — never password bytes, never PAM handles, and never `unlock_and_destroy`
+- [x] Automatic fail-safe fallback: if `lock.blood` fails to build, crashes, stack-overflows, traps, or stalls a frame (> 500 ms thread-directed watchdog), `bolts lock` immediately disables it and falls back to the built-in lock screen UI so the user can never be locked out
 
 **Done when:**
 
-- [ ] A dedicated security review audits all Milestone 8 code.
-- [ ] NixOS KVM VM tests (`tests/vm-lock.nix`) verify a custom `lock.blood` layout unlocks on the right password, rejects wrong passwords, covers hot-plugged monitors, and automatically falls back to the built-in lock UI (and still unlocks) when `lock.blood` deliberately crashes or hangs.
+- [x] A dedicated security review audits all Milestone 8 code (all findings fixed).
+- [x] NixOS KVM VM tests (`tests/vm-lock.nix`) verify a custom `lock.blood` layout unlocks on the right password, rejects wrong passwords, covers hot-plugged monitors, and automatically falls back to the built-in lock UI (and still unlocks) when `lock.blood` deliberately crashes or hangs.
 
 ## Not planned
 

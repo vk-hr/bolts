@@ -135,26 +135,43 @@ pub fn render_custom(cmds: [kit.Cmd], theme: bolts.settings.Theme, size: bolts.g
     let face = if theme.font is .Some(_) { THEME_FACE } else { ui.FACE_REGULAR }
     // Start from an opaque backdrop, so that the desktop never shows through.
     push_quad(mut b, ui.Rect.new(0.0, 0.0, w, h), 0.0, 0.0, color_of(theme.bg(), 1.0), ui.Color.clear(), 0.0, 0.0, 0.0)
+    let count: u64 = 0
     for cmd in cmds {
+        if count >= kit.MAX_COMMANDS { break }
+        count += 1
         match cmd {
             .Fill { r, g, b: blue, a } => {
                 push_quad(mut b, ui.Rect.new(0.0, 0.0, w, h), 0.0, 0.0, ui.Color.srgb(r, g, blue, a.to_f32() / 255.0), ui.Color.clear(), 0.0, 0.0, 0.0)
             }
             .Rect { x, y, w: rw, h: rh, radius, r, g, b: blue, a } => {
-                let rect = ui.Rect.new(x, y, std.f32.max(rw, 0.0), std.f32.max(rh, 0.0))
-                push_quad(mut b, rect, std.f32.max(radius, 0.0), 0.0, ui.Color.srgb(r, g, blue, a.to_f32() / 255.0), ui.Color.clear(), 0.0, 0.0, 0.0)
+                if !(x >= -kit.MAX_COORD && x <= kit.MAX_COORD && y >= -kit.MAX_COORD && y <= kit.MAX_COORD) { continue }
+                let cw = clamp_finite(rw, 0.0, kit.MAX_COORD)
+                let ch = clamp_finite(rh, 0.0, kit.MAX_COORD)
+                let cr = clamp_finite(radius, 0.0, kit.MAX_COORD)
+                let rect = ui.Rect.new(x, y, cw, ch)
+                push_quad(mut b, rect, cr, 0.0, ui.Color.srgb(r, g, blue, a.to_f32() / 255.0), ui.Color.clear(), 0.0, 0.0, 0.0)
             }
             .Text { x, y, w: rw, h: rh, size: pt, text: content, r, g, b: blue, a } => {
-                if !content.is_empty() {
-                    let rect = ui.Rect.new(x, y, std.f32.max(rw, 1.0), std.f32.max(rh, 1.0))
-                    let off = text.len().to_u32()
-                    text.push_str(content)
-                    b.runs.push(ui.engine.text_run(rect, ui.Rect.new(0.0, 0.0, w, h), off, content.len().to_u32(), std.f32.max(pt, 1.0), face, ALIGN_CENTER, r, g, blue, a))
-                }
+                if content.is_empty() || content.len() > kit.MAX_TEXT_BYTES { continue }
+                if text.len() + content.len() > kit.MAX_TOTAL_TEXT_BYTES { continue }
+                if !(x >= -kit.MAX_COORD && x <= kit.MAX_COORD && y >= -kit.MAX_COORD && y <= kit.MAX_COORD) { continue }
+                let cw = clamp_finite(rw, 1.0, kit.MAX_COORD)
+                let ch = clamp_finite(rh, 1.0, kit.MAX_COORD)
+                let cpt = clamp_finite(pt, kit.MIN_FONT_SIZE, kit.MAX_FONT_SIZE)
+                let rect = ui.Rect.new(x, y, cw, ch)
+                let off = text.len().to_u32()
+                text.push_str(content)
+                b.runs.push(ui.engine.text_run(rect, ui.Rect.new(0.0, 0.0, w, h), off, content.len().to_u32(), cpt, face, ALIGN_CENTER, r, g, blue, a))
             }
         }
     }
     Frame { buffers: move b, text: text.view_of().to_vec() }
+}
+
+priv fn clamp_finite(v: f32, lo: f32, hi: f32) -> f32 {
+    if !(v >= lo) { return lo }
+    if v > hi { return hi }
+    v
 }
 
 priv fn color_of(c: bolts.settings.Color, alpha: f32) -> ui.Color {

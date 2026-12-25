@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
+#include <signal.h>
 #include <security/pam_appl.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -291,6 +292,15 @@ static int classify_pam_code(int rc) {
 
 static void *pam_worker_main(void *arg) {
     bolts_pam_auth *auth = (bolts_pam_auth *)arg;
+
+    /* Defense in depth: block watchdog/alarm signals on the PAM worker thread. */
+    sigset_t block_set;
+    sigemptyset(&block_set);
+    sigaddset(&block_set, SIGALRM);
+#ifdef SIGRTMIN
+    sigaddset(&block_set, SIGRTMIN);
+#endif
+    (void)pthread_sigmask(SIG_BLOCK, &block_set, NULL);
 
     struct pam_conv conv;
     conv.conv = pam_conv_fn;

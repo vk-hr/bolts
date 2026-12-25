@@ -34,6 +34,21 @@ pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
     v.fill(0, 0, 255, 255
 "#
 
+priv const STACK_OVERFLOW: str = r#"namespace lock
+
+fn recurse(n: u64) -> u64 {
+    if n == 0 { return 1 }
+    let a = recurse(n + 1)
+    let b = recurse(n + 2)
+    a + b
+}
+
+pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
+    let x = recurse(state.width.to_u64() + 1)
+    if x == 0 { v.fill(1, 2, 3, 255) }
+}
+"#
+
 priv fn sample_state() -> kit.LockState {
     kit.LockState {
         user: "alice"
@@ -48,9 +63,10 @@ priv fn sample_state() -> kit.LockState {
     }
 }
 
-priv fn build_env(tmp: str) -> BuildEnv needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+priv fn build_env(tmp: str) -> BuildEnv needs { Native, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let root = std.path.resolve(std.sys.Env.var("BOLTS_ROOT") ?? ".")?
-    BuildEnv { cache: std.path.join(tmp, "cache"), root, blood: "blood" }
+    let blood = resolve_blood(root) ?? "/bin/false"
+    BuildEnv { cache: std.path.join(tmp, "cache"), root, blood }
 }
 
 /// Writes `lock/lock.blood` into `tmp/config`, opens it, and waits for the build.
@@ -158,11 +174,51 @@ test "view helpers encode commands and cap their number" {
     let v = kit.LockView.new()
     v.fill(1, 2, 3, 4)
     v.rect(1.0, 2.0, 3.0, 4.0, 5.0, 6, 7, 8, 9)
-    v.text(1.0, 2.0, 3.0, 4.0, 5.0, "hi", 6, 7, 8, 9)
+    v.text(1.0, 2.0, 3.0, 4.0, 14.0, "hi", 6, 7, 8, 9)
     assert v.cmds.len() == 3
     let back = kit.decode_cmds(std.bytes.of_str(v.encode())) ?? []
     assert back == v.cmds
     for _ in 0..kit.MAX_COMMANDS + 10 { v.fill(0, 0, 0, 0) }
     assert v.cmds.len() == kit.MAX_COMMANDS
     assert kit.decode_cmds(b"not json") is .None
+
+    // Reject oversized text, extreme coordinates, and out-of-range font sizes.
+    let big_text = std.bytes.Bytes.new()
+    for _ in 0..300 { big_text.push_str("a") }
+    let v_big = kit.LockView.new()
+    v_big.text(0.0, 0.0, 100.0, 20.0, 14.0, big_text.to_str() ?? "", 255, 255, 255, 255)
+    assert kit.decode_cmds(std.bytes.of_str(v_big.encode())) is .None
+
+    let v_font = kit.LockView.new()
+    v_font.text(0.0, 0.0, 100.0, 20.0, 512.0, "huge", 255, 255, 255, 255)
+    assert kit.decode_cmds(std.bytes.of_str(v_font.encode())) is .None
+
+    let v_coord = kit.LockView.new()
+    v_coord.rect(99999.0, 0.0, 10.0, 10.0, 0.0, 0, 0, 0, 255)
+    assert kit.decode_cmds(std.bytes.of_str(v_coord.encode())) is .None
+}
+
+test "a stack-overflowing custom lock is caught on the alternate signal stack" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-stack-")?
+        defer { let _ = try { tmp.close()? } }
+        let c = open_custom(tmp.path(), STACK_OVERFLOW)?
+        assert c.phase() == .Ready
+        assert c.draw(sample_state()) is .None
+        assert c.phase() == .Off
+    }
+}
+
+test "untrusted root or relative blood path is rejected" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-untrusted-")?
+        defer { let _ = try { tmp.close()? } }
+        let dir = std.path.join(std.path.join(tmp.path(), "config"), "lock")
+        std.sys.Fs.make_dir_all(dir)?
+        let path = std.path.join(dir, "lock.blood")
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(GOOD))?
+        let env = BuildEnv { cache: std.path.join(tmp.path(), "cache"), root: ".", blood: "blood" }
+        let c = CustomLock.open_with(path, env)
+        assert c.phase() == .Off
+    }
 }

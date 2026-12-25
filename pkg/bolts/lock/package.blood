@@ -1,7 +1,7 @@
 /// `bolts.lock`: standalone Wayland `ext_session_lock_v1` lock screen.
 Package {
     name: "bolts.lock"
-    caps: [.Clock, .Fs, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Stdio]
     deps: [
         Dep { name: "bolts.gfx", allow_ffi: true }
@@ -15,11 +15,11 @@ Package {
         Dep { name: "xkb", allow_ffi: true }
     ]
     ffi: Ffi {
-        symbols: ["mmap", "munmap", "lseek", "memcpy", "close", "poll", "write", "setenv", "getenv", "strlen", "bolts_lock_*"]
+        symbols: ["mmap", "munmap", "lseek", "memcpy", "close", "poll", "write", "setenv", "bolts_lock_*"]
         linux: Link {
             c_sources: ["guard.c"]
             c_flags: ["-std=gnu11", "-Wall", "-Wextra"]
-            libs: ["dl"]
+            libs: ["dl", "rt"]
         }
     }
 }

@@ -350,12 +350,14 @@ pkgs.testers.runNixOSTest {
     # screen. The desktop stays hidden throughout, wrong passwords are rejected, and a monitor that
     # is added while locked is covered too.
     cfg3a = f"{rt3}/config-a"
-    write_custom_lock(cfg3a, """namespace lock
-
-pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
-    v.fill(0, 0, 255, 255)
-    v.text(0.0, 20.0, 300.0, 40.0, 24.0, state.clock_hm, 255, 255, 255, 255)
-}""")
+    write_custom_lock(cfg3a, "\n".join([
+        "namespace lock",
+        "",
+        "pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {",
+        "    v.fill(0, 0, 255, 255)",
+        "    v.text(0.0, 20.0, 300.0, 40.0, 24.0, state.clock_hm, 255, 255, 255, 255)",
+        "}",
+    ]))
     start_lock(cfg3a, "lock3a")
     wait_until(
         lambda: green_pct(rt3, wd3, sock3, "HEADLESS-1") < 0.1,
@@ -393,12 +395,14 @@ pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
 
     # 3b. A crashing lock.blood is caught and the built-in screen takes over. Zero lockout risk.
     cfg3b = f"{rt3}/config-b"
-    write_custom_lock(cfg3b, """namespace lock
-
-pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
-    assert state.width == 12345
-    v.fill(0, 0, 255, 255)
-}""")
+    write_custom_lock(cfg3b, "\n".join([
+        "namespace lock",
+        "",
+        "pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {",
+        "    assert state.width == 12345",
+        "    v.fill(0, 0, 255, 255)",
+        "}",
+    ]))
     start_lock(cfg3b, "lock3b")
     wait_until(
         lambda: "custom lock disabled" in lock_log("lock3b"),
@@ -416,13 +420,15 @@ pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
 
     # 3c. A hanging lock.blood is stopped by the 500 ms watchdog, then the built-in screen takes over.
     cfg3c = f"{rt3}/config-c"
-    write_custom_lock(cfg3c, """namespace lock
-
-pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
-    let n: u64 = 0
-    while state.width != 12345 { n += 1 }
-    v.fill(0, 0, 255, 255)
-}""")
+    write_custom_lock(cfg3c, "\n".join([
+        "namespace lock",
+        "",
+        "pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {",
+        "    let n: u64 = 0",
+        "    while state.width != 12345 { n += 1 }",
+        "    v.fill(0, 0, 255, 255)",
+        "}",
+    ]))
     start_lock(cfg3c, "lock3c")
     wait_until(
         lambda: "custom lock disabled" in lock_log("lock3c"),

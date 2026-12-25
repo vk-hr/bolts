@@ -260,7 +260,7 @@ priv fn SurfaceRenderer.close(move sr: SurfaceRenderer) needs { bolts.gfx.Native
 /// `ext_session_lock_v1.locked` is received and at least one lock surface has been drawn.
 pub fn run(config_dir: str, ready_fd: Option<i32> = .None) -> u8 needs {
     Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native
-    std.sys.Clock, std.sys.Fs, std.sys.Stdio
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio
 } {
     let pending_ready = ready_fd
     defer {
@@ -304,7 +304,7 @@ priv fn run_locked(
     mut pending_ready: Option<i32>
 ) -> u8 needs {
     Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native
-    std.sys.Clock, std.sys.Fs, std.sys.Stdio
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio
 } fails { wayland.Error } {
     let found: Vec<(str, u32, u32)> = []
     let registry = conn.display().get_registry(mut conn)?
@@ -402,7 +402,11 @@ priv fn run_locked(
             PollWait { fd: conn.poll_fd(), write: conn.wants_write() }
             PollWait { fd: auth.poll_fd(), write: false }
         ]
-        let timeout = if !quiet { 0 } else if custom.is_building() { 100 } else { 1000 }
+        let any_dirty = false
+        for s in surfaces {
+            if s.configured && s.dirty { any_dirty = true }
+        }
+        let timeout = if !quiet || any_dirty { 0 } else if custom.is_building() { 100 } else { 1000 }
         let ready = poll_fds(fds, timeout)
         conn.finish(ready[0])?
 
