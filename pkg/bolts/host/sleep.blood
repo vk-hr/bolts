@@ -1,18 +1,29 @@
 /// Holds a `systemd-logind` `sleep` `delay` inhibitor while `idle.lock_on_sleep` is enabled so
 /// `PrepareForSleep(true)` waits until `bolts lock` has acquired the Wayland session lock and drawn
 /// its first frame before suspend proceeds.
+///
+/// Prefers direct D-Bus `org.freedesktop.login1.Manager.Inhibit()` (via `SCM_RIGHTS` FD passing)
+/// when the system bus has negotiated Unix FD passing, falling back to `systemd-inhibit` otherwise.
 namespace bolts.host
 
 priv const SLEEP_LOCK_TIMEOUT: u64 = 2_000_000_000
+priv const LOGIN1_BUS: str = "org.freedesktop.login1"
+priv const LOGIN1_PATH: str = "/org/freedesktop/login1"
+priv const LOGIN1_MANAGER: str = "org.freedesktop.login1.Manager"
 
 @derive(Copy)
 struct SleepInhibitor {
     enabled: bool = false
-    /// Write end of stdin pipe to `systemd-inhibit ... cat`. Closing it releases the delay lock.
+    /// Held inhibitor descriptor (direct logind FD or write end of stdin pipe to `systemd-inhibit`).
+    /// Closing it releases the delay lock.
     hold_fd: i32 = -1
     /// Read end of `--ready-fd` pipe from `bolts lock` while waiting to release before sleep.
     ready_fd: i32 = -1
     ready_deadline: u64 = 0
+    /// In-flight `org.freedesktop.login1.Manager.Inhibit` D-Bus call serial, or 0.
+    inhibit_serial: u32 = 0
+    /// Set if direct D-Bus `Inhibit` failed on the current system bus connection.
+    dbus_unavailable: bool = false
 }
 
 fn SleepInhibitor.new() -> SleepInhibitor { SleepInhibitor {} }
@@ -23,14 +34,91 @@ fn SleepInhibitor.wake_at(s: SleepInhibitor) -> Option<u64> {
     if s.ready_fd >= 0 { .Some(s.ready_deadline) } else { .None }
 }
 
-/// Enables or disables holding the sleep delay inhibitor.
+/// Enables or disables holding the sleep delay inhibitor (using the `systemd-inhibit` fallback).
 fn SleepInhibitor.set_enabled(mut s: SleepInhibitor, enabled: bool) needs { Native, std.sys.Env, std.sys.ProcSys } {
     s.enabled = enabled
     if enabled {
         if s.hold_fd < 0 && s.ready_fd < 0 { s.acquire() }
     } else {
+        s.inhibit_serial = 0
         s.release_all()
     }
+}
+
+/// Enables or disables holding the sleep delay inhibitor, preferring direct D-Bus `Inhibit` when
+/// `bus` has negotiated Unix FD passing.
+fn SleepInhibitor.set_enabled_dbus(mut s: SleepInhibitor, enabled: bool, mut bus: Bus) needs { Native, std.sys.Env, std.sys.ProcSys } {
+    s.enabled = enabled
+    if !enabled {
+        if s.inhibit_serial != 0 {
+            bus.connection.forget(s.inhibit_serial)
+            s.inhibit_serial = 0
+        }
+        s.release_all()
+        return
+    }
+    if s.hold_fd >= 0 || s.ready_fd >= 0 || s.inhibit_serial != 0 { return }
+    if s.inhibit_via_dbus(mut bus.connection) { return }
+    if !bus.is_configured() || s.dbus_unavailable { s.acquire() }
+}
+
+/// Sends `org.freedesktop.login1.Manager.Inhibit("sleep", "bolts", "Lock screen before suspend", "delay")`
+/// when `bus.unix_fds_enabled()` is true. Returns `true` if a call was queued.
+fn SleepInhibitor.inhibit_via_dbus(mut s: SleepInhibitor, mut bus: dbus.Connection) -> bool {
+    if !s.enabled || s.hold_fd >= 0 || s.ready_fd >= 0 || s.inhibit_serial != 0 || s.dbus_unavailable {
+        return false
+    }
+    if !bus.unix_fds_enabled() { return false }
+    let serial = bus.call(dbus.Call {
+        to: LOGIN1_BUS.clone()
+        path: LOGIN1_PATH.clone()
+        interface: LOGIN1_MANAGER.clone()
+        member: "Inhibit"
+        body: [
+            .Str("sleep")
+            .Str("bolts")
+            .Str("Lock screen before suspend")
+            .Str("delay")
+        ]
+    }) catch { dbus.Invalid { .. } => return false }
+    s.inhibit_serial = serial
+    true
+}
+
+/// Handles system bus events for direct D-Bus `Inhibit` acquisition and fallback.
+fn SleepInhibitor.handle_dbus(mut s: SleepInhibitor, mut bus: dbus.Connection, event: dbus.Event) needs { Native, std.sys.Env, std.sys.ProcSys } {
+    match event {
+        .Connected { .. } => {
+            s.dbus_unavailable = false
+            s.inhibit_serial = 0
+            if s.enabled && s.hold_fd < 0 && s.ready_fd < 0 {
+                if !s.inhibit_via_dbus(mut bus) { s.acquire() }
+            }
+        }
+        .Reply { serial, result } if s.inhibit_serial != 0 && serial == s.inhibit_serial => {
+            s.inhibit_serial = 0
+            let fds = bus.take_reply_fds(serial)
+            if result is .Ok(_) && !fds.is_empty() {
+                if s.enabled && s.ready_fd < 0 {
+                    s.release_hold()
+                    s.hold_fd = fds[0]
+                    for i in 1..fds.len() { let _ = Native.close(fds[i]) }
+                } else {
+                    for fd in fds { let _ = Native.close(fd) }
+                }
+            } else {
+                for fd in fds { let _ = Native.close(fd) }
+                s.dbus_unavailable = true
+                if s.enabled && s.hold_fd < 0 && s.ready_fd < 0 { s.acquire() }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Clears any pending D-Bus `Inhibit` serial when the system bus connection is lost.
+fn SleepInhibitor.on_dbus_lost(mut s: SleepInhibitor) {
+    s.inhibit_serial = 0
 }
 
 /// Called on `PrepareForSleep(true)`: spawns `bolts lock --config <config> --ready-fd <wfd>` and
@@ -68,6 +156,14 @@ fn SleepInhibitor.on_sleep_with(mut s: SleepInhibitor, cmd: Vec<str>, now: u64) 
 fn SleepInhibitor.on_resume(mut s: SleepInhibitor) needs { Native, std.sys.Env, std.sys.ProcSys } {
     s.close_ready()
     if s.enabled && s.hold_fd < 0 { s.acquire() }
+}
+
+/// Called on `PrepareForSleep(false)` with a system bus: re-acquires via D-Bus `Inhibit` or fallback.
+fn SleepInhibitor.on_resume_dbus(mut s: SleepInhibitor, mut bus: dbus.Connection) needs { Native, std.sys.Env, std.sys.ProcSys } {
+    s.close_ready()
+    if s.enabled && s.hold_fd < 0 {
+        if !s.inhibit_via_dbus(mut bus) && s.inhibit_serial == 0 { s.acquire() }
+    }
 }
 
 /// Called when `ready_fd` is readable: `bolts lock` signaled ready (or exited), so release the

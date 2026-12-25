@@ -5,23 +5,17 @@ namespace bolts.host
 const MAX_MESSAGE: u64 = 16_777_216
 /// More than the largest menu needs, and read in some 25 ms.
 const MAX_VALUES: u64 = 100_000
-/// The longest time between two tries, in seconds.
-const MAX_WAIT: u64 = 30
 
 struct Bus {
     /// For messages, such as `session`.
     name: str
-    /// Its sockets, in the order to try them. Without one, nothing here does anything.
-    paths: Vec<str>
-    /// The socket, or -1.
-    fd: i32 = -1
+    /// Shared non-blocking Unix-socket transport with exponential backoff.
+    socket: SocketLink
     connection: dbus.Connection
-    /// When to connect again, on the clock of `std.sys.Clock.now`.
-    retry_at: u64 = 0
-    /// Seconds to wait after the next failure.
-    wait: u64 = 1
-    /// Whether we said that it is gone.
-    said: bool = false
+    /// Whether to negotiate `SCM_RIGHTS` Unix FD passing on this bus.
+    unix_fds: bool = false
+    /// Outgoing file descriptors queued alongside `socket.out`.
+    out_fds: Vec<i32> = []
 }
 
 /// What [[Bus.hear]] returns.
@@ -30,7 +24,7 @@ struct Heard { events: Vec<dbus.Event> = [], lost: bool = false }
 fn Bus.new(name: str, address: str) -> Bus needs { std.sys.Stdio } {
     let paths = dbus.socket_paths(address) catch { dbus.Invalid { reason } => { std.sys.Stdio.eprintln("the address of the $name bus is wrong: $reason"); [] } }
     if paths.is_empty() && address != "" { std.sys.Stdio.eprintln("no connection to the $name bus: Bolts can only use an address with unix:path=") }
-    Bus { name: name.clone(), paths, connection: dbus.Connection.new() }
+    Bus { name: name.clone(), socket: SocketLink.new("the $name bus", paths), connection: dbus.Connection.new() }
 }
 
 /// The bus of the user's session, where most programs are.
@@ -40,64 +34,101 @@ fn session_bus() -> Bus needs { std.sys.Env, std.sys.Stdio } {
     Bus.new("session", address)
 }
 
-/// The bus of the whole computer.
-fn system_bus() -> Bus needs { std.sys.Env, std.sys.Stdio } { Bus.new("system", std.sys.Env.var_non_empty("DBUS_SYSTEM_BUS_ADDRESS") ?? dbus.SYSTEM_BUS) }
+/// The bus of the whole computer. Enables Unix FD passing for `logind.Manager.Inhibit`.
+fn system_bus() -> Bus needs { std.sys.Env, std.sys.Stdio } {
+    let b = Bus.new("system", std.sys.Env.var_non_empty("DBUS_SYSTEM_BUS_ADDRESS") ?? dbus.SYSTEM_BUS)
+    b.unix_fds = true
+    b
+}
+
+fn Bus.fd(b: Bus) -> i32 { b.socket.fd }
+
+fn Bus.is_configured(b: Bus) -> bool { !b.socket.paths.is_empty() }
 
 /// When it needs [[Bus.connect]].
-fn Bus.wake_at(b: Bus) -> Option<u64> { if b.fd < 0 && !b.paths.is_empty() { .Some(b.retry_at) } else { .None } }
+fn Bus.wake_at(b: Bus) -> Option<u64> { b.socket.wake_at() }
 
 /// Connects if it is time to. Returns whether there is a new connection, which needs new services.
 fn Bus.connect(mut b: Bus, now: u64) -> bool needs { Native, std.os.Libc, std.sys.Stdio } {
-    if !(b.wake_at() is .Some(at) && at <= now) { return false }
-    let why: i32 = 0
-    for path in b.paths {
-        b.fd = connect_socket(path) catch { std.os.Errno { code } => { why = code; -1 } }
-        if b.fd >= 0 { break }
-    }
-    if b.fd < 0 { b.fail_with(now, std.sys.io_of(why, "").kind.message()); return false }
+    if !b.socket.connect(now) { return false }
+    b.drop_out_fds()
     b.connection = dbus.Connection.new()
     b.connection.max_message = MAX_MESSAGE
     b.connection.max_values = MAX_VALUES
+    if b.unix_fds { b.connection.enable_unix_fds() }
     true
 }
 
 /// Reads what has arrived. Call it when `fd` can be read.
 fn Bus.hear(mut b: Bus, now: u64) -> Heard needs { Native, std.sys.Stdio } {
     let bytes = std.bytes.Bytes.new()
+    let fds: Vec<i32> = []
     let heard = Heard {}
-    let open = receive(b.fd, mut bytes)
-    b.connection.feed(bytes.view_of())
+    let open = if b.unix_fds {
+        receive_with_fds(b.socket.fd, mut bytes, mut fds)
+    } else {
+        receive(b.socket.fd, mut bytes)
+    }
+    if !fds.is_empty() {
+        b.connection.feed_with_fds(bytes.view_of(), fds)
+    } else {
+        b.connection.feed(bytes.view_of())
+    }
     try {
         while b.connection.next()? is .Some(e) {
-            if e is .Connected { .. } { b.wait = 1; b.said = false }
+            if e is .Connected { .. } { b.socket.mark_healthy() }
             heard.events.push(e)
         }
         if !open { b.fail_with(now, "it closed the connection") }
     } catch { dbus.Ended { reason } => b.fail_with(now, reason) }
-    heard.lost = b.fd < 0
+    heard.lost = !b.socket.is_connected()
     heard
 }
 
 /// Whether something waits for [[Bus.send]], because the socket was full.
-fn Bus.wants_write(b: Bus) -> bool { b.fd >= 0 && !b.connection.output().is_empty() }
+fn Bus.wants_write(b: Bus) -> bool {
+    b.socket.is_connected() && (!b.connection.output().is_empty() || b.socket.wants_write())
+}
 
 /// Sends as much as the socket takes. A socket that is closed shows when it is read.
 fn Bus.send(mut b: Bus) needs { Native } {
-    while b.wants_write() {
+    if !b.socket.is_connected() { return }
+    if b.connection.unix_fds_enabled() {
+        if !b.connection.output().is_empty() {
+            let (bytes, fds) = b.connection.take_with_fds()
+            b.socket.queue(bytes.view_of())
+            for fd in fds { b.out_fds.push(fd) }
+        }
+        while b.socket.wants_write() {
+            if !b.out_fds.is_empty() {
+                let count = std.num.min(b.out_fds.len(), 28)
+                let limit = if b.out_fds.len() > count { 1 } else { b.socket.out.len() }
+                let n = send_once_with_fds(b.socket.fd, b.socket.out.view_of()[0..limit], b.out_fds.view_of()[0..count])
+                if n <= 0 { return }
+                for i in 0..count { let _ = Native.close(b.out_fds[i]) }
+                b.out_fds = [b.out_fds[i] for i in count..b.out_fds.len()]
+                b.socket.out.consume(n.to_u64())
+            } else {
+                let n = Native.send(b.socket.fd, b.socket.out.view_of(), 0x4040)
+                if n <= 0 { return }
+                b.socket.out.consume(n.to_u64())
+            }
+        }
+        return
+    }
+    while b.socket.is_connected() && !b.connection.output().is_empty() {
         // MSG_NOSIGNAL and MSG_DONTWAIT.
-        let n = Native.send(b.fd, b.connection.output().view_of(), 0x4040)
+        let n = Native.send(b.socket.fd, b.connection.output().view_of(), 0x4040)
         if n <= 0 { return }
         b.connection.sent(n.to_u64())
     }
 }
 
-/// Closes it, and waits twice as long as the last time before the next try.
 priv fn Bus.fail_with(mut b: Bus, now: u64, why: str) needs { Native, std.sys.Stdio } {
-    if b.fd >= 0 { let _ = Native.close(b.fd) }
-    b.fd = -1
-    // Not with every try.
-    if !b.said { std.sys.Stdio.eprintln("no connection to the ${b.name} bus: $why") }
-    b.said = true
-    b.retry_at = now + b.wait * 1_000_000_000
-    b.wait = std.num.min(b.wait * 2, MAX_WAIT)
+    b.drop_out_fds()
+    b.socket.fail_with(now, why)
+}
+
+priv fn Bus.drop_out_fds(mut b: Bus) needs { Native } {
+    for fd in std.mem.take(mut b.out_fds) { let _ = Native.close(fd) }
 }

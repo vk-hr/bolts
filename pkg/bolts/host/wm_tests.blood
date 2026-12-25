@@ -1,0 +1,163 @@
+/// Unit tests for WM backend auto-detection, state mapping, and Sway/Hyprland IPC links.
+namespace bolts.host
+
+test "detect_wm selects Niri > Sway > Hyprland > Wayland in priority order" {
+    assert detect_wm(.Some("/run/niri.sock"), .Some("/run/sway.sock"), .Some("sig"), .Some("/run/user/1000"))
+        == .Niri { path: "/run/niri.sock" }
+    assert detect_wm(.None, .Some("/run/sway.sock"), .Some("sig"), .Some("/run/user/1000"))
+        == .Sway { path: "/run/sway.sock" }
+    assert detect_wm(.None, .None, .Some("abc123"), .Some("/run/user/1000"))
+        == .Hyprland {
+            event_path: "/run/user/1000/hypr/abc123/.socket2.sock"
+            cmd_path: "/run/user/1000/hypr/abc123/.socket.sock"
+        }
+    // Hyprland requires XDG_RUNTIME_DIR.
+    assert detect_wm(.None, .None, .Some("abc123"), .None) == .Wayland
+    assert detect_wm(.None, .None, .None, .Some("/run/user/1000")) == .Wayland
+}
+
+test "map_sway_state and sway_focus_command map numbered and named workspaces" {
+    let sw = sway.State {
+        workspaces: [
+            sway.Workspace { num: 1, name: "1:web", output: "eDP-1", focused: true, visible: true, urgent: false }
+            sway.Workspace { num: -1, name: "scratch", output: "DP-1", focused: false, visible: false, urgent: true }
+        ]
+        focused_window: .Some(sway.Window { id: 42, name: .Some("Terminal"), app_id: .Some("foot") })
+    }
+    let st = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    assert map_sway_state(sw, mut st)
+    assert !map_sway_state(sw, mut st)
+    assert st.workspaces.len() == 2
+    assert st.workspaces[0] == bolts.Workspace {
+        id: 1, index: 1, name: .Some("1:web"), output: .Some("eDP-1"), active: true, focused: true, urgent: false
+    }
+    assert st.workspaces[1] == bolts.Workspace {
+        id: 1_000_002, index: 2, name: .Some("scratch"), output: .Some("DP-1"), active: false, focused: false, urgent: true
+    }
+    assert st.window == .Some(bolts.Window { title: "Terminal", app: "foot" })
+    assert sway_focus_command(sw, 1) == "workspace number 1"
+    assert sway_focus_command(sw, 1_000_002) == "workspace \"scratch\""
+    assert sway_focus_command(sw, 9) == "workspace number 9"
+}
+
+test "map_hyprland_state maps workspaces and active window" {
+    let hy = hyprland.State {
+        workspaces: [
+            hyprland.Workspace { id: 1, name: "1", monitor: "DP-1", focused: false, urgent: false }
+            hyprland.Workspace { id: 2, name: "code", monitor: "DP-1", focused: true, urgent: true }
+        ]
+        active_window: .Some(hyprland.Window { address: "0x1", title: "main.blood", class: "foot" })
+    }
+    let st = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    assert map_hyprland_state(hy, mut st)
+    assert !map_hyprland_state(hy, mut st)
+    assert st.workspaces.len() == 2
+    assert st.workspaces[1] == bolts.Workspace {
+        id: 2, index: 2, name: .Some("code"), output: .Some("DP-1"), active: true, focused: true, urgent: true
+    }
+    assert st.window == .Some(bolts.Window { title: "main.blood", app: "foot" })
+}
+
+test "map_wayland_workspaces and map_wayland_toplevels filter hidden and mark focused" {
+    let st = bolts.State {
+        window: .Some(bolts.Window { title: "vim", app: "foot" })
+        clock: bolts.Clock { unix: 0, offset: 0 }
+        theme: bolts.settings.Theme.default()
+    }
+    let wms: Vec<bolts.windows.WmWorkspace> = [
+        bolts.windows.WmWorkspace { id: 10, ext_id: "ws-1", name: "main", output: .Some("eDP-1"), active: true, urgent: false, hidden: false }
+        bolts.windows.WmWorkspace { id: 11, ext_id: "ws-h", name: "hidden", output: .Some("eDP-1"), active: false, urgent: false, hidden: true }
+        bolts.windows.WmWorkspace { id: 12, ext_id: "ws-2", name: "chat", output: .None, active: false, urgent: true, hidden: false }
+    ]
+    assert map_wayland_workspaces(wms, mut st)
+    assert st.workspaces == [
+        bolts.Workspace { id: 10, index: 1, name: .Some("main"), output: .Some("eDP-1"), active: true, focused: true, urgent: false }
+        bolts.Workspace { id: 12, index: 2, name: .Some("chat"), output: .None, active: false, focused: false, urgent: true }
+    ]
+
+    let tls: Vec<bolts.windows.WmToplevel> = [
+        bolts.windows.WmToplevel { id: "t1", title: "vim", app: "foot" }
+        bolts.windows.WmToplevel { id: "t2", title: "Browser", app: "firefox" }
+    ]
+    assert map_wayland_toplevels(tls, mut st)
+    assert !map_wayland_toplevels(tls, mut st)
+    assert st.toplevels == [
+        bolts.Toplevel { id: "t1", title: "vim", app: "foot", focused: true }
+        bolts.Toplevel { id: "t2", title: "Browser", app: "firefox", focused: false }
+    ]
+}
+
+test "SwayLink connects, subscribes, receives workspaces and window" {
+    provide { std.sys.Host, std.os.Libc, Native } {
+        let t = std.r#test.TempDir.with_prefix("sway")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/sway.sock"
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let link = SwayLink.new(path)
+        defer link.close()
+        let st = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+        let _ = link.connect(0, mut st)
+        assert link.socket.is_connected()
+
+        let peer = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let ws_frame = sway.encode_frame(sway.GET_WORKSPACES, r#"[{"num":1,"name":"1","output":"DP-1","focused":true,"visible":true,"urgent":false}]"#)
+        std.sys.Net.send(peer, ws_frame.view_of())?
+
+        assert link.hear(0, mut st)
+        assert st.workspaces.len() == 1 && st.workspaces[0].id == 1 && st.workspaces[0].focused
+    }
+}
+
+test "HyprlandLink connects, queries initial state, and receives socket2 events" {
+    provide { std.sys.Host, std.os.Libc, Native } {
+        let t = std.r#test.TempDir.with_prefix("hypr")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ev_path = "${t.path()}/.socket2.sock"
+        let cmd_path = "${t.path()}/.socket.sock"
+        let ev_listener = std.sys.Unix.listen(ev_path, 4)?
+        defer std.sys.Net.close_quiet(move ev_listener)
+        let cmd_listener = std.sys.Unix.listen(cmd_path, 4)?
+        defer std.sys.Net.close_quiet(move cmd_listener)
+
+        let link = HyprlandLink.new(ev_path, cmd_path)
+        defer link.close()
+        let st = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+        let _ = link.connect(0, mut st)
+        assert link.events.is_connected()
+        assert link.asked.len() == 3
+
+        let ev_peer = std.sys.Unix.accept(ev_listener)?
+        defer std.sys.Net.close_quiet(move ev_peer)
+
+        // Reply to j/workspaces, j/monitors, j/activewindow and close each command socket.
+        {
+            let p1 = std.sys.Unix.accept(cmd_listener)?
+            defer std.sys.Net.close_quiet(move p1)
+            std.sys.Net.send(p1, std.bytes.of_str(r#"[{"id":1,"name":"1","monitor":"DP-1"},{"id":2,"name":"2","monitor":"DP-1"}]"#))?
+        }
+        {
+            let p2 = std.sys.Unix.accept(cmd_listener)?
+            defer std.sys.Net.close_quiet(move p2)
+            std.sys.Net.send(p2, std.bytes.of_str(r#"[{"id":0,"name":"DP-1","focused":true,"activeWorkspace":{"id":2,"name":"2"}}]"#))?
+        }
+        {
+            let p3 = std.sys.Unix.accept(cmd_listener)?
+            defer std.sys.Net.close_quiet(move p3)
+            std.sys.Net.send(p3, std.bytes.of_str(r#"{"address":"0xabc","title":"Editor","class":"foot"}"#))?
+        }
+        // Drain bytes then EOF for all three queries.
+        let _ = link.hear_answers([true, true, true], mut st)
+        assert link.hear_answers([true, true, true], mut st)
+        assert link.asked.is_empty()
+        assert st.workspaces.len() == 2 && st.workspaces[1].focused
+        assert st.window == .Some(bolts.Window { title: "Editor", app: "foot" })
+
+        // Stream a socket2 event switching to workspace 1.
+        std.sys.Net.send(ev_peer, b"workspacev2>>1,1\n")?
+        assert link.hear(0, mut st)
+        assert st.workspaces[0].focused && !st.workspaces[1].focused
+    }
+}
