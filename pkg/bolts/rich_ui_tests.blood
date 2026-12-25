@@ -1,0 +1,203 @@
+/// Unit tests for Milestone 7 rich UI widget primitives (`Panel.scroll`, `Panel.styled`,
+/// `Panel.preview`), per-widget `Style` overrides, opt-in transitions, and `Canvas` encoding.
+namespace bolts.boundary
+
+priv fn rich_test_state() -> bolts.State {
+    bolts.State {
+        outputs: [bolts.Output { name: "eDP-1", width: 1280, height: 720 }]
+        clock: bolts.Clock { unix: 0, offset: 0 }
+        theme: bolts.settings.Theme.default()
+    }
+}
+
+test "Panel.scroll, Panel.styled, and Panel.preview emit expected boundary items" {
+    let s = rich_test_state()
+    let custom_bg = bolts.settings.Color { red: 30, green: 60, blue: 90 }
+    let custom_fg = bolts.settings.Color { red: 240, green: 200, blue: 100 }
+    let st = bolts.Style {
+        pad: .Some(12.0)
+        radius: .Some(14.0)
+        bg: .Some(custom_bg)
+        fg: .Some(custom_fg)
+        animate_ms: 150
+    }
+    let pic = bolts.Picture { id: 42 }
+
+    let v = bolts.Shell.new<()>(s, [])
+    v.panel("rich", s.primary(), .TopRight, 320) { mut p =>
+        p.scroll("list", 120.0) { mut sc =>
+            sc.text("Row 1")
+            sc.text("Row 2")
+        }
+        p.styled("card", st) { mut box =>
+            box.text("Styled text")
+        }
+        p.preview("thumb", 200, 112, pic)
+    }
+
+    let surfaces = v.into_surfaces()
+    assert surfaces.len() == 1
+    let items = surfaces[0].items
+    assert items.len() == 3
+
+    assert items[0].key == "=list"
+    assert items[0].kind == .Scroll { max_height: 120.0 }
+    assert items[0].items.len() == 2
+    assert items[0].items[0].label.text == "Row 1"
+    assert items[0].items[1].label.text == "Row 2"
+
+    assert items[1].key == "=card"
+    assert items[1].kind == .Column
+    assert items[1].style == .Some(st)
+    assert items[1].items.len() == 1
+    assert items[1].items[0].label.text == "Styled text"
+
+    assert items[2].key == "=thumb"
+    assert items[2].kind == .Preview { width: 200, height: 112 }
+    assert items[2].label.picture == pic
+}
+
+test "Canvas applies custom Style overrides (pad, radius, bg, fg) without breaking defaults" {
+    let s = rich_test_state()
+    let custom_bg = bolts.settings.Color { red: 20, green: 120, blue: 220 }
+    let custom_fg = bolts.settings.Color { red: 250, green: 180, blue: 40 }
+    let st = bolts.Style {
+        pad: .Some(16.0)
+        radius: .Some(12.0)
+        bg: .Some(custom_bg)
+        fg: .Some(custom_fg)
+    }
+
+    let v = bolts.Shell.new<()>(s, [])
+    v.panel("styled-panel", s.primary(), .TopRight, 300) { mut p =>
+        p.styled("box", st) { mut inner =>
+            inner.text("Custom")
+        }
+        p.text("Default")
+    }
+    let surfaces = v.into_surfaces()
+    let items = surfaces[0].items
+
+    let c = Canvas.open(items, s.theme, .Sheet, 300, 240)
+    assert c.motion_pref() == .Instant
+    c.update_headless()
+
+    let box_rect = c.rect_of_key("=box") ?? ui.Rect.zero()
+    assert box_rect.w > 0.0
+    // 16pt top + 16pt bottom padding plus text height must exceed 32pt.
+    assert box_rect.h > 32.0
+
+    let def_fg = s.theme.fg()
+    let (has_styled_quad, has_custom_fg, has_default_fg) = c.with_frame { frame =>
+        // A quad with the custom 12pt corner radius and non-transparent fill must be encoded.
+        let styled_q = false
+        for q in frame.quads {
+            let radii = std.simd.f16x4.to_array(q.radii)
+            let fill = std.simd.f16x4.to_array(q.fill)
+            let r = radii[0].to_f32()
+            if r >= 11.5 && r <= 12.5 && fill[3].to_f32() > 0.5 { styled_q = true }
+        }
+        // Child text inside `Panel.styled` inherits `custom_fg`, while sibling text keeps default theme fg.
+        let custom_r = false
+        let default_r = false
+        for r in frame.runs {
+            if r.rgba[0] == custom_fg.red && r.rgba[1] == custom_fg.green && r.rgba[2] == custom_fg.blue { custom_r = true }
+            if r.rgba[0] == def_fg.red && r.rgba[1] == def_fg.green && r.rgba[2] == def_fg.blue { default_r = true }
+        }
+        (styled_q, custom_r, default_r)
+    }
+    assert has_styled_quad
+    assert has_custom_fg
+    assert has_default_fg
+}
+
+test "Canvas caps Panel.scroll height to max_height and handles wheel input" {
+    let s = rich_test_state()
+    let v = bolts.Shell.new<()>(s, [])
+    v.panel("scroll-panel", s.primary(), .TopRight, 280) { mut p =>
+        p.scroll("entries", 80.0) { mut sc =>
+            for i in 0..20 {
+                sc.text("Entry $i")
+            }
+        }
+    }
+    let surfaces = v.into_surfaces()
+    let items = surfaces[0].items
+
+    let c = Canvas.open(items, s.theme, .Sheet, 280, 400)
+    c.update_headless()
+
+    let scroll_rect = c.rect_of_key("=entries") ?? ui.Rect.zero()
+    assert scroll_rect.h > 0.0
+    assert scroll_rect.h <= 80.5
+
+    // Wheel scroll over the scroll container succeeds without panic or spurious clicks.
+    let _ = c.input_headless(.Enter { x: scroll_rect.x + 10.0, y: scroll_rect.y + 10.0 })
+    let clicks = c.input_headless(.Scroll { dx: 0.0, dy: 24.0 })
+    assert clicks.is_empty()
+}
+
+test "Canvas encodes Panel.preview image when picture.id != 0 and placeholder when 0" {
+    let s = rich_test_state()
+    let pic = bolts.Picture { id: 77 }
+
+    let v = bolts.Shell.new<()>(s, [])
+    v.panel("preview-panel", s.primary(), .TopRight, 320) { mut p =>
+        p.preview("live", 240, 135, pic)
+    }
+    let live_items = v.into_surfaces()[0].items
+
+    let v2 = bolts.Shell.new<()>(s, [])
+    v2.panel("placeholder-panel", s.primary(), .TopRight, 320) { mut p =>
+        p.preview("empty", 160, 90, bolts.Picture {})
+    }
+    let empty_items = v2.into_surfaces()[0].items
+
+    let c = Canvas.open(live_items, s.theme, .Sheet, 320, 240)
+    c.update_headless()
+    let has_preview_img = c.with_frame { frame =>
+        let found = false
+        for img in frame.images {
+            let rect = std.simd.f32x4.to_array(img.rect)
+            if img.image == 77u32 && rect[2] == 240.0 && rect[3] == 135.0 { found = true }
+        }
+        found
+    }
+    assert has_preview_img
+
+    let c2 = Canvas.open(empty_items, s.theme, .Sheet, 320, 240)
+    c2.update_headless()
+    let empty_imgs = c2.with_frame { frame => frame.images.is_empty() }
+    assert empty_imgs
+    let rect2 = c2.rect_of_key("=empty") ?? ui.Rect.zero()
+    assert rect2.w == 160.0 && rect2.h == 90.0
+}
+
+test "Canvas enables transitions only when an item opts in via style.animate_ms > 0" {
+    let s = rich_test_state()
+
+    let v_static = bolts.Shell.new<()>(s, [])
+    v_static.panel("p", s.primary(), .TopRight, 240) { mut p =>
+        p.styled("s", bolts.Style { pad: .Some(8.0) }) { mut inner =>
+            inner.text("Static")
+        }
+    }
+    let static_items = v_static.into_surfaces()[0].items
+
+    let v_anim = bolts.Shell.new<()>(s, [])
+    v_anim.panel("p", s.primary(), .TopRight, 240) { mut p =>
+        p.styled("s", bolts.Style { pad: .Some(8.0), animate_ms: 200 }) { mut inner =>
+            inner.text("Animated")
+        }
+    }
+    let anim_items = v_anim.into_surfaces()[0].items
+
+    let c = Canvas.open(static_items, s.theme, .Sheet, 240, 120)
+    assert c.motion_pref() == .Instant
+
+    c.show(anim_items, s.theme)
+    assert c.motion_pref() == .Full
+
+    c.show(static_items, s.theme)
+    assert c.motion_pref() == .Instant
+}

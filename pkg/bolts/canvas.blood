@@ -28,6 +28,8 @@ priv struct Look {
     measuring: Option<Option<u32>> = .None
     /// It is higher than its surface.
     scrolls: bool = false
+    /// Inherited foreground color override from an enclosing styled container.
+    fg_override: Option<bolts.settings.Color> = .None
     hits: Vec<u32> = []
 }
 
@@ -75,14 +77,48 @@ struct Canvas {
     priv found_for: Option<(Option<u32>, Extent)> = .None
     /// Target index highlighted by keyboard navigation.
     priv highlighted: Option<u32> = .None
+    /// Active motion preference (`.Instant` unless an item opts in via `style.animate_ms > 0`).
+    priv motion: ui.MotionPref = .Instant
+}
+
+priv fn has_animation(items: Vec<Item>) -> bool {
+    for item in items {
+        if item.style is .Some(st) && st.animate_ms > 0 { return true }
+        if has_animation(item.items) { return true }
+    }
+    false
 }
 
 fn Canvas.open(items: Vec<Item>, theme: bolts.settings.Theme, way: Way, width: u32, height: u32) -> Canvas {
     let (w, h) = (width.to_f32(), height.to_f32())
     let scene = ui.Scene.open<u32>(64, w, h)
-    // Without this, everything that moves would ask for more frames.
-    scene.prefer(.Instant)
-    Canvas { scene, encoder: Encoder { frame: ui.engine.FrameBuffers.empty() }, look: Look { items: items.clone(), theme: theme.clone(), way, width: w }, width: w, height: h }
+    let motion: ui.MotionPref = if has_animation(items) { .Full } else { .Instant }
+    // Without `.Instant`, everything that moves would ask for more frames; opt in per item via `animate_ms > 0`.
+    scene.prefer(motion)
+    Canvas { scene, encoder: Encoder { frame: ui.engine.FrameBuffers.empty() }, look: Look { items: items.clone(), theme: theme.clone(), way, width: w }, width: w, height: h, motion }
+}
+
+fn Canvas.motion_pref(c: Canvas) -> ui.MotionPref { c.motion }
+fn Canvas.with_frame<R>(c: Canvas, f: |ui.engine.FrameBuffers| -> R) -> R { f(c.encoder.frame) }
+fn Canvas.rect_of_key(c: Canvas, key: str) -> Option<ui.Rect> { c.scene.rect_of(ui.key(ROOT).child(key)) }
+
+fn Canvas.update_headless(mut c: Canvas) {
+    if !c.scene.wants_frame_now() { return }
+    c.changed = true
+    let look = Look { items: c.look.items.clone(), theme: c.look.theme.clone(), way: c.look.way, width: c.width, highlighted: c.highlighted, scrolls: c.look.scrolls }
+    let _ = c.scene.step_with(look, mut c.encoder, ui.TestText.default_fractional(), lay_out)
+}
+
+fn Canvas.input_headless(mut c: Canvas, input: Input) -> Vec<Click> {
+    c.update_headless()
+    match input {
+        .Enter { x, y } | .Motion { x, y } => { c.x = x; c.y = y; c.send(.Move { x, y }) }
+        .Leave => c.send(.Cancel)
+        .Press { button: .Left } => c.send(.Down { x: c.x, y: c.y })
+        .Release { button: .Left } => c.send(.Up { x: c.x, y: c.y })
+        .Scroll { dx, dy } => c.send(.Wheel { x: c.x, y: c.y, dx, dy })
+        _ => []
+    }
 }
 
 fn Canvas.set_highlighted(mut c: Canvas, target: Option<u32>) {
@@ -106,6 +142,11 @@ fn Canvas.show(mut c: Canvas, items: Vec<Item>, theme: bolts.settings.Theme) {
     if c.look.theme != theme { c.fonts_changed += 1 }
     c.look.items = items.clone()
     c.look.theme = theme.clone()
+    let motion: ui.MotionPref = if has_animation(items) { .Full } else { .Instant }
+    if c.motion != motion {
+        c.motion = motion
+        c.scene.prefer(motion)
+    }
     c.lay_out_again()
 }
 
@@ -321,9 +362,30 @@ priv fn put(items: Vec<Item>, l: Look, mut v: ui.View<u32>) {
     for item in items { put_one(item, l, marks, mut v) }
 }
 
+priv fn apply_style(base: ui.Style, over: Option<bolts.Style>) -> ui.Style {
+    let .Some(st) = over else { return base }
+    let pad = if st.pad is .Some(pt) { ui.Insets.all(pt) } else { base.pad }
+    let radius = st.radius ?? base.radius
+    let bg: Option<ui.Color> = if st.bg is .Some(c) { .Some(color(c)) } else { base.bg }
+    let fg: Option<ui.Color> = if st.fg is .Some(c) { .Some(color(c)) } else { base.color }
+    let (animate, transition) = if st.animate_ms > 0 {
+        (true, ui.Transition.Curve(ui.motion.Spring { duration: st.animate_ms.to_f32() / 1000.0, bounce: 0.0 }))
+    } else {
+        (base.animate, base.transition)
+    }
+    ui.Style { pad, radius, bg, color: fg, animate, transition, ..base }
+}
+
+priv fn next_fg(over: Option<bolts.Style>, inherited: Option<bolts.settings.Color>) -> Option<bolts.settings.Color> {
+    if over is .Some(st) && st.fg is .Some(c) { .Some(c) } else { inherited }
+}
+
 priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
     let label = item.label
     let plain = style(item.kind, l.theme)
+    if l.fg_override is .Some(c) && !(item.kind is .Workspace { urgent: true, .. } | .Workspace { focused: true, .. }) {
+        plain.color = .Some(color(c))
+    }
     if label.tone != .Normal { plain.color = .Some(tone_color(label.tone, l.theme)) }
     // Directly in a popup or panel, not in a row there.
     let sheet = l.way is .Sheet
@@ -334,11 +396,12 @@ priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
                 s = ui.Style { bg: .Some(color(l.theme.colors[2])), border: .Some(color(l.theme.accent())), border_w: 1.0, ..s }
             }
             if !sheet && !shows(label.picture) && label.checked is .None && item.target is .Some(t) {
-                let own = v.style(s)
+                let own = v.style(apply_style(s, item.style))
                 return v.button_styled(item.key, label.text, own, t)
             }
-            let own = v.style(if sheet { ui.Style { pad: ui.Insets.xy(INSIDE, 4.0), ..s } } else { s })
-            let words = v.style(ui.Style { font: s.font, color: s.color })
+            let s2 = apply_style(if sheet { ui.Style { pad: ui.Insets.xy(INSIDE, 4.0), ..s } } else { s }, item.style)
+            let own = v.style(s2)
+            let words = v.style(ui.Style { font: s2.font, color: s2.color })
             v.row(item.key, ui.Box { style: own, w: if sheet { .Fill } else { .Hug }, h: .Hug, align: .Center, gap: GAP }) { mut v =>
                 if item.target is .Some(t) { v.on_click(t) }
                 if marks || label.checked is .Some(_) { v.text_box("mark", if label.checked == .Some(true) { "✓" } else { "" }, .Fixed { pt: l.theme.font_size.to_f32() }, .Hug, words) }
@@ -353,44 +416,71 @@ priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
         .Spacer if l.way is .Upright => v.spacer(item.key, .Hug, .Fill)
         .Spacer => v.spacer(item.key, .Fill, .Hug)
         .Separator => {
-            let line = v.style(ui.Style { bg: .Some(color(l.theme.colors[2])) })
+            let line = v.style(apply_style(ui.Style { bg: .Some(color(l.theme.colors[2])) }, item.style))
             v.col(item.key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(INSIDE, 4.0) }) { mut v => v.rect("line", ui.Box { style: line, w: .Fill, h: .Fixed { pt: 1.0 } }) }
         }
-        .Picture => if shows(label.picture) { picture(item.key, label, mut v) }
-        .Row => {
-            let inside = Look { items: [], theme: l.theme.clone(), way: .Along }
-            v.row(item.key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: GAP, pad: ui.Insets.xy(INSIDE, 2.0) }) { mut v => put(item.items, inside, mut v) }
+        .Picture => if shows(label.picture) {
+            if item.style is .Some(_) {
+                let side = label.size.to_f32()
+                v.image_styled(item.key, ui.Size { w: side, h: side }, ui.ImageId { raw: label.picture.id }, v.style(apply_style(ui.Style {}, item.style)))
+            } else {
+                picture(item.key, label, mut v)
+            }
         }
-        .Column | .Scroll { .. } => {
-            let inside = Look { items: [], theme: l.theme.clone(), way: .Sheet }
-            v.col(item.key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v => put(item.items, inside, mut v) }
+        .Row => {
+            let row_st = apply_style(ui.Style { pad: ui.Insets.xy(INSIDE, 2.0) }, item.style)
+            let inside = Look { items: [], theme: l.theme.clone(), way: .Along, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override) }
+            v.row(item.key, ui.Box { style: v.style(row_st), w: .Fill, h: .Hug, align: .Center, gap: GAP }) { mut v => put(item.items, inside, mut v) }
+        }
+        .Column => {
+            let col_st = apply_style(ui.Style {}, item.style)
+            let style_id = if item.style is .Some(_) { v.style(col_st) } else { ui.StyleId.none() }
+            let inside = Look { items: [], theme: l.theme.clone(), way: .Sheet, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override) }
+            v.col(item.key, ui.Box { style: style_id, w: .Fill, h: .Hug, gap: 2.0 }) { mut v => put(item.items, inside, mut v) }
+        }
+        .Scroll { max_height } => {
+            let scroll_st = apply_style(ui.Style {}, item.style)
+            let style_id = if item.style is .Some(_) { v.style(scroll_st) } else { ui.StyleId.none() }
+            let inside = Look { items: [], theme: l.theme.clone(), way: .Sheet, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override) }
+            v.scroll(item.key, ui.Box { style: style_id, w: .Fill, h: .Hug, max_h: max_height, gap: 2.0 }) { mut v => put(item.items, inside, mut v) }
         }
         .Preview { width, height } => {
-            let box_st = v.style(ui.Style { bg: .Some(color(l.theme.colors[1])), radius: 6.0 })
-            v.rect(item.key, ui.Box { style: box_st, w: .Fixed { pt: width.to_f32() }, h: .Fixed { pt: height.to_f32() } })
+            let size = ui.Size { w: width.to_f32(), h: height.to_f32() }
+            if shows(label.picture) {
+                let st = apply_style(ui.Style { radius: 6.0 }, item.style)
+                v.image_styled(item.key, size, ui.ImageId { raw: label.picture.id }, v.style(st))
+            } else {
+                let box_st = apply_style(ui.Style { bg: .Some(color(l.theme.colors[1])), radius: 6.0, border: .Some(color(l.theme.colors[2])), border_w: 1.0 }, item.style)
+                v.rect(item.key, ui.Box { style: v.style(box_st), w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } })
+            }
         }
         .Card { tone } => {
             let edge = if tone == .Normal { color(l.theme.colors[3]) } else { tone_color(tone, l.theme) }
-            let frame = v.style(ui.Style { bg: .Some(color(l.theme.colors[1])), pad: ui.Insets.all(4.0), radius: 8.0, border: .Some(edge), border_w: 1.0 })
+            let frame = v.style(apply_style(ui.Style { bg: .Some(color(l.theme.colors[1])), pad: ui.Insets.all(4.0), radius: 8.0, border: .Some(edge), border_w: 1.0 }, item.style))
+            let inside = Look { items: [], theme: l.theme.clone(), way: l.way, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override) }
             v.col(item.key, ui.Box { style: frame, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                 if item.target is .Some(t) { v.on_click(t) }
-                put(item.items, l, mut v)
+                put(item.items, inside, mut v)
             }
         }
         .Text | .Title => {
-            v.text(item.key, label.text, v.style(if sheet { ui.Style { pad: ui.Insets.xy(INSIDE, 2.0), ..plain } } else { plain }))
+            let base = if sheet { ui.Style { pad: ui.Insets.xy(INSIDE, 2.0), ..plain } } else { plain }
+            v.text(item.key, label.text, v.style(apply_style(base, item.style)))
         }
         .Slider { value, max } => put_bar(item.key, value, max, false, item.target, l, mut v)
         .Progress { value, max, muted } => put_bar(item.key, value, max, muted, .None, l, mut v)
         .TextField { focused, .. } => {
             let border_col = if focused { color(l.theme.accent()) } else { color(l.theme.colors[3]) }
-            let frame = v.style(ui.Style {
+            let frame = v.style(apply_style(ui.Style {
                 bg: .Some(color(l.theme.colors[1])), pad: ui.Insets.xy(INSIDE, 6.0), radius: 6.0
                 border: .Some(border_col), border_w: 1.0
-            })
+            }, item.style))
             let is_placeholder = label.text.is_empty() && !focused
             let shown_text = if is_placeholder { item.placeholder } else { label.text }
-            let text_col = if is_placeholder { color(l.theme.muted()) } else { color(l.theme.fg()) }
+            let text_col = if is_placeholder { color(l.theme.muted()) }
+                else if item.style is .Some(st) && st.fg is .Some(c) { color(c) }
+                else if l.fg_override is .Some(c) { color(c) }
+                else { color(l.theme.fg()) }
             let words = v.style(ui.Style { font: font(l.theme), color: .Some(text_col) })
             v.row(item.key, ui.Box { style: frame, w: .Fill, h: .Hug, align: .Center }) { mut v =>
                 if item.target is .Some(t) { v.on_click(t) }
@@ -436,8 +526,9 @@ priv fn cut_titles(l: Look, host: u64, width: f32) -> Vec<Item> needs { ui.Windo
         room -= GAP
         match item.kind {
             .Title => titles += 1
-            .Spacer | .Separator | .Row | .Column | .Card { .. } | .Slider { .. } | .Progress { .. } | .TextField { .. } => ()
+            .Spacer | .Separator | .Row | .Column | .Scroll { .. } | .Card { .. } | .Slider { .. } | .Progress { .. } | .TextField { .. } => ()
             .Picture => room -= item.label.size.to_f32()
+            .Preview { width: pw, .. } => room -= pw.to_f32()
             .Text => room -= text_width(item.label.text, l.theme, host)
             _ => {
                 let parts: Vec<f32> = []
