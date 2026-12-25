@@ -1,0 +1,373 @@
+/// Polkit authorization agent over the system bus (`org.freedesktop.PolicyKit1`).
+/// See docs/specs/security.md and docs/specs/services.md.
+namespace bolts.services
+
+priv const POLKIT: str = "org.freedesktop.PolicyKit1"
+priv const POLKIT_AUTHORITY_PATH: str = "/org/freedesktop/PolicyKit1/Authority"
+priv const POLKIT_AUTHORITY_IFACE: str = "org.freedesktop.PolicyKit1.Authority"
+priv const POLKIT_AGENT_IFACE: str = "org.freedesktop.PolicyKit1.AuthenticationAgent"
+priv const POLKIT_AGENT_PATH: str = "/org/bolts/PolkitAgent"
+priv const POLKIT_LOCALE: str = "en_US.UTF-8"
+priv const POLKIT_ERR_CANCELLED: str = "org.freedesktop.PolicyKit1.Error.Cancelled"
+
+priv const POLKIT_ICON_SIZE: u32 = 48
+priv const MAX_POLKIT_IDENTITIES: u64 = 64
+priv const MAX_POLKIT_COOKIE: u64 = 1024
+
+priv const POLKIT_SECOND: u64 = 1_000_000_000
+priv const POLKIT_CALL_TIMEOUT: u64 = 5 * POLKIT_SECOND
+priv const POLKIT_PROMPT_TIMEOUT: u64 = 60 * POLKIT_SECOND
+
+/// What [[Polkit.act]] asks the host to do. Passwords never enter [[bolts.State]].
+@derive(Eq, Show)
+pub enum PolkitEffect {
+    None
+    Changed
+    /// The host runs `polkit-agent-helper-1` for `user`, feeds `cookie` + `password` on stdin,
+    /// wipes `password`, and reports the result via [[Polkit.finish_helper]].
+    RunHelper { cookie: str, user: str, password: str }
+}
+
+/// Owns `polkit` in [[bolts.State]]. Make a new one on every connection to the system bus
+/// when `services.polkit_agent` is enabled.
+pub struct Polkit {
+    priv session_id: str
+    priv owner: str = ""
+    priv finding_owner: u32 = 0
+    priv prompt: Option<PendingPolkitPrompt> = .None
+    priv pending: Vec<PendingPolkitCall> = []
+    priv shown: Option<ShownPolkit> = .None
+}
+
+priv struct PendingPolkitPrompt {
+    message: dbus.Message
+    prompt: bolts.PolkitPrompt
+    icon: Option<Source> = .None
+    deadline: u64
+    in_flight: bool = false
+}
+
+@derive(Copy)
+priv struct PendingPolkitCall {
+    serial: u32
+    deadline: u64
+}
+
+@derive(Eq)
+priv struct ShownPolkit {
+    prompt: bolts.PolkitPrompt
+    icon: Option<Source> = .None
+}
+
+/// Follows `org.freedesktop.PolicyKit1` on the system bus and exports `/org/bolts/PolkitAgent`
+/// (`org.freedesktop.PolicyKit1.AuthenticationAgent`).
+pub fn Polkit.new(mut bus: dbus.Connection, session_id: str) -> Polkit fails { dbus.Invalid } {
+    bus.export(POLKIT_AGENT_PATH, dbus.Interface {
+        name: POLKIT_AGENT_IFACE.clone()
+        methods: [
+            dbus.Method {
+                name: "BeginAuthentication"
+                takes: [
+                    ("action_id", "s")
+                    ("message", "s")
+                    ("icon_name", "s")
+                    ("details", "a{ss}")
+                    ("cookie", "s")
+                    ("identities", "a(sa{sv})")
+                ]
+            }
+            dbus.Method {
+                name: "CancelAuthentication"
+                takes: [("cookie", "s")]
+            }
+        ]
+    })?
+    bus.add_match(polkit_owner_rule())?
+    let finding_owner = bus.call(dbus.Call {
+        to: DBUS_NAME.clone(), path: DBUS_PATH.clone(), interface: DBUS_NAME.clone()
+        member: "GetNameOwner", body: [.Str(POLKIT.clone())]
+    })?
+    Polkit { session_id: session_id.clone(), finding_owner }
+}
+
+/// Unregisters the agent, cancels any pending prompt, and removes match rules.
+pub fn Polkit.close(move p: Polkit, mut bus: dbus.Connection) {
+    if p.owner != "" {
+        let serial = bus.call(dbus.Call {
+            to: p.owner.clone(), path: POLKIT_AUTHORITY_PATH.clone(), interface: POLKIT_AUTHORITY_IFACE.clone()
+            member: "UnregisterAuthenticationAgent"
+            body: [polkit_subject(p.session_id), .Str(POLKIT_AGENT_PATH.clone())]
+        }) catch { dbus.Invalid { .. } => 0 }
+        bus.forget(serial)
+    }
+    if p.prompt is .Some(pending) {
+        bus.reply_error(pending.message, POLKIT_ERR_CANCELLED, "Shutting down") ?? ()
+    }
+    bus.forget(p.finding_owner)
+    for call in p.pending { bus.forget(call.serial) }
+    bus.unexport(POLKIT_AGENT_PATH, POLKIT_AGENT_IFACE)
+    bus.remove_match(polkit_owner_rule()) ?? ()
+}
+
+/// Takes in an event of the connection. Returns whether [[Polkit.fill]] gives something else now.
+pub fn Polkit.handle(mut p: Polkit, mut bus: dbus.Connection, event: dbus.Event, now: u64) -> bool {
+    let dirty = false
+    match event {
+        .Reply { serial, result } if serial == p.finding_owner => {
+            p.finding_owner = 0
+            let owner = match result { .Ok(body) if body.len() == 1 => (body[0].str() ?? "").to_owned(), _ => "" }
+            dirty = p.set_owner(mut bus, owner, now)
+        }
+        .Reply { serial, .. } => {
+            p.remove_pending(serial)
+        }
+        .Signal { message } if message.sender == DBUS_NAME && message.named(DBUS_NAME, "NameOwnerChanged") => {
+            if message.signature() == "sss" && message.body[0].str() == .Some(POLKIT) {
+                let owner = (message.body[2].str() ?? "").to_owned()
+                dirty = p.set_owner(mut bus, owner, now)
+            }
+        }
+        .Call { message } if message.path == POLKIT_AGENT_PATH && (message.interface == POLKIT_AGENT_IFACE || message.interface == "") => {
+            if p.owner != "" && message.sender == p.owner {
+                dirty = p.serve_agent(mut bus, message, now)
+            } else {
+                bus.reply_error(message, "org.freedesktop.DBus.Error.AccessDenied", "Unexpected caller") ?? ()
+            }
+        }
+        _ => ()
+    }
+    if !dirty { return false }
+    p.update_shown()
+}
+
+pub fn Polkit.fill(p: Polkit, mut pictures: Pictures, mut state: bolts.State) {
+    match p.shown {
+        .None => state.polkit = .None
+        .Some(s) => {
+            let prompt = s.prompt.clone()
+            if s.icon is .Some(src) { prompt.icon = pictures.number(src, POLKIT_ICON_SIZE) }
+            state.polkit = .Some(move prompt)
+        }
+    }
+}
+
+/// Handles [[bolts.Action.RespondPolkit]]. Passwords are never stored in `Polkit` or `State`.
+pub fn Polkit.act(mut p: Polkit, mut bus: dbus.Connection, action: bolts.Action, _now: u64) -> PolkitEffect {
+    match action {
+        .RespondPolkit { cookie, accept: false, .. } => {
+            let matches = p.prompt is .Some(pending) && pending.prompt.cookie == cookie
+            if !matches { return .None }
+            if std.mem.replace(mut p.prompt, .None) is .Some(pending) {
+                bus.reply_error(pending.message, POLKIT_ERR_CANCELLED, "Cancelled by user") ?? ()
+            }
+            let _ = p.update_shown()
+            .Changed
+        }
+        .RespondPolkit { cookie, accept: true, password } => {
+            if p.prompt is .Some(pending) {
+                if pending.prompt.cookie != cookie || pending.in_flight { return .None }
+            } else {
+                return .None
+            }
+            let taken = std.mem.replace(mut p.prompt, .None)
+            let .Some(pending) = taken else { return .None }
+            let user = pending.prompt.user.clone()
+            let out_cookie = pending.prompt.cookie.clone()
+            pending.in_flight = true
+            pending.prompt.error = .None
+            p.prompt = .Some(move pending)
+            let _ = p.update_shown()
+            .RunHelper { cookie: out_cookie, user, password: password.clone() }
+        }
+        _ => .None
+    }
+}
+
+/// Reports the outcome of `polkit-agent-helper-1` for `cookie`.
+/// Returns whether [[Polkit.fill]] gives something else now.
+pub fn Polkit.finish_helper(mut p: Polkit, mut bus: dbus.Connection, cookie: str, ok: bool) -> bool {
+    let matches = p.prompt is .Some(pending) && pending.prompt.cookie == cookie && pending.in_flight
+    if !matches { return false }
+    if ok {
+        if std.mem.replace(mut p.prompt, .None) is .Some(pending) {
+            bus.reply(pending.message, []) ?? ()
+        }
+        return p.update_shown()
+    }
+    let taken = std.mem.replace(mut p.prompt, .None)
+    if taken is .Some(pending) {
+        pending.in_flight = false
+        pending.prompt.error = .Some("Authentication failed")
+        p.prompt = .Some(move pending)
+    }
+    p.update_shown()
+}
+
+/// When to call [[Polkit.wake]] next (prompt 60s timeout or pending D-Bus call timeout).
+pub fn Polkit.wake_at(p: Polkit) -> Option<u64> {
+    let at: Option<u64> = if p.prompt is .Some(pending) { .Some(pending.deadline) } else { .None }
+    for call in p.pending {
+        at = .Some(std.num.min(at ?? call.deadline, call.deadline))
+    }
+    at
+}
+
+/// Expires timed-out prompts (60s) and forgets hung D-Bus calls (5s).
+pub fn Polkit.wake(mut p: Polkit, mut bus: dbus.Connection, now: u64) -> bool {
+    let changed = false
+    let i: u64 = 0
+    while i < p.pending.len() {
+        if p.pending[i].deadline <= now {
+            let call = p.pending.remove(i) catch { std.NotFound { .. } => break }
+            bus.forget(call.serial)
+        } else {
+            i += 1
+        }
+    }
+    if p.prompt is .Some(pending) && pending.deadline <= now {
+        if std.mem.replace(mut p.prompt, .None) is .Some(expired) {
+            bus.reply_error(expired.message, POLKIT_ERR_CANCELLED, "Authentication timed out") ?? ()
+            changed = true
+        }
+    }
+    if !changed { return false }
+    p.update_shown()
+}
+
+// --- Internal helpers ---
+
+priv fn Polkit.set_owner(mut p: Polkit, mut bus: dbus.Connection, owner: str, now: u64) -> bool {
+    if owner == p.owner { return false }
+    let had_prompt = p.prompt.is_some()
+    if std.mem.replace(mut p.prompt, .None) is .Some(old) {
+        bus.reply_error(old.message, POLKIT_ERR_CANCELLED, "Polkit restarted") ?? ()
+    }
+    loop {
+        let call = p.pending.pop() catch { std.NotFound { .. } => break }
+        bus.forget(call.serial)
+    }
+    p.owner = owner.clone()
+    if owner != "" {
+        let serial = bus.call(dbus.Call {
+            to: owner.clone(), path: POLKIT_AUTHORITY_PATH.clone(), interface: POLKIT_AUTHORITY_IFACE.clone()
+            member: "RegisterAuthenticationAgent"
+            body: [polkit_subject(p.session_id), .Str(POLKIT_LOCALE.clone()), .Str(POLKIT_AGENT_PATH.clone())]
+        }) catch { dbus.Invalid { .. } => 0 }
+        p.track_call(serial, now + POLKIT_CALL_TIMEOUT)
+    }
+    had_prompt
+}
+
+priv fn Polkit.serve_agent(mut p: Polkit, mut bus: dbus.Connection, m: dbus.Message, now: u64) -> bool {
+    match m.member.clone() {
+        "BeginAuthentication" => p.begin_authentication(mut bus, m, now)
+        "CancelAuthentication" => p.cancel_authentication(mut bus, m)
+        _ => {
+            bus.reply_error(m, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown method") ?? ()
+            false
+        }
+    }
+}
+
+priv fn Polkit.begin_authentication(mut p: Polkit, mut bus: dbus.Connection, m: dbus.Message, now: u64) -> bool {
+    let raw_action = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    let raw_message = if m.arg(1) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    let raw_icon = if m.arg(2) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    let raw_cookie = if m.arg(4) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    if !is_safe_cookie(raw_cookie) {
+        bus.reply_error(m, "org.freedesktop.PolicyKit1.Error.Failed", "Invalid cookie") ?? ()
+        return false
+    }
+    let user = if m.arg(5) is .Some(ids) { extract_unix_user(ids) } else { "" }
+    let prompt = bolts.PolkitPrompt {
+        cookie: raw_cookie
+        action_id: plain_line(raw_action)
+        message: plain_line(raw_message)
+        user
+        error: .None
+    }
+    let icon = polkit_icon_source(raw_icon)
+    if std.mem.replace(mut p.prompt, .None) is .Some(prev) {
+        bus.reply_error(prev.message, POLKIT_ERR_CANCELLED, "Superseded") ?? ()
+    }
+    p.prompt = .Some(PendingPolkitPrompt {
+        message: m.clone()
+        prompt
+        icon
+        deadline: now + POLKIT_PROMPT_TIMEOUT
+    })
+    true
+}
+
+priv fn Polkit.cancel_authentication(mut p: Polkit, mut bus: dbus.Connection, m: dbus.Message) -> bool {
+    let cookie = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    bus.reply(m, []) ?? ()
+    let matches = p.prompt is .Some(pending) && pending.prompt.cookie == cookie
+    if !matches { return false }
+    if std.mem.replace(mut p.prompt, .None) is .Some(pending) {
+        bus.reply_error(pending.message, POLKIT_ERR_CANCELLED, "Cancelled by Polkit") ?? ()
+        return true
+    }
+    false
+}
+
+priv fn Polkit.track_call(mut p: Polkit, serial: u32, deadline: u64) {
+    if serial == 0 { return }
+    p.pending.push(PendingPolkitCall { serial, deadline })
+}
+
+priv fn Polkit.remove_pending(mut p: Polkit, serial: u32) {
+    p.pending.retain { c => c.serial != serial }
+}
+
+priv fn Polkit.update_shown(mut p: Polkit) -> bool {
+    let fresh: Option<ShownPolkit> = match p.prompt {
+        .None => .None
+        .Some(pending) => .Some(ShownPolkit { prompt: pending.prompt.clone(), icon: pending.icon.clone() })
+    }
+    if fresh == p.shown { return false }
+    p.shown = move fresh
+    true
+}
+
+priv fn polkit_subject(session_id: str) -> dbus.Value {
+    .Struct { fields: [.Str("unix-session"), dbus.dict([("session-id", .Str(session_id.clone()))])] }
+}
+
+priv fn extract_unix_user(identities: dbus.Value) -> str {
+    let items = identities.items() ?? []
+    let limit = std.num.min(items.len(), MAX_POLKIT_IDENTITIES)
+    for i in 0..limit {
+        let kind = if items[i].at(0) is .Some(k) { (k.str() ?? "").to_owned() } else { "" }
+        if kind != "unix-user" { continue }
+        let .Some(details) = items[i].at(1) else { continue }
+        if details.get("name") is .Some(v) && v.str() is .Some(name) {
+            let clean = plain_line(name.to_owned())
+            if !clean.is_empty() { return clean }
+        }
+        if details.get("username") is .Some(v) && v.str() is .Some(name) {
+            let clean = plain_line(name.to_owned())
+            if !clean.is_empty() { return clean }
+        }
+        if details.get("uid") is .Some(v) && v.u32() is .Some(uid) {
+            return "$uid"
+        }
+    }
+    ""
+}
+
+priv fn is_safe_cookie(cookie: str) -> bool {
+    let b: [u8] = cookie
+    if b.len() == 0 || b.len() > MAX_POLKIT_COOKIE { return false }
+    !b.any({ c => c < 0x20 || c == 0x7f })
+}
+
+priv fn polkit_icon_source(raw: str) -> Option<Source> {
+    let b: [u8] = raw
+    if b.len() == 0 || b.len() > 255 || b.any({ c => c == '/' || c < 0x20 || c == 0x7f }) { return .None }
+    .Some(.Icon { name: raw.clone(), app: false })
+}
+
+priv fn polkit_owner_rule() -> dbus.Match {
+    dbus.Match { sender: DBUS_NAME.clone(), path: DBUS_PATH.clone(), interface: DBUS_NAME.clone(), member: "NameOwnerChanged", arg0: POLKIT.clone() }
+}

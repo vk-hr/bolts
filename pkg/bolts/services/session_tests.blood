@@ -1,0 +1,306 @@
+/// Unit and private dbus-daemon tests for [[bolts.services.Session]].
+namespace bolts.services.session_tests
+
+const BUS: str = "org.freedesktop.DBus"
+const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+const LOGIN1: str = "org.freedesktop.login1"
+const LOGIN1_PATH: str = "/org/freedesktop/login1"
+const LOGIN1_MANAGER: str = "org.freedesktop.login1.Manager"
+const LOGIN1_SESSION: str = "org.freedesktop.login1.Session"
+const SESSION_PATH: str = "/org/freedesktop/login1/session/_31"
+const UPOWER: str = "org.freedesktop.UPower"
+const UPOWER_PATH: str = "/org/freedesktop/UPower"
+
+// --- Fake bus for unit tests ---
+
+struct FakeBus {
+    bus: dbus.Connection
+    owners: Vec<(str, str)> = []
+    upower_lid: Option<bool> = .None
+}
+
+fn FakeBus.new() -> FakeBus fails { dbus.Ended } {
+    let bus = dbus.Connection.new()
+    bus.feed(std.bytes.of_str("DATA\r\nOK 0123456789abcdef0123456789abcdef\r\n"))
+    assert bus.next()? is .None
+    bus.sent(bus.output().len())
+    FakeBus { bus }
+}
+
+fn FakeBus.own(mut f: FakeBus, name: str, owner: str) fails { dbus.Invalid } {
+    f.owners.retain { o => o.0 != name }
+    if owner != "" { f.owners.push((name.clone(), owner.clone())) }
+    let m = dbus.Message {
+        kind: .Signal, serial: 1, sender: BUS.clone(), path: "/org/freedesktop/DBus"
+        interface: BUS.clone(), member: "NameOwnerChanged"
+        body: [.Str(name.clone()), .Str(""), .Str(owner.clone())]
+    }
+    f.bus.feed(m.encode(.Little)?.view_of())
+}
+
+fn FakeBus.emit_signal(mut f: FakeBus, sender: str, path: str, interface: str, member: str, move body: Vec<dbus.Value>) fails { dbus.Invalid } {
+    let m = dbus.Message {
+        kind: .Signal, serial: 1, sender: sender.clone(), path: path.clone()
+        interface: interface.clone(), member: member.clone(), body
+    }
+    f.bus.feed(m.encode(.Little)?.view_of())
+}
+
+fn FakeBus.emit_lid(mut f: FakeBus, sender: str, closed: bool) fails { dbus.Invalid } {
+    f.emit_signal(sender, UPOWER_PATH, PROPERTIES, "PropertiesChanged", [
+        .Str(UPOWER.clone())
+        dbus.dict([("LidIsClosed", .Bool(closed))])
+        dbus.strs([])
+    ])?
+}
+
+fn FakeBus.events(mut f: FakeBus) -> Vec<dbus.Event> fails { dbus.Ended, dbus.Invalid } {
+    let sent = f.bus.output().view_of().to_vec()
+    f.bus.sent(sent.len())
+    let at: u64 = 0
+    while at < sent.len() {
+        let size = dbus.Message.size(sent[at..])? ?? sent.len()
+        if dbus.Message.decode(sent[at..at + size])? is .Some(m) {
+            if m.kind == .Call { f.answer(m)? }
+        }
+        at += size
+    }
+    let out: Vec<dbus.Event> = []
+    while f.bus.next()? is .Some(e) { out.push(e) }
+    out
+}
+
+priv fn FakeBus.answer(mut f: FakeBus, m: dbus.Message) fails { dbus.Invalid } {
+    let first = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    let body: Vec<dbus.Value> = []
+    let ok = true
+    match m.member {
+        "AddMatch" | "RemoveMatch" => ()
+        "GetNameOwner" => {
+            for (name, owner) in f.owners {
+                if name == first { body.push(.Str(owner.clone())) }
+            }
+            ok = !body.is_empty()
+        }
+        "GetAll" => {
+            if first == UPOWER && f.upower_lid is .Some(closed) {
+                body.push(dbus.dict([("LidIsClosed", .Bool(closed))]))
+            } else {
+                ok = false
+            }
+        }
+        _ => ok = false
+    }
+    let reply = dbus.Message {
+        kind: if ok { .Return } else { .Error }
+        serial: 1, reply_to: m.serial, sender: m.to.clone()
+        error: if ok { "" } else { "org.freedesktop.DBus.Error.Failed" }
+        body
+    }
+    f.bus.feed(reply.encode(.Little)?.view_of())
+}
+
+fn drain(mut f: FakeBus, mut s: bolts.services.Session) -> Vec<bolts.services.SessionEvent> fails { dbus.Ended, dbus.Invalid } {
+    let out: Vec<bolts.services.SessionEvent> = []
+    loop {
+        let events = f.events()?
+        if events.is_empty() { return out }
+        for e in events {
+            if s.handle(mut f.bus, e) is .Some(ev) { out.push(ev) }
+        }
+    }
+}
+
+// --- Unit tests ---
+
+test "emits PrepareForSleep, Lock, and LidClosed transitions and rejects spoofed senders" {
+    let f = FakeBus.new()?
+    f.owners = [(LOGIN1.clone(), ":1.10"), (UPOWER.clone(), ":1.20")]
+    f.upower_lid = .Some(false)
+    let s = bolts.services.Session.new(mut f.bus)?
+    assert drain(mut f, mut s)?.is_empty()
+    assert !s.lid_closed()
+
+    // Spoofed signals from another peer are ignored.
+    f.emit_signal(":1.999", LOGIN1_PATH, LOGIN1_MANAGER, "PrepareForSleep", [.Bool(true)])?
+    f.emit_signal(":1.999", SESSION_PATH, LOGIN1_SESSION, "Lock", [])?
+    f.emit_lid(":1.999", true)?
+    assert drain(mut f, mut s)?.is_empty()
+    assert !s.lid_closed()
+
+    // Valid PrepareForSleep(true), PrepareForSleep(false), Lock().
+    f.emit_signal(":1.10", LOGIN1_PATH, LOGIN1_MANAGER, "PrepareForSleep", [.Bool(true)])?
+    f.emit_signal(":1.10", LOGIN1_PATH, LOGIN1_MANAGER, "PrepareForSleep", [.Bool(false)])?
+    f.emit_signal(":1.10", SESSION_PATH, LOGIN1_SESSION, "Lock", [])?
+    assert drain(mut f, mut s)? == [
+        .PrepareForSleep { going: true }
+        .PrepareForSleep { going: false }
+        .Lock
+    ]
+
+    // LidIsClosed: false -> true emits LidClosed; true -> true and true -> false do not; false -> true emits again.
+    f.emit_lid(":1.20", true)?
+    assert drain(mut f, mut s)? == [.LidClosed]
+    assert s.lid_closed()
+
+    f.emit_lid(":1.20", true)?
+    f.emit_lid(":1.20", false)?
+    assert drain(mut f, mut s)?.is_empty()
+    assert !s.lid_closed()
+
+    f.emit_lid(":1.20", true)?
+    assert drain(mut f, mut s)? == [.LidClosed]
+    assert s.lid_closed()
+}
+
+test "initial LidIsClosed=true does not spuriously emit LidClosed, and services recover on restart" {
+    let f = FakeBus.new()?
+    f.owners = [(LOGIN1.clone(), ":1.10"), (UPOWER.clone(), ":1.20")]
+    f.upower_lid = .Some(true)
+    let s = bolts.services.Session.new(mut f.bus)?
+    assert drain(mut f, mut s)?.is_empty()
+    assert s.lid_closed()
+
+    // logind restarts: old owner rejected, new owner accepted.
+    f.own(LOGIN1, "")?
+    let _ = drain(mut f, mut s)?
+    f.emit_signal(":1.10", SESSION_PATH, LOGIN1_SESSION, "Lock", [])?
+    assert drain(mut f, mut s)?.is_empty()
+
+    f.own(LOGIN1, ":1.11")?
+    let _ = drain(mut f, mut s)?
+    f.emit_signal(":1.10", SESSION_PATH, LOGIN1_SESSION, "Lock", [])?
+    assert drain(mut f, mut s)?.is_empty()
+    f.emit_signal(":1.11", SESSION_PATH, LOGIN1_SESSION, "Lock", [])?
+    assert drain(mut f, mut s)? == [.Lock]
+
+    // UPower restarts with lid open, then closes -> emits LidClosed.
+    f.own(UPOWER, "")?
+    let _ = drain(mut f, mut s)?
+    assert !s.lid_closed()
+
+    f.upower_lid = .Some(false)
+    f.own(UPOWER, ":1.21")?
+    assert drain(mut f, mut s)?.is_empty()
+    assert !s.lid_closed()
+
+    f.emit_lid(":1.20", true)?
+    assert drain(mut f, mut s)?.is_empty()
+    f.emit_lid(":1.21", true)?
+    assert drain(mut f, mut s)? == [.LidClosed]
+
+    s.close(mut f.bus)
+    let _ = f.events()?
+}
+
+// --- Real dbus-daemon integration test ---
+
+priv fn serve_login1(mut c: bolts.services.battery_tests.Client) fails { dbus.Invalid } {
+    c.bus.export(LOGIN1_PATH, dbus.Interface {
+        name: LOGIN1_MANAGER.clone()
+        signals: [dbus.SignalSpec { name: "PrepareForSleep", args: [("start", "b")] }]
+    })?
+    c.bus.export(SESSION_PATH, dbus.Interface {
+        name: LOGIN1_SESSION.clone()
+        signals: [dbus.SignalSpec { name: "Lock" }]
+    })?
+    c.bus.request_name(LOGIN1, dbus.NameOptions {})?
+}
+
+priv fn serve_upower(mut c: bolts.services.battery_tests.Client, lid_closed: bool) fails { dbus.Invalid } {
+    c.bus.export(UPOWER_PATH, dbus.Interface {
+        name: UPOWER.clone()
+        properties: [dbus.Property { name: "LidIsClosed", value: .Bool(lid_closed) }]
+    })?
+    c.bus.request_name(UPOWER, dbus.NameOptions {})?
+}
+
+priv fn pump_session(
+    mut shell: bolts.services.battery_tests.Client
+    mut login1: bolts.services.battery_tests.Client
+    mut upower: bolts.services.battery_tests.Client
+    mut svc: bolts.services.Session
+) -> Vec<bolts.services.SessionEvent> needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let out: Vec<bolts.services.SessionEvent> = []
+    for _ in 0..8 {
+        let _ = login1.settle()?
+        let _ = upower.settle()?
+        for e in shell.settle()? {
+            if svc.handle(mut shell.bus, e) is .Some(ev) { out.push(ev) }
+        }
+    }
+    out
+}
+
+test "real dbus-daemon: logind PrepareForSleep/Lock, UPower LidIsClosed, spoof rejection, and restart" {
+    provide { std.sys.Host } {
+        let d = bolts.services.battery_tests.Daemon.start()?
+        defer d.stop()
+        let shell = d.join()?
+        defer shell.leave()
+        let _ = shell.settle()?
+
+        let svc = bolts.services.Session.new(mut shell.bus)?
+        for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e) }
+
+        let login1 = d.join()?
+        defer login1.leave()
+        serve_login1(mut login1)?
+
+        let upower = d.join()?
+        defer upower.leave()
+        serve_upower(mut upower, false)?
+
+        assert pump_session(mut shell, mut login1, mut upower, mut svc)?.is_empty()
+        assert !svc.lid_closed()
+
+        // Spoofer emits PrepareForSleep, Lock, and LidIsClosed -> all ignored!
+        let spoofer = d.join()?
+        defer spoofer.leave()
+        let _ = spoofer.settle()?
+        spoofer.bus.emit(dbus.Signal { path: LOGIN1_PATH.clone(), interface: LOGIN1_MANAGER.clone(), member: "PrepareForSleep", body: [.Bool(true)] })?
+        spoofer.bus.emit(dbus.Signal { path: SESSION_PATH.clone(), interface: LOGIN1_SESSION.clone(), member: "Lock", body: [] })?
+        spoofer.bus.emit(dbus.Signal {
+            path: UPOWER_PATH.clone(), interface: PROPERTIES.clone(), member: "PropertiesChanged"
+            body: [.Str(UPOWER.clone()), dbus.dict([("LidIsClosed", .Bool(true))]), dbus.strs([])]
+        })?
+        let _ = spoofer.settle()?
+        assert pump_session(mut shell, mut login1, mut upower, mut svc)?.is_empty()
+
+        // Real logind emits PrepareForSleep(true), PrepareForSleep(false), Lock().
+        login1.bus.emit(dbus.Signal { path: LOGIN1_PATH.clone(), interface: LOGIN1_MANAGER.clone(), member: "PrepareForSleep", body: [.Bool(true)] })?
+        login1.bus.emit(dbus.Signal { path: LOGIN1_PATH.clone(), interface: LOGIN1_MANAGER.clone(), member: "PrepareForSleep", body: [.Bool(false)] })?
+        login1.bus.emit(dbus.Signal { path: SESSION_PATH.clone(), interface: LOGIN1_SESSION.clone(), member: "Lock", body: [] })?
+        assert pump_session(mut shell, mut login1, mut upower, mut svc)? == [
+            .PrepareForSleep { going: true }
+            .PrepareForSleep { going: false }
+            .Lock
+        ]
+
+        // Real UPower toggles LidIsClosed false -> true -> false -> true.
+        upower.bus.set_property(UPOWER_PATH, UPOWER, "LidIsClosed", .Bool(true))?
+        assert pump_session(mut shell, mut login1, mut upower, mut svc)? == [.LidClosed]
+        upower.bus.set_property(UPOWER_PATH, UPOWER, "LidIsClosed", .Bool(false))?
+        assert pump_session(mut shell, mut login1, mut upower, mut svc)?.is_empty()
+
+        // Both logind and UPower crash and restart -> Session recovers cleanly!
+        login1.crash()?
+        upower.crash()?
+        for _ in 0..8 {
+            for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e) }
+        }
+
+        let login1_new = d.join()?
+        defer login1_new.leave()
+        serve_login1(mut login1_new)?
+        let upower_new = d.join()?
+        defer upower_new.leave()
+        serve_upower(mut upower_new, false)?
+        assert pump_session(mut shell, mut login1_new, mut upower_new, mut svc)?.is_empty()
+
+        login1_new.bus.emit(dbus.Signal { path: SESSION_PATH.clone(), interface: LOGIN1_SESSION.clone(), member: "Lock", body: [] })?
+        upower_new.bus.set_property(UPOWER_PATH, UPOWER, "LidIsClosed", .Bool(true))?
+        let evs = pump_session(mut shell, mut login1_new, mut upower_new, mut svc)?
+        assert evs.contains(.Lock) && evs.contains(.LidClosed)
+    }
+}
