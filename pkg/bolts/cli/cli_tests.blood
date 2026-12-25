@@ -6,6 +6,15 @@ test "arguments" {
     assert parse(["run", "--config", "x"]) == .Some(Args { command: "run", config: .Some("x") })
     assert parse(["run", "--config"]) == .None
     assert parse(["run", "x"]) == .None
+    assert parse(["run", "--ready-fd", "4"]) == .None
+    assert parse(["lock"]) == .Some(Args { command: "lock" })
+    assert parse(["lock", "--config", "x"]) == .Some(Args { command: "lock", config: .Some("x") })
+    assert parse(["lock", "--ready-fd", "4"]) == .Some(Args { command: "lock", ready_fd: .Some(4) })
+    assert parse(["lock", "--config", "x", "--ready-fd", "4"]) == .Some(Args { command: "lock", config: .Some("x"), ready_fd: .Some(4) })
+    assert parse(["lock", "--ready-fd", "4", "--config", "x"]) == .Some(Args { command: "lock", config: .Some("x"), ready_fd: .Some(4) })
+    assert parse(["lock", "--ready-fd", "-1"]) == .None
+    assert parse(["lock", "--ready-fd", "abc"]) == .None
+    assert parse(["lock", "--ready-fd"]) == .None
 }
 
 test "ctl argument parsing" {
@@ -26,6 +35,9 @@ test "ctl argument parsing" {
     assert parse_ctl(["toggle", "launcher"]) == .Action(.ToggleOverlay { id: "launcher" })
     assert parse_ctl(["toggle"]) is .Error(_)
     assert parse_ctl(["toggle", ""]) is .Error(_)
+    assert parse_ctl(["lock"]) == .Action(.Lock)
+    assert parse_ctl(["lock", "extra"]) is .Error(_)
+    assert parse_ctl(["unlock"]) is .Error(_)
     let raw = std.json.encode(bolts.Action.ClearClipboard)
     assert parse_ctl(["action", raw]) == .Action(.ClearClipboard)
     assert parse_ctl(["action", "not json"]) is .Error(_)

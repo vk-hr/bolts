@@ -13,6 +13,14 @@ pub extern service Native {
     priv fn pipe2(@ptr mut fds: [i32], flags: i32) -> i32 = "pipe2"
     priv fn read(fd: i32, mut to: [u8]) -> i64 = "read"
     priv fn write(fd: i32, from: [u8]) -> i64 = "write"
+    priv fn explicit_bzero(@ptr mut buf: [u8], len: u64) = "explicit_bzero"
+}
+
+/// Overwrites `buf` with zeroes using `explicit_bzero` so sensitive bytes do not linger in memory.
+fn wipe_bytes(mut buf: [u8]) needs { Native } {
+    let len = buf.len()
+    if len == 0 { return }
+    Native.explicit_bzero(mut buf, len)
 }
 
 /// A descriptor to wait for. If `write`, also until it can be written to.

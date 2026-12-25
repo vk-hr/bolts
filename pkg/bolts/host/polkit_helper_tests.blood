@@ -1,0 +1,92 @@
+/// Unit tests for [[PolkitHelper]] using fake helper scripts.
+namespace bolts.host
+
+priv fn make_script(dir: str, name: str, body: str) -> str needs { Native, std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/$name"
+    std.sys.write_text(path, "#!/bin/sh\n$body\n")?
+    let mut_path = std.bytes.of_str("$path\0")
+    let _ = Native.chmod(mut_path, 0o755)
+    path
+}
+
+priv fn wait_outcome(mut h: PolkitHelper) -> Option<HelperOutcome> needs { Native, std.os.Libc, std.sys.Clock, std.sys.ProcSys } {
+    for _ in 0..200 {
+        let fd = h.poll_fd()
+        if fd < 0 { return .None }
+        let ready = wait_any([Wait { fd }], 50)
+        if ready[0] {
+            if h.hear(std.sys.Clock.now()) is .Some(done) { return .Some(done) }
+        }
+    }
+    .None
+}
+
+test "PolkitHelper handles SUCCESS and FAILURE from a fake polkit-agent-helper-1" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("pk")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let helper_path = make_script(t.path(), "helper.sh", r#"
+user="$1"
+IFS= read -r cookie
+IFS= read -r pw
+printf 'PAM_PROMPT_ECHO_OFF Password: \n'
+if [ "$user" = "alice" ] && [ "$cookie" = "cookie-42" ] && [ "$pw" = "s3cr3t" ]; then
+    printf 'SUCCESS\n'
+else
+    printf 'FAILURE\n'
+fi"#)?
+
+        let now = std.sys.Clock.now()
+        let h = PolkitHelper.new()
+        defer h.cancel()
+
+        // Valid password -> SUCCESS.
+        assert h.start_with(helper_path, HelperRequest { cookie: "cookie-42", user: "alice", password: "s3cr3t" }, now) is .None
+        assert h.poll_fd() >= 0
+        assert h.wake_at() == .Some(now + POLKIT_HELPER_TIMEOUT)
+        assert wait_outcome(mut h) == .Some(HelperOutcome { cookie: "cookie-42", ok: true })
+        assert h.poll_fd() == -1
+        assert h.wake_at() is .None
+
+        // Wrong password -> FAILURE.
+        assert h.start_with(helper_path, HelperRequest { cookie: "cookie-42", user: "alice", password: "wrong" }, now) is .None
+        assert wait_outcome(mut h) == .Some(HelperOutcome { cookie: "cookie-42", ok: false })
+        assert h.poll_fd() == -1
+
+        // Rejects control characters / newlines in arguments or password without spawning.
+        assert h.start_with(helper_path, HelperRequest { cookie: "bad\ncookie", user: "alice", password: "s3cr3t" }, now) == .Some(HelperOutcome { cookie: "bad\ncookie", ok: false })
+        assert h.start_with(helper_path, HelperRequest { cookie: "cookie-42", user: "alice", password: "bad\npass" }, now) == .Some(HelperOutcome { cookie: "cookie-42", ok: false })
+        assert h.poll_fd() == -1
+    }
+}
+
+test "PolkitHelper enforces 30s timeout and respects BOLTS_POLKIT_HELPER" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("pk")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let hanging = make_script(t.path(), "hang.sh", "sleep 60")?
+        let fast = make_script(t.path(), "ok.sh", "IFS= read -r c; IFS= read -r p; printf 'SUCCESS\\n'")?
+
+        let now: u64 = 1_000_000_000
+        let h = PolkitHelper.new()
+        defer h.cancel()
+
+        // Timeout kills the hanging helper and reports failure.
+        assert h.start_with(hanging, HelperRequest { cookie: "c-timeout", user: "alice", password: "pw" }, now) is .None
+        assert h.expire(now + POLKIT_HELPER_TIMEOUT - 1) is .None
+        assert h.expire(now + POLKIT_HELPER_TIMEOUT) == .Some(HelperOutcome { cookie: "c-timeout", ok: false })
+        assert h.poll_fd() == -1
+
+        // BOLTS_POLKIT_HELPER override resolution.
+        assert find_polkit_helper_from(.Some(fast.clone())) == .Some(fast.clone())
+        assert find_polkit_helper_from(.Some("${t.path()}/missing-helper")) is .None
+
+        // Fast helper succeeds via start_with.
+        assert h.start_with(fast, HelperRequest { cookie: "c-env", user: "alice", password: "pw" }, now) is .None
+        assert wait_outcome(mut h) == .Some(HelperOutcome { cookie: "c-env", ok: true })
+
+        // Missing executable fails immediately without leaving an active fd.
+        assert h.start_with("${t.path()}/missing-helper", HelperRequest { cookie: "c-missing", user: "alice", password: "pw" }, now) == .Some(HelperOutcome { cookie: "c-missing", ok: false })
+        assert h.poll_fd() == -1
+    }
+}

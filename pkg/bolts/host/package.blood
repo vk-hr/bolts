@@ -21,5 +21,5 @@ Package {
         Dep { name: "xdg", caps: [.Env, .Fs] }
         Dep { name: "xkb", allow_ffi: true }
     ]
-    ffi: Ffi { symbols: ["poll", "recv", "send", "close", "prctl", "posix_spawn_file_actions_addclosefrom_np", "chmod", "pipe2", "read", "write"] }
+    ffi: Ffi { symbols: ["poll", "recv", "send", "close", "prctl", "posix_spawn_file_actions_addclosefrom_np", "chmod", "pipe2", "read", "write", "explicit_bzero"] }
 }

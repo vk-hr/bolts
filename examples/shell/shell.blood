@@ -28,12 +28,14 @@ pub fn shell(s: bolts.State, mut v: bolts.Shell) {
                 p.text(s.clock.format("%A, %d %B %Y"))
                 p.separator()
                 p.button("Calendar", .Spawn { command: ["foot", "--hold", "cal", "--year"] })
+                p.button("Lock", .Lock)
             }
         }
     }
     let primary = s.primary()
     v.toasts(primary, .TopRight)
     v.osd(primary, .BottomRight)
+    if s.polkit is .Some(pk) { polkit(pk, primary, mut v) }
     launcher(s.apps, primary, mut v)
 }
 
@@ -206,6 +208,17 @@ fn clipboard(entries: Vec<bolts.ClipboardEntry>, mut b: bolts.Bar) {
         for e in entries {
             p.button(bolts.short(e.text, 36), .CopyClipboard { id: e.id })
         }
+    }
+}
+
+/// Polkit authorization prompt panel (shown when `services.polkit_agent = true`).
+fn polkit(pk: bolts.PolkitPrompt, output: bolts.Output, mut v: bolts.Shell) {
+    v.panel("polkit", output, .TopRight, 360) { mut p =>
+        p.text(pk.message)
+        if !pk.user.is_empty() { p.text(bolts.Label { text: "User: ${pk.user}", tone: .Muted }) }
+        if pk.error is .Some(err) { p.text(bolts.Label { text: err.clone(), tone: .Urgent }) }
+        p.password_field("polkit-pw", "Password", .RespondPolkit { cookie: pk.cookie.clone(), accept: true, password: "" })
+        p.button("Cancel", .RespondPolkit { cookie: pk.cookie.clone(), accept: false })
     }
 }
 

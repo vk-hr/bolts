@@ -1,0 +1,22 @@
+# Systemd user unit template for running `bolts lock` independently of `bolts run`.
+#
+# Install to ~/.config/systemd/user/bolts-lock.service and run:
+#   systemctl --user daemon-reload
+#   systemctl --user start bolts-lock.service
+#
+# Ensure /etc/pam.d/bolts exists (on NixOS: `security.pam.services.bolts = {};`).
+# Note: Do not set NoNewPrivileges=yes here, as PAM password verification via
+# unix_chkpwd requires setuid privileges.
+
+[Unit]
+Description=Bolts standalone Wayland session lock screen
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=simple
+ExecStart=bolts lock
+Restart=on-failure
+RestartSec=1
+Slice=session.slice
