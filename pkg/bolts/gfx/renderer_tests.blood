@@ -8,8 +8,9 @@ namespace bolts.gfx
 extern service TestEnv { priv fn setenv(@ptr name: [u8], @ptr value: [u8], replace: i32) -> i32 = "setenv" }
 
 const FACE: u8 = ui.FACE_USER
-/// Of 255, for each colour of each pixel.
-const TOLERANCE: u8 = 3
+/// Of 255, for each colour of each pixel. Allows a 1-LSB premultiplied rounding difference at low
+/// alpha (e.g. alpha 51 -> 5/255 unpremultiplied) across lavapipe CPU paths.
+const TOLERANCE: u8 = 5
 
 /// Call it before anything looks for a font.
 fn only_test_fonts() needs { TestEnv, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {

@@ -12,19 +12,43 @@ Bolts runs a desktop that the user wrote in Blood. This page says which process 
 
 The user's config can crash or hang. The shell [survives most crashes](decisions/0004-processes-and-reload.md), but not a hang or a fault in C code. So the process that runs user code is never the one that recovers from it, and never the one guarding the session.
 
-```text
- config dir ──watch──> supervisor ──build──> shell-<n>.so
-                          │  ▲                    │
-                   start, │  │ exit status,       │ load
-                   reload │  │ "loaded", "failed" │
-                          ▼  │                    ▼
- niri IPC ──────────┐   ┌─────────── shell process ───────────┐
- D-Bus ─────────────┼──>│ event loop ─> State ─> config.draw  │
- Wayland input ─────┘   │     ▲                      │        │
-                        │     └── Action <── click   ▼        │
-                        │              renderer ─> window     │──> Wayland
-                        └─────────────────────────────────────┘
- bolts ctl ──socket──> Action, on the same path as a click
+```mermaid
+flowchart LR
+    cfg["Config Dir (~/.config/bolts)"] -->|inotify watch| sup["Supervisor (bolts run)"]
+    sup -->|blood build --emit cdylib| lib["shell-N.so"]
+    sup <-->|"start, reload, settings / loaded, failed"| loop
+
+    subgraph shell["Shell Process (bolts.host)"]
+        direction TB
+        loop["Main Event Loop (poll)"]
+        state["bolts.State"]
+        config["Config Library (shell / update)"]
+        gfx["Renderer (wgpu / wl_shm fallback)"]
+
+        loop --> state
+        state -->|JSON over C ABI| config
+        config -->|FrameBuffers| gfx
+        config -->|bolts.Action| loop
+    end
+
+    lib -.->|dlopen| config
+
+    niri["niri IPC"] --> loop
+    dbus["System & Session D-Bus (UPower, MPRIS, SNI, Notifications, NM, BlueZ, Polkit, logind)"] <--> loop
+    pw["PipeWire"] <--> loop
+    ctl["bolts ctl (ctl.sock, 0600, SO_PEERCRED)"] -->|bolts.Action| loop
+    wl["Wayland Compositor"] -->|pointer, keyboard, IME, clipboard, idle| loop
+    gfx -->|layer-shell / xdg-popup| wl
+
+    subgraph lock["Standalone Lock Process (bolts lock — no config code)"]
+        direction TB
+        lockmain["bolts.lock (reads settings.toml only)"]
+        pam["PAM Worker Thread (explicit_bzero)"]
+        lockmain <-->|"auth request / pipe fd"| pam
+    end
+
+    loop -.->|"spawn on Lock / idle / sleep / lid"| lockmain
+    lockmain <-->|"ext_session_lock_v1 (unlock only on PAM Ok)"| wl
 ```
 
 ## Data flow
@@ -38,7 +62,7 @@ A surface redraws only when something it shows has changed.
 
 ## Event loop
 
-The shell has one event loop on its main thread, built on `std.sys.Poll`. It waits on Wayland, both D-Bus connections, the niri socket, timers, the supervisor and the control socket.
+The shell has one event loop on its main thread (`poll`). It waits on Wayland (windows, keyboard/IME, clipboard, `ext_idle_notifier_v1`), both D-Bus connections, PipeWire, the niri socket, `polkit-agent-helper-1` / sleep-readiness pipes, timers, the supervisor and the control socket.
 
 Protocol libraries never open sockets, block or start threads. They turn bytes into messages and messages into bytes, and the loop does the I/O. See [decision 5](decisions/0005-protocols-without-io.md).
 
@@ -68,6 +92,16 @@ The supervisor compiles the config, together with `bolts` and `ui`, into a share
 
 ## Reload
 
+```mermaid
+flowchart LR
+    edit["Config Saved"] --> copy["Settle & Copy to Build Dir"]
+    copy --> build["Build shell-N.so"]
+    build -->|compile error| err["Show Error Overlay (Old Config Stays)"]
+    build -->|success| load["Load & Draw Every Surface Once"]
+    load -->|crash| err
+    load -->|ready| swap["Switch In Place (Windows & State Kept)"]
+```
+
 1. The supervisor sees a change, waits for writes to settle and copies the config into its build directory. The config itself may be a read-only Nix store path.
 2. It builds the library under a new file name. The old config keeps running.
 3. **If the build fails**, the shell shows the error on screen and nothing else changes.
@@ -92,11 +126,11 @@ The supervisor compiles the config, together with `bolts` and `ui`, into a share
 
 The lock screen is a separate program that uses `ext_session_lock_v1`. It reads `settings.toml` for colors and fonts, and loads no config code.
 
-- Under the protocol, the session stays locked if the lock client dies. The supervisor starts it again.
-- It runs in its own systemd unit, so restarting the supervisor or shell never stops it.
+- Under the protocol, the session stays locked if the lock client dies. Running it via [`bolts-lock.service`](systemd/bolts-lock.service) lets systemd restart it cleanly if needed.
+- It runs in its own systemd unit (or detached process), so restarting the supervisor or shell never stops it.
 - Only a PAM success for the current lock unlocks it. No action or `bolts ctl` command can.
-- Passwords stay in memory that is cleared after use, and never enter `bolts.State`.
-- `bolts lock` refuses to lock if no PAM service is configured.
+- Passwords stay in memory that is cleared after use (`explicit_bzero`), and never enter `bolts.State`.
+- `bolts lock` refuses to lock if no readable PAM service file is configured.
 
 ## Trust
 
