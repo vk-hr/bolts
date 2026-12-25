@@ -442,4 +442,6 @@ pub enum Action {
     /// Creates or removes a PipeWire graph link between nodes.
     CreateAudioLink { output_node: u32, input_node: u32 }
     RemoveAudioLink { id: u32 }
+    /// Routes a custom IPC message (`bolts ctl emit <target> <payload>`) to the config's `on_io`.
+    Emit { target: str, payload: str = "" }
 }

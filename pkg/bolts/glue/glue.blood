@@ -52,7 +52,7 @@ pub fn prepare(config: Vec<File>) -> Vec<File> fails { Error } {
 }
 
 /// The files of the `bolts` package, without its tests.
-priv const SOURCES: [str; 10] = ["package", "state", "clock", "shell", "widgets", "boundary", "fields", "canvas", "popups", "config"]
+priv const SOURCES: [str; 11] = ["package", "state", "io_types", "clock", "shell", "widgets", "boundary", "fields", "canvas", "popups", "config"]
 
 /// Returns whether the config has a state of its own.
 priv fn Names.check(n: Names) -> bool fails { Error } {

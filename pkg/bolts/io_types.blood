@@ -1,0 +1,69 @@
+/// Host-managed I/O commands and events (`bolts.io`, Milestone 6) and rich UI styling/preview types
+/// (Milestone 7) shared across `bolts`, `bolts.boundary`, `bolts.library`, and `bolts.host`.
+namespace bolts
+
+/// A host-managed I/O request emitted from a config's `update` / `on_io` via [[Cmds]].
+/// All resources are tagged with the active config generation and torn down on reload or crash.
+@derive(Eq, Show, std.Json)
+pub enum IoCmd {
+    /// Runs `command` to completion and delivers [[IoEvent.ExecDone]].
+    Exec { id: str, command: Vec<str> }
+    /// Runs `command` and streams stdout/stderr lines as [[IoEvent.StreamLine]] until [[IoEvent.StreamEnded]].
+    Stream { id: str, command: Vec<str> }
+    /// Terminates a running `Exec` or `Stream` child by `id`.
+    Kill { id: str }
+    /// Reads a regular file (bounded) and delivers [[IoEvent.FileRead]].
+    ReadFile { id: str, path: str }
+    /// Atomically writes `content` to `path` and delivers [[IoEvent.FileWritten]].
+    WriteFile { id: str, path: str, content: str }
+    /// Watches `path` via `inotify` and delivers [[IoEvent.FileChanged]] on modifications.
+    WatchFile { id: str, path: str }
+    /// Stops watching a file registered under `id`.
+    UnwatchFile { id: str }
+    /// Fires [[IoEvent.Timer]] once after `ms` milliseconds.
+    After { id: str, ms: u64 }
+    /// Fires [[IoEvent.Timer]] every `ms` milliseconds until cancelled or reloaded.
+    Every { id: str, ms: u64 }
+    /// Cancels a timer by `id`.
+    CancelTimer { id: str }
+    /// Connects a non-blocking streaming Unix socket at `path`, delivering [[IoEvent.SocketLine]].
+    ConnectSocket { id: str, path: str }
+    /// Writes `data` to an open Unix socket registered under `id`.
+    SendSocket { id: str, data: str }
+    /// Closes an open Unix socket registered under `id`.
+    CloseSocket { id: str }
+}
+
+/// An asynchronous I/O result or custom IPC message delivered back to the config's `on_io` handler.
+@derive(Eq, Show, std.Json)
+pub enum IoEvent {
+    ExecDone { id: str, code: i32, stdout: str, stderr: str }
+    StreamLine { id: str, line: str, stderr: bool }
+    StreamEnded { id: str, code: i32 }
+    FileRead { id: str, ok: bool, content: str }
+    FileWritten { id: str, ok: bool }
+    FileChanged { id: str, path: str }
+    Timer { id: str }
+    SocketLine { id: str, line: str }
+    SocketClosed { id: str }
+    /// Delivered from `bolts ctl emit <target> <payload>`.
+    Ipc { target: str, payload: str }
+}
+
+/// Optional per-widget style overrides (Milestone 7).
+@derive(Eq, Show, Copy, std.Json)
+pub struct Style {
+    pub pad: Option<f32> = .None
+    pub radius: Option<f32> = .None
+    pub bg: Option<bolts.settings.Color> = .None
+    pub fg: Option<bolts.settings.Color> = .None
+    /// Opt-in transition duration in milliseconds (0 = instant, zero idle CPU).
+    pub animate_ms: u32 = 0
+}
+
+/// Target for a live compositor preview (`ext_image_copy_capture_v1`).
+@derive(Eq, Show, std.Json)
+pub enum PreviewTarget {
+    Output { name: str }
+    Toplevel { id: str }
+}

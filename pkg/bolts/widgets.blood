@@ -355,7 +355,7 @@ pub fn Action.closes_popup(a: Action) -> bool {
         | .PairBluetooth { .. } | .RemoveBluetooth { .. } | .RespondBluetooth { .. }
         | .SetBrightness { .. } | .StepBrightness { .. } | .ClearClipboard | .RespondPolkit { .. }
         | .SetIdleInhibit { .. } | .ToggleIdleInhibit | .SetPowerProfile { .. }
-        | .CreateAudioLink { .. } | .RemoveAudioLink { .. } => false
+        | .CreateAudioLink { .. } | .RemoveAudioLink { .. } | .Emit { .. } => false
         .FocusWorkspace { .. } | .Spawn { .. } | .OpenNotification { .. } | .ChooseNotification { .. }
         | .ActivateTray { .. } | .ChooseMenu { .. } | .LaunchApp { .. } | .CopyClipboard { .. } | .ToggleOverlay { .. } | .Lock
         | .Suspend | .Hibernate | .Reboot | .PowerOff | .FocusToplevel { .. } => true

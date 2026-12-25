@@ -226,6 +226,7 @@ fn Canvas.input(mut c: Canvas, host: u64, input: Input) -> Vec<Click> needs { ui
             c.set_size(width.to_f32(), height.to_f32())
             []
         }
+        .Io { .. } => []
     }
 }
 
@@ -281,7 +282,7 @@ priv fn style(kind: Kind, theme: bolts.settings.Theme) -> ui.Style {
         ..plain
     }
     match kind {
-        .Text | .Title | .Spacer | .Separator | .Picture | .Row | .Column | .Card { .. } | .Slider { .. } | .Progress { .. } | .TextField { .. } => plain
+        .Text | .Title | .Spacer | .Separator | .Picture | .Row | .Column | .Scroll { .. } | .Preview { .. } | .Card { .. } | .Slider { .. } | .Progress { .. } | .TextField { .. } => plain
         .Button | .Popup { open: false } => button
         .Popup { .. } => ui.Style { bg: .Some(color(theme.colors[2])), hover_bg: .None, ..button }
         .Workspace { urgent: true, .. } => ui.Style { bg: .Some(color(theme.urgent())), color: .Some(color(theme.bg())), ..button }
@@ -360,9 +361,13 @@ priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
             let inside = Look { items: [], theme: l.theme.clone(), way: .Along }
             v.row(item.key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: GAP, pad: ui.Insets.xy(INSIDE, 2.0) }) { mut v => put(item.items, inside, mut v) }
         }
-        .Column => {
+        .Column | .Scroll { .. } => {
             let inside = Look { items: [], theme: l.theme.clone(), way: .Sheet }
             v.col(item.key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v => put(item.items, inside, mut v) }
+        }
+        .Preview { width, height } => {
+            let box_st = v.style(ui.Style { bg: .Some(color(l.theme.colors[1])), radius: 6.0 })
+            v.rect(item.key, ui.Box { style: box_st, w: .Fixed { pt: width.to_f32() }, h: .Fixed { pt: height.to_f32() } })
         }
         .Card { tone } => {
             let edge = if tone == .Normal { color(l.theme.colors[3]) } else { tone_color(tone, l.theme) }

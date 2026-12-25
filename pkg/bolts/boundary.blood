@@ -3,7 +3,7 @@
 namespace bolts.boundary
 
 /// Goes up when the functions below change in a way that [[abi]] can't see.
-priv const VERSION: u64 = 8
+priv const VERSION: u64 = 9
 
 /// The face number that `State.theme.font` is registered under, with the renderer and for
 /// measuring. Without a font in the theme, text uses face 0.
@@ -31,6 +31,12 @@ pub struct Surface {
     /// It looks different from when it was last drawn.
     pub redraw: bool
     pub keyboard: KeyboardFocus = .None
+    /// Surface opacity multiplier (`wp_alpha_modifier_v1`), 0.0..=1.0.
+    pub opacity: f32 = 1.0
+    /// When true, sets an empty `wl_region` input mask so pointer events pass through.
+    pub pass_through: bool = false
+    /// When true, inhibits compositor keyboard shortcuts (`zwp_keyboard_shortcuts_inhibit_manager_v1`).
+    pub inhibit_shortcuts: bool = false
 }
 
 /// Where a surface is, and how large. All sizes are in logical pixels.
@@ -45,6 +51,8 @@ pub enum Place {
     Overlay { width: u32, height: u32 }
     /// Full-output layer behind normal windows.
     Background
+    /// Standard movable/resizable floating window (`xdg_toplevel`).
+    Window { title: str, width: u32, height: u32 }
 }
 
 /// Whether both have the same size, as far as the config decides it.
@@ -53,6 +61,7 @@ pub fn Place.same_size(a: Place, b: Place) -> bool {
         (.Panel { width, height, .. }, .Panel { width: w, height: h, .. }) => width == w && height == h
         (.Popup { width, height, .. }, .Popup { width: w, height: h, .. }) => width == w && height == h
         (.Overlay { width, height }, .Overlay { width: w, height: h }) => width == w && height == h
+        (.Window { width, height, .. }, .Window { width: w, height: h, .. }) => width == w && height == h
         _ => a == b
     }
 }
@@ -73,6 +82,8 @@ pub struct Reply {
     pub reset: Vec<str> = []
     /// Whether a text field currently has focus, so the host can enable `zwp_text_input_v3`.
     pub text_input: bool = false
+    /// Host-managed I/O commands requested by the config (`bolts.io`).
+    pub io: Vec<bolts.IoCmd> = []
 }
 
 @derive(Eq, Show, Copy, std.Json)
@@ -103,6 +114,8 @@ pub enum Input {
     TextPreedit { text: str }
     /// Opens or closes an overlay surface by its id (e.g. from `bolts ctl toggle <id>`).
     ToggleOverlay { id: str }
+    /// Delivers a host-managed I/O event or custom `bolts ctl emit` IPC event to the config.
+    Io { event: bolts.IoEvent }
 }
 
 @derive(Eq, Show, std.Json)
@@ -145,13 +158,13 @@ pub fn abi() -> u64 {
         clock: bolts.Clock { unix: 0, offset: 0 }
         theme: bolts.settings.Theme { colors: [bolts.settings.Color { red: 0, green: 0, blue: 0 }] }
     }
-    let places: [Place; 5] = [
+    let places: [Place; 6] = [
         .Bar { edge: .Top, size: 0 }, .Panel { corner: .TopLeft, width: 0, height: 0 }
         .Popup { parent: "", button: Area { x: 0, y: 0, width: 0, height: 0 }, side: .Top, width: 0, height: 0 }
-        .Overlay { width: 0, height: 0 }, .Background
+        .Overlay { width: 0, height: 0 }, .Background, .Window { title: "", width: 0, height: 0 }
     ]
     let reply = Reply {
-        surfaces: [Surface { id: "", output: "", place: place.clone(), redraw: false, keyboard: .Exclusive } for place in places]
+        surfaces: [Surface { id: "", output: "", place: place.clone(), redraw: false, keyboard: .Exclusive, opacity: 1.0, pass_through: false, inhibit_shortcuts: false } for place in places]
         actions: [
             .FocusWorkspace { id: 0 }, .Spawn { command: [] }, .PlayPause { player: "" }, .NextTrack { player: "" }, .PreviousTrack { player: "" }
             .CloseNotification { id: 0 }, .OpenNotification { id: 0 }, .ChooseNotification { id: 0, key: "" }
@@ -167,8 +180,16 @@ pub fn abi() -> u64 {
             .SetIdleInhibit { active: false }, .ToggleIdleInhibit
             .SetPowerProfile { profile: .Balanced }, .Suspend, .Hibernate, .Reboot, .PowerOff
             .FocusToplevel { id: "" }, .CreateAudioLink { output_node: 0, input_node: 0 }, .RemoveAudioLink { id: 0 }
+            .Emit { target: "", payload: "" }
         ]
         text_input: true
+        io: [
+            .Exec { id: "", command: [] }, .Stream { id: "", command: [] }, .Kill { id: "" }
+            .ReadFile { id: "", path: "" }, .WriteFile { id: "", path: "", content: "" }
+            .WatchFile { id: "", path: "" }, .UnwatchFile { id: "" }
+            .After { id: "", ms: 0 }, .Every { id: "", ms: 0 }, .CancelTimer { id: "" }
+            .ConnectSocket { id: "", path: "" }, .SendSocket { id: "", data: "" }, .CloseSocket { id: "" }
+        ]
     }
     let inputs: Vec<SurfaceInput> = [
         SurfaceInput { surface: "", input: .Enter { x: 0.0, y: 0.0 } }
@@ -176,6 +197,7 @@ pub fn abi() -> u64 {
         SurfaceInput { surface: "", input: .TextCommit { text: "" } }
         SurfaceInput { surface: "", input: .TextPreedit { text: "" } }
         SurfaceInput { surface: "", input: .ToggleOverlay { id: "" } }
+        SurfaceInput { surface: "", input: .Io { event: .Ipc { target: "", payload: "" } } }
     ]
     let all = "$VERSION ${std.json.encode(state)} ${std.json.encode(reply)} ${std.json.encode(inputs)} ${ui.engine.abi_c_header()}"
     let hash: u64 = 0xCBF2_9CE4_8422_2325
@@ -249,6 +271,10 @@ pub enum Kind {
     Slider { value: u32, max: u32 }
     Progress { value: u32, max: u32, muted: bool }
     TextField { password: bool, focused: bool }
+    /// Scrollable vertical container (Milestone 7).
+    Scroll { max_height: f32 }
+    /// Live preview image placeholder (`ext_image_copy_capture_v1`).
+    Preview { width: u32, height: u32 }
 }
 
 /// One widget. `target` is its place in [[Drawn]]'s targets. Rows, columns and cards have `items`.
@@ -261,6 +287,8 @@ pub struct Item {
     pub items: Vec<Item> = []
     /// Placeholder text shown when a text field is empty and unfocused.
     pub placeholder: str = ""
+    /// Optional per-widget style override (Milestone 7).
+    pub style: Option<bolts.Style> = .None
 }
 
 /// What kind of surface the config described, as far as it decides that.
@@ -274,6 +302,8 @@ pub enum Shape {
     Overlay { overlay_id: str, width: u32 }
     /// Full-output layer behind normal windows.
     Background { width: u32, height: u32 }
+    /// Movable/resizable floating `xdg_toplevel` window.
+    Window { title: str, width: u32, height: u32 }
 }
 
 /// A surface as the config described it. Popups are here even when they are closed.
@@ -283,4 +313,7 @@ pub struct Drawn<Msg> {
     pub shape: Shape
     pub items: Vec<Item>
     pub targets: Vec<Target<Msg>>
+    pub opacity: f32 = 1.0
+    pub pass_through: bool = false
+    pub inhibit_shortcuts: bool = false
 }

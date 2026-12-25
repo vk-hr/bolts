@@ -84,6 +84,7 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
             c.toggle_overlay(id)
             dirty = true
         }
+        .Io { .. } => ()
         .Dismissed => {
             if c.drawn.find_index({ d => d.id == e.surface }) is .Some(i) && c.drawn[i].shape is .Overlay { overlay_id, .. } {
                 c.close_overlay(overlay_id)
@@ -320,6 +321,7 @@ priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, dr
             .Popup { .. } => (Way.Sheet, 1u32, 1u32)
             .Overlay { width, .. } => (Way.Sheet, width, 1u32)
             .Background { width, height } => (Way.Sheet, width, height)
+            .Window { width, height, .. } => (Way.Sheet, width, height)
         }
         match ids.find_index({ id => id == d.id }) {
             .Some(i) => {
@@ -559,7 +561,7 @@ priv fn Config.settle<My, Msg>(mut c: Config<My, Msg>, host: u64) needs { ui.Win
         let output = bolts.Output { name: "", width: 1, height: 1 }
         for o in c.state.outputs { if o.name == c.drawn[i].output { output = o.clone() } }
         match c.drawn[i].shape {
-            .Bar { .. } | .Background { .. } => ()
+            .Bar { .. } | .Background { .. } | .Window { .. } => ()
             .Panel { width, .. } | .Overlay { width, .. } => {
                 let most = largest(output, 0)
                 c.canvases[i].fit(host, .Some(std.num.max(std.num.min(width, most.width), 1)), most)
@@ -605,11 +607,13 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
             }
             .Overlay { .. } => .Overlay { width, height }
             .Background { .. } => .Background
+            .Window { title, width: w, height: h } => .Window { title: title.clone(), width: w, height: h }
         }
         let keyboard: KeyboardFocus = match c.drawn[i].shape {
             .Bar { .. } => if !c.open.is_empty() && c.has_open_popup_child(c.drawn[i].id) { .Exclusive } else { .None }
             .Overlay { .. } => .Exclusive
             .Background { .. } => .None
+            .Window { .. } => .OnDemand
             .Panel { .. } | .Popup { .. } => if has_text_field(c.drawn[i].targets) { .OnDemand } else { .None }
         }
         surfaces.push(Surface { id: c.drawn[i].id.clone(), output: c.drawn[i].output.clone(), place, redraw: c.canvases[i].needs_drawing(), keyboard })

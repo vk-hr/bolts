@@ -276,6 +276,7 @@ priv fn same_place(p: bolts.boundary.Place, all: Vec<bolts.boundary.Surface>) ->
         }
         .Overlay { width, height } => .Overlay { width, height }
         .Background => .Background
+        .Window { width, height, .. } => .Overlay { width, height }
     }
 }
 
