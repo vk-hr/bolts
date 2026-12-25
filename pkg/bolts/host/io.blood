@@ -1,0 +1,661 @@
+/// Host-managed asynchronous I/O runtime for user configs (`bolts.io`, Milestone 6).
+///
+/// Manages bounded child processes (`Exec` / `Stream`), regular file reads/writes, stat-based file
+/// watchers, monotonic timers, and non-blocking Unix domain sockets. All active resources are torn
+/// down on [[IoRuntime.reset]] (config reload/crash) and [[IoRuntime.close]] (shutdown).
+namespace bolts.host
+
+const IO_MAX_CHILDREN: u64 = 16
+const IO_MAX_EXEC_OUTPUT: u64 = 65_536
+const IO_MAX_LINE: u64 = 16_384
+const IO_MAX_WATCHERS: u64 = 32
+const IO_MAX_TIMERS: u64 = 32
+const IO_MAX_SOCKETS: u64 = 16
+const IO_MAX_FILE_BYTES: u64 = 1_048_576
+const IO_WATCH_INTERVAL_NS: u64 = 250_000_000
+priv const IO_REAP_INTERVAL_NS: u64 = 10_000_000
+
+@derive(Copy)
+priv enum ChildKind {
+    Exec
+    Stream
+}
+
+priv struct IoChild {
+    id: str
+    kind: ChildKind
+    pid: i32
+    stdout_fd: i32
+    stderr_fd: i32
+    stdout_buf: std.bytes.Bytes
+    stderr_buf: std.bytes.Bytes
+    stdout_overflow: bool = false
+    stderr_overflow: bool = false
+    reap_at: u64 = 0
+}
+
+priv struct IoWatcher {
+    id: str
+    path: str
+    last: Option<std.sys.Stat>
+}
+
+priv struct IoTimer {
+    id: str
+    interval_ns: u64
+    repeat: bool
+    next_at: u64
+}
+
+priv struct IoSocket {
+    id: str
+    fd: i32
+    buf: std.bytes.Bytes
+    overflow: bool = false
+}
+
+/// Host-side I/O runtime serving [[bolts.IoCmd]] requests and producing [[bolts.IoEvent]] results.
+struct IoRuntime {
+    priv children: Vec<IoChild> = []
+    priv watchers: Vec<IoWatcher> = []
+    priv timers: Vec<IoTimer> = []
+    priv sockets: Vec<IoSocket> = []
+    priv events: std.VecDeque<bolts.IoEvent>
+    priv next_watch_at: u64 = 0
+}
+
+fn IoRuntime.new() -> IoRuntime {
+    IoRuntime { events: std.VecDeque.new() }
+}
+
+fn IoRuntime.active_children(rt: IoRuntime) -> u64 { rt.children.len() }
+fn IoRuntime.active_watchers(rt: IoRuntime) -> u64 { rt.watchers.len() }
+fn IoRuntime.active_timers(rt: IoRuntime) -> u64 { rt.timers.len() }
+fn IoRuntime.active_sockets(rt: IoRuntime) -> u64 { rt.sockets.len() }
+
+/// Executes a single [[bolts.IoCmd]] from the active config.
+fn IoRuntime.run(mut rt: IoRuntime, cmd: bolts.IoCmd, now: u64) needs {
+    Native, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys
+} {
+    match cmd {
+        .Exec { id, command } => rt.start_child(id, command, .Exec)
+        .Stream { id, command } => rt.start_child(id, command, .Stream)
+        .Kill { id } => rt.kill_child(id)
+        .ReadFile { id, path } => rt.read_file(id, path)
+        .WriteFile { id, path, content } => rt.write_file(id, path, content)
+        .WatchFile { id, path } => rt.watch_file(id, path, now)
+        .UnwatchFile { id } => rt.unwatch_file(id)
+        .After { id, ms } => rt.start_timer(id, ms, false, now)
+        .Every { id, ms } => rt.start_timer(id, ms, true, now)
+        .CancelTimer { id } => rt.cancel_timer(id)
+        .ConnectSocket { id, path } => rt.connect_unix(id, path)
+        .SendSocket { id, data } => rt.send_unix(id, data)
+        .CloseSocket { id } => rt.close_unix(id)
+    }
+}
+
+/// Appends active child pipe and Unix socket descriptors to `fds`, returning how many were added.
+fn IoRuntime.poll_fds(rt: IoRuntime, mut fds: Vec<Wait>) -> u64 {
+    let added: u64 = 0
+    for c in rt.children {
+        if c.stdout_fd >= 0 { fds.push(Wait { fd: c.stdout_fd }); added += 1 }
+        if c.stderr_fd >= 0 { fds.push(Wait { fd: c.stderr_fd }); added += 1 }
+    }
+    for s in rt.sockets {
+        if s.fd >= 0 { fds.push(Wait { fd: s.fd }); added += 1 }
+    }
+    added
+}
+
+/// Drains ready child pipes and Unix sockets, and reaps exited children non-blockingly.
+fn IoRuntime.hear(mut rt: IoRuntime, ready: [bool]) needs { Native, std.os.Libc, std.sys.ProcSys } {
+    let idx: u64 = 0
+    let i: u64 = 0
+    while i < rt.children.len() {
+        let has_out = rt.children[i].stdout_fd >= 0
+        let has_err = rt.children[i].stderr_fd >= 0
+        let out_ready = if has_out && idx < ready.len() { let r = ready[idx]; idx += 1; r } else { false }
+        let err_ready = if has_err && idx < ready.len() { let r = ready[idx]; idx += 1; r } else { false }
+
+        if out_ready { rt.drain_child_pipe(i, false) }
+        if err_ready { rt.drain_child_pipe(i, true) }
+
+        if rt.children[i].stdout_fd < 0 && rt.children[i].stderr_fd < 0 {
+            if rt.try_finish_child(i) { continue }
+        }
+        i += 1
+    }
+
+    let j: u64 = 0
+    while j < rt.sockets.len() {
+        let has_fd = rt.sockets[j].fd >= 0
+        let sock_ready = if has_fd && idx < ready.len() { let r = ready[idx]; idx += 1; r } else { false }
+        if !sock_ready { j += 1; continue }
+        if !rt.drain_socket(j) { continue }
+        j += 1
+    }
+}
+
+/// Advances timers, checks watched files when due, and reaps any children waiting to exit.
+fn IoRuntime.tick(mut rt: IoRuntime, now: u64) needs { Native, std.sys.Fs, std.sys.ProcSys } {
+    // Reap children whose pipes already hit EOF.
+    let ci: u64 = 0
+    while ci < rt.children.len() {
+        if rt.children[ci].stdout_fd < 0 && rt.children[ci].stderr_fd < 0 {
+            if rt.try_finish_child(ci) { continue }
+            rt.children[ci].reap_at = now.saturating_add(IO_REAP_INTERVAL_NS)
+        }
+        ci += 1
+    }
+
+    // Fire due timers.
+    let ti: u64 = 0
+    while ti < rt.timers.len() {
+        if rt.timers[ti].next_at <= now {
+            let id = rt.timers[ti].id.clone()
+            rt.events.push_back(.Timer { id })
+            if rt.timers[ti].repeat {
+                rt.timers[ti].next_at = now.saturating_add(rt.timers[ti].interval_ns)
+                ti += 1
+            } else {
+                let _ = rt.timers.remove(ti) catch { std.NotFound { .. } => break }
+            }
+        } else {
+            ti += 1
+        }
+    }
+
+    // Poll watched files via stat() at IO_WATCH_INTERVAL_NS.
+    if !rt.watchers.is_empty() && now >= rt.next_watch_at {
+        for wi in 0..rt.watchers.len() {
+            let current = stat_opt(rt.watchers[wi].path)
+            if current != rt.watchers[wi].last {
+                rt.watchers[wi].last = current
+                rt.events.push_back(.FileChanged {
+                    id: rt.watchers[wi].id.clone()
+                    path: rt.watchers[wi].path.clone()
+                })
+            }
+        }
+        rt.next_watch_at = now.saturating_add(IO_WATCH_INTERVAL_NS)
+    }
+}
+
+/// Earliest monotonic timestamp (ns) when [[IoRuntime.tick]] next needs to run.
+fn IoRuntime.wake_at(rt: IoRuntime) -> Option<u64> {
+    let first: Option<u64> = .None
+    for t in rt.timers {
+        first = .Some(std.num.min(first ?? t.next_at, t.next_at))
+    }
+    if !rt.watchers.is_empty() && rt.next_watch_at > 0 {
+        first = .Some(std.num.min(first ?? rt.next_watch_at, rt.next_watch_at))
+    }
+    for c in rt.children {
+        if c.stdout_fd < 0 && c.stderr_fd < 0 {
+            let at = if c.reap_at > 0 { c.reap_at } else { 1 }
+            first = .Some(std.num.min(first ?? at, at))
+        }
+    }
+    first
+}
+
+/// Pops the next queued [[bolts.IoEvent]], if any.
+fn IoRuntime.next_event(mut rt: IoRuntime) -> Option<bolts.IoEvent> {
+    rt.events.pop_front()
+}
+
+/// Kills all active children, closes all pipes and sockets, and clears all watchers, timers, and
+/// queued events. Called on config reload, crash, or host shutdown.
+fn IoRuntime.reset(mut rt: IoRuntime) needs { Native, std.sys.ProcSys } {
+    for c in std.mem.take(mut rt.children) {
+        if c.stdout_fd >= 0 { let _ = Native.close(c.stdout_fd) }
+        if c.stderr_fd >= 0 { let _ = Native.close(c.stderr_fd) }
+        kill_child_group(c.pid)
+    }
+    for s in std.mem.take(mut rt.sockets) {
+        if s.fd >= 0 { let _ = Native.close(s.fd) }
+    }
+    rt.watchers.clear()
+    rt.timers.clear()
+    rt.events.clear()
+    rt.next_watch_at = 0
+}
+
+/// Tears down all resources owned by the runtime.
+fn IoRuntime.close(mut rt: IoRuntime) needs { Native, std.sys.ProcSys } {
+    rt.reset()
+}
+
+priv fn IoRuntime.start_child(mut rt: IoRuntime, id: str, command: Vec<str>, kind: ChildKind) needs {
+    Native, std.sys.Env, std.sys.ProcSys
+} {
+    rt.kill_child(id)
+    if command.is_empty() || rt.children.len() >= IO_MAX_CHILDREN {
+        rt.emit_child_failed(id, kind)
+        return
+    }
+
+    let out_fds: [i32; 2] = [-1, -1]
+    if Native.pipe2(mut out_fds, O_CLOEXEC | O_NONBLOCK) != 0 {
+        rt.emit_child_failed(id, kind)
+        return
+    }
+    let err_fds: [i32; 2] = [-1, -1]
+    if Native.pipe2(mut err_fds, O_CLOEXEC | O_NONBLOCK) != 0 {
+        let _ = Native.close(out_fds[0])
+        let _ = Native.close(out_fds[1])
+        rt.emit_child_failed(id, kind)
+        return
+    }
+
+    let spawn_res = spawn_io_child(command, out_fds[1], err_fds[1])
+    let _ = Native.close(out_fds[1])
+    let _ = Native.close(err_fds[1])
+
+    let .Some(pid) = spawn_res else {
+        let _ = Native.close(out_fds[0])
+        let _ = Native.close(err_fds[0])
+        rt.emit_child_failed(id, kind)
+        return
+    }
+
+    rt.children.push(IoChild {
+        id: id.clone()
+        kind
+        pid
+        stdout_fd: out_fds[0]
+        stderr_fd: err_fds[0]
+        stdout_buf: std.bytes.Bytes.new()
+        stderr_buf: std.bytes.Bytes.new()
+    })
+}
+
+priv fn IoRuntime.emit_child_failed(mut rt: IoRuntime, id: str, kind: ChildKind) {
+    match kind {
+        .Exec => rt.events.push_back(.ExecDone { id: id.clone(), code: -1, stdout: "", stderr: "" })
+        .Stream => rt.events.push_back(.StreamEnded { id: id.clone(), code: -1 })
+    }
+}
+
+priv fn IoRuntime.kill_child(mut rt: IoRuntime, id: str) needs { Native, std.sys.ProcSys } {
+    let i: u64 = 0
+    while i < rt.children.len() {
+        if rt.children[i].id == id {
+            let c = rt.children.remove(i) catch { std.NotFound { .. } => break }
+            if c.stdout_fd >= 0 { let _ = Native.close(c.stdout_fd) }
+            if c.stderr_fd >= 0 { let _ = Native.close(c.stderr_fd) }
+            kill_child_group(c.pid)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn IoRuntime.drain_child_pipe(mut rt: IoRuntime, i: u64, is_stderr: bool) needs { Native, std.os.Libc } {
+    let fd = if is_stderr { rt.children[i].stderr_fd } else { rt.children[i].stdout_fd }
+    if fd < 0 { return }
+    let chunk: Vec<u8> = [0 for _ in 0..4096]
+    let eof = false
+    loop {
+        let ofd = std.os.from_raw(fd)
+        let res = try { Result<u64, i32>.Ok(std.os.read(ofd, mut chunk)?) } catch {
+            std.os.Errno { code } => Result<u64, i32>.Err(code)
+        }
+        let _ = std.os.into_raw(move ofd)
+        match res {
+            .Ok(n) if n > 0 => {
+                let slice = chunk.view_of()[0..n]
+                match rt.children[i].kind {
+                    .Exec => {
+                        if is_stderr {
+                            append_bounded(mut rt.children[i].stderr_buf, slice, IO_MAX_EXEC_OUTPUT)
+                        } else {
+                            append_bounded(mut rt.children[i].stdout_buf, slice, IO_MAX_EXEC_OUTPUT)
+                        }
+                    }
+                    .Stream => {
+                        let id = rt.children[i].id.clone()
+                        if is_stderr {
+                            push_stream_bytes(id, true, slice, mut rt.children[i].stderr_buf, mut rt.children[i].stderr_overflow, mut rt.events)
+                        } else {
+                            push_stream_bytes(id, false, slice, mut rt.children[i].stdout_buf, mut rt.children[i].stdout_overflow, mut rt.events)
+                        }
+                    }
+                }
+            }
+            .Err(code) if code == ERR_EINTR => continue
+            .Err(code) if code == ERR_EAGAIN => break
+            .Ok(_) | .Err(_) => { eof = true; break }
+        }
+    }
+    if eof {
+        let _ = Native.close(fd)
+        if is_stderr {
+            rt.children[i].stderr_fd = -1
+            if rt.children[i].kind is .Stream && !rt.children[i].stderr_buf.is_empty() {
+                let line = trim_cr(std.text.from_utf8_lossy(rt.children[i].stderr_buf.view_of()))
+                rt.children[i].stderr_buf.clear()
+                rt.events.push_back(.StreamLine { id: rt.children[i].id.clone(), line, stderr: true })
+            }
+        } else {
+            rt.children[i].stdout_fd = -1
+            if rt.children[i].kind is .Stream && !rt.children[i].stdout_buf.is_empty() {
+                let line = trim_cr(std.text.from_utf8_lossy(rt.children[i].stdout_buf.view_of()))
+                rt.children[i].stdout_buf.clear()
+                rt.events.push_back(.StreamLine { id: rt.children[i].id.clone(), line, stderr: false })
+            }
+        }
+    }
+}
+
+/// Attempts non-blocking reap of child `i` (whose pipes are both closed). Returns true if removed.
+priv fn IoRuntime.try_finish_child(mut rt: IoRuntime, i: u64) -> bool needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let pid = rt.children[i].pid
+    let waited = try { Result<i32, i32>.Ok(std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)?) } catch {
+        std.os.Errno { code } => Result<i32, i32>.Err(code)
+    }
+    let exit_code: Option<i32> = match waited {
+        .Ok(got) if got == pid => .Some(exit_code_of(std.sys.wait_exit(status.value)))
+        .Ok(_) => .None
+        // ECHILD (10): kernel already reaped child (e.g. SIGCHLD ignored).
+        .Err(_) => .Some(0)
+    }
+    let .Some(code) = exit_code else { return false }
+    let c = rt.children.remove(i) catch { std.NotFound { .. } => return true }
+    match c.kind {
+        .Exec => {
+            rt.events.push_back(.ExecDone {
+                id: c.id
+                code
+                stdout: std.text.from_utf8_lossy(c.stdout_buf.view_of())
+                stderr: std.text.from_utf8_lossy(c.stderr_buf.view_of())
+            })
+        }
+        .Stream => {
+            rt.events.push_back(.StreamEnded { id: c.id, code })
+        }
+    }
+    true
+}
+
+priv fn IoRuntime.read_file(mut rt: IoRuntime, id: str, path: str) needs { std.sys.Fs } {
+    let res = try { Result<std.bytes.Bytes, bool>.Ok(std.sys.Fs.read_regular_bounded(path, IO_MAX_FILE_BYTES)?) } catch {
+        std.sys.IoError { .. } => Result<std.bytes.Bytes, bool>.Err(false)
+    }
+    match res {
+        .Ok(bytes) => {
+            rt.events.push_back(.FileRead {
+                id: id.clone()
+                ok: true
+                content: std.text.from_utf8_lossy(bytes.view_of())
+            })
+        }
+        .Err(_) => {
+            rt.events.push_back(.FileRead { id: id.clone(), ok: false, content: "" })
+        }
+    }
+}
+
+priv fn IoRuntime.write_file(mut rt: IoRuntime, id: str, path: str, content: str) needs { std.sys.Fs } {
+    if content.len() > IO_MAX_FILE_BYTES {
+        rt.events.push_back(.FileWritten { id: id.clone(), ok: false })
+        return
+    }
+    let ok = try { std.sys.Fs.write_atomic(path, content)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    rt.events.push_back(.FileWritten { id: id.clone(), ok })
+}
+
+priv fn IoRuntime.watch_file(mut rt: IoRuntime, id: str, path: str, now: u64) needs { std.sys.Fs } {
+    rt.unwatch_file(id)
+    if rt.watchers.len() >= IO_MAX_WATCHERS { return }
+    let meta = stat_opt(path)
+    rt.watchers.push(IoWatcher { id: id.clone(), path: path.clone(), last: meta })
+    let due = now.saturating_add(IO_WATCH_INTERVAL_NS)
+    if rt.next_watch_at == 0 || due < rt.next_watch_at {
+        rt.next_watch_at = due
+    }
+}
+
+priv fn IoRuntime.unwatch_file(mut rt: IoRuntime, id: str) {
+    let i: u64 = 0
+    while i < rt.watchers.len() {
+        if rt.watchers[i].id == id {
+            let _ = rt.watchers.remove(i) catch { std.NotFound { .. } => break }
+        } else {
+            i += 1
+        }
+    }
+    if rt.watchers.is_empty() { rt.next_watch_at = 0 }
+}
+
+priv fn IoRuntime.start_timer(mut rt: IoRuntime, id: str, ms: u64, repeat: bool, now: u64) {
+    rt.cancel_timer(id)
+    if rt.timers.len() >= IO_MAX_TIMERS { return }
+    let raw_ns = ms.saturating_mul(1_000_000)
+    let interval_ns = if repeat && raw_ns == 0 { 1_000_000 } else { raw_ns }
+    rt.timers.push(IoTimer {
+        id: id.clone()
+        interval_ns
+        repeat
+        next_at: now.saturating_add(interval_ns)
+    })
+}
+
+priv fn IoRuntime.cancel_timer(mut rt: IoRuntime, id: str) {
+    let i: u64 = 0
+    while i < rt.timers.len() {
+        if rt.timers[i].id == id {
+            let _ = rt.timers.remove(i) catch { std.NotFound { .. } => break }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn IoRuntime.connect_unix(mut rt: IoRuntime, id: str, path: str) needs { Native, std.os.Libc } {
+    rt.close_unix(id)
+    if rt.sockets.len() >= IO_MAX_SOCKETS {
+        rt.events.push_back(.SocketClosed { id: id.clone() })
+        return
+    }
+    let fd = connect_socket(path) catch {
+        std.os.Errno { .. } => {
+            rt.events.push_back(.SocketClosed { id: id.clone() })
+            return
+        }
+    }
+    rt.sockets.push(IoSocket { id: id.clone(), fd, buf: std.bytes.Bytes.new() })
+}
+
+priv fn IoRuntime.send_unix(mut rt: IoRuntime, id: str, data: str) needs { Native } {
+    let i: u64 = 0
+    while i < rt.sockets.len() {
+        if rt.sockets[i].id == id {
+            if data.len() > IO_MAX_FILE_BYTES { return }
+            let ok = send_all(rt.sockets[i].fd, std.bytes.of_str(data))
+            if !ok {
+                let s = rt.sockets.remove(i) catch { std.NotFound { .. } => return }
+                if s.fd >= 0 { let _ = Native.close(s.fd) }
+                rt.events.push_back(.SocketClosed { id: s.id })
+            }
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn IoRuntime.close_unix(mut rt: IoRuntime, id: str) needs { Native } {
+    let i: u64 = 0
+    while i < rt.sockets.len() {
+        if rt.sockets[i].id == id {
+            let s = rt.sockets.remove(i) catch { std.NotFound { .. } => break }
+            if s.fd >= 0 { let _ = Native.close(s.fd) }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Drains a ready Unix socket. Returns `true` if still open, `false` if closed and removed.
+priv fn IoRuntime.drain_socket(mut rt: IoRuntime, j: u64) -> bool needs { Native, std.os.Libc } {
+    let fd = rt.sockets[j].fd
+    let chunk: Vec<u8> = [0 for _ in 0..4096]
+    let closed = false
+    loop {
+        let ofd = std.os.from_raw(fd)
+        let res = try { Result<u64, i32>.Ok(std.os.read(ofd, mut chunk)?) } catch {
+            std.os.Errno { code } => Result<u64, i32>.Err(code)
+        }
+        let _ = std.os.into_raw(move ofd)
+        match res {
+            .Ok(n) if n > 0 => {
+                let id = rt.sockets[j].id.clone()
+                push_socket_bytes(id, chunk.view_of()[0..n], mut rt.sockets[j].buf, mut rt.sockets[j].overflow, mut rt.events)
+            }
+            .Err(code) if code == ERR_EINTR => continue
+            .Err(code) if code == ERR_EAGAIN => break
+            .Ok(_) | .Err(_) => { closed = true; break }
+        }
+    }
+    if closed {
+        let s = rt.sockets.remove(j) catch { std.NotFound { .. } => return false }
+        if s.fd >= 0 { let _ = Native.close(s.fd) }
+        if !s.buf.is_empty() {
+            let line = trim_cr(std.text.from_utf8_lossy(s.buf.view_of()))
+            rt.events.push_back(.SocketLine { id: s.id.clone(), line })
+        }
+        rt.events.push_back(.SocketClosed { id: s.id })
+        return false
+    }
+    true
+}
+
+priv fn spawn_io_child(command: Vec<str>, stdout_fd: i32, stderr_fd: i32) -> Option<i32> needs {
+    Native, std.sys.Env, std.sys.ProcSys
+} {
+    let program = command.get(0) catch { std.NotFound { .. } => return .None }
+    let environment: Vec<str> = ["${v.0}=${v.1}" for v in std.sys.Env.vars()]
+    let pid = std.sys.SpawnPid { value: 0 }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attributes = std.sys.SpawnAttrs { words: [0; 48] }
+    let blocked = std.sys.SigSet { words: [0; 16] }
+    let defaults = std.sys.SigSet { words: [0; 16] }
+    defaults.words[0] = 1 << 16 | 1 << 12
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let _ = std.sys.ProcSys.attrs_init(mut attributes)
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attributes) }
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attributes, mut blocked)
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attributes, mut defaults)
+    let _ = std.sys.ProcSys.attrs_flags(mut attributes, std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETPGROUP)
+
+    let code = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", 0, 0)
+    if code == 0 { code = std.sys.ProcSys.actions_dup(mut actions, stdout_fd, 1) }
+    if code == 0 { code = std.sys.ProcSys.actions_dup(mut actions, stderr_fd, 2) }
+    if code == 0 { code = Native.actions_close_from(mut actions, 3) }
+    if code == 0 {
+        code = std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attributes), command, environment) catch {
+            std.os.Errno { code: e } => e
+        }
+    }
+    if code != 0 { return .None }
+    .Some(pid.value)
+}
+
+priv fn kill_child_group(pid: i32) needs { std.sys.ProcSys } {
+    if pid <= 0 { return }
+    let _ = std.sys.ProcSys.kill(-pid, std.sys.SIGKILL)
+    let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG) catch { std.os.Errno { .. } => 0 }
+}
+
+priv fn exit_code_of(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128 + number.to_i32()
+        .Unknown => -1
+    }
+}
+
+priv fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn append_bounded(mut buf: std.bytes.Bytes, bytes: [u8], limit: u64) {
+    let space = limit.saturating_sub(buf.len())
+    let take = std.num.min(bytes.len(), space)
+    if take > 0 { buf.push_bytes(bytes[0..take]) }
+}
+
+priv fn push_stream_bytes(
+    id: str
+    is_stderr: bool
+    bytes: [u8]
+    mut buf: std.bytes.Bytes
+    mut overflow: bool
+    mut events: std.VecDeque<bolts.IoEvent>
+) {
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            if !overflow && i > start {
+                append_bounded(mut buf, bytes[start..i], IO_MAX_LINE)
+            }
+            let line = trim_cr(std.text.from_utf8_lossy(buf.view_of()))
+            buf.clear()
+            overflow = false
+            events.push_back(.StreamLine { id: id.clone(), line, stderr: is_stderr })
+            start = i + 1
+        }
+    }
+    if start < bytes.len() && !overflow {
+        let rest = bytes[start..bytes.len()]
+        let space = IO_MAX_LINE.saturating_sub(buf.len())
+        if rest.len() > space {
+            if space > 0 { buf.push_bytes(rest[0..space]) }
+            overflow = true
+        } else {
+            buf.push_bytes(rest)
+        }
+    }
+}
+
+priv fn push_socket_bytes(
+    id: str
+    bytes: [u8]
+    mut buf: std.bytes.Bytes
+    mut overflow: bool
+    mut events: std.VecDeque<bolts.IoEvent>
+) {
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            if !overflow && i > start {
+                append_bounded(mut buf, bytes[start..i], IO_MAX_LINE)
+            }
+            let line = trim_cr(std.text.from_utf8_lossy(buf.view_of()))
+            buf.clear()
+            overflow = false
+            events.push_back(.SocketLine { id: id.clone(), line })
+            start = i + 1
+        }
+    }
+    if start < bytes.len() && !overflow {
+        let rest = bytes[start..bytes.len()]
+        let space = IO_MAX_LINE.saturating_sub(buf.len())
+        if rest.len() > space {
+            if space > 0 { buf.push_bytes(rest[0..space]) }
+            overflow = true
+        } else {
+            buf.push_bytes(rest)
+        }
+    }
+}
+
+priv fn trim_cr(s: str) -> str {
+    if s.ends_with("\r") { s[0..s.len() - 1].clone() } else { s }
+}

@@ -1,0 +1,259 @@
+/// Unit tests for [[IoRuntime]] (Milestone 6 host-managed I/O).
+namespace bolts.host
+
+priv fn pump_until_event(mut rt: IoRuntime, timeout_steps: u64) -> Option<bolts.IoEvent> needs {
+    Native, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys
+} {
+    for _ in 0..timeout_steps {
+        if rt.next_event() is .Some(ev) { return .Some(ev) }
+        let fds: Vec<Wait> = []
+        let count = rt.poll_fds(mut fds)
+        if count > 0 {
+            let ready = wait_any(fds, 50)
+            rt.hear(ready)
+        } else {
+            let _ = wait_any([], 10)
+        }
+        rt.tick(std.sys.Clock.now())
+        if rt.next_event() is .Some(ev) { return .Some(ev) }
+    }
+    .None
+}
+
+test "IoRuntime Exec collects bounded stdout, stderr, and exit code" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let rt = IoRuntime.new()
+        defer rt.close()
+
+        let now = std.sys.Clock.now()
+        rt.run(.Exec { id: "e1", command: ["/bin/sh", "-c", "printf 'hello out\\n'; printf 'hello err\\n' >&2; exit 7"] }, now)
+        assert rt.active_children() == 1
+
+        let ev = pump_until_event(mut rt, 100)
+        assert ev == .Some(.ExecDone { id: "e1", code: 7, stdout: "hello out\n", stderr: "hello err\n" })
+        assert rt.active_children() == 0
+
+        // Missing executable fails gracefully with ExecDone { code: -1 }.
+        rt.run(.Exec { id: "e-bad", command: ["/nonexistent/bolts-io-test-bin"] }, now)
+        assert rt.next_event() == .Some(.ExecDone { id: "e-bad", code: -1, stdout: "", stderr: "" })
+        assert rt.active_children() == 0
+    }
+}
+
+test "IoRuntime Stream emits lines and Kill terminates active child" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let rt = IoRuntime.new()
+        defer rt.close()
+
+        let now = std.sys.Clock.now()
+        rt.run(.Stream { id: "s1", command: ["/bin/sh", "-c", "printf 'one\\ntwo\\n'; printf 'oops\\n' >&2"] }, now)
+
+        let out_lines: Vec<str> = []
+        let err_lines: Vec<str> = []
+        let ended_code: Option<i32> = .None
+        for _ in 0..100 {
+            let ev = pump_until_event(mut rt, 5)
+            match ev {
+                .Some(.StreamLine { id, line, stderr }) => {
+                    assert id == "s1"
+                    if stderr { err_lines.push(line) } else { out_lines.push(line) }
+                }
+                .Some(.StreamEnded { id, code }) => {
+                    assert id == "s1"
+                    ended_code = .Some(code)
+                    break
+                }
+                _ => ()
+            }
+        }
+        assert out_lines == ["one", "two"]
+        assert err_lines == ["oops"]
+        assert ended_code == .Some(0)
+        assert rt.active_children() == 0
+
+        // Kill terminates a long-running Stream child cleanly.
+        rt.run(.Stream { id: "s-kill", command: ["/bin/sh", "-c", "sleep 60"] }, now)
+        assert rt.active_children() == 1
+        rt.run(.Kill { id: "s-kill" }, now)
+        assert rt.active_children() == 0
+    }
+}
+
+test "IoRuntime ReadFile, WriteFile, and WatchFile detect changes" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("iof")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/note.txt"
+
+        let rt = IoRuntime.new()
+        defer rt.close()
+        let now: u64 = 1_000_000_000
+
+        // WriteFile atomically creates the file.
+        rt.run(.WriteFile { id: "w1", path: path.clone(), content: "initial" }, now)
+        assert rt.next_event() == .Some(.FileWritten { id: "w1", ok: true })
+
+        // ReadFile reads it back.
+        rt.run(.ReadFile { id: "r1", path: path.clone() }, now)
+        assert rt.next_event() == .Some(.FileRead { id: "r1", ok: true, content: "initial" })
+
+        // Missing file reports ok: false.
+        rt.run(.ReadFile { id: "r-miss", path: "${t.path()}/missing.txt" }, now)
+        assert rt.next_event() == .Some(.FileRead { id: "r-miss", ok: false, content: "" })
+
+        // WatchFile detects subsequent file changes on tick().
+        rt.run(.WatchFile { id: "watch1", path: path.clone() }, now)
+        assert rt.active_watchers() == 1
+        assert rt.wake_at() == .Some(now + IO_WATCH_INTERVAL_NS)
+
+        // No change before interval or when unchanged.
+        rt.tick(now + IO_WATCH_INTERVAL_NS)
+        assert rt.next_event() is .None
+
+        // Modify file and advance past next interval.
+        std.sys.Fs.write_atomic(path, "updated content!")?
+        rt.tick(now + IO_WATCH_INTERVAL_NS * 2)
+        assert rt.next_event() == .Some(.FileChanged { id: "watch1", path: path.clone() })
+
+        // UnwatchFile stops watching.
+        rt.run(.UnwatchFile { id: "watch1" }, now + IO_WATCH_INTERVAL_NS * 2)
+        assert rt.active_watchers() == 0
+        assert rt.wake_at() is .None
+    }
+}
+
+test "IoRuntime After, Every, and CancelTimer follow monotonic clock" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let rt = IoRuntime.new()
+        defer rt.close()
+
+        let t0: u64 = 10_000_000_000
+        rt.run(.After { id: "once", ms: 50 }, t0)
+        rt.run(.Every { id: "rep", ms: 100 }, t0)
+        assert rt.active_timers() == 2
+        assert rt.wake_at() == .Some(t0 + 50_000_000)
+
+        // Before 50ms: nothing fires.
+        rt.tick(t0 + 49_000_000)
+        assert rt.next_event() is .None
+
+        // At 50ms: one-shot fires and is removed.
+        rt.tick(t0 + 50_000_000)
+        assert rt.next_event() == .Some(.Timer { id: "once" })
+        assert rt.next_event() is .None
+        assert rt.active_timers() == 1
+        assert rt.wake_at() == .Some(t0 + 100_000_000)
+
+        // At 100ms and 200ms: repeating timer fires twice.
+        rt.tick(t0 + 100_000_000)
+        assert rt.next_event() == .Some(.Timer { id: "rep" })
+        rt.tick(t0 + 200_000_000)
+        assert rt.next_event() == .Some(.Timer { id: "rep" })
+
+        // CancelTimer stops repeating timer.
+        rt.run(.CancelTimer { id: "rep" }, t0 + 200_000_000)
+        assert rt.active_timers() == 0
+        assert rt.wake_at() is .None
+        rt.tick(t0 + 500_000_000)
+        assert rt.next_event() is .None
+    }
+}
+
+test "IoRuntime ConnectSocket, SendSocket, SocketLine, and SocketClosed" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("ios")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let sock_path = "${t.path()}/echo.sock"
+
+        let listener = std.os.unix_listen(sock_path, 4)?
+        defer { std.os.close(move listener) ?? () }
+
+        let rt = IoRuntime.new()
+        defer rt.close()
+        let now = std.sys.Clock.now()
+
+        rt.run(.ConnectSocket { id: "sk1", path: sock_path.clone() }, now)
+        assert rt.active_sockets() == 1
+
+        {
+            let peer = std.os.unix_accept(listener)?
+            defer { std.os.close(move peer) ?? () }
+
+            // Client -> server via SendSocket.
+            rt.run(.SendSocket { id: "sk1", data: "ping\n" }, now)
+            let got: Vec<u8> = [0 for _ in 0..64]
+            let n = std.os.read(peer, mut got)?
+            assert std.text.from_utf8_lossy(got.view_of()[0..n]) == "ping\n"
+
+            // Server -> client delivers SocketLine.
+            let reply = std.bytes.of_str("pong\nsecond\n")
+            std.sys.Net.send(peer, reply)?
+            assert pump_until_event(mut rt, 20) == .Some(.SocketLine { id: "sk1", line: "pong" })
+            assert rt.next_event() == .Some(.SocketLine { id: "sk1", line: "second" })
+        }
+
+        // Closing peer delivers SocketClosed and removes socket.
+        assert pump_until_event(mut rt, 20) == .Some(.SocketClosed { id: "sk1" })
+        assert rt.active_sockets() == 0
+    }
+}
+
+test "IoRuntime 20-reload reset cleans up children, watchers, timers, and sockets without FD leaks" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("ior")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let watch_path = "${t.path()}/w.txt"
+        std.sys.Fs.write_atomic(watch_path, "v0")?
+        let sock_path = "${t.path()}/s.sock"
+        let listener = std.os.unix_listen(sock_path, 32)?
+        defer { std.os.close(move listener) ?? () }
+        std.os.set_nonblocking(listener)?
+
+        let rt = IoRuntime.new()
+        defer rt.close()
+        let now = std.sys.Clock.now()
+
+        // Measure baseline highest FD by opening/closing a probe pipe before and after 20 reloads.
+        let probe0: [i32; 2] = [-1, -1]
+        assert Native.pipe2(mut probe0, O_CLOEXEC) == 0
+        let baseline_fd = probe0[0]
+        let _ = Native.close(probe0[0])
+        let _ = Native.close(probe0[1])
+
+        for round in 0..20 {
+            rt.run(.Stream { id: "c$round", command: ["/bin/sh", "-c", "sleep 30"] }, now)
+            rt.run(.WatchFile { id: "w$round", path: watch_path.clone() }, now)
+            rt.run(.Every { id: "t$round", ms: 100 }, now)
+            rt.run(.ConnectSocket { id: "s$round", path: sock_path.clone() }, now)
+            // Drain server-side accepted socket so listen backlog never fills.
+            let accepted = try { Option.Some(std.os.unix_accept(listener)?) } catch { std.os.Errno { .. } => Option<std.os.Fd>.None }
+            match move accepted {
+                .Some(pfd) => { std.os.close(move pfd) ?? () }
+                .None => ()
+            }
+
+            assert rt.active_children() == 1
+            assert rt.active_watchers() == 1
+            assert rt.active_timers() == 1
+            assert rt.active_sockets() == 1
+
+            rt.reset()
+
+            assert rt.active_children() == 0
+            assert rt.active_watchers() == 0
+            assert rt.active_timers() == 0
+            assert rt.active_sockets() == 0
+            assert rt.wake_at() is .None
+            assert rt.next_event() is .None
+            let fds: Vec<Wait> = []
+            assert rt.poll_fds(mut fds) == 0
+        }
+
+        let probe1: [i32; 2] = [-1, -1]
+        assert Native.pipe2(mut probe1, O_CLOEXEC) == 0
+        let after_fd = probe1[0]
+        let _ = Native.close(probe1[0])
+        let _ = Native.close(probe1[1])
+        assert after_fd <= baseline_fd + 2
+    }
+}
