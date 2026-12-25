@@ -1,0 +1,260 @@
+/// Live preview capture via `ext_image_capture_source_v1` and `ext_image_copy_capture_v1`.
+namespace bolts.windows
+
+priv const MAX_CAPTURE_JOBS: u64 = 8
+
+/// A captured preview frame in RGBA8888 byte order (`width * height * 4` bytes).
+@derive(Eq, Show)
+pub struct PreviewFrame {
+    pub target_id: str
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+@derive(Copy)
+priv struct CaptureBuffer {
+    width: u32
+    height: u32
+    len: u64
+    ptr: u64
+    format: wayland.protocols.WlShm.Format
+    pool: wayland.protocols.WlShmPool
+    buffer: wayland.protocols.WlBuffer
+}
+
+priv struct CaptureJob {
+    target_id: str
+    source: wayland.protocols.ExtImageCaptureSourceV1
+    session: wayland.protocols.ExtImageCopyCaptureSessionV1
+    width: u32 = 0
+    height: u32 = 0
+    format: Option<wayland.protocols.WlShm.Format> = .None
+    buf: Option<CaptureBuffer> = .None
+    frame: Option<wayland.protocols.ExtImageCopyCaptureFrameV1> = .None
+}
+
+struct CaptureManager {
+    jobs: Vec<CaptureJob> = []
+    ready: std.VecDeque<PreviewFrame> = std.VecDeque.new()
+}
+
+fn CaptureManager.new() -> CaptureManager { CaptureManager {} }
+
+fn CaptureManager.has_ready(cm: CaptureManager) -> bool { !cm.ready.is_empty() }
+
+/// Returns the next completed preview frame, if any.
+fn CaptureManager.next_preview(mut cm: CaptureManager) -> Option<PreviewFrame> { cm.ready.pop_front() }
+
+/// Starts an output preview capture for `output_name` on `output`.
+/// Returns false if a capture for `output_name` is already in flight or the job limit is reached.
+fn CaptureManager.request_output_preview<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    output_name: str,
+    output: wayland.protocols.WlOutput,
+    source_mgr: wayland.protocols.ExtOutputImageCaptureSourceManagerV1,
+    copy_mgr: wayland.protocols.ExtImageCopyCaptureManagerV1,
+    mut conn: B
+) -> bool fails { wayland.Error } {
+    if cm.jobs.any({ j => j.target_id == output_name }) || cm.jobs.len() >= MAX_CAPTURE_JOBS {
+        return false
+    }
+    let source = source_mgr.create_source(mut conn, output)?
+    let session = copy_mgr.create_session(mut conn, source, wayland.protocols.ExtImageCopyCaptureManagerV1.Options { bits: 0 }) catch {
+        e => {
+            destroy_capture_source_quiet(mut conn, source)
+            fail e
+        }
+    }
+    cm.jobs.push(CaptureJob { target_id: output_name.clone(), source, session })
+    true
+}
+
+/// Processes a Wayland event if it belongs to an active capture session or frame.
+fn CaptureManager.handle_event<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    e: wayland.Event,
+    shm: Option<wayland.protocols.WlShm>,
+    mut conn: B
+) -> bool needs { Native } fails { wayland.Error } {
+    for i in 0..cm.jobs.len() {
+        if cm.jobs[i].session.event(e) is .Some(event) {
+            match event {
+                .BufferSize { width, height } => {
+                    cm.jobs[i].width = width
+                    cm.jobs[i].height = height
+                }
+                .ShmFormat { format } => {
+                    if is_supported_shm_format(format) && should_prefer_format(cm.jobs[i].format, format) {
+                        cm.jobs[i].format = .Some(format)
+                    }
+                }
+                .DmabufDevice { .. } | .DmabufFormat { .. } => ()
+                .Done => {
+                    if cm.jobs[i].frame is .None {
+                        if !cm.begin_frame(i, shm, mut conn)? {
+                            let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return true }
+                            destroy_capture_job(job, mut conn)?
+                        }
+                    }
+                }
+                .Stopped => {
+                    let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return true }
+                    destroy_capture_job(job, mut conn)?
+                }
+            }
+            return true
+        }
+        if cm.jobs[i].frame is .Some(frame) && frame.event(e) is .Some(event) {
+            match event {
+                .Transform { .. } | .Damage { .. } | .PresentationTime { .. } => ()
+                .Ready => {
+                    let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return true }
+                    if job.buf is .Some(buf) {
+                        let raw: Vec<u8> = [0u8 for _ in 0..buf.len]
+                        let _ = Native.read_bytes(mut raw, buf.ptr, buf.len)
+                        let rgba = convert_to_rgba(move raw, buf.format)
+                        cm.ready.push_back(PreviewFrame {
+                            target_id: job.target_id.clone()
+                            width: buf.width
+                            height: buf.height
+                            rgba
+                        })
+                    }
+                    destroy_capture_job(job, mut conn)?
+                }
+                .Failed { .. } => {
+                    let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return true }
+                    destroy_capture_job(job, mut conn)?
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Allocates a `wl_shm` buffer for job `i`, creates the capture frame, attaches and damages the
+/// buffer, and submits `capture`. Returns false if constraints or `wl_shm` are unusable.
+priv fn CaptureManager.begin_frame<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    i: u64,
+    shm: Option<wayland.protocols.WlShm>,
+    mut conn: B
+) -> bool needs { Native } fails { wayland.Error } {
+    let .Some(wl_shm) = shm else { return false }
+    let width = cm.jobs[i].width
+    let height = cm.jobs[i].height
+    let .Some(format) = cm.jobs[i].format else { return false }
+    let needed = width.to_u64() * height.to_u64() * 4
+    if width == 0 || height == 0 || needed > MAX_SHM_BYTES { return false }
+    let .Some((fd, ptr)) = alloc_shm(needed) else { return false }
+    let stride = (width * 4).to_i32()
+    let pool = wl_shm.create_pool(mut conn, std.os.from_raw(fd), needed.to_i32()) catch {
+        e => {
+            let _ = Native.munmap(ptr, needed)
+            fail e
+        }
+    }
+    let buffer = pool.create_buffer(mut conn, 0, width.to_i32(), height.to_i32(), stride, format) catch {
+        e => {
+            destroy_pool_quiet(mut conn, pool)
+            let _ = Native.munmap(ptr, needed)
+            fail e
+        }
+    }
+    cm.jobs[i].buf = .Some(CaptureBuffer { width, height, len: needed, ptr, format, pool, buffer })
+    let frame = cm.jobs[i].session.create_frame(mut conn)?
+    cm.jobs[i].frame = .Some(frame)
+    frame.attach_buffer(mut conn, buffer)?
+    frame.damage_buffer(mut conn, 0, 0, width.to_i32(), height.to_i32())?
+    frame.capture(mut conn)?
+    true
+}
+
+/// Cleans up every active capture job on shutdown without failing on closed connections.
+fn CaptureManager.close_all<B: wayland.Backend>(mut cm: CaptureManager, mut conn: B) needs { Native } {
+    for job in std.mem.take(mut cm.jobs) {
+        if job.frame is .Some(frame) { destroy_capture_frame_quiet(mut conn, frame) }
+        if job.buf is .Some(buf) {
+            destroy_buffer_quiet(mut conn, buf.buffer)
+            destroy_pool_quiet(mut conn, buf.pool)
+            let _ = Native.munmap(buf.ptr, buf.len)
+        }
+        destroy_capture_session_quiet(mut conn, job.session)
+        destroy_capture_source_quiet(mut conn, job.source)
+    }
+}
+
+priv fn destroy_capture_job<B: wayland.Backend>(job: CaptureJob, mut conn: B) needs { Native } fails { wayland.Error } {
+    if job.frame is .Some(frame) { frame.destroy(mut conn)? }
+    if job.buf is .Some(buf) {
+        buf.buffer.destroy(mut conn)?
+        buf.pool.destroy(mut conn)?
+        let _ = Native.munmap(buf.ptr, buf.len)
+    }
+    job.session.destroy(mut conn)?
+    job.source.destroy(mut conn)?
+}
+
+priv fn is_supported_shm_format(format: wayland.protocols.WlShm.Format) -> bool {
+    match format {
+        .Argb8888 | .Xrgb8888 | .Abgr8888 | .Xbgr8888 | .Rgba8888 | .Rgbx8888 | .Bgra8888 | .Bgrx8888 => true
+        _ => false
+    }
+}
+
+priv fn should_prefer_format(current: Option<wayland.protocols.WlShm.Format>, candidate: wayland.protocols.WlShm.Format) -> bool {
+    match current {
+        .None => true
+        .Some(.Abgr8888) => false
+        .Some(.Argb8888) => candidate is .Abgr8888
+        _ => candidate is .Abgr8888 | .Argb8888 | .Xrgb8888
+    }
+}
+
+/// Converts raw `wl_shm` 32-bit pixel bytes (little-endian) into RGBA8888 byte order.
+priv fn convert_to_rgba(move raw: Vec<u8>, format: wayland.protocols.WlShm.Format) -> Vec<u8> {
+    if format is .Abgr8888 { return raw }
+    let out: Vec<u8> = [0u8 for _ in 0..raw.len()]
+    let i: u64 = 0
+    while i + 3 < raw.len() {
+        let (r, g, b, a) = match format {
+            .Argb8888 => (raw[i + 2], raw[i + 1], raw[i], raw[i + 3])
+            .Xrgb8888 => (raw[i + 2], raw[i + 1], raw[i], 255u8)
+            .Xbgr8888 => (raw[i], raw[i + 1], raw[i + 2], 255u8)
+            .Rgba8888 => (raw[i + 3], raw[i + 2], raw[i + 1], raw[i])
+            .Rgbx8888 => (raw[i + 3], raw[i + 2], raw[i + 1], 255u8)
+            .Bgra8888 => (raw[i + 1], raw[i + 2], raw[i + 3], raw[i])
+            .Bgrx8888 => (raw[i + 1], raw[i + 2], raw[i + 3], 255u8)
+            _ => (raw[i], raw[i + 1], raw[i + 2], raw[i + 3])
+        }
+        out[i] = r
+        out[i + 1] = g
+        out[i + 2] = b
+        out[i + 3] = a
+        i += 4
+    }
+    out
+}
+
+priv fn destroy_capture_frame_quiet<B: wayland.Backend>(mut conn: B, f: wayland.protocols.ExtImageCopyCaptureFrameV1) {
+    let _ = try { f.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
+}
+
+priv fn destroy_capture_session_quiet<B: wayland.Backend>(mut conn: B, s: wayland.protocols.ExtImageCopyCaptureSessionV1) {
+    let _ = try { s.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
+}
+
+priv fn destroy_capture_source_quiet<B: wayland.Backend>(mut conn: B, s: wayland.protocols.ExtImageCaptureSourceV1) {
+    let _ = try { s.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
+}

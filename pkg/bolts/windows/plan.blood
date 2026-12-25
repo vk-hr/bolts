@@ -42,6 +42,8 @@ pub enum Place {
     Overlay { width: u32, height: u32 }
     /// Full-output surface behind normal windows on the background layer (e.g. wallpaper or desktop widgets).
     Background
+    /// A floating `xdg_toplevel` window.
+    Window { title: str, width: u32, height: u32 }
 }
 
 /// A surface that should exist while its output is connected.
@@ -59,6 +61,12 @@ pub struct Surface {
     pub transparent: bool = false
     /// How this layer surface receives keyboard focus. Ignored for popups.
     pub keyboard: KeyboardInteractivity = .None
+    /// Surface opacity multiplier in `[0.0, 1.0]` via `wp_alpha_modifier_v1`.
+    pub opacity: f32 = 1.0
+    /// Whether input events pass through the surface (empty `wl_region` input region).
+    pub pass_through: bool = false
+    /// Whether compositor keyboard shortcuts are inhibited while this surface has focus.
+    pub inhibit_shortcuts: bool = false
 }
 
 /// A connected monitor. The size is in logical pixels.
@@ -178,7 +186,11 @@ priv fn Plan.update(mut p: Plan) {
             p.shown[i].surface = surface.clone()
             if p.shown[i].closed { continue }
             if old.transparent != surface.transparent { p.shown[i].changed = true }
-            if old.place != surface.place || old.above != surface.above || old.keyboard != surface.keyboard { p.todo.push(.Change { key: p.shown[i].key, surface: surface.clone() }) }
+            if old.place != surface.place || old.above != surface.above || old.keyboard != surface.keyboard
+                || old.opacity != surface.opacity || old.pass_through != surface.pass_through || old.inhibit_shortcuts != surface.inhibit_shortcuts
+            {
+                p.todo.push(.Change { key: p.shown[i].key, surface: surface.clone() })
+            }
         } else {
             // It opens once its parent shows.
             if surface.place is .Popup { parent, .. } && !p.shown.any({ s => s.surface.id == parent && s.drawn && !s.closed }) { continue }
@@ -195,6 +207,8 @@ priv fn stays(s: Shown, targets: Vec<(u32, Surface)>) -> bool {
     match (s.surface.place, targets[i].1.place) {
         (.Popup { parent, .. }, .Popup { parent: other, .. }) => parent == other
         (.Popup { .. }, _) | (_, .Popup { .. }) => false
+        (.Window { .. }, .Window { .. }) => true
+        (.Window { .. }, _) | (_, .Window { .. }) => false
         _ => true
     }
 }
@@ -210,6 +224,7 @@ priv fn Place.inside(p: Place, o: Output) -> Place {
         }
         .Overlay { width, height } => .Overlay { width: within(width, o.width), height: within(height, o.height) }
         .Background => .Background
+        .Window { title, width, height } => .Window { title: title.clone(), width: within(width, o.width), height: within(height, o.height) }
     }
 }
 
@@ -239,7 +254,7 @@ fn Plan.configure(mut p: Plan, key: u64, width: u32, height: u32) {
     let (w, h) = match s.place {
         .Bar { edge: .Top | .Bottom, size, .. } => (output.width, size)
         .Bar { size, .. } => (size, output.height)
-        .Corner { width: wide, height: high, .. } | .Popup { width: wide, height: high, .. } | .Overlay { width: wide, height: high } => (wide, high)
+        .Corner { width: wide, height: high, .. } | .Popup { width: wide, height: high, .. } | .Overlay { width: wide, height: high } | .Window { width: wide, height: high, .. } => (wide, high)
         .Background => (output.width, output.height)
     }
     let size = bolts.gfx.Size { width: if width == 0 { w } else { width }, height: if height == 0 { h } else { height } }
