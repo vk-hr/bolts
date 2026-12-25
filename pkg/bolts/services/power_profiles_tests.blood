@@ -1,0 +1,307 @@
+/// Unit and private dbus-daemon tests for [[bolts.services.PowerProfiles]].
+namespace bolts.services.power_profiles_tests
+
+const BUS: str = "org.freedesktop.DBus"
+const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+const PPD_UPOWER: str = "org.freedesktop.UPower.PowerProfiles"
+const PPD_UPOWER_PATH: str = "/org/freedesktop/UPower/PowerProfiles"
+const PPD_HADESS: str = "net.hadess.PowerProfiles"
+const PPD_HADESS_PATH: str = "/net/hadess/PowerProfiles"
+
+fn empty_state() -> bolts.State {
+    bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+}
+
+fn profiles_value(names: [str]) -> dbus.Value {
+    let items: Vec<dbus.Value> = []
+    for name in names {
+        items.push(dbus.dict([("Profile", .Str(name.clone())), ("Driver", .Str("platform_profile"))]))
+    }
+    .Array { of: "a{sv}", items }
+}
+
+fn ppd_props(active: str, available: [str], degraded: str) -> Vec<(str, dbus.Value)> {
+    [
+        ("ActiveProfile", .Str(active.clone()))
+        ("Profiles", profiles_value(available))
+        ("PerformanceDegraded", .Str(degraded.clone()))
+    ]
+}
+
+// --- Fake bus for unit tests ---
+
+@derive(Eq, Show)
+struct SetCall {
+    to: str
+    path: str
+    iface: str
+    prop: str
+    val: str
+}
+
+struct FakeBus {
+    bus: dbus.Connection
+    owners: Vec<(str, str)> = []
+    objects: Vec<(str, str, str, dbus.Value)> = []
+    set_calls: Vec<SetCall> = []
+}
+
+fn FakeBus.new() -> FakeBus fails { dbus.Ended } {
+    let bus = dbus.Connection.new()
+    bus.feed(std.bytes.of_str("DATA\r\nOK 0123456789abcdef0123456789abcdef\r\n"))
+    assert bus.next()? is .None
+    bus.sent(bus.output().len())
+    FakeBus { bus }
+}
+
+fn FakeBus.own(mut f: FakeBus, name: str, owner: str) fails { dbus.Invalid } {
+    f.owners.retain { o => o.0 != name }
+    if owner != "" { f.owners.push((name.clone(), owner.clone())) }
+    let m = dbus.Message {
+        kind: .Signal, serial: 1, sender: BUS.clone(), path: "/org/freedesktop/DBus"
+        interface: BUS.clone(), member: "NameOwnerChanged"
+        body: [.Str(name.clone()), .Str(""), .Str(owner.clone())]
+    }
+    f.bus.feed(m.encode(.Little)?.view_of())
+}
+
+fn FakeBus.change(mut f: FakeBus, owner: str, path: str, iface: str, move changed: Vec<(str, dbus.Value)>) fails { dbus.Invalid } {
+    let m = dbus.Message {
+        kind: .Signal, serial: 1, sender: owner.clone(), path: path.clone()
+        interface: PROPERTIES.clone(), member: "PropertiesChanged"
+        body: [.Str(iface.clone()), dbus.dict(move changed), dbus.strs([])]
+    }
+    f.bus.feed(m.encode(.Little)?.view_of())
+}
+
+fn FakeBus.events(mut f: FakeBus) -> Vec<dbus.Event> fails { dbus.Ended, dbus.Invalid } {
+    let sent = f.bus.output().view_of().to_vec()
+    f.bus.sent(sent.len())
+    let at: u64 = 0
+    while at < sent.len() {
+        let size = dbus.Message.size(sent[at..])? ?? sent.len()
+        if dbus.Message.decode(sent[at..at + size])? is .Some(m) {
+            if m.kind == .Call { f.answer(m)? }
+        }
+        at += size
+    }
+    let out: Vec<dbus.Event> = []
+    while f.bus.next()? is .Some(e) { out.push(e) }
+    out
+}
+
+priv fn FakeBus.answer(mut f: FakeBus, m: dbus.Message) fails { dbus.Invalid } {
+    let first = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    let body: Vec<dbus.Value> = []
+    let ok = true
+    match m.member {
+        "AddMatch" | "RemoveMatch" => ()
+        "GetNameOwner" => {
+            for (name, owner) in f.owners {
+                if name == first { body.push(.Str(owner.clone())) }
+            }
+            ok = !body.is_empty()
+        }
+        "GetAll" => {
+            for (owner, path, iface, props) in f.objects {
+                if owner == m.to && path == m.path && iface == first { body.push(props.clone()) }
+            }
+            ok = !body.is_empty()
+        }
+        "Set" => {
+            let iface = first
+            let prop = if m.arg(1) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+            let val = if m.arg(2) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+            f.set_calls.push(SetCall { to: m.to.clone(), path: m.path.clone(), iface, prop, val })
+        }
+        _ => ok = false
+    }
+    let reply = dbus.Message {
+        kind: if ok { .Return } else { .Error }
+        serial: 1, reply_to: m.serial, sender: m.to.clone()
+        error: if ok { "" } else { "org.freedesktop.DBus.Error.Failed" }
+        body
+    }
+    f.bus.feed(reply.encode(.Little)?.view_of())
+}
+
+fn run(mut f: FakeBus, mut p: bolts.services.PowerProfiles) -> bool fails { dbus.Ended, dbus.Invalid } {
+    let changed = false
+    loop {
+        let events = f.events()?
+        if events.is_empty() { return changed }
+        for e in events { if p.handle(mut f.bus, e, 0) { changed = true } }
+    }
+}
+
+fn shown(p: bolts.services.PowerProfiles) -> Option<bolts.PowerProfiles> {
+    let s = empty_state()
+    let pics = bolts.services.Pictures.new()
+    p.fill(mut pics, mut s)
+    s.power_profiles
+}
+
+// --- Unit tests ---
+
+test "absent service yields None and rejects SetPowerProfile" {
+    let f = FakeBus.new()?
+    let p = bolts.services.PowerProfiles.new(mut f.bus)?
+    assert !run(mut f, mut p)?
+    assert shown(p) is .None
+    assert !p.act(mut f.bus, .SetPowerProfile { profile: .Performance })
+    assert !p.act(mut f.bus, .Lock)
+    assert f.set_calls.is_empty()
+    p.close(mut f.bus)
+    let _ = f.events()?
+}
+
+test "tracks primary UPower.PowerProfiles, PropertiesChanged, degradation, and SetPowerProfile" {
+    let f = FakeBus.new()?
+    f.owners.push((PPD_UPOWER.clone(), ":1.40"))
+    f.objects.push((":1.40", PPD_UPOWER_PATH.clone(), PPD_UPOWER.clone(), dbus.dict(ppd_props("balanced", ["power-saver", "balanced", "performance"], ""))))
+    let p = bolts.services.PowerProfiles.new(mut f.bus)?
+    assert run(mut f, mut p)?
+    assert shown(p) == .Some(bolts.PowerProfiles {
+        active: .Balanced
+        available: [.PowerSaver, .Balanced, .Performance]
+        degraded: .None
+    })
+
+    // PropertiesChanged updates ActiveProfile and PerformanceDegraded.
+    f.change(":1.40", PPD_UPOWER_PATH, PPD_UPOWER, [
+        ("ActiveProfile", .Str("power-saver"))
+        ("PerformanceDegraded", .Str("lap-detected"))
+    ])?
+    assert run(mut f, mut p)?
+    assert shown(p) == .Some(bolts.PowerProfiles {
+        active: .PowerSaver
+        available: [.PowerSaver, .Balanced, .Performance]
+        degraded: .Some("lap-detected")
+    })
+
+    // Clearing PerformanceDegraded returns .None.
+    f.change(":1.40", PPD_UPOWER_PATH, PPD_UPOWER, [("PerformanceDegraded", .Str(""))])?
+    assert run(mut f, mut p)?
+    assert shown(p) == .Some(bolts.PowerProfiles {
+        active: .PowerSaver
+        available: [.PowerSaver, .Balanced, .Performance]
+        degraded: .None
+    })
+
+    // Action.SetPowerProfile calls Properties.Set on the primary owner.
+    assert p.act(mut f.bus, .SetPowerProfile { profile: .Performance })
+    let _ = run(mut f, mut p)?
+    assert f.set_calls == [SetCall { to: ":1.40", path: PPD_UPOWER_PATH.clone(), iface: PPD_UPOWER.clone(), prop: "ActiveProfile", val: "performance" }]
+
+    // Service disappears -> None; restarts -> recovered.
+    f.own(PPD_UPOWER, "")?
+    assert run(mut f, mut p)?
+    assert shown(p) is .None
+    assert !p.act(mut f.bus, .SetPowerProfile { profile: .Balanced })
+
+    f.objects.push((":1.41", PPD_UPOWER_PATH.clone(), PPD_UPOWER.clone(), dbus.dict(ppd_props("performance", ["power-saver", "balanced", "performance"], ""))))
+    f.own(PPD_UPOWER, ":1.41")?
+    assert run(mut f, mut p)?
+    assert shown(p) == .Some(bolts.PowerProfiles {
+        active: .Performance
+        available: [.PowerSaver, .Balanced, .Performance]
+        degraded: .None
+    })
+}
+
+test "falls back to legacy net.hadess.PowerProfiles when UPower name is absent" {
+    let f = FakeBus.new()?
+    f.owners.push((PPD_HADESS.clone(), ":1.50"))
+    f.objects.push((":1.50", PPD_HADESS_PATH.clone(), PPD_HADESS.clone(), dbus.dict(ppd_props("power-saver", ["power-saver", "balanced"], "high-operating-temperature"))))
+    let p = bolts.services.PowerProfiles.new(mut f.bus)?
+    assert run(mut f, mut p)?
+    assert shown(p) == .Some(bolts.PowerProfiles {
+        active: .PowerSaver
+        available: [.PowerSaver, .Balanced]
+        degraded: .Some("high-operating-temperature")
+    })
+
+    // SetPowerProfile targets the fallback service.
+    assert p.act(mut f.bus, .SetPowerProfile { profile: .Balanced })
+    let _ = run(mut f, mut p)?
+    assert f.set_calls == [SetCall { to: ":1.50", path: PPD_HADESS_PATH.clone(), iface: PPD_HADESS.clone(), prop: "ActiveProfile", val: "balanced" }]
+}
+
+// --- Real dbus-daemon integration test ---
+
+priv fn serve_ppd(mut c: bolts.services.battery_tests.Client, active: str) fails { dbus.Invalid } {
+    let properties: Vec<dbus.Property> = [
+        dbus.Property { name: "ActiveProfile", value: .Str(active.clone()) }
+        dbus.Property { name: "Profiles", value: profiles_value(["power-saver", "balanced", "performance"]) }
+        dbus.Property { name: "PerformanceDegraded", value: .Str("") }
+    ]
+    c.bus.export(PPD_UPOWER_PATH, dbus.Interface { name: PPD_UPOWER.clone(), properties })?
+    c.bus.request_name(PPD_UPOWER, dbus.NameOptions {})?
+}
+
+priv fn pump_ppd(
+    mut shell: bolts.services.battery_tests.Client
+    mut ppd: bolts.services.battery_tests.Client
+    mut svc: bolts.services.PowerProfiles
+) -> bool needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
+    let changed = false
+    for _ in 0..6 {
+        let _ = ppd.settle()?
+        for e in shell.settle()? {
+            if svc.handle(mut shell.bus, e, 0) { changed = true }
+        }
+    }
+    changed
+}
+
+test "real dbus-daemon: PowerProfiles tracks properties, handles SetPowerProfile, and recovers on restart" {
+    provide { std.sys.Host } {
+        let d = bolts.services.battery_tests.Daemon.start()?
+        defer d.stop()
+        let shell = d.join()?
+        defer shell.leave()
+        let _ = shell.settle()?
+
+        let svc = bolts.services.PowerProfiles.new(mut shell.bus)?
+        for e in shell.settle()? { assert !svc.handle(mut shell.bus, e, 0) }
+        assert shown(svc) is .None
+
+        let ppd = d.join()?
+        defer ppd.leave()
+        serve_ppd(mut ppd, "balanced")?
+        assert pump_ppd(mut shell, mut ppd, mut svc)?
+        assert shown(svc) == .Some(bolts.PowerProfiles {
+            active: .Balanced
+            available: [.PowerSaver, .Balanced, .Performance]
+            degraded: .None
+        })
+
+        // Action.SetPowerProfile sends Properties.Set without breaking state, and daemon property changes propagate.
+        assert svc.act(mut shell.bus, .SetPowerProfile { profile: .Performance })
+        ppd.bus.set_property(PPD_UPOWER_PATH, PPD_UPOWER, "ActiveProfile", .Str("performance"))?
+        ppd.bus.set_property(PPD_UPOWER_PATH, PPD_UPOWER, "PerformanceDegraded", .Str("lap-detected"))?
+        assert pump_ppd(mut shell, mut ppd, mut svc)?
+        assert shown(svc) == .Some(bolts.PowerProfiles {
+            active: .Performance
+            available: [.PowerSaver, .Balanced, .Performance]
+            degraded: .Some("lap-detected")
+        })
+
+        // Daemon crashes -> None; restarts -> recovers.
+        ppd.crash()?
+        while shown(svc).is_some() {
+            for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 0) }
+        }
+        assert shown(svc) is .None
+
+        let ppd2 = d.join()?
+        defer ppd2.leave()
+        serve_ppd(mut ppd2, "power-saver")?
+        assert pump_ppd(mut shell, mut ppd2, mut svc)?
+        assert shown(svc) == .Some(bolts.PowerProfiles {
+            active: .PowerSaver
+            available: [.PowerSaver, .Balanced, .Performance]
+            degraded: .None
+        })
+    }
+}

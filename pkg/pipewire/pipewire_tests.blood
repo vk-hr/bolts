@@ -205,3 +205,84 @@ test "connection protocol flow" {
     assert ev == .Some(.NodeRemoved { id: 51 })
     assert conn.sinks().is_empty()
 }
+
+test "link tracking, create_link, and destroy_link" {
+    let conn = pipewire.Connection.new("test-links")
+    // Drain initial handshake frames
+    conn.sent(conn.output().len())
+
+    // Server announces two valid links and one malformed link (non-numeric node id)
+    let srv = std.bytes.Bytes.new()
+    pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL, 1, .Struct([
+        .Int(201), .Int(0x1f8), .String(pipewire.INTERFACE_LINK.clone()), .Int(3),
+        pipewire.encode_dict([
+            ("link.output.node", "51")
+            ("link.input.node", "72")
+        ])
+    ]), mut srv)
+    pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL, 2, .Struct([
+        .Int(199), .Int(0x1f8), .String(pipewire.INTERFACE_LINK.clone()), .Int(3),
+        pipewire.encode_dict([
+            ("link.output.node", "40")
+            ("link.input.node", "51")
+        ])
+    ]), mut srv)
+    pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL, 3, .Struct([
+        .Int(202), .Int(0x1f8), .String(pipewire.INTERFACE_LINK.clone()), .Int(3),
+        pipewire.encode_dict([
+            ("link.output.node", "bad")
+            ("link.input.node", "51")
+        ])
+    ]), mut srv)
+    conn.feed(srv.view_of())
+
+    let ev1 = conn.next()?
+    assert ev1 == .Some(.LinkChanged { id: 201 })
+    let ev2 = conn.next()?
+    assert ev2 == .Some(.LinkChanged { id: 199 })
+    assert conn.next()? is .None
+
+    // Links are ordered by global ID
+    assert conn.links() == [
+        pipewire.LinkInfo { id: 199, output_node: 40, input_node: 51 }
+        pipewire.LinkInfo { id: 201, output_node: 51, input_node: 72 }
+    ]
+
+    // create_link sends Core.CreateObject("link-factory", "PipeWire:Interface:Link", 3, props, new_id)
+    conn.create_link(51, 72)
+    // destroy_link sends Registry.DestroyGlobal(id)
+    conn.destroy_link(201)
+
+    let out_reader = pipewire.FrameReader.new()
+    out_reader.feed(conn.output().view_of())
+    conn.sent(conn.output().len())
+
+    let .Some(create_frame) = out_reader.next()? else { assert false; return }
+    assert create_frame.id == pipewire.ID_CORE
+    assert create_frame.opcode == pipewire.CORE_METHOD_CREATE_OBJECT
+    let create_items = pipewire.decode_frame_struct(create_frame.payload.view_of())?
+    assert create_items.len() == 5
+    assert create_items[0].as_str() == .Some("link-factory")
+    assert create_items[1].as_str() == .Some(pipewire.INTERFACE_LINK)
+    assert create_items[2].as_i32() == .Some(3)
+    let create_props = pipewire.decode_dict(create_items[3].clone())?
+    assert create_props.lookup("link.output.node") == .Some("51")
+    assert create_props.lookup("link.input.node") == .Some("72")
+    assert create_props.lookup("object.linger") == .Some("false")
+    assert create_items[4].as_u32() == .Some(3)
+
+    let .Some(destroy_frame) = out_reader.next()? else { assert false; return }
+    assert destroy_frame.id == 2
+    assert destroy_frame.opcode == pipewire.REGISTRY_METHOD_DESTROY
+    let destroy_items = pipewire.decode_frame_struct(destroy_frame.payload.view_of())?
+    assert destroy_items.len() == 1
+    assert destroy_items[0].as_u32() == .Some(201)
+    assert out_reader.next()? is .None
+
+    // GlobalRemove removes the link and emits LinkRemoved
+    let rm = std.bytes.Bytes.new()
+    pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL_REMOVE, 4, .Struct([.Int(201)]), mut rm)
+    conn.feed(rm.view_of())
+    assert conn.next()? == .Some(.LinkRemoved { id: 201 })
+    assert conn.links() == [pipewire.LinkInfo { id: 199, output_node: 40, input_node: 51 }]
+}

@@ -57,6 +57,28 @@ pub fn Session.close(move s: Session, mut bus: dbus.Connection) {
 /// Whether UPower currently reports the laptop lid as closed.
 pub fn Session.lid_closed(s: Session) -> bool { s.lid_closed == .Some(true) }
 
+/// Handles session power actions (`Suspend`, `Hibernate`, `Reboot`, `PowerOff`) by calling
+/// `org.freedesktop.login1.Manager.<Method>(true)`. Only sends when `login1` is owned.
+pub fn Session.act(mut s: Session, mut bus: dbus.Connection, action: bolts.Action) -> bool {
+    let member = match action {
+        .Suspend => "Suspend"
+        .Hibernate => "Hibernate"
+        .Reboot => "Reboot"
+        .PowerOff => "PowerOff"
+        _ => return false
+    }
+    if s.login1_owner == "" { return false }
+    let serial = bus.call(dbus.Call {
+        to: s.login1_owner.clone()
+        path: LOGIN1_PATH.clone()
+        interface: LOGIN1_MANAGER.clone()
+        member: member.clone()
+        body: [.Bool(true)]
+    }) catch { dbus.Invalid { .. } => return false }
+    bus.forget(serial)
+    true
+}
+
 /// Takes in an event of the connection. Returns a [[SessionEvent]] when a validated signal
 /// arrives or `LidIsClosed` transitions `false -> true`.
 pub fn Session.handle(mut s: Session, mut bus: dbus.Connection, event: dbus.Event) -> Option<SessionEvent> {

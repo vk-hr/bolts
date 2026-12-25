@@ -2,16 +2,32 @@
 namespace bolts.services
 
 const UPOWER: str = "org.freedesktop.UPower"
+priv const BATTERY_UPOWER_PATH: str = "/org/freedesktop/UPower"
+priv const DISPLAY_DEVICE_PATH: str = "/org/freedesktop/UPower/devices/DisplayDevice"
+priv const UPOWER_DEVICE: str = "org.freedesktop.UPower.Device"
+priv const MAX_POWER_DEVICES: u64 = 32
 
-/// Owns `battery` in [[bolts.State]]. Make a new one on every connection to the system bus.
-pub struct Battery {
-    priv device: dbus.Remote
-    priv shown: Option<bolts.Battery> = .None
+priv struct TrackedPowerDevice {
+    path: str
+    remote: dbus.Remote
 }
 
-/// Follows UPower's display device, which joins all batteries, and asks the bus to start UPower.
+/// Owns `battery` and `power_devices` in [[bolts.State]]. Make a new one on every connection to the system bus.
+pub struct Battery {
+    priv device: dbus.Remote
+    priv owner: str = ""
+    priv enumerating: u32 = 0
+    priv devices: Vec<TrackedPowerDevice> = []
+    priv shown: Option<bolts.Battery> = .None
+    priv shown_devices: Vec<bolts.PowerDevice> = []
+}
+
+/// Follows UPower's display device, which joins all batteries, tracks individual UPower devices,
+/// and asks the bus to start UPower.
 pub fn Battery.new(mut bus: dbus.Connection) -> Battery fails { dbus.Invalid } {
-    let device = dbus.Remote.new(mut bus, UPOWER, "/org/freedesktop/UPower/devices/DisplayDevice", "org.freedesktop.UPower.Device")?
+    let device = dbus.Remote.new(mut bus, UPOWER, DISPLAY_DEVICE_PATH, UPOWER_DEVICE)?
+    bus.add_match(device_added_rule())?
+    bus.add_match(device_removed_rule())?
     let start = bus.call(dbus.Call {
         to: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus"
         member: "StartServiceByName", body: [.Str(UPOWER.clone()), .Uint32(0)]
@@ -21,31 +37,131 @@ pub fn Battery.new(mut bus: dbus.Connection) -> Battery fails { dbus.Invalid } {
     Battery { device }
 }
 
+/// Stops following UPower and all tracked devices.
+pub fn Battery.close(move b: Battery, mut bus: dbus.Connection) {
+    bus.forget(b.enumerating)
+    bus.remove_match(device_added_rule()) ?? ()
+    bus.remove_match(device_removed_rule()) ?? ()
+    for d in move b.devices { d.remote.close(mut bus) }
+    b.device.close(mut bus)
+}
+
 /// Takes in an event of the connection. Returns whether [[Battery.fill]] gives something else now.
 pub fn Battery.handle(mut b: Battery, mut bus: dbus.Connection, event: dbus.Event, _now: u64) -> bool {
-    if !b.device.handle(mut bus, event) { return false }
+    let display_changed = b.device.handle(mut bus, event)
     // It had the name before the device was there. Now the device speaks.
-    if event is .Signal { .. } && b.device.failure() is .Some(_) { b.device.refresh(mut bus) }
+    if display_changed && event is .Signal { .. } && b.device.failure() is .Some(_) { b.device.refresh(mut bus) }
+
+    let owner_changed = false
+    let current_owner = (b.device.owner() ?? "").to_owned()
+    if current_owner != b.owner {
+        owner_changed = true
+        b.owner = current_owner.clone()
+        b.reset_devices(mut bus)
+        if current_owner != "" { b.enumerate_devices(mut bus, current_owner) }
+    }
+
+    let list_changed = false
+    match event {
+        .Reply { serial, result } if serial != 0 && serial == b.enumerating => {
+            b.enumerating = 0
+            if result is .Ok(body) && body.len() == 1 && body[0].items() is .Some(items) {
+                for item in items {
+                    if item.str() is .Some(path) { b.add_device(mut bus, path.to_owned()) }
+                }
+            }
+            list_changed = true
+        }
+        .Signal { message } if b.owner != "" && message.sender == b.owner && message.path == BATTERY_UPOWER_PATH => {
+            if message.named(UPOWER, "DeviceAdded") && message.signature() == "o" {
+                if message.body[0].str() is .Some(path) {
+                    b.add_device(mut bus, path.to_owned())
+                    list_changed = true
+                }
+            } else if message.named(UPOWER, "DeviceRemoved") && message.signature() == "o" {
+                if message.body[0].str() is .Some(path) {
+                    if b.remove_device(mut bus, path) { list_changed = true }
+                }
+            }
+        }
+        _ => ()
+    }
+
+    let dev_changed = false
+    for dev in mut b.devices {
+        if dev.remote.handle(mut bus, event) {
+            dev_changed = true
+            if event is .Signal { .. } && dev.remote.failure() is .Some(_) {
+                dev.remote.refresh(mut bus)
+            }
+        }
+    }
+
+    if !display_changed && !owner_changed && !list_changed && !dev_changed { return false }
+
     let now = read_battery(b.device)
-    if now == b.shown { return false }
+    let now_devices = b.read_power_devices()
+    if now == b.shown && now_devices == b.shown_devices { return false }
     b.shown = now
+    b.shown_devices = move now_devices
     true
 }
 
-pub fn Battery.fill(b: Battery, mut _pictures: Pictures, mut state: bolts.State) { state.battery = b.shown }
+pub fn Battery.fill(b: Battery, mut _pictures: Pictures, mut state: bolts.State) {
+    state.battery = b.shown
+    state.power_devices = b.shown_devices.clone()
+}
+
+priv fn Battery.reset_devices(mut b: Battery, mut bus: dbus.Connection) {
+    bus.forget(b.enumerating)
+    b.enumerating = 0
+    let old = std.mem.take(mut b.devices)
+    for d in move old { d.remote.close(mut bus) }
+}
+
+priv fn Battery.enumerate_devices(mut b: Battery, mut bus: dbus.Connection, owner: str) {
+    bus.forget(b.enumerating)
+    b.enumerating = bus.call(dbus.Call {
+        to: owner.clone()
+        path: BATTERY_UPOWER_PATH.clone()
+        interface: UPOWER.clone()
+        member: "EnumerateDevices"
+        start: false
+    }) catch { dbus.Invalid { .. } => 0 }
+}
+
+priv fn Battery.add_device(mut b: Battery, mut bus: dbus.Connection, path: str) {
+    if path == "" || path == DISPLAY_DEVICE_PATH { return }
+    if b.devices.len() >= MAX_POWER_DEVICES { return }
+    for d in b.devices { if d.path == path { return } }
+    let remote = dbus.Remote.new(mut bus, UPOWER, path, UPOWER_DEVICE) catch { dbus.Invalid { .. } => return }
+    b.devices.push(TrackedPowerDevice { path: path.clone(), remote })
+}
+
+priv fn Battery.remove_device(mut b: Battery, mut bus: dbus.Connection, path: str) -> bool {
+    let idx = b.devices.find_index({ d => d.path == path }) ?? { return false }
+    let removed = b.devices.remove(idx) catch { std.NotFound { .. } => return false }
+    removed.remote.close(mut bus)
+    true
+}
+
+priv fn Battery.read_power_devices(b: Battery) -> Vec<bolts.PowerDevice> {
+    let out: Vec<bolts.PowerDevice> = []
+    for d in b.devices {
+        if read_power_device(d.path, d.remote) is .Some(pd) { out.push(move pd) }
+    }
+    out.sort_by { a, c =>
+        if a.id < c.id { .Less }
+        else if a.id > c.id { .Greater }
+        else { .Equal }
+    }
+    out
+}
 
 priv fn read_battery(device: dbus.Remote) -> Option<bolts.Battery> {
     if device.failure() is .Some(_) || device.get("IsPresent")?.bool() != .Some(true) { return .None }
     let percent = device.get("Percentage")?.f64()?
-    let state = if device.get("State") is .Some(v) { v.u32() ?? 0 } else { 0 }
-    let charge: bolts.Charge = match state {
-        1 => .Charging
-        // 3 is empty. It is still in use.
-        2 | 3 => .Discharging
-        4 => .Full
-        // 5 waits to be charged and 6 to be used. 0 is unknown.
-        _ => .Waiting
-    }
+    let charge = read_charge(device)
     let minutes: Option<u32> = match charge {
         .Charging => minutes_of(device, "TimeToFull")
         .Discharging => minutes_of(device, "TimeToEmpty")
@@ -53,6 +169,86 @@ priv fn read_battery(device: dbus.Remote) -> Option<bolts.Battery> {
     }
     // Numbers out of range and NaN are converted to the nearest limit or 0.
     .Some(bolts.Battery { percent: std.num.min(percent.round().to_u32(), 100), charge, minutes })
+}
+
+priv fn read_power_device(path: str, device: dbus.Remote) -> Option<bolts.PowerDevice> {
+    if !device.is_ready() || device.failure() is .Some(_) || device.get("IsPresent")?.bool() != .Some(true) { return .None }
+    let dev_type = if device.get("Type") is .Some(v) { v.u32() ?? 0 } else { 0 }
+    // Type 1 is LinePower (AC adapter), not a battery device.
+    if dev_type == 1 { return .None }
+    let raw_percent = if device.get("Percentage") is .Some(v) { v.f64() ?? 0.0 } else { 0.0 }
+    let percent = std.num.min(raw_percent.round().to_u32(), 100)
+    let charge = read_charge(device)
+    let model = if device.get("Model") is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    let native_path = if device.get("NativePath") is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+    let name = if model != "" { model } else if native_path != "" { native_path } else { path_basename(path) }
+    .Some(bolts.PowerDevice {
+        id: path.clone()
+        name
+        kind: power_device_kind(dev_type)
+        percent
+        charge
+    })
+}
+
+priv fn read_charge(device: dbus.Remote) -> bolts.Charge {
+    let state = if device.get("State") is .Some(v) { v.u32() ?? 0 } else { 0 }
+    match state {
+        1 => .Charging
+        // 3 is empty. It is still in use.
+        2 | 3 => .Discharging
+        4 => .Full
+        // 5 waits to be charged and 6 to be used. 0 is unknown.
+        _ => .Waiting
+    }
+}
+
+priv fn power_device_kind(dev_type: u32) -> str {
+    match dev_type {
+        2 => "battery"
+        3 => "ups"
+        4 => "monitor"
+        5 => "mouse"
+        6 => "keyboard"
+        7 => "pda"
+        8 => "phone"
+        9 => "media-player"
+        10 => "tablet"
+        11 => "computer"
+        12 => "gaming-input"
+        13 => "pen"
+        14 => "touchpad"
+        15 => "modem"
+        16 => "network"
+        17 => "headset"
+        18 => "speakers"
+        19 => "headphones"
+        20 => "video"
+        21 => "other-audio"
+        22 => "remote-control"
+        23 => "printer"
+        24 => "scanner"
+        25 => "camera"
+        26 => "wearable"
+        27 => "toy"
+        28 => "bluetooth-generic"
+        _ => ""
+    }
+}
+
+priv fn path_basename(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    if parts.is_empty() { return path.clone() }
+    let last = parts[parts.len() - 1]
+    if last == "" { path.clone() } else { last.clone() }
+}
+
+priv fn device_added_rule() -> dbus.Match {
+    dbus.Match { sender: UPOWER.clone(), path: BATTERY_UPOWER_PATH.clone(), interface: UPOWER.clone(), member: "DeviceAdded" }
+}
+
+priv fn device_removed_rule() -> dbus.Match {
+    dbus.Match { sender: UPOWER.clone(), path: BATTERY_UPOWER_PATH.clone(), interface: UPOWER.clone(), member: "DeviceRemoved" }
 }
 
 /// Rounds up, so that 0 never shows. UPower says 0 if it doesn't know.
