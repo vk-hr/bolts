@@ -1,6 +1,6 @@
 # Config
 
-This is what users write, or will. Bars, popups, panels, overlays, OSD, sliders, text fields, pictures, buttons, workspaces, the window's title, the clock, battery, media, audio, brightness, network, Bluetooth, tray, notifications, apps, clipboard history, `bolts ctl`, and your own state work: see [`examples/shell`](../examples/shell/shell.blood). Lock screen and Polkit come next.
+This is what users write, or will. Bars, popups, panels, overlays, OSD, sliders, text fields, pictures, buttons, workspaces, the window's title, the clock, battery, media, audio, brightness, network, Bluetooth, tray, notifications, apps, clipboard history, Polkit prompts, lock screen, `bolts ctl`, and your own state work: see [`examples/shell`](../examples/shell/shell.blood).
 
 ## Goals
 
@@ -139,8 +139,10 @@ What Bolts can do when a button is clicked, or when `update` calls `cmds.run`:
 | `.LaunchApp { id }` | Launches a `.desktop` application by id |
 | `.CopyClipboard { id }`, `.ClearClipboard` | Copies a clipboard history entry or clears history |
 | `.ToggleOverlay { id }` | Opens or closes a `v.overlay` by id |
+| `.Lock` | Launches `bolts lock` to lock the session |
+| `.RespondPolkit { cookie, accept, password }` | Submits or cancels an active Polkit authorization prompt |
 
-`bolts ctl` sends actions on this same path from the command line (`bolts ctl volume +5%`, `bolts ctl mute`, `bolts ctl brightness -10%`, `bolts ctl toggle launcher`, `bolts ctl action '<json>'`). Lock screen actions come in milestone 4; there will be no action to unlock.
+`bolts ctl` sends actions on this same path from the command line (`bolts ctl volume +5%`, `bolts ctl mute`, `bolts ctl brightness -10%`, `bolts ctl toggle launcher`, `bolts ctl lock`, `bolts ctl action '<json>'`). There is no `unlock` action or subcommand, and `ctl.sock` rejects credential-bearing actions.
 
 An action keeps what you give it, so copy text out of the state with `.clone()`: `.PlayPause { player: p.id.clone() }`. Without that, the compiler says something about `BorrowedWrite`.
 
@@ -161,15 +163,21 @@ clipboard_history = false
 
 [lock]
 background = "/path/to/image.png"
+pam_service = "bolts"         # default: "bolts" (falls back to "login" if unset)
+
+[idle]
+dim_seconds = 0               # 0 disables dimming
+lock_seconds = 0              # 0 disables idle locking
+lock_on_sleep = true          # hold a logind sleep delay inhibitor and lock before suspend
+lock_on_lid = false           # lock when UPower reports the laptop lid closed
 ```
 
-- `polkit_agent` and `[lock]` don't work yet.
 - A service that is switched off gives its name on the bus back at once, so another program can take over. If another program has the name of the notifications, Bolts says so on screen and waits for it.
 - Settings reload without compiling. Bolts notices changes of files that are directly in the config folder.
 - A scheme's path starts at the config folder.
 - A wrong value is reported on screen, and the previous value stays in use.
 - Colors use Base16 names: `base00` to `base0F`. Configs read roles, which map to them: `s.theme.fg()`, `bg()`, `muted()`, `accent()` and `urgent()`.
-- The lock screen reads only this file.
+- The lock screen (`bolts lock`) is a standalone process that reads only `settings.toml` (and its scheme/background) and never loads user config code.
 
 ## Errors
 

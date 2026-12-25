@@ -1,0 +1,181 @@
+/// Holds a `systemd-logind` `sleep` `delay` inhibitor while `idle.lock_on_sleep` is enabled so
+/// `PrepareForSleep(true)` waits until `bolts lock` has acquired the Wayland session lock and drawn
+/// its first frame before suspend proceeds.
+namespace bolts.host
+
+priv const SLEEP_LOCK_TIMEOUT: u64 = 2_000_000_000
+
+@derive(Copy)
+struct SleepInhibitor {
+    enabled: bool = false
+    /// Write end of stdin pipe to `systemd-inhibit ... cat`. Closing it releases the delay lock.
+    hold_fd: i32 = -1
+    /// Read end of `--ready-fd` pipe from `bolts lock` while waiting to release before sleep.
+    ready_fd: i32 = -1
+    ready_deadline: u64 = 0
+}
+
+fn SleepInhibitor.new() -> SleepInhibitor { SleepInhibitor {} }
+
+fn SleepInhibitor.poll_fd(s: SleepInhibitor) -> i32 { s.ready_fd }
+
+fn SleepInhibitor.wake_at(s: SleepInhibitor) -> Option<u64> {
+    if s.ready_fd >= 0 { .Some(s.ready_deadline) } else { .None }
+}
+
+/// Enables or disables holding the sleep delay inhibitor.
+fn SleepInhibitor.set_enabled(mut s: SleepInhibitor, enabled: bool) needs { Native, std.sys.Env, std.sys.ProcSys } {
+    s.enabled = enabled
+    if enabled {
+        if s.hold_fd < 0 && s.ready_fd < 0 { s.acquire() }
+    } else {
+        s.release_all()
+    }
+}
+
+/// Called on `PrepareForSleep(true)`: spawns `bolts lock --config <config> --ready-fd <wfd>` and
+/// delays releasing the sleep inhibitor until `bolts lock` signals readiness or 2 seconds pass.
+fn SleepInhibitor.on_sleep(mut s: SleepInhibitor, config: str, now: u64) needs { Native, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+    if !s.enabled { return }
+    let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "bolts" }
+    let fds: [i32; 2] = [-1, -1]
+    if Native.pipe2(mut fds, O_CLOEXEC | O_NONBLOCK) != 0 {
+        start([exe, "lock", "--config", config.clone()]) catch {
+            std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("Can't start $path: ${kind.message()}")
+        }
+        s.release_hold()
+        return
+    }
+    // Spawn `bolts lock` with `fds[1]` duped onto fd 3 (no O_CLOEXEC) as `--ready-fd 3`.
+    let cmd: Vec<str> = [exe, "lock", "--config", config.clone(), "--ready-fd", "3"]
+    let spawned = spawn_lock_with_ready_fd(cmd, fds[1])
+    let _ = Native.close(fds[1])
+    if !spawned {
+        let _ = Native.close(fds[0])
+        s.release_hold()
+        return
+    }
+    if s.ready_fd >= 0 { let _ = Native.close(s.ready_fd) }
+    s.ready_fd = fds[0]
+    s.ready_deadline = now + SLEEP_LOCK_TIMEOUT
+}
+
+/// Called on `PrepareForSleep(false)` (resumed from sleep): re-acquires the delay inhibitor.
+fn SleepInhibitor.on_resume(mut s: SleepInhibitor) needs { Native, std.sys.Env, std.sys.ProcSys } {
+    s.close_ready()
+    if s.enabled && s.hold_fd < 0 { s.acquire() }
+}
+
+/// Called when `ready_fd` is readable: `bolts lock` signaled ready (or exited), so release the
+/// delay inhibitor so suspend proceeds immediately.
+fn SleepInhibitor.hear(mut s: SleepInhibitor) needs { Native } {
+    if s.ready_fd < 0 { return }
+    let buf: [u8; 16] = [0; 16]
+    let _ = Native.read(s.ready_fd, mut buf)
+    s.close_ready()
+    s.release_hold()
+}
+
+/// Releases the delay inhibitor if `bolts lock` did not signal within the 2-second deadline.
+fn SleepInhibitor.expire(mut s: SleepInhibitor, now: u64) needs { Native } {
+    if s.ready_fd >= 0 && now >= s.ready_deadline {
+        s.close_ready()
+        s.release_hold()
+    }
+}
+
+fn SleepInhibitor.close(mut s: SleepInhibitor) needs { Native } { s.release_all() }
+
+priv fn SleepInhibitor.release_all(mut s: SleepInhibitor) needs { Native } {
+    s.close_ready()
+    s.release_hold()
+}
+
+priv fn SleepInhibitor.close_ready(mut s: SleepInhibitor) needs { Native } {
+    if s.ready_fd >= 0 {
+        let _ = Native.close(s.ready_fd)
+        s.ready_fd = -1
+    }
+}
+
+priv fn SleepInhibitor.release_hold(mut s: SleepInhibitor) needs { Native } {
+    if s.hold_fd >= 0 {
+        let _ = Native.close(s.hold_fd)
+        s.hold_fd = -1
+    }
+}
+
+priv fn SleepInhibitor.acquire(mut s: SleepInhibitor) needs { Native, std.sys.Env, std.sys.ProcSys } {
+    let fds: [i32; 2] = [-1, -1]
+    if Native.pipe2(mut fds, O_CLOEXEC) != 0 { return }
+    let argv: Vec<str> = [
+        "systemd-inhibit"
+        "--what=sleep"
+        "--who=bolts"
+        "--why=Lock screen before suspend"
+        "--mode=delay"
+        "cat"
+    ]
+    let ok = spawn_with_stdin_fd(argv, fds[0])
+    let _ = Native.close(fds[0])
+    if ok { s.hold_fd = fds[1] } else { let _ = Native.close(fds[1]) }
+}
+
+priv fn spawn_with_stdin_fd(argv: Vec<str>, stdin_fd: i32) -> bool needs { Native, std.sys.Env, std.sys.ProcSys } {
+    let environment: Vec<str> = ["${v.0}=${v.1}" for v in std.sys.Env.vars()]
+    let pid = std.sys.SpawnPid { value: 0 }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attributes = std.sys.SpawnAttrs { words: [0; 48] }
+    let blocked = std.sys.SigSet { words: [0; 16] }
+    let defaults = std.sys.SigSet { words: [0; 16] }
+    defaults.words[0] = 1 << 16 | 1 << 12
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let _ = std.sys.ProcSys.attrs_init(mut attributes)
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attributes) }
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attributes, mut blocked)
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attributes, mut defaults)
+    let _ = std.sys.ProcSys.attrs_flags(mut attributes, std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSID)
+
+    let code: i32 = 0
+    if code == 0 { code = std.sys.ProcSys.actions_dup(mut actions, stdin_fd, 0) }
+    if code == 0 { code = std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", 1, 0) }
+    if code == 0 { code = std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", 1, 0) }
+    if code == 0 { code = Native.actions_close_from(mut actions, 3) }
+    if code == 0 {
+        code = std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .Some(attributes), argv, environment) catch {
+            std.os.Errno { code: e } => e
+        }
+    }
+    code == 0
+}
+
+priv fn spawn_lock_with_ready_fd(argv: Vec<str>, ready_write_fd: i32) -> bool needs { Native, std.sys.Env, std.sys.ProcSys } {
+    let environment: Vec<str> = ["${v.0}=${v.1}" for v in std.sys.Env.vars()]
+    let pid = std.sys.SpawnPid { value: 0 }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attributes = std.sys.SpawnAttrs { words: [0; 48] }
+    let blocked = std.sys.SigSet { words: [0; 16] }
+    let defaults = std.sys.SigSet { words: [0; 16] }
+    defaults.words[0] = 1 << 16 | 1 << 12
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let _ = std.sys.ProcSys.attrs_init(mut attributes)
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attributes) }
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attributes, mut blocked)
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attributes, mut defaults)
+    let _ = std.sys.ProcSys.attrs_flags(mut attributes, std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSID)
+
+    let code: i32 = 0
+    if code == 0 { code = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", 0, 0) }
+    if code == 0 { code = std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", 1, 0) }
+    if code == 0 { code = std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", 1, 0) }
+    if code == 0 { code = std.sys.ProcSys.actions_dup(mut actions, ready_write_fd, 3) }
+    if code == 0 { code = Native.actions_close_from(mut actions, 4) }
+    if code == 0 {
+        code = std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .Some(attributes), argv, environment) catch {
+            std.os.Errno { code: e } => e
+        }
+    }
+    code == 0
+}

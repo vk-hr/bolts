@@ -96,7 +96,7 @@ fn Services.wake(mut s: Services, now: u64) needs { Native, std.os.Libc, std.sys
         s.battery = started("battery", try { bolts.services.Battery.new(mut s.system.connection)? })
         s.network = started("network", try { bolts.services.Network.new(mut s.system.connection)? })
         s.bluetooth = started("bluetooth", try { bolts.services.Bluetooth.new(mut s.system.connection)? })
-        s.logind = started("session", try { bolts.services.Session.new(mut s.system.connection)? })
+        s.logind = started("session", try { bolts.services.Session.new(mut s.system.connection, s.session_id)? })
         s.start_system()
     }
     if s.session.connect(now) {

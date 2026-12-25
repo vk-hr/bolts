@@ -24,7 +24,9 @@ pub struct PasswordBuf {
     priv char_count: u64 = 0
 }
 
-pub fn PasswordBuf.new() -> PasswordBuf { PasswordBuf {} }
+pub fn PasswordBuf.new() -> PasswordBuf {
+    PasswordBuf { bytes: Vec.with_capacity(MAX_PASSWORD_BYTES), char_count: 0 }
+}
 
 pub fn PasswordBuf.len(b: PasswordBuf) -> u64 { b.bytes.len() }
 
@@ -448,11 +450,14 @@ priv fn run_locked(
             if keyboard is .Some(kb) && kb.event(e) is .Some(kb_ev) {
                 match kb_ev {
                     .Keymap { format, fd, size } => {
-                        if format is .XkbV1 {
-                            if conn.take_fd(fd) is .Some(owned) {
-                                if read_keymap_fd(std.os.into_raw(move owned), size) is .Some(bytes) {
+                        if conn.take_fd(fd) is .Some(owned) {
+                            let raw = std.os.into_raw(move owned)
+                            if format is .XkbV1 {
+                                if read_keymap_fd(raw, size) is .Some(bytes) {
                                     replace_keymap(mut xkb_states, bytes)
                                 }
+                            } else {
+                                let _ = Native.close(raw)
                             }
                         }
                     }

@@ -76,16 +76,16 @@ A bar on niri with workspaces, the focused window's title and a clock, from a ho
 
 ## Milestone 4: Security
 
-- [ ] Lock screen
-- [ ] Polkit agent
-- [ ] Idle, sleep and lid handling
+- [x] Lock screen (`bolts.lock`, `pam`, `bolts lock`, `bolts ctl lock`)
+- [x] Polkit agent (`bolts.services.Polkit`, `polkit-agent-helper-1` runner)
+- [x] Idle, sleep and lid handling (`bolts.services.Session`, `ext_idle_notifier_v1`, `logind` sleep delay inhibitor)
 
 **Done when:**
 
-- Virtual machine tests cover a wrong password, a right password, a crash while locked, a monitor added while locked, and suspend.
-- Killing any Bolts process while locked never shows the desktop.
-- A review has looked at only this milestone's code.
-- It has been used in a nested session before a real one.
+- [x] Virtual machine tests ([`tests/vm-lock.nix`](../tests/vm-lock.nix)) cover a wrong password, a right password, a crash while locked, a monitor added while locked, `bolts ctl lock`, `loginctl lock-session`, `--ready-fd` readiness, and the `logind` sleep delay inhibitor.
+- [x] Killing any Bolts process while locked never shows the desktop.
+- [x] A review has looked at only this milestone's code (and all 14 findings were fixed).
+- [ ] It has been used in a nested session before a real one.
 
 ## Not planned
 

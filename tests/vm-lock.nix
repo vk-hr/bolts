@@ -23,17 +23,20 @@ pkgs.testers.runNixOSTest {
 
     environment.systemPackages = [
       bolts
-      pkgs.sway-unwrapped
+      pkgs.sway
+      pkgs.swaybg
       pkgs.grim
       pkgs.imagemagick
       pkgs.wtype
       pkgs.dbus
       pkgs.mesa
       pkgs.jq
+      pkgs.python3
     ];
   };
 
   testScript = ''
+    import shlex
     import time
 
     VK_ICD = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json"
@@ -51,7 +54,7 @@ pkgs.testers.runNixOSTest {
         )
 
     def as_alice(cmd):
-        return machine.succeed(f"su - alice -c {cmd!r}")
+        return machine.succeed(f"su - alice -c {shlex.quote(cmd)}")
 
     def green_pct(runtime_dir, wayland_display, swaysock, output):
         env = alice_env(runtime_dir, wayland_display, swaysock)
@@ -62,13 +65,14 @@ pkgs.testers.runNixOSTest {
         ).strip()
         return float(out)
 
-    def wait_until(pred, timeout=15.0, interval=0.25, desc="condition"):
+    def wait_until(pred, timeout=15.0, interval=0.25, desc="condition", on_fail=None):
         deadline = time.time() + timeout
         while time.time() < deadline:
             if pred():
                 return
             time.sleep(interval)
-        raise Exception(f"Timed out waiting for: {desc}")
+        extra = f"\n{on_fail()}" if on_fail else ""
+        raise Exception(f"Timed out waiting for: {desc}{extra}")
 
     def start_sway(runtime_dir, swaysock):
         machine.succeed(
@@ -92,6 +96,7 @@ pkgs.testers.runNixOSTest {
             lambda: green_pct(runtime_dir, wayland_display, swaysock, "HEADLESS-1") > 90.0,
             timeout=15.0,
             desc="HEADLESS-1 shows #00ff00 desktop",
+            on_fail=lambda: f"green={green_pct(runtime_dir, wayland_display, swaysock, 'HEADLESS-1')} log={machine.execute(f'cat {runtime_dir}/sway.log')[1]}",
         )
         return wayland_display
 
@@ -99,13 +104,12 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("systemd-logind.service")
     machine.wait_until_succeeds("loginctl list-sessions --no-legend | grep -q alice")
 
-    machine.succeed(
-        f"""cat > {SWAY_CONF} <<'EOF'
-output * bg #00ff00 solid_color
-output HEADLESS-1 resolution 800x600 position 0,0
-xwayland disable
-EOF"""
+    sway_cfg = (
+        "output * bg #00ff00 solid_color\n"
+        "output HEADLESS-1 resolution 800x600 position 0,0\n"
+        "xwayland disable\n"
     )
+    machine.succeed(f"printf '%s' {shlex.quote(sway_cfg)} > {SWAY_CONF}")
 
     # --- Session 1: wrong password, monitor added while locked, right password, crash while locked ---
     rt1 = "/tmp/bolts-rt1"
@@ -115,7 +119,7 @@ EOF"""
 
     # 1. Wrong password: start bolts lock, verify desktop hidden, enter wrong password, stays locked.
     as_alice(
-        f"({env1} bolts lock > {rt1}/lock.log 2>&1; echo $? > {rt1}/lock.rc) &"
+        f"({env1} bolts lock > {rt1}/lock.log 2>&1; echo $? > {rt1}/lock.rc) </dev/null >/dev/null 2>&1 &"
     )
     wait_until(
         lambda: green_pct(rt1, wd1, sock1, "HEADLESS-1") < 0.1,
@@ -165,9 +169,9 @@ EOF"""
         timeout=15.0,
         desc="HEADLESS-1 locked before kill -9",
     )
-    machine.succeed("pkill -9 -u alice -f bolts")
+    machine.succeed("pkill -9 -u alice -x bolts")
     time.sleep(1.0)
-    assert machine.execute("pgrep -u alice -f bolts")[0] != 0, "bolts process still running after kill -9"
+    assert machine.execute("pgrep -u alice -x bolts")[0] != 0, "bolts process still running after kill -9"
     assert green_pct(rt1, wd1, sock1, "HEADLESS-1") < 0.1, "Desktop revealed after kill -9 on HEADLESS-1!"
     assert green_pct(rt1, wd1, sock1, "HEADLESS-2") < 0.1, "Desktop revealed after kill -9 on HEADLESS-2!"
 
@@ -175,46 +179,84 @@ EOF"""
     machine.execute("pkill -9 -u alice sway")
     time.sleep(0.5)
 
-    # --- Session 2: bolts ctl lock and systemd-logind Session.Lock / PrepareForSleep ---
+    # --- Session 2: sleep delay inhibitor, --ready-fd, bolts ctl lock, and logind Session.Lock ---
     rt2 = "/tmp/bolts-rt2"
     sock2 = f"{rt2}/sway.sock"
     wd2 = start_sway(rt2, sock2)
     env2 = alice_env(rt2, wd2, sock2)
     cfg2 = f"{rt2}/config"
+    alice_sid = machine.succeed("loginctl list-sessions --no-legend | awk '/alice/{print $1; exit}'").strip()
+    assert alice_sid, "alice logind session id not found"
     as_alice(f"{env2} bolts init --config {cfg2}")
-    as_alice(f"{env2} XDG_CACHE_HOME={rt2}/cache bolts run --config {cfg2} > {rt2}/bolts.log 2>&1 &")
+    as_alice(
+        f"{env2} XDG_SESSION_ID={alice_sid} XDG_CACHE_HOME={rt2}/cache "
+        f"bolts run --config {cfg2} > {rt2}/bolts.log 2>&1 &"
+    )
     wait_until(
         lambda: machine.execute(f"test -S {rt2}/bolts/ctl.sock")[0] == 0,
         timeout=30.0,
         desc="bolts ctl.sock ready",
     )
 
-    # 5a. `bolts ctl lock` locks the session cleanly.
+    # 5a. Sleep delay inhibitor is held in systemd-logind while lock_on_sleep = true.
+    wait_until(
+        lambda: "bolts" in machine.succeed("systemd-inhibit --list --no-legend"),
+        timeout=15.0,
+        desc="systemd-logind sleep delay inhibitor held by bolts",
+    )
+    inhibit_list = machine.succeed("systemd-inhibit --list --no-legend")
+    assert any("bolts" in line and "sleep" in line and "delay" in line for line in inhibit_list.splitlines()), (
+        f"Expected bolts sleep delay inhibitor in:\n{inhibit_list}"
+    )
+
+    # 5b. `bolts ctl lock` locks the session cleanly.
     as_alice(f"{env2} bolts ctl lock")
     wait_until(
         lambda: green_pct(rt2, wd2, sock2, "HEADLESS-1") < 0.1,
         timeout=15.0,
         desc="HEADLESS-1 locked via bolts ctl lock",
     )
+    time.sleep(0.5)
     as_alice(f"{env2} wtype -s 50 'correct-horse-battery-staple' -k Return")
     wait_until(
         lambda: green_pct(rt2, wd2, sock2, "HEADLESS-1") > 80.0,
         timeout=15.0,
         desc="HEADLESS-1 unlocked after bolts ctl lock",
+        on_fail=lambda: f"green={green_pct(rt2, wd2, sock2, 'HEADLESS-1')} procs={machine.execute('pgrep -a bolts')[1]} log={machine.execute(f'cat {rt2}/bolts.log')[1]}",
     )
 
-    # 5b. systemd-logind Lock signal (same system-bus session path as PrepareForSleep) locks cleanly.
-    machine.succeed("loginctl lock-sessions")
+    # 5c. systemd-logind Lock signal for alice's session locks cleanly.
+    machine.succeed(f"loginctl lock-session {alice_sid}")
     wait_until(
         lambda: green_pct(rt2, wd2, sock2, "HEADLESS-1") < 0.1,
         timeout=15.0,
-        desc="HEADLESS-1 locked via loginctl lock-sessions",
+        desc="HEADLESS-1 locked via loginctl lock-session",
     )
+    time.sleep(0.5)
     as_alice(f"{env2} wtype -s 50 'correct-horse-battery-staple' -k Return")
     wait_until(
         lambda: green_pct(rt2, wd2, sock2, "HEADLESS-1") > 80.0,
         timeout=15.0,
         desc="HEADLESS-1 unlocked after logind lock",
+    )
+
+    # 5d. `bolts lock --ready-fd N` signals byte 1 only after the lock surface is drawn.
+    ready_py = (
+        f"import os, subprocess; r, w = os.pipe(); "
+        f"p = subprocess.Popen(['bolts', 'lock', '--config', {cfg2!r}, '--ready-fd', str(w)], "
+        f"pass_fds=(w,), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        f"os.close(w); b = os.read(r, 1); os.close(r); "
+        f"assert b == b'\\x01', f'got {{b!r}}'; print(b[0])"
+    )
+    ready_out = as_alice(f"{env2} python3 -c {shlex.quote(ready_py)}").strip()
+    assert ready_out == "1", f"Expected ready byte 1, got {ready_out!r}"
+    assert green_pct(rt2, wd2, sock2, "HEADLESS-1") < 0.1, "Desktop still visible after --ready-fd signaled!"
+    time.sleep(0.3)
+    as_alice(f"{env2} wtype -s 50 'correct-horse-battery-staple' -k Return")
+    wait_until(
+        lambda: green_pct(rt2, wd2, sock2, "HEADLESS-1") > 80.0,
+        timeout=15.0,
+        desc="HEADLESS-1 unlocked after --ready-fd lock",
     )
   '';
 }

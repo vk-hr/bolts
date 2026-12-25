@@ -124,7 +124,7 @@ int32_t bolts_pam_file_is_regular(
     if (memchr(dir, '\0', dir_len) != NULL) {
         return 0;
     }
-    if (dir_len + 1 + service_len + 1 > BOLTS_PAM_MAX_PATH_LEN) {
+    if (dir_len >= BOLTS_PAM_MAX_PATH_LEN || dir_len + 1 + service_len + 1 > BOLTS_PAM_MAX_PATH_LEN) {
         return 0;
     }
 
@@ -142,7 +142,7 @@ int32_t bolts_pam_file_is_regular(
     if (stat(path, &st) != 0) {
         return 0;
     }
-    return S_ISREG(st.st_mode) ? 1 : 0;
+    return (S_ISREG(st.st_mode) && access(path, R_OK) == 0) ? 1 : 0;
 }
 
 int32_t bolts_pam_current_user(uint8_t *out_buf, size_t out_cap) {

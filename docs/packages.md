@@ -21,7 +21,7 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 | [`xkb`](../pkg/xkb/README.md) | Keymaps and key input, over xkbcommon | C: `libxkbcommon` | 3 |
 | [`xdg`](../pkg/xdg/README.md) | Icon themes, desktop entries and fuzzy app search | `std` | 2 (icons), 3 (apps) |
 | [`pipewire`](../pkg/pipewire/README.md) | Devices, volume, mute and streams in pure Blood. No audio processing | `std` | 3 |
-| `pam` | Password checks on a separate thread | C: `libpam` | 4 |
+| [`pam`](../pkg/pam/README.md) | Password checks on a separate thread | C: `libpam` | 4 |
 
 ## Bolts itself
 
@@ -38,7 +38,7 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 | `bolts.windows` | Layer-shell windows, their input and when to draw them | `bolts.gfx`, `wayland.libwayland` |
 | `bolts.supervisor` | Watches and builds the config, and keeps the shell running | `bolts.control` |
 | `bolts.control` | The messages between the supervisor and the shell. No I/O | None |
-| `bolts.cli` | The `bolts` program: `run`, `check`, `init` and `ctl`. `run` is the supervisor, and starts the same program again as the shell | `bolts.glue`, `bolts.host`, `bolts.supervisor` |
+| `bolts.cli` | The `bolts` program: `run`, `check`, `init`, `ctl` and `lock`. `run` is the supervisor, and starts the same program again as the shell; `lock` runs `bolts.lock` directly | `bolts.glue`, `bolts.host`, `bolts.lock`, `bolts.supervisor` |
 | `bolts.lock` | The lock screen. Does not depend on `bolts.host` | `bolts.gfx`, `wayland.libwayland`, `xkb`, `pam` |
 
 ## Pinned copy of `ui`

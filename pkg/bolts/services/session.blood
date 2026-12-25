@@ -24,12 +24,15 @@ pub enum SessionEvent {
 pub struct Session {
     priv login1_owner: str = ""
     priv finding_login1: u32 = 0
+    priv session_id: str = ""
+    priv finding_session: u32 = 0
+    priv session_path: str = ""
     priv upower: dbus.Remote
     priv lid_closed: Option<bool> = .None
 }
 
 /// Starts following `org.freedesktop.login1` and `org.freedesktop.UPower` on the system bus.
-pub fn Session.new(mut bus: dbus.Connection) -> Session fails { dbus.Invalid } {
+pub fn Session.new(mut bus: dbus.Connection, session_id: str = "") -> Session fails { dbus.Invalid } {
     let upower = dbus.Remote.new(mut bus, UPOWER, UPOWER_PATH, UPOWER)?
     bus.add_match(login1_owner_rule())?
     bus.add_match(login1_sleep_rule())?
@@ -38,12 +41,13 @@ pub fn Session.new(mut bus: dbus.Connection) -> Session fails { dbus.Invalid } {
         to: DBUS_NAME.clone(), path: DBUS_PATH.clone(), interface: DBUS_NAME.clone()
         member: "GetNameOwner", body: [.Str(LOGIN1.clone())]
     })?
-    Session { finding_login1, upower }
+    Session { finding_login1, session_id: session_id.clone(), upower }
 }
 
 /// Stops following `logind` and `UPower` and removes match rules.
 pub fn Session.close(move s: Session, mut bus: dbus.Connection) {
     bus.forget(s.finding_login1)
+    bus.forget(s.finding_session)
     bus.remove_match(login1_owner_rule()) ?? ()
     bus.remove_match(login1_sleep_rule()) ?? ()
     bus.remove_match(login1_lock_rule()) ?? ()
@@ -72,11 +76,22 @@ pub fn Session.handle(mut s: Session, mut bus: dbus.Connection, event: dbus.Even
         .Reply { serial, result } if serial == s.finding_login1 => {
             s.finding_login1 = 0
             s.login1_owner = match result { .Ok(body) if body.len() == 1 => (body[0].str() ?? "").to_owned(), _ => "" }
+            s.query_session_path(mut bus)
+            .None
+        }
+        .Reply { serial, result } if serial == s.finding_session => {
+            s.finding_session = 0
+            s.session_path = match result {
+                .Ok(body) if body.len() == 1 => match body[0] { .Path { value } => value.clone(), _ => "" }
+                _ => ""
+            }
             .None
         }
         .Signal { message } if message.sender == DBUS_NAME && message.named(DBUS_NAME, "NameOwnerChanged") => {
             if message.signature() == "sss" && message.body[0].str() == .Some(LOGIN1) {
                 s.login1_owner = (message.body[2].str() ?? "").to_owned()
+                s.session_path = ""
+                s.query_session_path(mut bus)
             }
             .None
         }
@@ -84,12 +99,21 @@ pub fn Session.handle(mut s: Session, mut bus: dbus.Connection, event: dbus.Even
             if message.path == LOGIN1_PATH && message.named(LOGIN1_MANAGER, "PrepareForSleep") && message.signature() == "b" {
                 if message.body[0].bool() is .Some(going) { return .Some(.PrepareForSleep { going }) }
             } else if message.named(LOGIN1_SESSION, "Lock") && message.signature() == "" {
-                return .Some(.Lock)
+                if s.session_path == "" || message.path == s.session_path { return .Some(.Lock) }
             }
             .None
         }
         _ => .None
     }
+}
+
+priv fn Session.query_session_path(mut s: Session, mut bus: dbus.Connection) {
+    if s.login1_owner == "" || s.session_id == "" { return }
+    bus.forget(s.finding_session)
+    s.finding_session = bus.call(dbus.Call {
+        to: s.login1_owner.clone(), path: LOGIN1_PATH.clone(), interface: LOGIN1_MANAGER.clone()
+        member: "GetSession", body: [.Str(s.session_id.clone())]
+    }) catch { dbus.Invalid { .. } => 0 }
 }
 
 priv fn login1_owner_rule() -> dbus.Match {

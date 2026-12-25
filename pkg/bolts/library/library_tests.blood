@@ -286,7 +286,7 @@ priv fn example(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Fs, std.sys.Proc
     let _ = l.open([], [], state())?
     assert l.draw("eDP-1:top")?.words() == ["1", "web", "A window", "Terminal", "13:05"]
     assert l.click("eDP-1:top", "13:05")?.surfaces.len() == 2
-    assert l.draw("eDP-1:top/=clock")?.words() == ["Thursday, 01 January 1970", "Calendar"]
+    assert l.draw("eDP-1:top/=clock")?.words() == ["Thursday, 01 January 1970", "Calendar", "Lock"]
 
     // With something from each service.
     let s = state()

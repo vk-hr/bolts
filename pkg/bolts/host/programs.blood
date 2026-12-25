@@ -3,7 +3,6 @@ namespace bolts.host
 
 const SIGPIPE: i32 = 13
 const SIGCHLD: i32 = 17
-const WNOHANG: i32 = 1
 
 /// Has the kernel forget children when they end, since nobody waits for them, and ignores SIGPIPE
 /// so broken pipes never terminate the shell. Call it once.
@@ -12,25 +11,10 @@ fn forget_children() needs { std.sys.ProcSys } {
     let _ = std.sys.ProcSys.signal(SIGPIPE, std.sys.SIG_IGN)
 }
 
-/// Returns whether a child process spawned by us is still running, reaping it non-blockingly if it exited.
-fn is_child_alive(pid: i32) -> bool needs { std.sys.ProcSys } {
-    if pid <= 0 { return false }
-    let status = std.sys.SpawnStatus { value: 0 }
-    let waited = std.sys.ProcSys.wait(pid, mut status, WNOHANG) catch {
-        std.os.Errno { .. } => return std.sys.ProcSys.kill(pid, 0) == 0
-    }
-    waited == 0
-}
-
 /// Starts a program: its name, looked up in `$PATH`, and its arguments. It gets a session of its own
 /// and none of our descriptors, so it outlives us. With our stderr it would end when it writes there
 /// after we are gone.
 fn start(command: Vec<str>) needs { Native, std.sys.Env, std.sys.ProcSys } fails { std.sys.IoError } {
-    let _ = start_pid(command)?
-}
-
-/// Like [[start]], returning the spawned process id.
-fn start_pid(command: Vec<str>) -> i32 needs { Native, std.sys.Env, std.sys.ProcSys } fails { std.sys.IoError } {
     let program = command.get(0) catch { std.NotFound { .. } => fail std.sys.io(.Invalid, "an empty command") }
     let environment: Vec<str> = ["${v.0}=${v.1}" for v in std.sys.Env.vars()]
     let pid = std.sys.SpawnPid { value: 0 }
@@ -53,5 +37,4 @@ fn start_pid(command: Vec<str>) -> i32 needs { Native, std.sys.Env, std.sys.Proc
     if code == 0 { code = Native.actions_close_from(mut actions, 3) }
     if code == 0 { code = std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attributes), command, environment) catch { std.os.Errno { code: e } => e } }
     if code != 0 { fail std.sys.io_of(code, program) }
-    pid.value
 }

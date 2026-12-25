@@ -13,6 +13,10 @@ test "arguments" {
     assert parse(["lock", "--config", "x", "--ready-fd", "4"]) == .Some(Args { command: "lock", config: .Some("x"), ready_fd: .Some(4) })
     assert parse(["lock", "--ready-fd", "4", "--config", "x"]) == .Some(Args { command: "lock", config: .Some("x"), ready_fd: .Some(4) })
     assert parse(["lock", "--ready-fd", "-1"]) == .None
+    assert parse(["lock", "--ready-fd", "0"]) == .None
+    assert parse(["lock", "--ready-fd", "1"]) == .None
+    assert parse(["lock", "--ready-fd", "2"]) == .None
+    assert parse(["lock", "--ready-fd", "3"]) == .Some(Args { command: "lock", ready_fd: .Some(3) })
     assert parse(["lock", "--ready-fd", "abc"]) == .None
     assert parse(["lock", "--ready-fd"]) == .None
 }

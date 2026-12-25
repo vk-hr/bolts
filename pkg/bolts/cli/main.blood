@@ -40,7 +40,7 @@ fn parse(args: [str]) -> Option<Args> {
             let fd = std.num.parse_u64(args[i + 1]) catch {
                 std.Malformed { .. } | std.Overflow { .. } => return .None
             }
-            if fd > 2_147_483_647 { return .None }
+            if fd < 3 || fd > 2_147_483_647 { return .None }
             out.ready_fd = .Some(fd.to_i32())
             i += 2
         } else {

@@ -45,7 +45,21 @@ test "ctl.sock creates mode 0600 socket, checks SO_PEERCRED UID, and dispatches 
             let text = resp.to_str() ?? ""
             assert text.starts_with("{\"ok\":false,\"error\":")
         }
-        assert actions.pop_front() is .None
+        assert actions.is_empty()
+
+        // Credential-bearing actions are rejected on ctl.sock.
+        {
+            let client = std.sys.Unix.connect(path)?
+            defer std.sys.Net.close_quiet(move client)
+            srv.accept_all(300)
+            let line = "${std.json.encode(bolts.Action.RespondPolkit { cookie: "c", accept: true, password: "pw" })}\n"
+            std.sys.Net.send(client, std.bytes.of_str(line))?
+            srv.hear_clients([true], mut actions)
+            let resp = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(client, mut resp, 256)?
+            assert (resp.to_str() ?? "").starts_with("{\"ok\":false,\"error\":")
+        }
+        assert actions.is_empty()
 
         // SO_PEERCRED UID mismatch is rejected.
         let (a, b) = std.sys.Unix.pair()?

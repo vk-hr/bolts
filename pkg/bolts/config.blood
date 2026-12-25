@@ -332,6 +332,11 @@ priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, dr
         }
     }
     c.drawn = move all
+    let stale_fields: Vec<str> = []
+    for fid in c.fields.keys_view() {
+        if !any_has_field(c.drawn, fid) { stale_fields.push(fid.clone()) }
+    }
+    for fid in stale_fields { c.clear_field(fid) }
     c.sync_highlights()
     c.settle(host)
 }

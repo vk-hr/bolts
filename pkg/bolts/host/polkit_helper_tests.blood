@@ -60,7 +60,7 @@ fi"#)?
     }
 }
 
-test "PolkitHelper enforces 30s timeout and respects BOLTS_POLKIT_HELPER" {
+test "PolkitHelper enforces 30s timeout, validates usernames, and caps password size" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
         let t = std.r#test.TempDir.with_prefix("pk")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -77,9 +77,19 @@ test "PolkitHelper enforces 30s timeout and respects BOLTS_POLKIT_HELPER" {
         assert h.expire(now + POLKIT_HELPER_TIMEOUT) == .Some(HelperOutcome { cookie: "c-timeout", ok: false })
         assert h.poll_fd() == -1
 
-        // BOLTS_POLKIT_HELPER override resolution.
-        assert find_polkit_helper_from(.Some(fast.clone())) == .Some(fast.clone())
-        assert find_polkit_helper_from(.Some("${t.path()}/missing-helper")) is .None
+        // Rejects option-like or malformed usernames before spawning.
+        assert !is_safe_helper_user("")
+        assert !is_safe_helper_user("-flag")
+        assert !is_safe_helper_user("alice bob")
+        assert !is_safe_helper_user("alice/root")
+        assert is_safe_helper_user("alice")
+        assert is_safe_helper_user("1000")
+        assert is_safe_helper_user("user.name_1-a")
+        assert h.start_with(fast, HelperRequest { cookie: "c-bad-user", user: "-root", password: "pw" }, now) == .Some(HelperOutcome { cookie: "c-bad-user", ok: false })
+
+        // Rejects oversized passwords (> 4096 bytes) without spawning.
+        let huge = std.text.repeat("a", 4097)
+        assert h.start_with(fast, HelperRequest { cookie: "c-huge", user: "alice", password: huge }, now) == .Some(HelperOutcome { cookie: "c-huge", ok: false })
 
         // Fast helper succeeds via start_with.
         assert h.start_with(fast, HelperRequest { cookie: "c-env", user: "alice", password: "pw" }, now) is .None

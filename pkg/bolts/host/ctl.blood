@@ -181,6 +181,9 @@ priv fn handle_ctl_line(fd: i32, line: [u8], mut actions: std.VecDeque<bolts.Act
     let decoded = try { Result<bolts.Action, str>.Ok(std.json.decode_bytes<bolts.Action>(line)?) }
         catch { bad => Result<bolts.Action, str>.Err("$bad") }
     match decoded {
+        .Ok(.RespondPolkit { .. }) | .Ok(.ConnectWifi { password: .Some(_), .. }) => {
+            ctl_reply_err(fd, "credential actions are not accepted on ctl.sock")
+        }
         .Ok(action) => {
             actions.push_back(move action)
             let resp = "${std.json.encode(CtlOk { ok: true })}\n"

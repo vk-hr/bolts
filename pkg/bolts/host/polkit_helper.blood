@@ -48,25 +48,29 @@ fn PolkitHelper.poll_fd(h: PolkitHelper) -> i32 {
     if h.active is .Some(a) { a.stdout_fd } else { -1 }
 }
 
+/// Returns the cookie of the active helper, if any.
+fn PolkitHelper.active_cookie(h: PolkitHelper) -> Option<str> {
+    if h.active is .Some(a) { .Some(a.cookie.clone()) } else { .None }
+}
+
 /// Returns the deadline of the active helper, if any.
 fn PolkitHelper.wake_at(h: PolkitHelper) -> Option<u64> {
     if h.active is .Some(a) { .Some(a.deadline) } else { .None }
 }
 
-/// Locates `polkit-agent-helper-1`, checking `$BOLTS_POLKIT_HELPER` first.
-fn find_polkit_helper() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    find_polkit_helper_from(std.sys.Env.var("BOLTS_POLKIT_HELPER"))
-}
+priv const MAX_HELPER_PASSWORD: u64 = 4096
 
-fn find_polkit_helper_from(env_override: Option<str>) -> Option<str> needs { std.sys.Fs } {
-    if env_override is .Some(custom) && !custom.is_empty() {
-        if std.sys.Fs.exists(custom) ?? false { return .Some(custom.clone()) }
-        return .None
-    }
+/// Locates `polkit-agent-helper-1` from fixed root-owned system paths (no env-var override).
+fn find_polkit_helper() -> Option<str> needs { std.sys.Fs } {
     for path in HELPER_PATHS {
-        if std.sys.Fs.exists(path) ?? false { return .Some(path.clone()) }
+        if is_trusted_helper_file(path) { return .Some(path.clone()) }
     }
     .None
+}
+
+priv fn is_trusted_helper_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File && (st.mode & 0o022) == 0 && (st.mode & 0o111) != 0
 }
 
 /// Starts `polkit-agent-helper-1` for `req.user`, writes `cookie\npassword\n` to stdin, closes stdin,
@@ -93,7 +97,9 @@ fn PolkitHelper.start_with(mut h: PolkitHelper, helper: str, req: HelperRequest,
     let payload: Vec<u8> = []
     defer wipe_bytes(mut payload)
 
-    if !is_safe_helper_arg(req.cookie) || !is_safe_helper_arg(req.user) || has_newline_or_nul(req.password) {
+    if !is_safe_helper_arg(req.cookie) || !is_safe_helper_user(req.user)
+        || req.password.len() > MAX_HELPER_PASSWORD || has_newline_or_nul(req.password)
+    {
         return .Some(HelperOutcome { cookie: req.cookie.clone(), ok: false })
     }
 
@@ -181,15 +187,10 @@ fn PolkitHelper.hear(mut h: PolkitHelper, _now: u64) -> Option<HelperOutcome> ne
     }
 
     let verdict = parse_helper_lines(a.buf.view_of(), eof)
-    if verdict is .Some(ok) {
-        let _ = Native.close(a.stdout_fd)
-        reap_or_kill(a.pid, !eof)
-        return .Some(HelperOutcome { cookie: a.cookie, ok })
-    }
     if eof {
         let _ = Native.close(a.stdout_fd)
         reap_or_kill(a.pid, false)
-        return .Some(HelperOutcome { cookie: a.cookie, ok: false })
+        return .Some(HelperOutcome { cookie: a.cookie, ok: verdict ?? false })
     }
     h.active = .Some(move a)
     .None
@@ -237,10 +238,17 @@ priv fn spawn_helper(helper: str, user: str, stdin_fd: i32, stdout_fd: i32) -> O
 
 priv fn write_all_fd(fd: i32, bytes: [u8]) -> bool needs { Native } {
     let sent: u64 = 0
+    let retries: u64 = 0
     while sent < bytes.len() {
         let n = Native.write(fd, bytes[sent..bytes.len()])
-        if n <= 0 { return false }
-        sent += n.to_u64()
+        if n > 0 {
+            sent += n.to_u64()
+            retries = 0
+        } else if n < 0 && retries < 32 && pipe_still_open(fd) {
+            retries += 1
+        } else {
+            return false
+        }
     }
     true
 }
@@ -264,6 +272,17 @@ priv fn parse_helper_lines(bytes: [u8], include_partial: bool) -> Option<bool> {
     .None
 }
 
+priv fn is_safe_helper_user(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 256 || b[0] == '-' { return false }
+    for c in b {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
 priv fn is_safe_helper_arg(s: str) -> bool {
     let b: [u8] = s
     if b.is_empty() || b.len() > 1024 { return false }
@@ -279,12 +298,12 @@ priv fn kill_and_reap(pid: i32) needs { std.sys.ProcSys } {
     if pid <= 0 { return }
     let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
     let status = std.sys.SpawnStatus { value: 0 }
-    let _ = std.sys.ProcSys.wait(pid, mut status, WNOHANG) catch { std.os.Errno { .. } => 0 }
+    let _ = std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG) catch { std.os.Errno { .. } => 0 }
 }
 
 priv fn reap_or_kill(pid: i32, force_kill: bool) needs { std.sys.ProcSys } {
     if pid <= 0 { return }
     if force_kill { let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL) }
     let status = std.sys.SpawnStatus { value: 0 }
-    let _ = std.sys.ProcSys.wait(pid, mut status, WNOHANG) catch { std.os.Errno { .. } => 0 }
+    let _ = std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG) catch { std.os.Errno { .. } => 0 }
 }
