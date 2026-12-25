@@ -90,6 +90,11 @@ A bar on niri with workspaces, the focused window's title and a clock, from a ho
 - [x] A review has looked at only this milestone's code (and all 14 findings were fixed).
 - [ ] It has been used in a nested session before a real one.
 
+## Future upgrades
+
+- [ ] **D-Bus FD passing (`SCM_RIGHTS`):** extend `pkg/dbus` Sans-I/O framing to accept and emit `(bytes, fds)` alongside `fdio` (enabling `dbus.Value.Fd`) so `SleepInhibitor` can call `org.freedesktop.login1.Manager.Inhibit()` directly over D-Bus instead of spawning `systemd-inhibit`.
+- [ ] **Shared non-blocking transport helper:** keep protocol packages `caps: []` and factor the repeated non-blocking Unix-socket + exponential-backoff boilerplate in `bolts.host` (and examples) into a small shared transport helper.
+
 ## Not planned
 
 X11, other architectures, other compositors, portal backends and a graphical settings app. Other compositors are possible later through the standard protocols in [packages.md](packages.md).
