@@ -1,10 +1,11 @@
-# 10. Pin the release, also test `dev`
+# 10. Pin Blood releases via `blood-nix`
 
-**Decided 2026-12-23.**
+**Decided 2026-12-23; updated 2026-12-25.**
 
-Blood is pre-alpha and promises no compatibility before 1.0. `dev` was 640 commits past 0.0.19 one day after its release.
+Blood is pre-alpha and promises no compatibility before 1.0. Originally, `flake.nix` also built a pinned `blood-dev` commit alongside the release because `dev` was 640 commits past `0.0.19`.
 
-- Normal work uses the latest release, pinned in `flake.nix`.
-- A second Nix shell, `nix develop .#dev`, pins a `dev` commit. `nix flake check` runs all tests with both.
-- If we need an unreleased fix, the main pin moves to a `dev` commit until the next release.
-- Update one pin at a time, in its own commit.
+As Blood releases accelerated (`0.0.19` → `0.0.22` in days) and [`blood-nix`](https://github.com/grisetio/blood-nix) began tracking releases promptly, maintaining a separate source-built `blood-dev` compiler added ~19 minutes to every `nix flake check` with little extra signal.
+
+- `flake.nix` pins Blood through the `blood-nix` flake input (`nix flake update blood-nix` moves to newer Blood releases).
+- `nix flake check` builds `bolts` and runs `blood check`, `blood test`, and `blood lint` offline against the pinned release.
+- Update the compiler pin in its own commit so regressions are easy to bisect.

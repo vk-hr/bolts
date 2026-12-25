@@ -49,7 +49,7 @@ NixOS or Nix on x86-64 Linux:
 ```sh
 direnv allow   # or: nix develop
 blood test      # quick, while working
-nix flake check # everything, with the Blood release and a `dev` commit
+nix flake check # build, test, and lint everything offline against the pinned Blood release
 ```
 
 ## License

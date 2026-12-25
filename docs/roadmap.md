@@ -6,7 +6,7 @@ Milestones 1 to 3 and 5 to 7 are prototype quality (with security-sensitive path
 
 | Work | Status |
 |---|---|
-| Toolchain & packaging | Blood `0.0.22` (via [`blood-nix`](https://github.com/grisetio/blood-nix) `v0.3.0`) + pinned `blood-dev`, NixOS & Home Manager modules (`nixosModules.default`, `homeManagerModules.default`) |
+| Toolchain & packaging | Blood `0.0.22` (via [`blood-nix`](https://github.com/grisetio/blood-nix) `v0.3.0`), NixOS & Home Manager modules (`nixosModules.default`, `homeManagerModules.default`) |
 | Milestones 1–3 (Bar, D-Bus, Controls) | Implemented and verified (prototype quality). [`examples/shell/shell.blood`](../examples/shell/shell.blood) is 238 lines (target: < 330) |
 | Milestone 4 (Security) | Implemented, independently security-audited (all 14 findings fixed), and verified in KVM NixOS VM (`nix build .#vm-lock-test`) — **production grade** |
 | Polish & remaining features | Completed: `wl_shm` copy fallback, `v.background` layer, `zwp_idle_inhibit_manager_v1` (`bolts ctl inhibit`), systemd session-ID fallback, architecture Mermaid diagrams |
@@ -157,7 +157,7 @@ X11, other CPU architectures (beyond x86-64 Linux until Blood stabilizes others)
 | Before merging | The real shell in a niri without a screen, with a private D-Bus |
 | Milestone 4 | Lock, Polkit, sleep inhibitor, copy fallback, and NixOS module in a NixOS KVM VM (`nix build .#vm-lock-test`) |
 
-`nix flake check` checks, tests and lints everything with both compilers. A failure only on `dev` is a possible Blood regression and gets a draft in [upstream](upstream/README.md).
+`nix flake check` builds `bolts` and runs `blood check`, `blood test`, and `blood lint` offline against the pinned Blood release from `blood-nix` ([decision 10](decisions/0010-blood-versions.md)). Compiler regressions get a draft in [upstream](upstream/README.md).
 
 Tests never open windows on the live desktop or move its pointer. They run niri inside `cage` with `WLR_BACKENDS=headless`, in a private `XDG_RUNTIME_DIR`, so the live session can't be reached by accident. [`try.sh`](../experiments/layer-shell-bar/try.sh) shows how. It still draws on the real GPU.
 

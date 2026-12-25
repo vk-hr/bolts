@@ -34,54 +34,6 @@
 
       blood-ui = blood-nix.packages.${system}.blood-ui.override { inherit wgpu-native; };
 
-      # A commit from Blood's `dev` branch, built with the release above. We run every test on both,
-      # to notice breaking changes early. See docs/decisions/0010-blood-versions.md.
-      blood-dev = pkgs.stdenv.mkDerivation {
-        pname = "blood-dev";
-        version = "0.0.22-dev-2026-12-25";
-
-        src = pkgs.fetchFromGitHub {
-          owner = "anomalyco";
-          repo = "blood";
-          rev = "52e41e610c18a712b0d3551ad414f8f1bee65552";
-          hash = "sha256-9cjelHzXUDI3f54JYaq/btS2zZ4EVvw15NikMYlczIE=";
-        };
-
-        nativeBuildInputs = [
-          blood
-          blood.cc
-          blood.lld
-        ];
-        env.BLOOD_CC = "${blood.cc}/bin/clang";
-
-        # std-store is sealed to the compiler's bytes, so nothing may change them.
-        dontStrip = true;
-        dontPatchELF = true;
-        buildPhase = ''
-          runHook preBuild
-          export HOME=$TMPDIR/home
-          mkdir -p $HOME out
-          blood build --dev blood.drive.main -o out/blood
-          out/blood build --std-store out/std-store
-          runHook postBuild
-        '';
-        installPhase = ''
-          runHook preInstall
-          mkdir -p $out/libexec/blood $out/bin
-          cp -r out/blood out/std-store $out/libexec/blood/
-          ln -s ../libexec/blood/blood $out/bin/
-          runHook postInstall
-        '';
-
-        passthru = {
-          inherit (blood) cc lld skill;
-        };
-
-        meta = blood.meta // {
-          description = "Blood compiler from the dev branch";
-        };
-      };
-
       libraries = [
         blood-ui
         pkgs.fribidi
@@ -132,31 +84,6 @@
         meta.mainProgram = "bolts";
       };
 
-      # What `nix flake check` runs, with each compiler.
-      check =
-        compiler: extraEnv:
-        bloodLib.buildBloodPackage {
-          pname = "bolts-check-${compiler.version}";
-          version = "0.1.0";
-          src = self;
-          blood = compiler;
-          entry = "bolts.cli.main";
-          release = false;
-          doCheck = true;
-          nativeCheckInputs = [ pkgs.dbus ];
-          buildInputs = libraries;
-          env =
-            testEnv
-            // {
-              # Fontconfig has no other fonts here.
-              FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
-            }
-            // extraEnv;
-          postCheck = ''
-            # Not vendor/, which isn't ours to clean up.
-            blood lint $(find pkg examples -name package.blood | xargs sed -n 's/^    name: "\(.*\)"/\1/p')
-          '';
-        };
       skillHook = ''
         if [ -n "''${BLOOD_NIX_SKILL:-}" ] && [ -e .git ]; then
           mkdir -p .agents/skills
@@ -169,7 +96,7 @@
       homeManagerModules.default = import ./nix/hm-module.nix { inherit self; };
 
       packages.${system} = {
-        inherit blood blood-dev bolts;
+        inherit blood bolts;
         default = bolts;
         vm-lock-test = import ./tests/vm-lock.nix {
           inherit pkgs bolts;
@@ -177,30 +104,34 @@
         };
       };
 
-      devShells.${system} = {
-        default = bloodLib.mkDevShell {
-          src = self;
-          buildInputs = libraries;
-          packages = [ pkgs.dbus ];
-          env = testEnv;
-          shellHook = skillHook;
-        };
-        dev = bloodLib.mkDevShell {
-          src = self;
-          blood = blood-dev;
-          buildInputs = libraries;
-          packages = [ pkgs.dbus ];
-          env = testEnv // {
-            BLOOD_CC = "${blood.cc}/bin/clang";
-          };
-          shellHook = skillHook;
-        };
+      devShells.${system}.default = bloodLib.mkDevShell {
+        src = self;
+        buildInputs = libraries;
+        packages = [ pkgs.dbus ];
+        env = testEnv;
+        shellHook = skillHook;
       };
 
       checks.${system} = {
-        release = check blood { };
         inherit bolts;
-        dev = check blood-dev { BLOOD_CC = "${blood.cc}/bin/clang"; };
+        release = bloodLib.buildBloodPackage {
+          pname = "bolts-check-${blood.version}";
+          version = "0.1.0";
+          src = self;
+          entry = "bolts.cli.main";
+          release = false;
+          doCheck = true;
+          nativeCheckInputs = [ pkgs.dbus ];
+          buildInputs = libraries;
+          env = testEnv // {
+            # Fontconfig has no other fonts here.
+            FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+          };
+          postCheck = ''
+            # Not vendor/, which isn't ours to clean up.
+            blood lint $(find pkg examples -name package.blood | xargs sed -n 's/^    name: "\(.*\)"/\1/p')
+          '';
+        };
       };
     };
 }
