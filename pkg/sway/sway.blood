@@ -1,0 +1,316 @@
+/// Sway/i3 IPC binary framing, encoders, streaming reader, and workspace/window state.
+/// Pure Sans-I/O: feed bytes from `$SWAYSOCK` or `$I3SOCK` into [[Reader]] and pass decoded
+/// packets to [[State]].
+namespace sway
+
+pub const MAGIC: str = "i3-ipc"
+pub const HEADER_LEN: u64 = 14
+/// Maximum accepted payload length (4 MiB).
+pub const MAX_PAYLOAD_LEN: u64 = 4_194_304
+
+pub const RUN_COMMAND: u32 = 0
+pub const GET_WORKSPACES: u32 = 1
+pub const SUBSCRIBE: u32 = 2
+pub const GET_OUTPUTS: u32 = 3
+pub const GET_TREE: u32 = 4
+
+/// High bit set on asynchronous event packets.
+pub const EVENT_BIT: u32 = 0x8000_0000
+pub const EVENT_WORKSPACE: u32 = 0x8000_0000
+pub const EVENT_OUTPUT: u32 = 0x8000_0001
+pub const EVENT_WINDOW: u32 = 0x8000_0003
+pub const EVENT_SHUTDOWN: u32 = 0x8000_0006
+
+/// Returns true when `kind` has the i3/Sway event bit set.
+pub fn is_event(kind: u32) -> bool {
+    (kind & EVENT_BIT) != 0
+}
+
+/// One decoded i3/Sway IPC frame or a framing error.
+@derive(Eq, Show)
+pub enum Packet {
+    Frame { kind: u32, payload: str }
+    Invalid { reason: str }
+}
+
+/// Encodes a raw i3/Sway IPC frame (`"i3-ipc"` + `u32` LE length + `u32` LE type + UTF-8 payload).
+pub fn encode_frame(kind: u32, payload: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEADER_LEN + payload.len())
+    out.push_str(MAGIC)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_u32_le(kind)
+    out.push_str(payload)
+    out.into_vec()
+}
+
+pub fn encode_command(command: str) -> Vec<u8> {
+    encode_frame(RUN_COMMAND, command)
+}
+
+pub fn encode_get_workspaces() -> Vec<u8> {
+    encode_frame(GET_WORKSPACES, "")
+}
+
+pub fn encode_get_outputs() -> Vec<u8> {
+    encode_frame(GET_OUTPUTS, "")
+}
+
+pub fn encode_get_tree() -> Vec<u8> {
+    encode_frame(GET_TREE, "")
+}
+
+/// Encodes a `SUBSCRIBE` request for the given event names (e.g. `["workspace", "window"]`).
+pub fn encode_subscribe(events: [str]) -> Vec<u8> {
+    let list = [e.clone() for e in events]
+    encode_frame(SUBSCRIBE, std.json.encode(list))
+}
+
+/// Streaming decoder for i3/Sway IPC frames. Make a new one after reconnecting.
+pub struct Reader {
+    priv buffer: std.bytes.Bytes
+    priv at: u64
+    priv failed: bool
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { buffer: std.bytes.Bytes.new(), at: 0, failed: false }
+}
+
+/// Appends bytes read from the IPC socket. Then call [[Reader.next]] until it returns `.None`.
+pub fn Reader.feed(mut r: Reader, bytes: [u8]) {
+    if r.failed { return }
+    if r.at > 0 {
+        r.buffer.consume(r.at)
+        r.at = 0
+    }
+    r.buffer.push_bytes(bytes)
+}
+
+/// Returns the next complete packet, or `.None` until more bytes arrive.
+pub fn Reader.next(mut r: Reader) -> Option<Packet> {
+    if r.failed { return .None }
+    let bytes = r.buffer.view_of()
+    let avail = bytes.len() - r.at
+    if avail < HEADER_LEN { return .None }
+
+    if !std.bytes.starts_with(bytes[r.at..], MAGIC) {
+        r.failed = true
+        r.buffer.clear()
+        r.at = 0
+        return .Some(.Invalid { reason: "invalid i3-ipc magic" })
+    }
+
+    let payload_len = std.bytes.load_u32_le(bytes, r.at + 6).to_u64()
+    let kind = std.bytes.load_u32_le(bytes, r.at + 10)
+    if payload_len > MAX_PAYLOAD_LEN {
+        r.failed = true
+        r.buffer.clear()
+        r.at = 0
+        return .Some(.Invalid { reason: "payload length $payload_len exceeds limit $MAX_PAYLOAD_LEN" })
+    }
+
+    let frame_len = HEADER_LEN + payload_len
+    if avail < frame_len { return .None }
+
+    let payload_start = r.at + HEADER_LEN
+    let payload_end = r.at + frame_len
+    let raw = bytes[payload_start..payload_end]
+    let decoded = try {
+        Packet.Frame { kind, payload: std.bytes.to_str(raw)? }
+    } catch {
+        std.Malformed { .. } => Packet.Invalid { reason: "invalid utf-8 payload" }
+    }
+    r.at = payload_end
+    .Some(decoded)
+}
+
+/// A Sway/i3 workspace.
+@derive(std.Json, Eq, Show)
+pub struct Workspace {
+    pub num: i64 = -1
+    pub name: str
+    pub output: str = ""
+    pub focused: bool = false
+    pub visible: bool = false
+    pub urgent: bool = false
+}
+
+/// A focused Sway/i3 window (container).
+@derive(std.Json, Eq, Show)
+pub struct Window {
+    pub id: u64
+    pub name: Option<str>
+    pub app_id: Option<str>
+}
+
+/// A `workspace` event payload.
+@derive(std.Json, Eq, Show)
+pub struct WorkspaceEvent {
+    pub change: str
+    pub current: Option<Workspace>
+    pub old: Option<Workspace>
+}
+
+/// Container subset inside a `window` event.
+@derive(std.Json, Eq, Show)
+pub struct WindowContainer {
+    pub id: u64
+    pub name: Option<str>
+    pub app_id: Option<str>
+    pub focused: bool = false
+}
+
+/// A `window` event payload.
+@derive(std.Json, Eq, Show)
+pub struct WindowEvent {
+    pub change: str
+    pub container: WindowContainer
+}
+
+/// Recursive node subset for `GET_TREE` replies.
+@derive(std.Json)
+priv struct TreeNode {
+    id: u64 = 0
+    @std.Json(rename: "type") node_type: str = ""
+    name: Option<str>
+    app_id: Option<str>
+    focused: bool = false
+    nodes: Vec<TreeNode> = []
+    floating_nodes: Vec<TreeNode> = []
+}
+
+/// Decodes a `GET_WORKSPACES` JSON reply.
+pub fn decode_workspaces(payload: str) -> Vec<Workspace> fails { std.json.Bad } {
+    std.json.decode<Vec<Workspace>>(payload)?
+}
+
+/// Decodes a `GET_TREE` JSON reply and extracts the focused window, if any.
+pub fn decode_focused_window_from_tree(payload: str) -> Option<Window> fails { std.json.Bad } {
+    let root = std.json.decode<TreeNode>(payload)?
+    find_focused_window(root)
+}
+
+priv fn find_focused_window(node: TreeNode) -> Option<Window> {
+    for child in node.nodes {
+        if find_focused_window(child) is .Some(w) { return .Some(w) }
+    }
+    for child in node.floating_nodes {
+        if find_focused_window(child) is .Some(w) { return .Some(w) }
+    }
+    if node.focused && (node.node_type == "con" || node.node_type == "floating_con") && node.nodes.is_empty() {
+        return .Some(Window { id: node.id, name: node.name.clone(), app_id: node.app_id.clone() })
+    }
+    .None
+}
+
+/// Workspaces and focused window kept up to date from replies and events.
+@derive(Eq, Show, Default)
+pub struct State {
+    pub workspaces: Vec<Workspace> = []
+    pub focused_window: Option<Window> = .None
+}
+
+/// Applies a decoded [[Packet]] (replies to `GET_WORKSPACES`/`GET_TREE`, or `workspace`/`window` events).
+/// Other frame kinds and `.Invalid` packets leave state unchanged.
+pub fn State.apply_packet(mut s: State, packet: Packet) fails { std.json.Bad } {
+    match packet {
+        .Frame { kind, payload } => s.apply_frame(kind, payload)?
+        .Invalid { .. } => ()
+    }
+}
+
+/// Applies one frame's `kind` and JSON `payload` to state.
+pub fn State.apply_frame(mut s: State, kind: u32, payload: str) fails { std.json.Bad } {
+    if kind == GET_WORKSPACES {
+        s.workspaces = decode_workspaces(payload)?
+    } else if kind == GET_TREE {
+        s.focused_window = decode_focused_window_from_tree(payload)?
+    } else if kind == EVENT_WORKSPACE {
+        let ev = std.json.decode<WorkspaceEvent>(payload)?
+        s.apply_workspace_event(move ev)
+    } else if kind == EVENT_WINDOW {
+        let ev = std.json.decode<WindowEvent>(payload)?
+        s.apply_window_event(move ev)
+    }
+}
+
+/// Applies a decoded `workspace` event to state.
+pub fn State.apply_workspace_event(mut s: State, move event: WorkspaceEvent) {
+    let change = event.change.clone()
+    if change == "focus" {
+        let .Some(cur) = move event.current else { return }
+        let out = cur.output.clone()
+        let name = cur.name.clone()
+        let found = false
+        for w in mut s.workspaces {
+            if w.name == name {
+                w.num = cur.num
+                w.output = cur.output.clone()
+                w.focused = true
+                w.visible = true
+                w.urgent = cur.urgent
+                found = true
+            } else {
+                w.focused = false
+                if !out.is_empty() && w.output == out { w.visible = false }
+            }
+        }
+        if !found {
+            s.workspaces.push(Workspace { focused: true, visible: true, ..cur })
+        }
+    } else if change == "init" {
+        let .Some(cur) = move event.current else { return }
+        if s.workspaces.find_index({ w => w.name == cur.name }) is .Some(i) {
+            s.workspaces[i] = move cur
+        } else {
+            s.workspaces.push(move cur)
+        }
+    } else if change == "empty" {
+        let .Some(cur) = move event.current else { return }
+        s.workspaces.retain { w => w.name != cur.name }
+    } else if change == "urgent" {
+        let .Some(cur) = move event.current else { return }
+        for w in mut s.workspaces {
+            if w.name == cur.name { w.urgent = cur.urgent }
+        }
+    } else if change == "rename" {
+        let .Some(cur) = move event.current else { return }
+        if event.old is .Some(old) {
+            if s.workspaces.find_index({ w => w.name == old.name }) is .Some(i) {
+                s.workspaces[i].name = cur.name.clone()
+                s.workspaces[i].num = cur.num
+                return
+            }
+        }
+        for w in mut s.workspaces {
+            if w.num == cur.num && cur.num >= 0 { w.name = cur.name.clone() }
+        }
+    } else if change == "move" {
+        let .Some(cur) = move event.current else { return }
+        for w in mut s.workspaces {
+            if w.name == cur.name {
+                w.output = cur.output.clone()
+                w.visible = cur.visible
+            }
+        }
+    }
+}
+
+/// Applies a decoded `window` event to state.
+pub fn State.apply_window_event(mut s: State, move event: WindowEvent) {
+    let change = event.change.clone()
+    let c = move event.container
+    if change == "focus" {
+        s.focused_window = .Some(Window { id: c.id, name: move c.name, app_id: move c.app_id })
+    } else if change == "title" {
+        if s.focused_window is .Some(w) && w.id == c.id {
+            s.focused_window = .Some(Window { id: c.id, name: move c.name, app_id: move c.app_id })
+        }
+    } else if change == "close" {
+        if s.focused_window is .Some(w) && w.id == c.id {
+            s.focused_window = .None
+        }
+    } else if c.focused {
+        s.focused_window = .Some(Window { id: c.id, name: move c.name, app_id: move c.app_id })
+    }
+}

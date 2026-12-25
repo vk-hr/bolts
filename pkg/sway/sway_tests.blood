@@ -1,0 +1,153 @@
+namespace sway.tests
+
+fn feed_chunks(data: [u8], chunk_size: u64) -> Vec<sway.Packet> {
+    let r = sway.Reader.new()
+    let out: Vec<sway.Packet> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + chunk_size, data.len())
+        r.feed(data[at..end])
+        while r.next() is .Some(p) { out.push(move p) }
+        at = end
+    }
+    out
+}
+
+test "encoders produce valid i3-ipc frames" {
+    let cmd = sway.encode_command("workspace number 2")
+    assert std.bytes.starts_with(cmd, "i3-ipc")
+    assert std.bytes.load_u32_le(cmd, 6) == 18
+    assert std.bytes.load_u32_le(cmd, 10) == sway.RUN_COMMAND
+    assert std.bytes.to_str(cmd[14..])? == "workspace number 2"
+
+    let ws = sway.encode_get_workspaces()
+    assert ws.len() == sway.HEADER_LEN
+    assert std.bytes.load_u32_le(ws, 6) == 0
+    assert std.bytes.load_u32_le(ws, 10) == sway.GET_WORKSPACES
+
+    let tree = sway.encode_get_tree()
+    assert tree.len() == sway.HEADER_LEN
+    assert std.bytes.load_u32_le(tree, 10) == sway.GET_TREE
+
+    let sub = sway.encode_subscribe(["workspace", "window"])
+    assert std.bytes.load_u32_le(sub, 10) == sway.SUBSCRIBE
+    assert std.bytes.to_str(sub[14..])? == r#"["workspace","window"]"#
+}
+
+test "reader handles partial frames and multiple frames at any chunk size" {
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(sway.encode_frame(sway.GET_WORKSPACES, r#"[{"num":1,"name":"1","output":"DP-1","focused":true,"visible":true,"urgent":false}]"#))
+    stream.push_bytes(sway.encode_frame(sway.EVENT_WINDOW, r#"{"change":"focus","container":{"id":42,"name":"foot","app_id":"foot","focused":true}}"#))
+    stream.push_bytes(sway.encode_frame(sway.EVENT_SHUTDOWN, r#"{"change":"exit"}"#))
+    let raw = stream.into_vec()
+
+    let whole = feed_chunks(raw, raw.len())
+    assert whole.len() == 3
+    assert whole[0] is .Frame { kind: 1, .. }
+    assert whole[1] is .Frame { kind: 0x8000_0003, .. }
+    assert whole[2] is .Frame { kind: 0x8000_0006, .. }
+    assert sway.is_event(sway.EVENT_WINDOW)
+    assert !sway.is_event(sway.GET_WORKSPACES)
+
+    for size in [1u64, 3, 7, 13, 14, 32] {
+        assert feed_chunks(raw, size) == whole
+    }
+}
+
+test "reader rejects bad magic, oversized payload, and invalid utf-8" {
+    // Bad magic
+    let r1 = sway.Reader.new()
+    r1.feed("not-i3-ipc-header-data")
+    assert r1.next() is .Some(.Invalid { .. })
+    assert r1.next() is .None
+
+    // Oversized payload (> 4 MiB)
+    let big = std.bytes.Bytes.new()
+    big.push_str(sway.MAGIC)
+    big.push_u32_le((sway.MAX_PAYLOAD_LEN + 1).to_u32())
+    big.push_u32_le(sway.GET_TREE)
+    let r2 = sway.Reader.new()
+    r2.feed(big.view_of())
+    assert r2.next() is .Some(.Invalid { .. })
+    assert r2.next() is .None
+
+    // Invalid UTF-8 payload is reported and subsequent frames still decode
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_str(sway.MAGIC)
+    bad_utf8.push_u32_le(2)
+    bad_utf8.push_u32_le(sway.RUN_COMMAND)
+    bad_utf8.push_byte(0xff)
+    bad_utf8.push_byte(0xfe)
+    bad_utf8.push_bytes(sway.encode_frame(sway.GET_OUTPUTS, "[]"))
+    let r3 = sway.Reader.new()
+    r3.feed(bad_utf8.view_of())
+    assert r3.next() is .Some(.Invalid { .. })
+    assert r3.next() == .Some(.Frame { kind: sway.GET_OUTPUTS, payload: "[]" })
+    assert r3.next() is .None
+}
+
+test "state updates from GET_WORKSPACES, GET_TREE, workspace and window events" {
+    let s = sway.State {}
+    let ws_json = r#"[{"num":1,"name":"1:term","output":"DP-1","focused":true,"visible":true,"urgent":false},{"num":2,"name":"2:web","output":"DP-1","focused":false,"visible":false,"urgent":false},{"num":3,"name":"3:chat","output":"HDMI-A-1","focused":false,"visible":true,"urgent":false}]"#
+    s.apply_packet(.Frame { kind: sway.GET_WORKSPACES, payload: ws_json })?
+    assert s.workspaces.len() == 3
+    assert s.workspaces[0].focused
+    assert !s.workspaces[1].focused
+
+    let tree_json = r#"{"id":1,"type":"root","nodes":[{"id":2,"type":"output","nodes":[{"id":3,"type":"workspace","nodes":[{"id":10,"type":"con","name":"Alacritty","app_id":"Alacritty","focused":true,"nodes":[]}],"floating_nodes":[]}]}],"floating_nodes":[]}"#
+    s.apply_packet(.Frame { kind: sway.GET_TREE, payload: tree_json })?
+    assert s.focused_window == .Some(sway.Window { id: 10, name: .Some("Alacritty"), app_id: .Some("Alacritty") })
+
+    // Focus workspace 2 on DP-1: workspace 1 loses focus and visibility, HDMI-A-1 stays visible
+    s.apply_packet(.Frame {
+        kind: sway.EVENT_WORKSPACE
+        payload: r#"{"change":"focus","current":{"num":2,"name":"2:web","output":"DP-1","focused":true,"visible":true,"urgent":false}}"#
+    })?
+    assert !s.workspaces[0].focused && !s.workspaces[0].visible
+    assert s.workspaces[1].focused && s.workspaces[1].visible
+    assert !s.workspaces[2].focused && s.workspaces[2].visible
+
+    // Urgent, rename, init, empty
+    s.apply_packet(.Frame {
+        kind: sway.EVENT_WORKSPACE
+        payload: r#"{"change":"urgent","current":{"num":3,"name":"3:chat","output":"HDMI-A-1","urgent":true}}"#
+    })?
+    assert s.workspaces[2].urgent
+
+    s.apply_packet(.Frame {
+        kind: sway.EVENT_WORKSPACE
+        payload: r#"{"change":"rename","old":{"num":3,"name":"3:chat"},"current":{"num":3,"name":"3:irc"}}"#
+    })?
+    assert s.workspaces[2].name == "3:irc"
+
+    s.apply_packet(.Frame {
+        kind: sway.EVENT_WORKSPACE
+        payload: r#"{"change":"init","current":{"num":4,"name":"4:code","output":"DP-1","focused":false,"visible":false,"urgent":false}}"#
+    })?
+    assert s.workspaces.len() == 4
+
+    s.apply_packet(.Frame {
+        kind: sway.EVENT_WORKSPACE
+        payload: r#"{"change":"empty","current":{"num":4,"name":"4:code"}}"#
+    })?
+    assert s.workspaces.len() == 3
+
+    // Window events: focus, title update, close
+    s.apply_packet(.Frame {
+        kind: sway.EVENT_WINDOW
+        payload: r#"{"change":"focus","container":{"id":20,"name":"Firefox","app_id":"firefox","focused":true}}"#
+    })?
+    assert s.focused_window == .Some(sway.Window { id: 20, name: .Some("Firefox"), app_id: .Some("firefox") })
+
+    s.apply_packet(.Frame {
+        kind: sway.EVENT_WINDOW
+        payload: r#"{"change":"title","container":{"id":20,"name":"Blood Docs - Firefox","app_id":"firefox","focused":true}}"#
+    })?
+    assert s.focused_window == .Some(sway.Window { id: 20, name: .Some("Blood Docs - Firefox"), app_id: .Some("firefox") })
+
+    s.apply_packet(.Frame {
+        kind: sway.EVENT_WINDOW
+        payload: r#"{"change":"close","container":{"id":20,"name":"Blood Docs - Firefox","app_id":"firefox","focused":false}}"#
+    })?
+    assert s.focused_window is .None
+}

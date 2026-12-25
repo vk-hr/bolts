@@ -1,0 +1,129 @@
+namespace hyprland.tests
+
+fn read_all(stream: [u8], chunk_size: u64) -> Vec<hyprland.Message> {
+    let r = hyprland.Reader.new()
+    let out: Vec<hyprland.Message> = []
+    let at: u64 = 0
+    while at < stream.len() {
+        let end = std.num.min(at + chunk_size, stream.len())
+        r.feed(stream[at..end])
+        while r.next() is .Some(m) { out.push(move m) }
+        at = end
+    }
+    out
+}
+
+test "socket1 encoders" {
+    assert hyprland.encode_workspaces() == "j/workspaces"
+    assert hyprland.encode_active_window() == "j/activewindow"
+    assert hyprland.encode_monitors() == "j/monitors"
+    assert hyprland.encode_dispatch_workspace(3) == "dispatch workspace 3"
+    assert hyprland.encode_dispatch_workspace(-99) == "dispatch workspace -99"
+}
+
+test "socket1 JSON decoders" {
+    let ws_json = r#"[{"id":2,"name":"2","monitor":"DP-1","windows":1},{"id":1,"name":"1","monitor":"DP-1","windows":2}]"#
+    let ws = hyprland.decode_workspaces(ws_json)?
+    assert ws.len() == 2
+    assert ws[0].id == 2 && ws[0].monitor == "DP-1"
+
+    let win_json = r#"{"address":"0x55a1bc0","title":"nvim - main.blood","class":"foot"}"#
+    let win = hyprland.decode_active_window(win_json)?
+    assert win == .Some(hyprland.Window { address: "0x55a1bc0", title: "nvim - main.blood", class: "foot" })
+
+    assert hyprland.decode_active_window("{}")? is .None
+
+    let mon_json = r#"[{"id":0,"name":"DP-1","focused":true,"activeWorkspace":{"id":1,"name":"1"}},{"id":1,"name":"HDMI-A-1","focused":false,"activeWorkspace":{"id":2,"name":"2"}}]"#
+    let mons = hyprland.decode_monitors(mon_json)?
+    assert mons.len() == 2
+    assert mons[0].focused
+    assert mons[0].active_workspace == .Some(hyprland.MonitorWorkspace { id: 1, name: "1" })
+}
+
+test "socket2 parser handles all supported events at any chunk size" {
+    let log = "workspace>>2\nworkspacev2>>2,2:web\nfocusedmon>>DP-1,2:web\nfocusedmonv2>>DP-1,2\nactivewindow>>firefox,Docs, Guide & Notes\nactivewindowv2>>55a1bc0\ncreateworkspace>>3\ncreateworkspacev2>>3,3:code\ndestroyworkspace>>3\ndestroyworkspacev2>>3,3:code\nurgent>>55a1bc0\nmonitoradded>>HDMI-A-1\nmonitorremoved>>HDMI-A-1\nopenlayer>>waybar\n"
+    let whole = read_all(log, log.len())
+    assert whole.len() == 14
+    assert whole[0] == .Event { event: .Workspace { name: "2" } }
+    assert whole[1] == .Event { event: .WorkspaceV2 { id: 2, name: "2:web" } }
+    assert whole[2] == .Event { event: .FocusedMon { monitor: "DP-1", workspace: "2:web" } }
+    assert whole[3] == .Event { event: .FocusedMonV2 { monitor: "DP-1", workspace_id: 2 } }
+    assert whole[4] == .Event { event: .ActiveWindow { class: "firefox", title: "Docs, Guide & Notes" } }
+    assert whole[5] == .Event { event: .ActiveWindowV2 { address: "55a1bc0" } }
+    assert whole[6] == .Event { event: .CreateWorkspace { name: "3" } }
+    assert whole[7] == .Event { event: .CreateWorkspaceV2 { id: 3, name: "3:code" } }
+    assert whole[8] == .Event { event: .DestroyWorkspace { name: "3" } }
+    assert whole[9] == .Event { event: .DestroyWorkspaceV2 { id: 3, name: "3:code" } }
+    assert whole[10] == .Event { event: .Urgent { address: "55a1bc0" } }
+    assert whole[11] == .Event { event: .MonitorAdded { name: "HDMI-A-1" } }
+    assert whole[12] == .Event { event: .MonitorRemoved { name: "HDMI-A-1" } }
+    assert whole[13] == .Unknown { name: "openlayer", data: "waybar" }
+
+    for size in [1u64, 5, 17, 64] {
+        assert read_all(log, size) == whole
+    }
+}
+
+test "socket2 parser rejects malformed and oversized lines and recovers" {
+    let bad = "no_separator\nworkspacev2>>notanumber,foo\nfocusedmon>>missingcomma\nactivewindowv2>>abc\n"
+    let msgs = read_all(bad, 100)
+    assert msgs.len() == 4
+    assert msgs[0] is .Invalid
+    assert msgs[1] is .Invalid
+    assert msgs[2] is .Invalid
+    assert msgs[3] == .Event { event: .ActiveWindowV2 { address: "abc" } }
+
+    // Oversized line (> 64 KiB) followed by a valid event
+    let r = hyprland.Reader.new()
+    let big = std.bytes.Bytes.with_capacity(hyprland.MAX_LINE_LEN + 64)
+    big.push_str("activewindow>>cls,")
+    for _ in 0..hyprland.MAX_LINE_LEN { big.push_byte('a') }
+    big.push_byte('\n')
+    big.push_str("workspace>>1\n")
+    r.feed(big.view_of())
+    assert r.next() is .Some(.Invalid { .. })
+    assert r.next() == .Some(.Event { event: .Workspace { name: "1" } })
+    assert r.next() is .None
+
+    // Streaming oversized line without newline yet enters discard mode and recovers after newline
+    let r2 = hyprland.Reader.new()
+    let chunk = std.bytes.Bytes.with_capacity(hyprland.MAX_LINE_LEN + 10)
+    for _ in 0..(hyprland.MAX_LINE_LEN + 5) { chunk.push_byte('x') }
+    r2.feed(chunk.view_of())
+    assert r2.next() is .Some(.Invalid { .. })
+    assert r2.next() is .None
+    r2.feed("still_oversized")
+    assert r2.next() is .None
+    r2.feed("end\nurgent>>deadbeef\n")
+    assert r2.next() == .Some(.Event { event: .Urgent { address: "deadbeef" } })
+}
+
+test "state tracks workspaces and active window across socket1 and socket2" {
+    let s = hyprland.State {}
+    let ws = hyprland.decode_workspaces(r#"[{"id":2,"name":"2","monitor":"HDMI-A-1"},{"id":1,"name":"1","monitor":"DP-1"}]"#)?
+    let mons = hyprland.decode_monitors(r#"[{"id":0,"name":"DP-1","focused":true,"activeWorkspace":{"id":1,"name":"1"}}]"#)?
+    s.apply_workspaces(move ws)
+    s.apply_monitors(mons)
+    assert [w.id for w in s.workspaces] == [1, 2]
+    assert s.workspaces[0].focused && !s.workspaces[1].focused
+    assert s.focused_monitor == .Some("DP-1")
+
+    s.apply(.CreateWorkspaceV2 { id: 3, name: "3:dev" })
+    assert s.workspaces.len() == 3
+    s.apply(.WorkspaceV2 { id: 3, name: "3:dev" })
+    assert !s.workspaces[0].focused && s.workspaces[2].focused
+
+    s.apply(.ActiveWindowV2 { address: "55a1bc0" })
+    s.apply(.ActiveWindow { class: "foot", title: "shell, 1" })
+    assert s.active_window == .Some(hyprland.Window { address: "55a1bc0", title: "shell, 1", class: "foot" })
+
+    s.apply(.ActiveWindow { class: "", title: "" })
+    assert s.active_window is .None
+
+    s.apply(.DestroyWorkspaceV2 { id: 3, name: "3:dev" })
+    assert s.workspaces.len() == 2
+
+    s.apply(.FocusedMonV2 { monitor: "HDMI-A-1", workspace_id: 2 })
+    assert s.focused_monitor == .Some("HDMI-A-1")
+    assert s.workspaces[1].focused
+}

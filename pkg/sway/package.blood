@@ -1,0 +1,5 @@
+/// `sway`: typed binary framing, requests, events and state for the Sway/i3 IPC protocol. It does no I/O.
+Package {
+    name: "sway"
+    caps: []
+}

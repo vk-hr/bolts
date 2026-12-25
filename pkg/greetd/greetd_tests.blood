@@ -1,0 +1,87 @@
+namespace greetd.tests
+
+fn feed_chunks(data: [u8], chunk_size: u64) -> Vec<greetd.Packet> {
+    let r = greetd.Reader.new()
+    let out: Vec<greetd.Packet> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + chunk_size, data.len())
+        r.feed(data[at..end])
+        while r.next() is .Some(p) { out.push(move p) }
+        at = end
+    }
+    out
+}
+
+test "request encode and decode roundtrips" {
+    let cases = [
+        greetd.Request.CreateSession { username: "alice" }
+        greetd.Request.PostAuthMessageResponse { response: .Some("hunter2") }
+        greetd.Request.PostAuthMessageResponse { response: .None }
+        greetd.Request.StartSession { cmd: ["sway"], env: ["XDG_SESSION_TYPE=wayland", "MOZ_ENABLE_WAYLAND=1"] }
+        greetd.Request.CancelSession
+    ]
+    for req in cases {
+        let frame = greetd.encode_request(req)
+        let len = std.bytes.load_u32_le(frame, 0).to_u64()
+        assert frame.len() == greetd.HEADER_LEN + len
+        let decoded = greetd.decode_request(frame[greetd.HEADER_LEN..])?
+        assert decoded == req
+    }
+}
+
+test "response encode and decode roundtrips across arbitrary chunk sizes" {
+    let responses = [
+        greetd.Response.AuthMessage { auth_message_type: .Secret, auth_message: "Password:" }
+        greetd.Response.AuthMessage { auth_message_type: .Visible, auth_message: "OTP:" }
+        greetd.Response.AuthMessage { auth_message_type: .Info, auth_message: "Welcome" }
+        greetd.Response.AuthMessage { auth_message_type: .Error, auth_message: "Try again" }
+        greetd.Response.Error { error_type: .AuthError, description: "authentication failed" }
+        greetd.Response.Error { error_type: .Error, description: "internal failure" }
+        greetd.Response.Success
+    ]
+    let stream = std.bytes.Bytes.new()
+    for resp in responses {
+        stream.push_bytes(greetd.encode_response(resp))
+    }
+    let raw = stream.into_vec()
+    let expected = [greetd.Packet.Response { response: resp.clone() } for resp in responses]
+
+    for size in [1u64, 2, 3, 4, 7, 19, raw.len()] {
+        assert feed_chunks(raw, size) == expected
+    }
+}
+
+test "reader handles partial reads, invalid JSON, empty frames, and oversized frames" {
+    // Partial header and partial payload
+    let frame = greetd.encode_response(.Success)
+    let r = greetd.Reader.new()
+    r.feed(frame[0..2])
+    assert r.next() is .None
+    r.feed(frame[2..6])
+    assert r.next() is .None
+    r.feed(frame[6..])
+    assert r.next() == .Some(.Response { response: .Success })
+    assert r.next() is .None
+
+    // Invalid JSON frame is reported and next valid frame still decodes
+    let mixed = std.bytes.Bytes.new()
+    mixed.push_bytes(greetd.encode_frame(r#"{"type":"unknown"}"#))
+    mixed.push_u32_le(0)
+    mixed.push_bytes(greetd.encode_frame(r#"not json"#))
+    mixed.push_bytes(greetd.encode_response(.Success))
+    let packets = feed_chunks(mixed.view_of(), 5)
+    assert packets.len() == 4
+    assert packets[0] is .Invalid
+    assert packets[1] is .Invalid
+    assert packets[2] is .Invalid
+    assert packets[3] == .Response { response: .Success }
+
+    // Oversized frame (> 64 KiB) faults reader without allocating
+    let big = std.bytes.Bytes.new()
+    big.push_u32_le((greetd.MAX_PAYLOAD_LEN + 1).to_u32())
+    let r_big = greetd.Reader.new()
+    r_big.feed(big.view_of())
+    assert r_big.next() is .Some(.Invalid { .. })
+    assert r_big.next() is .None
+}

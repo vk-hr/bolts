@@ -1,0 +1,400 @@
+/// Hyprland socket2 event stream parser, socket1 command/query encoders and JSON decoders,
+/// and workspace/window state tracking. Pure Sans-I/O (`caps: []`).
+namespace hyprland
+
+/// Maximum accepted socket2 line length (64 KiB).
+pub const MAX_LINE_LEN: u64 = 65_536
+
+/// A Hyprland workspace.
+@derive(std.Json, Eq, Show)
+pub struct Workspace {
+    pub id: i64
+    pub name: str
+    pub monitor: str = ""
+    pub focused: bool = false
+    pub urgent: bool = false
+}
+
+/// An active Hyprland window (client).
+@derive(std.Json, Eq, Show)
+pub struct Window {
+    pub address: str
+    pub title: str = ""
+    pub class: str = ""
+}
+
+/// Active workspace reference inside a Hyprland `j/monitors` entry.
+@derive(std.Json, Eq, Show)
+pub struct MonitorWorkspace {
+    pub id: i64
+    pub name: str
+}
+
+/// A Hyprland monitor entry from `j/monitors`.
+@derive(std.Json, Eq, Show)
+pub struct Monitor {
+    pub id: i64
+    pub name: str
+    pub focused: bool = false
+    @std.Json(rename: "activeWorkspace") pub active_workspace: Option<MonitorWorkspace>
+}
+
+/// A parsed socket2 event (`event>>data\n`).
+@derive(Eq, Show)
+pub enum Event {
+    Workspace { name: str }
+    WorkspaceV2 { id: i64, name: str }
+    FocusedMon { monitor: str, workspace: str }
+    FocusedMonV2 { monitor: str, workspace_id: i64 }
+    ActiveWindow { class: str, title: str }
+    ActiveWindowV2 { address: str }
+    CreateWorkspace { name: str }
+    CreateWorkspaceV2 { id: i64, name: str }
+    DestroyWorkspace { name: str }
+    DestroyWorkspaceV2 { id: i64, name: str }
+    Urgent { address: str }
+    MonitorAdded { name: str }
+    MonitorRemoved { name: str }
+}
+
+/// One line decoded from the socket2 event stream.
+@derive(Eq, Show)
+pub enum Message {
+    Event { event: Event }
+    Unknown { name: str, data: str }
+    Invalid { line: str, reason: str }
+}
+
+/// Socket1 query encoder for `j/workspaces`.
+pub fn encode_workspaces() -> str {
+    "j/workspaces"
+}
+
+/// Socket1 query encoder for `j/activewindow`.
+pub fn encode_active_window() -> str {
+    "j/activewindow"
+}
+
+/// Socket1 query encoder for `j/monitors`.
+pub fn encode_monitors() -> str {
+    "j/monitors"
+}
+
+/// Socket1 command encoder for `dispatch workspace <id>`.
+pub fn encode_dispatch_workspace(id: i64) -> str {
+    "dispatch workspace $id"
+}
+
+/// Decodes a `j/workspaces` JSON reply.
+pub fn decode_workspaces(bytes: [u8]) -> Vec<Workspace> fails { std.json.Bad } {
+    std.json.decode_bytes<Vec<Workspace>>(bytes)?
+}
+
+@derive(std.Json)
+priv struct ActiveWindowWire {
+    address: Option<str>
+    title: Option<str>
+    class: Option<str>
+}
+
+/// Decodes a `j/activewindow` JSON reply. Returns `.None` when Hyprland replies `{}` (no active window).
+pub fn decode_active_window(bytes: [u8]) -> Option<Window> fails { std.json.Bad } {
+    let raw = std.json.decode_bytes<ActiveWindowWire>(bytes)?
+    let .Some(address) = move raw.address else { return .None }
+    if address.is_empty() { return .None }
+    .Some(Window {
+        address: move address
+        title: (move raw.title).unwrap_or("")
+        class: (move raw.class).unwrap_or("")
+    })
+}
+
+/// Decodes a `j/monitors` JSON reply.
+pub fn decode_monitors(bytes: [u8]) -> Vec<Monitor> fails { std.json.Bad } {
+    std.json.decode_bytes<Vec<Monitor>>(bytes)?
+}
+
+/// Streaming line reader for Hyprland's socket2 event stream. Make a new one after reconnecting.
+pub struct Reader {
+    priv buffer: std.bytes.Bytes
+    priv at: u64
+    priv searched: u64
+    priv discarding: bool
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { buffer: std.bytes.Bytes.new(), at: 0, searched: 0, discarding: false }
+}
+
+/// Appends bytes read from socket2. Then call [[Reader.next]] until it returns `.None`.
+pub fn Reader.feed(mut r: Reader, bytes: [u8]) {
+    if r.at > 0 {
+        r.buffer.consume(r.at)
+        r.searched -= r.at
+        r.at = 0
+    }
+    if r.discarding {
+        let end = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+        if end == bytes.len() { return }
+        r.discarding = false
+        r.buffer.push_bytes(bytes[end + 1..])
+        return
+    }
+    r.buffer.push_bytes(bytes)
+}
+
+/// Returns the next decoded socket2 message, or `.None` until more bytes arrive.
+pub fn Reader.next(mut r: Reader) -> Option<Message> {
+    if r.discarding { return .None }
+    let bytes = r.buffer.view_of()
+    let end = std.bytes.find_byte(bytes, r.searched, bytes.len(), '\n')
+    if end == bytes.len() {
+        let unread = bytes.len() - r.at
+        if unread > MAX_LINE_LEN {
+            r.buffer.clear()
+            r.at = 0
+            r.searched = 0
+            r.discarding = true
+            return .Some(.Invalid { line: "", reason: "line exceeds maximum length $MAX_LINE_LEN" })
+        }
+        r.searched = end
+        return .None
+    }
+
+    let line_len = end - r.at
+    if line_len > MAX_LINE_LEN {
+        r.at = end + 1
+        r.searched = r.at
+        return .Some(.Invalid { line: "", reason: "line exceeds maximum length $MAX_LINE_LEN" })
+    }
+
+    let raw_end = if line_len > 0 && bytes[end - 1] == '\r' { end - 1 } else { end }
+    let raw = bytes[r.at..raw_end]
+    let msg = parse_line_bytes(raw)
+    r.at = end + 1
+    r.searched = r.at
+    .Some(msg)
+}
+
+priv fn parse_line_bytes(raw: [u8]) -> Message {
+    let line = std.bytes.to_str(raw) catch {
+        std.Malformed { .. } => return .Invalid { line: std.text.from_utf8_lossy(raw), reason: "invalid utf-8" }
+    }
+    parse_line(line)
+}
+
+/// Parses a single socket2 event line (without trailing `\n`).
+pub fn parse_line(line: str) -> Message {
+    let sep = line.find(">>") catch {
+        std.NotFound => return .Invalid { line: line.clone(), reason: "missing '>>' separator" }
+    }
+    let name = line[0..sep].clone()
+    let data = line[sep + 2..].clone()
+
+    if name == "workspace" {
+        .Event { event: .Workspace { name: move data } }
+    } else if name == "workspacev2" {
+        parse_id_name(line, data) { id, move ws_name => .WorkspaceV2 { id, name: move ws_name } }
+    } else if name == "focusedmon" {
+        parse_pair(line, data) { move monitor, move workspace => .FocusedMon { monitor: move monitor, workspace: move workspace } }
+    } else if name == "focusedmonv2" {
+        parse_mon_id(line, data)
+    } else if name == "activewindow" {
+        parse_pair(line, data) { move class, move title => .ActiveWindow { class: move class, title: move title } }
+    } else if name == "activewindowv2" {
+        .Event { event: .ActiveWindowV2 { address: move data } }
+    } else if name == "createworkspace" {
+        .Event { event: .CreateWorkspace { name: move data } }
+    } else if name == "createworkspacev2" {
+        parse_id_name(line, data) { id, move ws_name => .CreateWorkspaceV2 { id, name: move ws_name } }
+    } else if name == "destroyworkspace" {
+        .Event { event: .DestroyWorkspace { name: move data } }
+    } else if name == "destroyworkspacev2" {
+        parse_id_name(line, data) { id, move ws_name => .DestroyWorkspaceV2 { id, name: move ws_name } }
+    } else if name == "urgent" {
+        .Event { event: .Urgent { address: move data } }
+    } else if name == "monitoradded" {
+        .Event { event: .MonitorAdded { name: move data } }
+    } else if name == "monitorremoved" {
+        .Event { event: .MonitorRemoved { name: move data } }
+    } else if name.is_empty() {
+        .Invalid { line: line.clone(), reason: "empty event name" }
+    } else {
+        .Unknown { name: move name, data: move data }
+    }
+}
+
+priv fn parse_pair(line: str, data: str, build: (move str, move str) -> Event) -> Message {
+    let comma = data.find(",") catch {
+        std.NotFound => return .Invalid { line: line.clone(), reason: "missing ',' separator" }
+    }
+    let first = data[0..comma].clone()
+    let second = data[comma + 1..].clone()
+    .Event { event: build(move first, move second) }
+}
+
+priv fn parse_id_name(line: str, data: str, build: (i64, move str) -> Event) -> Message {
+    let comma = data.find(",") catch {
+        std.NotFound => return .Invalid { line: line.clone(), reason: "missing ',' separator" }
+    }
+    let id = std.num.parse_i64(data[0..comma]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Invalid { line: line.clone(), reason: "invalid workspace id" }
+    }
+    let name = data[comma + 1..].clone()
+    .Event { event: build(id, move name) }
+}
+
+priv fn parse_mon_id(line: str, data: str) -> Message {
+    let comma = data.find(",") catch {
+        std.NotFound => return .Invalid { line: line.clone(), reason: "missing ',' separator" }
+    }
+    let monitor = data[0..comma].clone()
+    let id = std.num.parse_i64(data[comma + 1..]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Invalid { line: line.clone(), reason: "invalid workspace id" }
+    }
+    .Event { event: .FocusedMonV2 { monitor: move monitor, workspace_id: id } }
+}
+
+/// Workspaces and active window kept up to date from socket1 replies and socket2 events.
+@derive(Eq, Show, Default)
+pub struct State {
+    pub workspaces: Vec<Workspace> = []
+    pub active_window: Option<Window> = .None
+    pub focused_monitor: Option<str> = .None
+    pub urgent_window: Option<str> = .None
+}
+
+/// Replaces workspaces from a `j/workspaces` reply, sorted by `id`.
+pub fn State.apply_workspaces(mut s: State, move workspaces: Vec<Workspace>) {
+    s.workspaces = move workspaces
+    s.workspaces.sort_by({ a, b => a.id.cmp(b.id) })
+}
+
+/// Updates focused monitor and focused workspace from a `j/monitors` reply.
+pub fn State.apply_monitors(mut s: State, monitors: [Monitor]) {
+    for m in monitors {
+        if m.focused {
+            s.focused_monitor = .Some(m.name.clone())
+            if m.active_workspace is .Some(aw) {
+                for w in mut s.workspaces {
+                    w.focused = w.id == aw.id
+                }
+            }
+        }
+    }
+}
+
+/// Replaces `active_window` from a `j/activewindow` reply.
+pub fn State.apply_active_window(mut s: State, move window: Option<Window>) {
+    s.active_window = move window
+}
+
+/// Applies one socket2 [[Event]] to state.
+pub fn State.apply(mut s: State, move event: Event) {
+    match move event {
+        .Workspace { name } => {
+            for w in mut s.workspaces {
+                if w.name == name {
+                    w.focused = true
+                    w.urgent = false
+                } else {
+                    w.focused = false
+                }
+            }
+        }
+        .WorkspaceV2 { id, name } => {
+            let found = false
+            for w in mut s.workspaces {
+                if w.id == id || (w.id == 0 && w.name == name) {
+                    w.id = id
+                    w.name = name.clone()
+                    w.focused = true
+                    w.urgent = false
+                    found = true
+                } else {
+                    w.focused = false
+                }
+            }
+            if !found {
+                let monitor = s.focused_monitor.clone() ?? ""
+                s.workspaces.push(Workspace { id, name: move name, monitor, focused: true, urgent: false })
+                s.workspaces.sort_by({ a, b => a.id.cmp(b.id) })
+            }
+        }
+        .FocusedMon { monitor, workspace } => {
+            s.focused_monitor = .Some(monitor.clone())
+            for w in mut s.workspaces {
+                if w.name == workspace {
+                    w.focused = true
+                    w.monitor = monitor.clone()
+                    w.urgent = false
+                } else {
+                    w.focused = false
+                }
+            }
+        }
+        .FocusedMonV2 { monitor, workspace_id } => {
+            s.focused_monitor = .Some(monitor.clone())
+            for w in mut s.workspaces {
+                if w.id == workspace_id {
+                    w.focused = true
+                    w.monitor = monitor.clone()
+                    w.urgent = false
+                } else {
+                    w.focused = false
+                }
+            }
+        }
+        .ActiveWindow { class, title } => {
+            if class.is_empty() && title.is_empty() {
+                s.active_window = .None
+            } else {
+                let addr = match s.active_window {
+                    .Some(w) => w.address.clone()
+                    .None => ""
+                }
+                s.active_window = .Some(Window { address: move addr, title: move title, class: move class })
+            }
+        }
+        .ActiveWindowV2 { address } => {
+            if address.is_empty() {
+                s.active_window = .None
+            } else {
+                let (title, class) = match s.active_window {
+                    .Some(w) => (w.title.clone(), w.class.clone())
+                    .None => ("", "")
+                }
+                s.active_window = .Some(Window { address: move address, title: move title, class: move class })
+            }
+        }
+        .CreateWorkspace { name } => {
+            if s.workspaces.find_index({ w => w.name == name }) is .None {
+                let monitor = s.focused_monitor.clone() ?? ""
+                s.workspaces.push(Workspace { id: 0, name: move name, monitor, focused: false, urgent: false })
+            }
+        }
+        .CreateWorkspaceV2 { id, name } => {
+            if s.workspaces.find_index({ w => w.id == id || (w.id == 0 && w.name == name) }) is .Some(i) {
+                s.workspaces[i].id = id
+                s.workspaces[i].name = move name
+            } else {
+                let monitor = s.focused_monitor.clone() ?? ""
+                s.workspaces.push(Workspace { id, name: move name, monitor, focused: false, urgent: false })
+                s.workspaces.sort_by({ a, b => a.id.cmp(b.id) })
+            }
+        }
+        .DestroyWorkspace { name } => {
+            s.workspaces.retain { w => w.name != name }
+        }
+        .DestroyWorkspaceV2 { id, name } => {
+            s.workspaces.retain { w => w.id != id && !(w.id == 0 && w.name == name) }
+        }
+        .Urgent { address } => {
+            s.urgent_window = .Some(move address)
+        }
+        .MonitorAdded { .. } => ()
+        .MonitorRemoved { name } => {
+            if s.focused_monitor == .Some(name) { s.focused_monitor = .None }
+        }
+    }
+}

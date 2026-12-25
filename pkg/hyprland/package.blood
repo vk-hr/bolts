@@ -1,0 +1,5 @@
+/// `hyprland`: typed socket2 event parser, socket1 encoders/decoders and state for Hyprland. It does no I/O.
+Package {
+    name: "hyprland"
+    caps: []
+}
