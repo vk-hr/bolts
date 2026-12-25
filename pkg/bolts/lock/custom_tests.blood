@@ -1,0 +1,168 @@
+/// Tests for the optional custom lock screen: building, drawing, caching, and the fail-safe fallback
+/// to the built-in screen when the custom one fails to build, crashes, or hangs.
+namespace bolts.lock
+
+priv const GOOD: str = r#"namespace lock
+
+pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
+    v.fill(0, 0, 255, 255)
+    v.rect(10.0, 10.0, 20.0, 20.0, 4.0, 255, 0, 0, 255)
+    v.text(0.0, 100.0, 200.0, 30.0, 20.0, state.clock_hm, 255, 255, 255, 255)
+}
+"#
+
+priv const CRASH: str = r#"namespace lock
+
+pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
+    assert state.width == 12345
+    v.fill(1, 2, 3, 255)
+}
+"#
+
+priv const HANG: str = r#"namespace lock
+
+pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
+    let n: u64 = 0
+    while state.width != 12345 { n += 1 }
+    v.fill(1, 2, 3, 255)
+}
+"#
+
+priv const SYNTAX_ERROR: str = r#"namespace lock
+
+pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
+    v.fill(0, 0, 255, 255
+"#
+
+priv fn sample_state() -> kit.LockState {
+    kit.LockState {
+        user: "alice"
+        clock_hm: "12:34"
+        entered_dots: 3
+        auth: .Idle
+        status: ""
+        output: "output-1"
+        width: 640
+        height: 400
+        theme: bolts.settings.Theme.default()
+    }
+}
+
+priv fn build_env(tmp: str) -> BuildEnv needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.resolve(std.sys.Env.var("BOLTS_ROOT") ?? ".")?
+    BuildEnv { cache: std.path.join(tmp, "cache"), root, blood: "blood" }
+}
+
+/// Writes `lock/lock.blood` into `tmp/config`, opens it, and waits for the build.
+priv fn open_custom(tmp: str, source: str) -> CustomLock needs { Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = std.path.join(std.path.join(tmp, "config"), "lock")
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, "lock.blood")
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(source))?
+    let c = CustomLock.open_with(path, build_env(tmp)?)
+    c.wait(300_000)
+    c
+}
+
+test "no lock.blood means no custom lock and no overhead" {
+    provide { Native, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-none-")?
+        defer { let _ = try { tmp.close()? } }
+        let c = CustomLock.open(std.path.join(tmp.path(), "config"))
+        assert c.phase() == .Off
+        assert !c.is_building()
+        assert c.draw(sample_state()) is .None
+    }
+}
+
+test "valid custom lock builds, draws expected pixels, and is cached" {
+    provide { Native, bolts.gfx.Native, TestEnv, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-good-")?
+        defer { let _ = try { tmp.close()? } }
+        let c = open_custom(tmp.path(), GOOD)?
+        assert c.phase() == .Ready
+        defer c.close()
+
+        let cmds = c.draw(sample_state()) ?? []
+        assert cmds.len() == 3
+        assert cmds[0] == kit.Cmd.Fill { r: 0, g: 0, b: 255, a: 255 }
+        assert c.is_ready()
+
+        // The same source is loaded from the cache at once, without a build.
+        let again = open_custom(tmp.path(), GOOD)?
+        assert again.phase() == .Ready
+        again.close()
+
+        if std.sys.Env.var("BOLTS_TEST_DRIVER") is .Some(path) {
+            let _ = TestEnv.setenv(b"VK_DRIVER_FILES\0", "$path\0", 1)
+        }
+        let size = bolts.gfx.Size { width: 320, height: 200 }
+        let r = bolts.gfx.Renderer.open(.Offscreen, size, bolts.gfx.Scale {}, false)?
+        defer r.close()
+        let frame = render_custom(cmds, bolts.settings.Theme.default(), size)
+        r.draw(frame.buffers, frame.text)?
+        let px: Vec<u8> = [0 for _ in 0..size.width.to_u64() * size.height.to_u64() * 4]
+        r.read_pixels(mut px)?
+
+        // BGRA: the corner is blue; the red square at (10, 10) is red.
+        assert px[0] == 255 && px[1] == 0 && px[2] == 0
+        let red_at = ((20 * size.width + 20) * 4).to_u64()
+        assert px[red_at] == 0 && px[red_at + 2] == 255
+        let blue_at = ((150 * size.width + 300) * 4).to_u64()
+        assert px[blue_at] == 255 && px[blue_at + 2] == 0
+    }
+}
+
+test "a crashing custom lock is caught, disabled, and does not take the process down" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-crash-")?
+        defer { let _ = try { tmp.close()? } }
+        let c = open_custom(tmp.path(), CRASH)?
+        assert c.phase() == .Ready
+        // The crash is caught and the library is closed.
+        assert c.draw(sample_state()) is .None
+        assert c.phase() == .Off
+        // It stays off for the rest of the session.
+        assert c.draw(sample_state()) is .None
+        assert c.phase() == .Off
+    }
+}
+
+test "a hanging custom lock is stopped by the 500 ms watchdog" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-hang-")?
+        defer { let _ = try { tmp.close()? } }
+        let c = open_custom(tmp.path(), HANG)?
+        assert c.phase() == .Ready
+        let before = std.sys.Clock.wall().ns
+        assert c.draw(sample_state()) is .None
+        let took_ms = (std.sys.Clock.wall().ns - before) / 1_000_000
+        assert took_ms >= 400
+        assert took_ms < 5_000
+        assert c.phase() == .Off
+        assert c.draw(sample_state()) is .None
+    }
+}
+
+test "a custom lock with a syntax error falls back without blocking" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-syntax-")?
+        defer { let _ = try { tmp.close()? } }
+        let c = open_custom(tmp.path(), SYNTAX_ERROR)?
+        assert c.phase() == .Off
+        assert c.draw(sample_state()) is .None
+    }
+}
+
+test "view helpers encode commands and cap their number" {
+    let v = kit.LockView.new()
+    v.fill(1, 2, 3, 4)
+    v.rect(1.0, 2.0, 3.0, 4.0, 5.0, 6, 7, 8, 9)
+    v.text(1.0, 2.0, 3.0, 4.0, 5.0, "hi", 6, 7, 8, 9)
+    assert v.cmds.len() == 3
+    let back = kit.decode_cmds(std.bytes.of_str(v.encode())) ?? []
+    assert back == v.cmds
+    for _ in 0..kit.MAX_COMMANDS + 10 { v.fill(0, 0, 0, 0) }
+    assert v.cmds.len() == kit.MAX_COMMANDS
+    assert kit.decode_cmds(b"not json") is .None
+}

@@ -1,0 +1,348 @@
+/// Loads an optional `<config>/lock/lock.blood` as a custom lock screen, and keeps the lock screen
+/// safe from it.
+///
+/// Nothing in here ever sees a password, a PAM handle or an unlock callback: the library only gets a
+/// [[bolts.lock.kit.LockState]] and answers with drawing commands. Every call into it is guarded (crashes and a
+/// 500 ms watchdog, see `guard.c`). On any failure the library is closed, the custom screen stays
+/// off for the rest of the lock session, and the built-in screen is drawn instead.
+namespace bolts.lock
+
+/// Longest time one frame of a custom lock may take.
+pub const WATCHDOG_MS: u32 = 500
+/// Longest time that building the custom lock may take.
+pub const BUILD_TIMEOUT_MS: i64 = 120_000
+/// Largest `lock.blood` that is read.
+priv const MAX_SOURCE: u64 = 262_144
+/// Room for the commands of one frame, as JSON.
+priv const OUT_CAP: u64 = 262_144
+
+/// Where a custom lock stands.
+@derive(Eq, Show, Copy)
+pub enum CustomPhase {
+    /// There is none, or it failed. The built-in screen is drawn.
+    Off
+    /// `blood` is building it. The built-in screen is drawn meanwhile.
+    Building
+    /// Loaded and ready to draw.
+    Ready
+}
+
+/// Where the build happens.
+@derive(Eq, Show)
+pub struct BuildEnv {
+    /// A folder that only the user can write, for `lock-<hash>.so`.
+    pub cache: str
+    /// Bolts' own sources: the folder with `pkg` in it.
+    pub root: str
+    /// The `blood` program.
+    pub blood: str
+}
+
+/// A custom lock screen, or nothing.
+pub struct CustomLock {
+    priv phase: CustomPhase = .Off
+    priv library: u64 = 0
+    priv draw_fn: u64 = 0
+    priv trap_fn: u64 = 0
+    priv pid: i64 = 0
+    priv deadline_ns: i64 = 0
+    priv tmp_path: str = ""
+    priv so_path: str = ""
+    priv work_dir: str = ""
+    priv log_path: str = ""
+}
+
+/// Why a custom lock can't be used.
+priv struct Reason { text: str }
+
+/// No custom lock.
+pub fn CustomLock.off() -> CustomLock { CustomLock {} }
+
+pub fn CustomLock.phase(c: CustomLock) -> CustomPhase { c.phase }
+
+pub fn CustomLock.is_ready(c: CustomLock) -> bool { c.phase == .Ready }
+
+pub fn CustomLock.is_building(c: CustomLock) -> bool { c.phase == .Building }
+
+/// Finds the cache folder, Bolts' sources and `blood`. `.None` if there are none of them.
+pub fn BuildEnv.discover() -> Option<BuildEnv> needs { Native, std.sys.Fs } {
+    let cache = if env_var("XDG_CACHE_HOME") is .Some(dir) && dir.starts_with("/") {
+        std.path.join(std.path.join(dir, "bolts"), "lock")
+    } else {
+        "/tmp/bolts-lock-${Native.uid()}"
+    }
+    let root = if env_var("BOLTS_ROOT") is .Some(dir) {
+        dir.clone()
+    } else {
+        let exe = std.sys.Fs.read_link("/proc/self/exe") catch { std.sys.IoError { .. } => return .None }
+        std.path.join(std.path.parent(exe) ?? "/", "../share/bolts")
+    }
+    let own = std.path.join(root, "blood")
+    let blood = if std.sys.Fs.exists(own) ?? false { own } else { "blood" }
+    .Some(BuildEnv { cache, root, blood })
+}
+
+/// Starts the custom lock of `config_dir`, if it has a `lock/lock.blood`. A cached library loads at
+/// once; otherwise it is built in the background and [[CustomLock.poll]] says when it is done.
+pub fn CustomLock.open(config_dir: str) -> CustomLock needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let source = std.path.join(std.path.join(config_dir, "lock"), "lock.blood")
+    if !(std.sys.Fs.exists(source) ?? false) { return CustomLock {} }
+    let .Some(env) = BuildEnv.discover() else {
+        std.sys.Stdio.eprintln("bolts lock: custom lock disabled: no Bolts sources found")
+        return CustomLock {}
+    }
+    CustomLock.open_with(source, env)
+}
+
+/// Like [[CustomLock.open]], for a given `lock.blood` and [[BuildEnv]].
+pub fn CustomLock.open_with(source: str, env: BuildEnv) -> CustomLock needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let c = CustomLock {}
+    try { c.start(source, env)? } catch {
+        Reason { text } => c.disable(text)
+        e => c.disable("$e")
+    }
+    c
+}
+
+priv fn CustomLock.start(mut c: CustomLock, source: str, env: BuildEnv) needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Reason, std.sys.IoError } {
+    let user = std.sys.Fs.read_regular_bounded(source, MAX_SOURCE)?
+    let user_text = user.to_str() catch { std.Malformed { .. } => fail Reason { text: "lock.blood is not UTF-8" } }
+    let kit_text = read_own(env.root, "pkg/bolts/lock/kit.blood")?
+    let types = read_own(env.root, "pkg/bolts/settings/types.blood")?
+    let theme = read_own(env.root, "pkg/bolts/settings/theme.blood")?
+
+    let key = fnv_hex(["${kit.LOCK_ABI}", user_text.clone(), kit_text.clone(), types.clone(), theme.clone(), GLUE, GLUE_PACKAGE])
+    std.sys.Fs.make_dir_all(env.cache)?
+    if Native.secure_path("${env.cache}\0", 1) != 1 {
+        fail Reason { text: "${env.cache} is not a private folder of ours" }
+    }
+    let so = std.path.join(env.cache, "lock-$key.so")
+    if std.sys.Fs.exists(so)? {
+        c.load(so)?
+        return
+    }
+
+    // Build in a folder of its own, on the side.
+    let work = std.path.join(env.cache, "build-$key")
+    remove_dir(work)
+    for dir in ["kit", "settings", "lock", "glue"] { std.sys.Fs.make_dir_all(std.path.join(work, dir))? }
+    let files: Vec<(str, str)> = [
+        ("workspace.blood", WORKSPACE.clone())
+        ("kit/package.blood", KIT_PACKAGE.clone())
+        ("kit/kit.blood", kit_text)
+        ("settings/package.blood", SETTINGS_PACKAGE.clone())
+        ("settings/types.blood", types)
+        ("settings/theme.blood", theme)
+        ("lock/package.blood", LOCK_PACKAGE.clone())
+        ("lock/lock.blood", user_text)
+        ("glue/package.blood", GLUE_PACKAGE.clone())
+        ("glue/glue.blood", GLUE.clone())
+    ]
+    for (name, text) in files { std.sys.Fs.write(std.path.join(work, name), std.bytes.of_str(text))? }
+
+    let tmp = std.path.join(env.cache, "lock-$key.so.building")
+    let log = std.path.join(work, "build.log")
+    let argv = "${env.blood}\0build\0--dev\0--emit\0cdylib\0bolts_lock_glue.abi\0-o\0$tmp\0\0"
+    let pid = Native.spawn(argv, "$work\0", "$log\0")
+    if pid <= 0 { fail Reason { text: "could not start ${env.blood}" } }
+    c.phase = .Building
+    c.pid = pid
+    c.deadline_ns = std.sys.Clock.wall().ns + BUILD_TIMEOUT_MS * 1_000_000
+    c.tmp_path = tmp
+    c.so_path = so
+    c.work_dir = work
+    c.log_path = log
+}
+
+priv fn read_own(root: str, rel: str) -> str needs { std.sys.Fs } fails { Reason } {
+    let path = std.path.join(root, rel)
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_SOURCE) catch { e => fail Reason { text: "cannot read $path" } }
+    bytes.to_str() catch { std.Malformed { .. } => fail Reason { text: "$path is not UTF-8" } }
+}
+
+/// Opens `so`, checks its ABI, and makes it the library.
+priv fn CustomLock.load(mut c: CustomLock, so: str) needs { Native } fails { Reason } {
+    if Native.secure_path("$so\0", 0) != 1 { fail Reason { text: "$so is not a private file of ours" } }
+    let library = Native.dlopen("$so\0")
+    if library == 0 { fail Reason { text: "dlopen failed: ${dl_error()}" } }
+    let abi = Native.dlsym(library, "bolts_lock_abi\0")
+    let draw = Native.dlsym(library, "bolts_lock_draw\0")
+    let trap = Native.dlsym(library, "blood_cdylib_last_trap\0")
+    if abi == 0 || draw == 0 {
+        let _ = Native.dlclose(library)
+        fail Reason { text: "$so is not a custom lock" }
+    }
+    if Native.guarded_abi(abi, trap, WATCHDOG_MS) != kit.LOCK_ABI.to_i64() {
+        let _ = Native.dlclose(library)
+        fail Reason { text: "$so was built for another lock ABI" }
+    }
+    c.library = library
+    c.draw_fn = draw
+    c.trap_fn = trap
+    c.phase = .Ready
+}
+
+priv fn dl_error() -> str needs { Native } {
+    let out: Vec<u8> = [0 for _ in 0..256]
+    let n = Native.dlerror(mut out, 256)
+    std.text.from_utf8_lossy(out.view_of()[0..std.num.min(n, 255)])
+}
+
+/// Looks at a running build. Returns `true` when the custom lock has just become ready.
+pub fn CustomLock.poll(mut c: CustomLock) -> bool needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    c.poll_for(0)
+}
+
+/// Like [[CustomLock.poll]], and waits up to `wait_ms` for the build to end.
+pub fn CustomLock.poll_for(mut c: CustomLock, wait_ms: u32) -> bool needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if c.phase != .Building { return false }
+    let status = Native.reap(c.pid, wait_ms)
+    if status == -1 {
+        if std.sys.Clock.wall().ns > c.deadline_ns {
+            Native.kill_group(c.pid)
+            c.disable("build timed out")
+        }
+        return false
+    }
+    let so = c.so_path.clone()
+    let tmp = c.tmp_path.clone()
+    let log = c.log_path.clone()
+    let work = c.work_dir.clone()
+    c.pid = 0
+    c.phase = .Off
+    if status != 0 {
+        c.disable("build failed ($status); see $log")
+        return false
+    }
+    let loaded = try {
+        std.sys.Fs.rename(tmp, so) catch { e => fail Reason { text: "cannot move the build: $e" } }
+        c.load(so)?
+    }
+    remove_dir(work)
+    if loaded is .Err(Reason { text }) {
+        c.disable(text)
+        return false
+    }
+    true
+}
+
+/// Waits until a running build has ended, or `max_ms` have passed.
+pub fn CustomLock.wait(mut c: CustomLock, max_ms: i64) needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let limit = std.sys.Clock.wall().ns + max_ms * 1_000_000
+    while c.phase == .Building && std.sys.Clock.wall().ns < limit {
+        let _ = c.poll_for(50)
+    }
+}
+
+/// Runs the custom `draw` for `state`. `.None` if there is no custom lock, or it just failed, in
+/// which case it is off from now on and the caller must draw the built-in screen.
+pub fn CustomLock.draw(mut c: CustomLock, state: kit.LockState) -> Option<Vec<kit.Cmd>> needs { Native, std.sys.Stdio } {
+    if c.phase != .Ready { return .None }
+    let input = std.json.encode(state)
+    let out: Vec<u8> = [0 for _ in 0..OUT_CAP]
+    let n = Native.guarded_draw(c.draw_fn, c.trap_fn, input, input.len(), mut out, OUT_CAP, WATCHDOG_MS)
+    if n < 0 {
+        c.disable(match n {
+            -2 => "a frame took longer than ${WATCHDOG_MS} ms"
+            -3 => "the custom lock crashed"
+            -1 => "the custom lock raised a fatal signal"
+            _ => "the custom lock misbehaved"
+        })
+        return .None
+    }
+    let .Some(cmds) = kit.decode_cmds(out.view_of()[0..n.to_u64()]) else {
+        c.disable("the custom lock sent an answer that makes no sense")
+        return .None
+    }
+    .Some(move cmds)
+}
+
+/// Turns the custom lock off for good: closes the library, stops a build, and says why on stderr.
+pub fn CustomLock.disable(mut c: CustomLock, reason: str) needs { Native, std.sys.Stdio } {
+    let had = c.phase != .Off || c.library != 0
+    if c.library != 0 { let _ = Native.dlclose(c.library) }
+    if c.phase == .Building { Native.kill_group(c.pid) }
+    c.library = 0
+    c.draw_fn = 0
+    c.trap_fn = 0
+    c.pid = 0
+    c.phase = .Off
+    if had || !reason.is_empty() { std.sys.Stdio.eprintln("bolts lock: custom lock disabled: $reason; using the built-in lock screen") }
+}
+
+/// Closes the library. Same as turning it off, without a message.
+pub fn CustomLock.close(mut c: CustomLock) needs { Native } {
+    if c.library != 0 { let _ = Native.dlclose(c.library) }
+    if c.phase == .Building { Native.kill_group(c.pid) }
+    c.library = 0
+    c.phase = .Off
+}
+
+@overflow(wrap)
+priv fn fnv_hex(parts: [str]) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    for part in parts {
+        let raw: [u8] = part
+        for b in raw { h = (h ^ b.to_u64()) * 0x100000001b3 }
+        h = (h ^ 0xff) * 0x100000001b3
+    }
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for i in 0..16 {
+        let nibble = (h >> ((15 - i) * 4)) & 15
+        out.push_byte(digits.byte(nibble))
+    }
+    out.to_str() ?? ""
+}
+
+priv const WORKSPACE: str = r#"Workspace { members: ["lock", "glue", "kit", "settings"] }
+"#
+
+priv const KIT_PACKAGE: str = r#"Package { name: "bolts.lock", caps: [], deps: [Dep { name: "bolts.settings" }] }
+"#
+
+priv const SETTINGS_PACKAGE: str = r#"Package { name: "bolts.settings", caps: [] }
+"#
+
+priv const LOCK_PACKAGE: str = r#"Package { name: "lock", caps: [], deps: [Dep { name: "bolts.lock" }, Dep { name: "bolts.settings" }] }
+"#
+
+priv const GLUE_PACKAGE: str = r#"Package {
+    name: "bolts_lock_glue"
+    entry: "bolts_lock_glue.abi"
+    caps: []
+    deps: [Dep { name: "bolts.lock", allow_ffi: true }, Dep { name: "lock", allow_ffi: true }, Dep { name: "bolts.settings" }]
+    ffi: Ffi { symbols: ["bolts_lock_*", "memcpy"] }
+}
+"#
+
+priv const GLUE: str = r#"/// Written by Bolts. It connects a custom lock to the lock screen.
+namespace bolts_lock_glue
+
+priv extern service Mem {
+    priv fn read(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
+    priv fn write(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
+}
+
+@export("bolts_lock_abi")
+pub fn abi() -> u64 { bolts.lock.kit.LOCK_ABI }
+
+@export("bolts_lock_draw")
+pub fn draw(in_ptr: u64, in_len: u64, out_ptr: u64, out_cap: u64) -> u64 {
+    provide { Mem } {
+        let buf: Vec<u8> = [0 for _ in 0..in_len]
+        let _ = Mem.read(mut buf, in_ptr, in_len)
+        let state = std.json.decode_bytes<bolts.lock.kit.LockState>(buf) catch { std.json.Bad { .. } => return std.u64.MAX }
+        let v = bolts.lock.kit.LockView.new()
+        lock.draw(state, mut v)
+        let out = v.encode()
+        if out.len() > out_cap { return std.u64.MAX }
+        let _ = Mem.write(out_ptr, out, out.len())
+        out.len()
+    }
+}
+"#
+
+priv fn remove_dir(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("bolts lock: could not remove a build folder") }
+}

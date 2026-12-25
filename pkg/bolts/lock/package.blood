@@ -15,6 +15,11 @@ Package {
         Dep { name: "xkb", allow_ffi: true }
     ]
     ffi: Ffi {
-        symbols: ["mmap", "munmap", "lseek", "memcpy", "close", "poll", "write", "setenv"]
+        symbols: ["mmap", "munmap", "lseek", "memcpy", "close", "poll", "write", "setenv", "getenv", "strlen", "bolts_lock_*"]
+        linux: Link {
+            c_sources: ["guard.c"]
+            c_flags: ["-std=gnu11", "-Wall", "-Wextra"]
+            libs: ["dl"]
+        }
     }
 }
