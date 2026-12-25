@@ -89,9 +89,10 @@ test "settings are read with their scheme, and problems name the file and line" 
         named.check_icons(dir)
         assert named.problems == ["settings.toml:3: there is no icon theme called No such theme"]
 
-        std.sys.write_text("$dir/settings.toml", "[theme]\nfont_size = 0\nscheme = \"colors.toml\"\n")?
-        let Settings { theme, services, problems } = read_settings(dir, old, ON)
+        std.sys.write_text("$dir/settings.toml", "[theme]\nfont_size = 0\nscheme = \"colors.toml\"\n[idle]\ndim_seconds = 60\nlock_seconds = 300\nlock_on_lid = true\n")?
+        let Settings { theme, services, idle, problems } = read_settings(dir, old, ON)
         assert theme.font_size == 20 && services == bolts.settings.Services {}
+        assert idle == bolts.settings.IdleConfig { dim_seconds: 60, lock_seconds: 300, lock_on_sleep: true, lock_on_lid: true }
         assert problems.len() == 2 && problems[0].starts_with("settings.toml:2: theme.font_size: must be") && problems[1].starts_with("settings.toml:3: can't read colors.toml: ")
 
         let good = ["base0$d = \"#010203\"\n" for d in std.text.split("0 1 2 3 4 5 6 7 8 9 A B C D E", " ")]

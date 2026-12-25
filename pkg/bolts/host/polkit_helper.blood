@@ -1,0 +1,290 @@
+/// Non-blocking runner for `polkit-agent-helper-1`.
+///
+/// Feeds `cookie\npassword\n` to the helper's stdin, closes stdin immediately, wipes the password
+/// bytes with `explicit_bzero`, and polls stdout non-blockingly on the host event loop with a
+/// 30-second timeout.
+namespace bolts.host
+
+priv const POLKIT_HELPER_TIMEOUT: u64 = 30_000_000_000
+priv const MAX_HELPER_OUTPUT: u64 = 4096
+
+priv const HELPER_PATHS: [str; 3] = [
+    "/run/wrappers/bin/polkit-agent-helper-1"
+    "/usr/lib/polkit-1/polkit-agent-helper-1"
+    "/usr/libexec/polkit-agent-helper-1"
+]
+
+/// Parameters for one `polkit-agent-helper-1` run.
+struct HelperRequest {
+    cookie: str
+    user: str
+    password: str
+}
+
+/// Outcome of a completed `polkit-agent-helper-1` run.
+@derive(Eq, Show)
+struct HelperOutcome {
+    cookie: str
+    ok: bool
+}
+
+priv struct ActiveHelper {
+    cookie: str
+    pid: i32
+    stdout_fd: i32
+    buf: std.bytes.Bytes
+    deadline: u64
+}
+
+/// Manages at most one active `polkit-agent-helper-1` subprocess.
+struct PolkitHelper {
+    priv active: Option<ActiveHelper> = .None
+}
+
+fn PolkitHelper.new() -> PolkitHelper { PolkitHelper {} }
+
+/// Returns the stdout fd to poll, or `-1` when idle.
+fn PolkitHelper.poll_fd(h: PolkitHelper) -> i32 {
+    if h.active is .Some(a) { a.stdout_fd } else { -1 }
+}
+
+/// Returns the deadline of the active helper, if any.
+fn PolkitHelper.wake_at(h: PolkitHelper) -> Option<u64> {
+    if h.active is .Some(a) { .Some(a.deadline) } else { .None }
+}
+
+/// Locates `polkit-agent-helper-1`, checking `$BOLTS_POLKIT_HELPER` first.
+fn find_polkit_helper() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    find_polkit_helper_from(std.sys.Env.var("BOLTS_POLKIT_HELPER"))
+}
+
+fn find_polkit_helper_from(env_override: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    if env_override is .Some(custom) && !custom.is_empty() {
+        if std.sys.Fs.exists(custom) ?? false { return .Some(custom.clone()) }
+        return .None
+    }
+    for path in HELPER_PATHS {
+        if std.sys.Fs.exists(path) ?? false { return .Some(path.clone()) }
+    }
+    .None
+}
+
+/// Starts `polkit-agent-helper-1` for `req.user`, writes `cookie\npassword\n` to stdin, closes stdin,
+/// and wipes the password buffer immediately.
+///
+/// Returns `.Some(HelperOutcome { cookie, ok: false })` immediately if the helper cannot be started.
+fn PolkitHelper.start(mut h: PolkitHelper, req: HelperRequest, now: u64) -> Option<HelperOutcome> needs {
+    Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys
+} {
+    let .Some(helper) = find_polkit_helper() else {
+        h.cancel()
+        return .Some(HelperOutcome { cookie: req.cookie.clone(), ok: false })
+    }
+    h.start_with(helper, req, now)
+}
+
+/// Like [[PolkitHelper.start]], using an explicit `helper` executable path.
+fn PolkitHelper.start_with(mut h: PolkitHelper, helper: str, req: HelperRequest, now: u64) -> Option<HelperOutcome> needs {
+    Native, std.sys.Env, std.sys.ProcSys
+} {
+    h.cancel()
+
+    // Prepare the stdin payload in a wipeable byte buffer so sensitive bytes are always cleared.
+    let payload: Vec<u8> = []
+    defer wipe_bytes(mut payload)
+
+    if !is_safe_helper_arg(req.cookie) || !is_safe_helper_arg(req.user) || has_newline_or_nul(req.password) {
+        return .Some(HelperOutcome { cookie: req.cookie.clone(), ok: false })
+    }
+
+    let stdin_fds: [i32; 2] = [-1, -1]
+    if Native.pipe2(mut stdin_fds, O_CLOEXEC) != 0 {
+        return .Some(HelperOutcome { cookie: req.cookie.clone(), ok: false })
+    }
+    let stdout_fds: [i32; 2] = [-1, -1]
+    if Native.pipe2(mut stdout_fds, O_CLOEXEC | O_NONBLOCK) != 0 {
+        let _ = Native.close(stdin_fds[0])
+        let _ = Native.close(stdin_fds[1])
+        return .Some(HelperOutcome { cookie: req.cookie.clone(), ok: false })
+    }
+
+    let spawn_res = spawn_helper(helper, req.user, stdin_fds[0], stdout_fds[1])
+    let _ = Native.close(stdin_fds[0])
+    let _ = Native.close(stdout_fds[1])
+
+    let .Some(pid) = spawn_res else {
+        let _ = Native.close(stdin_fds[1])
+        let _ = Native.close(stdout_fds[0])
+        return .Some(HelperOutcome { cookie: req.cookie.clone(), ok: false })
+    }
+
+    let cookie_bytes: [u8] = req.cookie
+    let pass_bytes: [u8] = req.password
+    for b in cookie_bytes { payload.push(b) }
+    payload.push('\n')
+    for b in pass_bytes { payload.push(b) }
+    payload.push('\n')
+
+    let wrote = write_all_fd(stdin_fds[1], payload.view_of())
+    let _ = Native.close(stdin_fds[1])
+    wipe_bytes(mut payload)
+
+    if !wrote {
+        let _ = Native.close(stdout_fds[0])
+        kill_and_reap(pid)
+        return .Some(HelperOutcome { cookie: req.cookie.clone(), ok: false })
+    }
+
+    h.active = .Some(ActiveHelper {
+        cookie: req.cookie.clone()
+        pid
+        stdout_fd: stdout_fds[0]
+        buf: std.bytes.Bytes.new()
+        deadline: now + POLKIT_HELPER_TIMEOUT
+    })
+    .None
+}
+
+/// Checks if the active helper timed out; kills and cleans up if so.
+fn PolkitHelper.expire(mut h: PolkitHelper, now: u64) -> Option<HelperOutcome> needs { Native, std.sys.ProcSys } {
+    let expired = h.active is .Some(a) && a.deadline <= now
+    if !expired { return .None }
+    let .Some(a) = std.mem.replace(mut h.active, .None) else { return .None }
+    let _ = Native.close(a.stdout_fd)
+    kill_and_reap(a.pid)
+    .Some(HelperOutcome { cookie: a.cookie, ok: false })
+}
+
+/// Reads available stdout bytes from the active helper non-blockingly.
+/// Returns `.Some(HelperOutcome)` when `SUCCESS` / `FAILURE` is read or the helper closes stdout.
+fn PolkitHelper.hear(mut h: PolkitHelper, _now: u64) -> Option<HelperOutcome> needs { Native, std.os.Libc, std.sys.ProcSys } {
+    let .Some(a) = std.mem.replace(mut h.active, .None) else { return .None }
+    let chunk: Vec<u8> = [0 for _ in 0..1024]
+    let eof = false
+    loop {
+        let ofd = std.os.from_raw(a.stdout_fd)
+        let res = try { Result<u64, i32>.Ok(std.os.read(ofd, mut chunk)?) } catch {
+            std.os.Errno { code } => Result<u64, i32>.Err(code)
+        }
+        let _ = std.os.into_raw(move ofd)
+        match res {
+            .Ok(n) if n > 0 => {
+                let space = MAX_HELPER_OUTPUT.saturating_sub(a.buf.len())
+                let take = std.num.min(n, space)
+                if take > 0 { a.buf.push_bytes(chunk.view_of()[0..take]) }
+                if a.buf.len() >= MAX_HELPER_OUTPUT { eof = true; break }
+            }
+            .Err(code) if code == ERR_EINTR => continue
+            .Err(code) if code == ERR_EAGAIN => break
+            .Ok(_) | .Err(_) => { eof = true; break }
+        }
+    }
+
+    let verdict = parse_helper_lines(a.buf.view_of(), eof)
+    if verdict is .Some(ok) {
+        let _ = Native.close(a.stdout_fd)
+        reap_or_kill(a.pid, !eof)
+        return .Some(HelperOutcome { cookie: a.cookie, ok })
+    }
+    if eof {
+        let _ = Native.close(a.stdout_fd)
+        reap_or_kill(a.pid, false)
+        return .Some(HelperOutcome { cookie: a.cookie, ok: false })
+    }
+    h.active = .Some(move a)
+    .None
+}
+
+/// Cancels any active helper process and closes its pipe.
+fn PolkitHelper.cancel(mut h: PolkitHelper) needs { Native, std.sys.ProcSys } {
+    if std.mem.replace(mut h.active, .None) is .Some(a) {
+        let _ = Native.close(a.stdout_fd)
+        kill_and_reap(a.pid)
+    }
+}
+
+priv fn spawn_helper(helper: str, user: str, stdin_fd: i32, stdout_fd: i32) -> Option<i32> needs {
+    Native, std.sys.Env, std.sys.ProcSys
+} {
+    let environment: Vec<str> = ["${v.0}=${v.1}" for v in std.sys.Env.vars()]
+    let pid = std.sys.SpawnPid { value: 0 }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attributes = std.sys.SpawnAttrs { words: [0; 48] }
+    let blocked = std.sys.SigSet { words: [0; 16] }
+    let defaults = std.sys.SigSet { words: [0; 16] }
+    defaults.words[0] = 1 << 16 | 1 << 12
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let _ = std.sys.ProcSys.attrs_init(mut attributes)
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attributes) }
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attributes, mut blocked)
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attributes, mut defaults)
+    let _ = std.sys.ProcSys.attrs_flags(mut attributes, std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK)
+
+    let code: i32 = 0
+    if code == 0 { code = std.sys.ProcSys.actions_dup(mut actions, stdin_fd, 0) }
+    if code == 0 { code = std.sys.ProcSys.actions_dup(mut actions, stdout_fd, 1) }
+    if code == 0 { code = std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", 1, 0) }
+    if code == 0 { code = Native.actions_close_from(mut actions, 3) }
+    if code == 0 {
+        code = std.sys.ProcSys.spawn_attrs(mut pid, helper, .Some(actions), .Some(attributes), [helper.clone(), user.clone()], environment) catch {
+            std.os.Errno { code: e } => e
+        }
+    }
+    if code != 0 { return .None }
+    .Some(pid.value)
+}
+
+priv fn write_all_fd(fd: i32, bytes: [u8]) -> bool needs { Native } {
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let n = Native.write(fd, bytes[sent..bytes.len()])
+        if n <= 0 { return false }
+        sent += n.to_u64()
+    }
+    true
+}
+
+priv fn parse_helper_lines(bytes: [u8], include_partial: bool) -> Option<bool> {
+    let text = std.text.from_utf8_lossy(bytes)
+    let start: u64 = 0
+    let len = text.len()
+    while start < len {
+        let end = text.find_from("\n", start) catch {
+            std.NotFound { .. } => {
+                if !include_partial { break }
+                len
+            }
+        }
+        let line = text[start..end].trim()
+        if line == "SUCCESS" { return .Some(true) }
+        if line == "FAILURE" { return .Some(false) }
+        start = if end < len { end + 1 } else { len }
+    }
+    .None
+}
+
+priv fn is_safe_helper_arg(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 1024 { return false }
+    !b.any({ c => c < 0x20 || c == 0x7f })
+}
+
+priv fn has_newline_or_nul(s: str) -> bool {
+    let b: [u8] = s
+    b.any({ c => c == 0 || c == '\n' || c == '\r' })
+}
+
+priv fn kill_and_reap(pid: i32) needs { std.sys.ProcSys } {
+    if pid <= 0 { return }
+    let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = std.sys.ProcSys.wait(pid, mut status, WNOHANG) catch { std.os.Errno { .. } => 0 }
+}
+
+priv fn reap_or_kill(pid: i32, force_kill: bool) needs { std.sys.ProcSys } {
+    if pid <= 0 { return }
+    if force_kill { let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL) }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = std.sys.ProcSys.wait(pid, mut status, WNOHANG) catch { std.os.Errno { .. } => 0 }
+}

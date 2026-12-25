@@ -3,7 +3,12 @@ namespace bolts.host
 
 /// What the files say. `problems` is what is wrong in them, as `FILE:LINE: MESSAGE`.
 @derive(Eq, Show)
-struct Settings { theme: bolts.settings.Theme, services: bolts.settings.Services = bolts.settings.Services {}, problems: Vec<str> = [] }
+struct Settings {
+    theme: bolts.settings.Theme
+    services: bolts.settings.Services = bolts.settings.Services {}
+    idle: bolts.settings.IdleConfig = bolts.settings.IdleConfig {}
+    problems: Vec<str> = []
+}
 
 /// Reads the files. What is wrong stays as in `theme` and `services`. The scheme's path starts at the
 /// config's folder.
@@ -16,16 +21,16 @@ fn read_settings(config: str, theme: bolts.settings.Theme, services: bolts.setti
     }
     let r = bolts.settings.read(text, theme, services)
     let problems = listed("settings.toml", r.problems)
-    let .Some(name) = r.scheme else { return Settings { theme: r.theme.clone(), services: r.services, problems } }
+    let .Some(name) = r.scheme else { return Settings { theme: r.theme.clone(), services: r.services, idle: r.idle, problems } }
     let scheme = std.sys.Fs.read(std.path.join(config, name)) catch {
         std.sys.IoError { kind, .. } => {
             problems.push("settings.toml:${bolts.settings.line_of(text, "theme", "scheme")}: can't read $name: ${kind.message()}")
-            return Settings { theme: r.theme.clone(), services: r.services, problems }
+            return Settings { theme: r.theme.clone(), services: r.services, idle: r.idle, problems }
         }
     }
     let colors = bolts.settings.read_scheme(scheme, r.theme)
     for p in listed(name, colors.problems) { problems.push(p.clone()) }
-    Settings { theme: colors.theme.clone(), services: r.services, problems }
+    Settings { theme: colors.theme.clone(), services: r.services, idle: r.idle, problems }
 }
 
 priv fn listed(file: str, problems: Vec<bolts.settings.Problem>) -> Vec<str> { ["$file:${p.line}: ${p.message}" for p in problems] }
