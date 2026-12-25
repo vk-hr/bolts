@@ -1,0 +1,346 @@
+/// Generic Wayland window-manager tracking via `ext_workspace_v1` and `ext_foreign_toplevel_list_v1`.
+namespace bolts.windows
+
+/// A compositor workspace tracked via `ext_workspace_v1`.
+@derive(Eq, Show)
+pub struct WmWorkspace {
+    pub id: u64
+    pub ext_id: str
+    pub name: str
+    pub output: Option<str>
+    pub active: bool
+    pub urgent: bool
+    pub hidden: bool
+}
+
+/// A mapped toplevel window tracked via `ext_foreign_toplevel_list_v1`.
+@derive(Eq, Show)
+pub struct WmToplevel {
+    pub id: str
+    pub title: str
+    pub app: str
+}
+
+priv struct WmGroup {
+    handle: wayland.protocols.ExtWorkspaceGroupHandleV1
+    pending_outputs: Vec<wayland.protocols.WlOutput> = []
+    outputs: Vec<wayland.protocols.WlOutput> = []
+    pending_workspaces: Vec<wayland.protocols.ExtWorkspaceHandleV1> = []
+    workspaces: Vec<wayland.protocols.ExtWorkspaceHandleV1> = []
+    committed: bool = false
+    removed: bool = false
+}
+
+priv struct WmWorkspaceEntry {
+    id: u64
+    handle: wayland.protocols.ExtWorkspaceHandleV1
+    pending_ext_id: str = ""
+    pending_name: str = ""
+    pending_coordinates: Vec<u32> = []
+    pending_state: wayland.protocols.ExtWorkspaceHandleV1.State = wayland.protocols.ExtWorkspaceHandleV1.State { bits: 0 }
+    ext_id: str = ""
+    name: str = ""
+    coordinates: Vec<u32> = []
+    state: wayland.protocols.ExtWorkspaceHandleV1.State = wayland.protocols.ExtWorkspaceHandleV1.State { bits: 0 }
+    committed: bool = false
+    removed: bool = false
+}
+
+priv struct WmToplevelEntry {
+    handle: wayland.protocols.ExtForeignToplevelHandleV1
+    pending_id: str = ""
+    pending_title: str = ""
+    pending_app: str = ""
+    id: str = ""
+    title: str = ""
+    app: str = ""
+    committed: bool = false
+}
+
+struct WmState {
+    groups: Vec<WmGroup> = []
+    workspaces: Vec<WmWorkspaceEntry> = []
+    toplevels: Vec<WmToplevelEntry> = []
+    next_ws_id: u64 = 1
+    dirty: bool = false
+}
+
+fn WmState.new() -> WmState { WmState {} }
+
+/// Returns and clears whether WM workspace or toplevel state changed.
+fn WmState.take_dirty(mut wm: WmState) -> bool {
+    let was = wm.dirty
+    wm.dirty = false
+    was
+}
+
+/// Marks WM state dirty when an output referenced by a committed workspace group changes.
+fn WmState.on_output_changed(mut wm: WmState, output: wayland.protocols.WlOutput) {
+    for g in wm.groups {
+        if g.committed && g.outputs.any({ o => o == output }) {
+            wm.dirty = true
+            return
+        }
+    }
+}
+
+/// Returns committed workspaces with resolved output names.
+fn WmState.workspaces_snapshot(wm: WmState, screens: Vec<Screen>) -> Vec<WmWorkspace> {
+    let out: Vec<WmWorkspace> = []
+    for ws in wm.workspaces {
+        if !ws.committed { continue }
+        let output = wm.workspace_output(ws.handle, screens)
+        out.push(WmWorkspace {
+            id: ws.id
+            ext_id: ws.ext_id.clone()
+            name: ws.name.clone()
+            output
+            active: ws.state.has(wayland.protocols.ExtWorkspaceHandleV1.State.ACTIVE)
+            urgent: ws.state.has(wayland.protocols.ExtWorkspaceHandleV1.State.URGENT)
+            hidden: ws.state.has(wayland.protocols.ExtWorkspaceHandleV1.State.HIDDEN)
+        })
+    }
+    out
+}
+
+priv fn WmState.workspace_output(wm: WmState, handle: wayland.protocols.ExtWorkspaceHandleV1, screens: Vec<Screen>) -> Option<str> {
+    for g in wm.groups {
+        if !g.committed { continue }
+        if !g.workspaces.any({ ws => ws == handle }) { continue }
+        for out in g.outputs {
+            for s in screens {
+                if s.output == out && s.details.name != "" {
+                    return .Some(s.details.name.clone())
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Returns committed toplevel windows.
+fn WmState.toplevels_snapshot(wm: WmState) -> Vec<WmToplevel> {
+    let out: Vec<WmToplevel> = []
+    for tl in wm.toplevels {
+        if !tl.committed { continue }
+        out.push(WmToplevel {
+            id: tl.id.clone()
+            title: tl.title.clone()
+            app: tl.app.clone()
+        })
+    }
+    out
+}
+
+/// Requests activation of the workspace with `id` and commits the workspace manager.
+fn WmState.activate_workspace<B: wayland.Backend>(
+    wm: WmState,
+    mgr: Option<wayland.protocols.ExtWorkspaceManagerV1>,
+    id: u64,
+    mut conn: B
+) fails { wayland.Error } {
+    let .Some(manager) = mgr else { return }
+    for ws in wm.workspaces {
+        if ws.id == id && !ws.removed {
+            ws.handle.activate(mut conn)?
+            manager.commit(mut conn)?
+            return
+        }
+    }
+}
+
+/// Handles a Wayland event if it belongs to `ext_workspace_v1` or `ext_foreign_toplevel_list_v1`.
+fn WmState.handle_event<B: wayland.Backend>(
+    mut wm: WmState,
+    e: wayland.Event,
+    mut workspace_manager: Option<wayland.protocols.ExtWorkspaceManagerV1>,
+    mut toplevel_list: Option<wayland.protocols.ExtForeignToplevelListV1>,
+    mut conn: B
+) -> bool fails { wayland.Error } {
+    if workspace_manager is .Some(mgr) && mgr.event(e) is .Some(event) {
+        match event {
+            .WorkspaceGroup { workspace_group } => wm.groups.push(WmGroup { handle: workspace_group })
+            .Workspace { workspace } => {
+                let id = wm.next_ws_id
+                wm.next_ws_id += 1
+                wm.workspaces.push(WmWorkspaceEntry { id, handle: workspace })
+            }
+            .Done => wm.commit_workspaces()
+            .Finished => workspace_manager = .None
+        }
+        return true
+    }
+    for i in 0..wm.groups.len() {
+        if wm.groups[i].handle.event(e) is .Some(event) {
+            match event {
+                .Capabilities { .. } => ()
+                .OutputEnter { output: .Some(out) } => {
+                    if !wm.groups[i].pending_outputs.any({ o => o == out }) {
+                        wm.groups[i].pending_outputs.push(out)
+                    }
+                }
+                .OutputEnter { output: .None } => ()
+                .OutputLeave { output: .Some(out) } => {
+                    wm.groups[i].pending_outputs.retain { o => o != out }
+                }
+                .OutputLeave { output: .None } => ()
+                .WorkspaceEnter { workspace: .Some(ws) } => {
+                    if !wm.groups[i].pending_workspaces.any({ x => x == ws }) {
+                        wm.groups[i].pending_workspaces.push(ws)
+                    }
+                }
+                .WorkspaceEnter { workspace: .None } => ()
+                .WorkspaceLeave { workspace: .Some(ws) } => {
+                    wm.groups[i].pending_workspaces.retain { x => x != ws }
+                }
+                .WorkspaceLeave { workspace: .None } => ()
+                .Removed => {
+                    if !wm.groups[i].removed {
+                        wm.groups[i].removed = true
+                        wm.groups[i].handle.destroy(mut conn)?
+                    }
+                }
+            }
+            return true
+        }
+    }
+    for i in 0..wm.workspaces.len() {
+        if wm.workspaces[i].handle.event(e) is .Some(event) {
+            match event {
+                .Id { id } => wm.workspaces[i].pending_ext_id = id.clone()
+                .Name { name } => wm.workspaces[i].pending_name = name.clone()
+                .Coordinates { coordinates } => wm.workspaces[i].pending_coordinates = parse_coordinates(coordinates)
+                .State { state } => wm.workspaces[i].pending_state = state
+                .Capabilities { .. } => ()
+                .Removed => {
+                    if !wm.workspaces[i].removed {
+                        wm.workspaces[i].removed = true
+                        wm.workspaces[i].handle.destroy(mut conn)?
+                    }
+                }
+            }
+            return true
+        }
+    }
+    if toplevel_list is .Some(list) && list.event(e) is .Some(event) {
+        match event {
+            .Toplevel { toplevel } => wm.toplevels.push(WmToplevelEntry { handle: toplevel })
+            .Finished => {
+                toplevel_list = .None
+                list.destroy(mut conn)?
+            }
+        }
+        return true
+    }
+    for i in 0..wm.toplevels.len() {
+        if wm.toplevels[i].handle.event(e) is .Some(event) {
+            match event {
+                .Identifier { identifier } => wm.toplevels[i].pending_id = identifier.clone()
+                .Title { title } => wm.toplevels[i].pending_title = title.clone()
+                .AppId { app_id } => wm.toplevels[i].pending_app = app_id.clone()
+                .Done => {
+                    wm.toplevels[i].id = wm.toplevels[i].pending_id.clone()
+                    wm.toplevels[i].title = wm.toplevels[i].pending_title.clone()
+                    wm.toplevels[i].app = wm.toplevels[i].pending_app.clone()
+                    wm.toplevels[i].committed = true
+                    wm.dirty = true
+                }
+                .Closed => {
+                    let closed = wm.toplevels.remove(i) catch { std.NotFound { .. } => return true }
+                    closed.handle.destroy(mut conn)?
+                    if closed.committed { wm.dirty = true }
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn WmState.commit_workspaces(mut wm: WmState) {
+    wm.groups.retain { g => !g.removed }
+    for g in mut wm.groups {
+        g.outputs = g.pending_outputs.clone()
+        g.workspaces = g.pending_workspaces.clone()
+        g.committed = true
+    }
+    wm.workspaces.retain { ws => !ws.removed }
+    for ws in mut wm.workspaces {
+        ws.ext_id = ws.pending_ext_id.clone()
+        ws.name = ws.pending_name.clone()
+        ws.coordinates = ws.pending_coordinates.clone()
+        ws.state = ws.pending_state
+        ws.committed = true
+    }
+    wm.dirty = true
+}
+
+priv fn parse_coordinates(raw: Vec<u8>) -> Vec<u32> {
+    let count = raw.len() / 4
+    let out: Vec<u32> = []
+    for i in 0..count {
+        let base = i * 4
+        let v = raw[base].to_u32()
+            | raw[base + 1].to_u32() << 8
+            | raw[base + 2].to_u32() << 16
+            | raw[base + 3].to_u32() << 24
+        out.push(v)
+    }
+    out
+}
+
+/// Cleans up all workspace/toplevel handles and managers without failing on closed connections.
+fn WmState.close_all<B: wayland.Backend>(
+    mut wm: WmState,
+    mgr: Option<wayland.protocols.ExtWorkspaceManagerV1>,
+    list: Option<wayland.protocols.ExtForeignToplevelListV1>,
+    mut conn: B
+) {
+    for ws in std.mem.take(mut wm.workspaces) {
+        if !ws.removed { destroy_workspace_quiet(mut conn, ws.handle) }
+    }
+    for g in std.mem.take(mut wm.groups) {
+        if !g.removed { destroy_workspace_group_quiet(mut conn, g.handle) }
+    }
+    if mgr is .Some(m) { stop_workspace_manager_quiet(mut conn, m) }
+    for tl in std.mem.take(mut wm.toplevels) {
+        destroy_toplevel_quiet(mut conn, tl.handle)
+    }
+    if list is .Some(l) { destroy_toplevel_list_quiet(mut conn, l) }
+}
+
+priv fn destroy_workspace_quiet<B: wayland.Backend>(mut conn: B, h: wayland.protocols.ExtWorkspaceHandleV1) {
+    let _ = try { h.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
+}
+
+priv fn destroy_workspace_group_quiet<B: wayland.Backend>(mut conn: B, h: wayland.protocols.ExtWorkspaceGroupHandleV1) {
+    let _ = try { h.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
+}
+
+priv fn stop_workspace_manager_quiet<B: wayland.Backend>(mut conn: B, m: wayland.protocols.ExtWorkspaceManagerV1) {
+    let _ = try { m.stop(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
+}
+
+priv fn destroy_toplevel_quiet<B: wayland.Backend>(mut conn: B, h: wayland.protocols.ExtForeignToplevelHandleV1) {
+    let _ = try { h.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
+}
+
+priv fn destroy_toplevel_list_quiet<B: wayland.Backend>(mut conn: B, l: wayland.protocols.ExtForeignToplevelListV1) {
+    let _ = try { l.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
+}

@@ -1,0 +1,255 @@
+namespace bolts.windows
+
+priv fn push_wl_str(mut out: std.bytes.Bytes, object: u32, opcode: u32, text: str) {
+    let padded = (text.len() + 4) / 4 * 4
+    let size = (12 + padded).to_u32()
+    out.push_u32_le(object)
+    out.push_u32_le(size << 16 | opcode)
+    out.push_u32_le((text.len() + 1).to_u32())
+    out.push_str(text)
+    for _ in text.len()..padded { out.push_byte(0) }
+}
+
+priv fn push_wl_u32(mut out: std.bytes.Bytes, object: u32, opcode: u32, val: u32) {
+    out.push_u32_le(object)
+    out.push_u32_le(12 << 16 | opcode)
+    out.push_u32_le(val)
+}
+
+priv fn push_wl_empty(mut out: std.bytes.Bytes, object: u32, opcode: u32) {
+    out.push_u32_le(object)
+    out.push_u32_le(8 << 16 | opcode)
+}
+
+priv fn push_wl_u32_array(mut out: std.bytes.Bytes, object: u32, opcode: u32, vals: Vec<u32>) {
+    let byte_len = (vals.len() * 4).to_u32()
+    let size = 12 + byte_len
+    out.push_u32_le(object)
+    out.push_u32_le(size << 16 | opcode)
+    out.push_u32_le(byte_len)
+    for v in vals { out.push_u32_le(v) }
+}
+
+test "ext_workspace_v1 tracks groups, outputs, double-buffered updates, activation, and removal" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, [
+            "wl_compositor"
+            "zwlr_layer_shell_v1"
+            "wl_seat"
+            "xdg_wm_base"
+            "wl_output"
+            "ext_workspace_manager_v1"
+        ])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        assert w.has_wm_workspaces()
+        let .Some(mgr) = w.globals.workspace_manager else { assert false; return }
+        let mgr_id = mgr.id.raw.to_u32()
+
+        // Bind a wl_output and register its name.
+        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 5, 1)?
+        let output_id = output.id.raw.to_u32()
+        w.screens.push(Screen { global: 5, output, logical: .None, details: Details { name: "DP-1" } })
+
+        // Drain initial client requests.
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        // Send group + workspace + properties WITHOUT done yet -> double-buffered, not visible yet.
+        let group_id: u32 = 0xff000000
+        let ws1_id: u32 = 0xff000001
+        let ws2_id: u32 = 0xff000002
+        let evs = std.bytes.Bytes.new()
+        push_wl_u32(mut evs, mgr_id, 0, group_id) // workspace_group
+        push_wl_u32(mut evs, mgr_id, 1, ws1_id) // workspace 1
+        push_wl_u32(mut evs, mgr_id, 1, ws2_id) // workspace 2
+        push_wl_u32(mut evs, group_id, 1, output_id) // output_enter
+        push_wl_u32(mut evs, group_id, 3, ws1_id) // workspace_enter
+        push_wl_u32(mut evs, group_id, 3, ws2_id) // workspace_enter
+        push_wl_str(mut evs, ws1_id, 0, "ws-one") // id
+        push_wl_str(mut evs, ws1_id, 1, "1") // name
+        push_wl_u32_array(mut evs, ws1_id, 2, [0, 0]) // coordinates
+        push_wl_u32(mut evs, ws1_id, 3, 1) // state = ACTIVE
+        push_wl_str(mut evs, ws2_id, 0, "ws-two") // id
+        push_wl_str(mut evs, ws2_id, 1, "2") // name
+        push_wl_u32(mut evs, ws2_id, 3, 2 | 4) // state = URGENT | HIDDEN
+        std.os.write_all(theirs, evs.view_of())?
+
+        assert w.prepare()?
+        w.finish(true)?
+        assert !w.wm_changed()
+        assert w.wm_workspaces().is_empty()
+
+        // Now send ext_workspace_manager_v1.done -> atomically commits both workspaces.
+        let done_ev = std.bytes.Bytes.new()
+        push_wl_empty(mut done_ev, mgr_id, 2) // done
+        std.os.write_all(theirs, done_ev.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+
+        // Dirty flag causes prepare() to return false so the event loop wakes immediately.
+        assert !w.prepare()?
+        w.finish(false)?
+        assert w.wm_changed()
+        assert !w.wm_changed()
+        assert w.prepare()?
+        w.finish(false)?
+
+        let wss = w.wm_workspaces()
+        assert wss.len() == 2
+        assert wss[0] == WmWorkspace {
+            id: 1, ext_id: "ws-one", name: "1", output: .Some("DP-1")
+            active: true, urgent: false, hidden: false
+        }
+        assert wss[1] == WmWorkspace {
+            id: 2, ext_id: "ws-two", name: "2", output: .Some("DP-1")
+            active: false, urgent: true, hidden: true
+        }
+
+        // Activate workspace 2 -> sends ws2.activate (opcode 1) + mgr.commit (opcode 0).
+        w.activate_wm_workspace(2)?
+        assert w.prepare()?
+        w.finish(false)?
+        let act = read_words(theirs)?
+        assert has_message(act, [ws2_id, 8 << 16 | 1])
+        assert has_message(act, [mgr_id, 8 << 16 | 0])
+
+        // Update ws1 name, leave output from group, remove ws2, then send done.
+        let upd = std.bytes.Bytes.new()
+        push_wl_str(mut upd, ws1_id, 1, "main") // name
+        push_wl_u32(mut upd, ws1_id, 3, 0) // state = inactive
+        push_wl_u32(mut upd, group_id, 2, output_id) // output_leave
+        push_wl_u32(mut upd, group_id, 4, ws2_id) // workspace_leave
+        push_wl_empty(mut upd, ws2_id, 5) // removed
+        push_wl_empty(mut upd, mgr_id, 2) // done
+        std.os.write_all(theirs, upd.view_of())?
+
+        assert w.prepare()?
+        w.finish(true)?
+        assert w.wm_changed()
+        let after = w.wm_workspaces()
+        assert after.len() == 1
+        assert after[0] == WmWorkspace {
+            id: 1, ext_id: "ws-one", name: "main", output: .None
+            active: false, urgent: false, hidden: false
+        }
+
+        // Verify ws2.destroy (opcode 0) was sent on removal.
+        assert w.prepare()?
+        w.finish(false)?
+        let rem = read_words(theirs)?
+        assert has_message(rem, [ws2_id, 8 << 16 | 0])
+    }
+}
+
+test "ext_foreign_toplevel_list_v1 tracks title, app_id, identifier, done, and closed" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, [
+            "wl_compositor"
+            "zwlr_layer_shell_v1"
+            "wl_seat"
+            "xdg_wm_base"
+            "ext_foreign_toplevel_list_v1"
+        ])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        assert !w.has_wm_workspaces()
+        let .Some(list) = w.globals.toplevel_list else { assert false; return }
+        let list_id = list.id.raw.to_u32()
+
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        // Send toplevel + identifier + title + app_id without done -> not visible yet.
+        let tl_id: u32 = 0xff000000
+        let evs = std.bytes.Bytes.new()
+        push_wl_u32(mut evs, list_id, 0, tl_id) // toplevel
+        push_wl_str(mut evs, tl_id, 4, "tl-abc") // identifier
+        push_wl_str(mut evs, tl_id, 2, "Terminal") // title
+        push_wl_str(mut evs, tl_id, 3, "foot") // app_id
+        std.os.write_all(theirs, evs.view_of())?
+
+        assert w.prepare()?
+        w.finish(true)?
+        assert !w.wm_changed()
+        assert w.wm_toplevels().is_empty()
+
+        // Send done -> becomes visible and sets wm_changed().
+        let done_ev = std.bytes.Bytes.new()
+        push_wl_empty(mut done_ev, tl_id, 1) // done
+        std.os.write_all(theirs, done_ev.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+        assert !w.prepare()?
+        w.finish(false)?
+        assert w.wm_changed()
+        assert !w.wm_changed()
+
+        let tls = w.wm_toplevels()
+        assert tls.len() == 1
+        assert tls[0] == WmToplevel { id: "tl-abc", title: "Terminal", app: "foot" }
+
+        // Update title and commit with done.
+        let upd = std.bytes.Bytes.new()
+        push_wl_str(mut upd, tl_id, 2, "vim") // title
+        push_wl_empty(mut upd, tl_id, 1) // done
+        std.os.write_all(theirs, upd.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+        assert w.wm_changed()
+        assert w.wm_toplevels() == [WmToplevel { id: "tl-abc", title: "vim", app: "foot" }]
+
+        // Close toplevel -> removes it, sets wm_changed(), and destroys handle.
+        let cls = std.bytes.Bytes.new()
+        push_wl_empty(mut cls, tl_id, 0) // closed
+        std.os.write_all(theirs, cls.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+        assert w.wm_changed()
+        assert w.wm_toplevels().is_empty()
+
+        assert w.prepare()?
+        w.finish(false)?
+        let reqs = read_words(theirs)?
+        assert has_message(reqs, [tl_id, 8 << 16 | 0])
+    }
+}
+
+test "WM methods are safe no-ops when ext_workspace_v1 and ext_foreign_toplevel_list_v1 are absent" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, ["wl_compositor", "zwlr_layer_shell_v1", "wl_seat", "xdg_wm_base"])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        assert !w.has_wm_workspaces()
+        assert w.wm_workspaces().is_empty()
+        assert w.wm_toplevels().is_empty()
+        assert !w.wm_changed()
+        w.activate_wm_workspace(1)?
+    }
+}
