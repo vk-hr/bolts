@@ -1,0 +1,228 @@
+/// Unit tests for password hygiene, lock state transitions, PAM pre-check, and offscreen rendering.
+namespace bolts.lock
+
+extern service TestEnv {
+    priv fn setenv(@ptr name: [u8], @ptr value: [u8], replace: i32) -> i32 = "setenv"
+}
+
+priv fn key_ev(sym: u32, text: str, mods: xkb.Mods = xkb.Mods {}) -> xkb.KeyEvent {
+    xkb.KeyEvent { sym, text: text.clone(), mods }
+}
+
+test "password buffer UTF-8 push, multi-byte backspace, and wipe" {
+    provide { pam.Native } {
+        let buf = PasswordBuf.new()
+        assert buf.is_empty()
+        assert buf.len() == 0
+        assert buf.chars() == 0
+
+        // ASCII + multi-byte UTF-8 ("é" = 2 bytes, "🔒" = 4 bytes).
+        assert buf.push_text("a")
+        assert buf.push_text("é")
+        assert buf.push_text("🔒")
+        assert buf.chars() == 3
+        assert buf.len() == 7
+        assert buf.view() == b"a\xc3\xa9\xf0\x9f\x94\x92"
+
+        // Backspace removes the 4-byte emoji cleanly.
+        assert buf.pop_char()
+        assert buf.chars() == 2
+        assert buf.len() == 3
+        assert buf.view() == b"a\xc3\xa9"
+
+        // Backspace removes the 2-byte 'é' cleanly.
+        assert buf.pop_char()
+        assert buf.chars() == 1
+        assert buf.len() == 1
+        assert buf.view() == b"a"
+
+        // Wipe clears the buffer completely.
+        buf.wipe()
+        assert buf.is_empty()
+        assert buf.len() == 0
+        assert buf.chars() == 0
+        assert !buf.pop_char()
+    }
+}
+
+test "password buffer enforces 4096-byte cap and rejects NUL and control chars" {
+    provide { pam.Native } {
+        let buf = PasswordBuf.new()
+        assert !buf.push_text("\0")
+        assert !buf.push_text("abc\0def")
+        assert !buf.push_text("\n")
+        assert !buf.push_text("\x1b")
+        assert !buf.push_text("\x7f")
+        assert buf.is_empty()
+
+        // Fill up to 4095 bytes, then try to push a 2-byte char (must fail) and a 1-byte char (must succeed).
+        let chunk = std.bytes.Bytes.new()
+        for _ in 0..64 { chunk.push_byte('x') }
+        let s64 = chunk.to_str() ?? ""
+        for _ in 0..63 { assert buf.push_text(s64) }
+        // 63 * 64 = 4032 bytes. Add 63 more -> 4095.
+        for _ in 0..63 { assert buf.push_text("y") }
+        assert buf.len() == 4095
+
+        // 2-byte char exceeds 4096 -> rejected.
+        assert !buf.push_text("é")
+        assert buf.len() == 4095
+
+        // 1-byte char reaches exact cap 4096 -> accepted.
+        assert buf.push_text("z")
+        assert buf.len() == MAX_PASSWORD_BYTES
+
+        // Any further byte is rejected.
+        assert !buf.push_text("!")
+        assert buf.len() == MAX_PASSWORD_BYTES
+
+        buf.wipe()
+    }
+}
+
+test "Escape and Ctrl+U zero and clear the password buffer" {
+    provide { pam.Native } {
+        let s = State.new()
+        assert s.on_key(key_ev(0x0073, "s")) == .Redraw
+        assert s.on_key(key_ev(0x0065, "e")) == .Redraw
+        assert s.on_key(key_ev(0x0063, "c")) == .Redraw
+        assert s.password.len() == 3
+
+        // Escape clears and wipes.
+        assert s.on_key(key_ev(xkb.ESCAPE, "")) == .Redraw
+        assert s.password.is_empty()
+        assert s.password.chars() == 0
+
+        // Direct wipe_bytes verification on a slice.
+        let raw: Vec<u8> = [0x73, 0x65, 0x63, 0x72, 0x65, 0x74]
+        pam.wipe_bytes(mut raw)
+        assert raw == [0, 0, 0, 0, 0, 0]
+
+        // Ctrl+U clears and wipes.
+        assert s.on_key(key_ev(0x0070, "p")) == .Redraw
+        assert s.on_key(key_ev(0x0077, "w")) == .Redraw
+        assert s.password.len() == 2
+        assert s.on_key(key_ev(xkb.U, "", xkb.Mods { ctrl: true })) == .Redraw
+        assert s.password.is_empty()
+        assert s.status == .Idle
+    }
+}
+
+test "lock state machine transitions: typing -> checking -> denied -> retry -> ok" {
+    provide { pam.Native } {
+        let s = State.new()
+        assert s.phase == .Typing
+        assert s.status == .Idle
+
+        // Enter on empty buffer does nothing.
+        assert s.on_key(key_ev(xkb.RETURN, "")) == .Unchanged
+        assert s.on_key(key_ev(KP_ENTER, "")) == .Unchanged
+
+        // Type password and press Enter.
+        assert s.on_key(key_ev(0x0070, "p")) == .Redraw
+        assert s.on_key(key_ev(0x0077, "w")) == .Redraw
+        assert s.on_key(key_ev(xkb.RETURN, "")) == .Submit
+
+        // Begin auth wipes password and enters Checking.
+        s.begin_auth()
+        assert s.phase == .Checking
+        assert s.status == .Checking
+        assert s.password.is_empty()
+
+        // Keys (including Enter) are ignored while Checking.
+        assert s.on_key(key_ev(xkb.RETURN, "")) == .Unchanged
+        assert s.on_key(key_ev(0x0061, "a")) == .Unchanged
+        assert s.password.is_empty()
+
+        // PAM denies -> back to Typing with Denied status.
+        s.on_auth_result(.Denied)
+        assert s.phase == .Typing
+        assert s.status == .Denied
+
+        // Typing again clears Denied status back to Idle.
+        assert s.on_key(key_ev(0x006f, "o")) == .Redraw
+        assert s.status == .Idle
+        assert s.on_key(key_ev(0x006b, "k")) == .Redraw
+        assert s.on_key(key_ev(KP_ENTER, "")) == .Submit
+
+        s.begin_auth()
+        assert s.phase == .Checking
+        assert s.password.is_empty()
+
+        // PAM succeeds -> Unlocked.
+        s.on_auth_result(.Ok)
+        assert s.phase == .Unlocked
+        assert s.status == .Idle
+    }
+}
+
+test "refuses to lock when PAM service does not exist" {
+    provide { Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-pam-")?
+        defer { let _ = try { tmp.close()? } }
+        std.sys.Fs.write_atomic(
+            std.path.join(tmp.path(), "settings.toml")
+            "[lock]\npam_service = \"bolts-definitely-nonexistent-pam-service-xyz\"\n"
+        )?
+        // Must return non-zero without touching Wayland (even if WAYLAND_DISPLAY is unset/invalid).
+        let code = run(tmp.path(), .None)
+        assert code == 1
+    }
+}
+
+priv fn setup_test_fonts() needs { TestEnv, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(std.sys.Env.var("BOLTS_TEST_FONT") ?? "") ?? ""
+    let others = (std.sys.Env.var("BOLTS_TEST_FALLBACKS") ?? "").replace(":", "</dir><dir>")
+    std.sys.Fs.make_dir_all("out/lock")?
+    let config: [u8] = "<fontconfig><dir>$folder</dir><dir>$others</dir><cachedir>out/lock/fonts</cachedir>
+        <alias><family>sans-serif</family><prefer><family>DejaVu Sans</family></prefer></alias>
+        <alias><family>monospace</family><prefer><family>DejaVu Sans Mono</family></prefer></alias></fontconfig>"
+    std.sys.Fs.write_atomic("out/lock/fonts.conf", config)?
+    let file: [u8] = "${std.path.resolve("out/lock/fonts.conf")?}\0"
+    let _ = TestEnv.setenv(b"FONTCONFIG_FILE\0", file, 1)
+}
+
+test "offscreen lock frame renders layout and non-empty pixels" {
+    provide { bolts.gfx.Native, TestEnv, std.sys.Host } {
+        setup_test_fonts()?
+        if std.sys.Env.var("BOLTS_TEST_DRIVER") is .Some(path) {
+            let _ = TestEnv.setenv(b"VK_DRIVER_FILES\0", "$path\0", 1)
+        }
+        let size = bolts.gfx.Size { width: 640, height: 400 }
+        let scale = bolts.gfx.Scale {}
+        let r = bolts.gfx.Renderer.open(.Offscreen, size, scale, false)?
+        defer r.close()
+        let _ = r.use_font(THEME_FACE, std.sys.Env.var("BOLTS_TEST_FONT") ?? "", ui.FACE_REGULAR)
+
+        let theme = bolts.settings.Theme.default()
+        let view = View {
+            time_text: format_clock(1_700_000_000, 0)
+            user: "alice"
+            bullet_count: 6
+            status: .Denied
+            has_background: false
+        }
+        let frame = render_frame(view, theme, size)
+        assert frame.buffers.quads.len() >= 3
+        assert frame.buffers.runs.len() == 4
+        r.draw(frame.buffers, frame.text)?
+
+        let px: Vec<u8> = [0 for _ in 0..size.width.to_u64() * size.height.to_u64() * 4]
+        r.read_pixels(mut px)?
+
+        // Verify the rendered frame has distinct pixels (backdrop vs centered card/text/status).
+        let first_b = px[0]
+        let first_g = px[1]
+        let first_r = px[2]
+        let distinct: u64 = 0
+        for i in 0..px.len() / 4 {
+            let b = px[i * 4]
+            let g = px[i * 4 + 1]
+            let red = px[i * 4 + 2]
+            if b != first_b || g != first_g || red != first_r {
+                distinct += 1
+            }
+        }
+        assert distinct > 1000
+    }
+}

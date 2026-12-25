@@ -1,0 +1,731 @@
+/// Standalone Wayland `ext_session_lock_v1` lock screen.
+///
+/// Security invariants:
+/// - Never depends on `bolts.host`, `bolts.library`, `bolts.glue`, `bolts.supervisor`, or `bolts.services`.
+/// - Refuses to lock (exits non-zero without calling `ext_session_lock_manager_v1.lock`) if the
+///   configured PAM service does not exist or the current user cannot be resolved.
+/// - Only a `pam.AuthResult.Ok` for the current lock session calls `unlock_and_destroy`.
+/// - Password bytes are never logged and are wiped with `pam.wipe_bytes` (`explicit_bzero`) on
+///   submit, backspace, Escape/Ctrl+U, and teardown.
+namespace bolts.lock
+
+/// Maximum password length accepted in UTF-8 bytes.
+pub const MAX_PASSWORD_BYTES: u64 = 4096
+/// XKB keysym for keypad Enter (`XKB_KEY_KP_Enter`).
+pub const KP_ENTER: u32 = 0xff8d
+/// XKB keysym for uppercase `'U'` (`XKB_KEY_U`), for `Ctrl+Shift+U` / `CapsLock+Ctrl+U`.
+priv const KEY_UPPER_U: u32 = 0x0055
+
+// --- Password buffer ---
+
+/// Flat password byte buffer that wipes sensitive bytes with `explicit_bzero` on pop, clear, and teardown.
+pub struct PasswordBuf {
+    priv bytes: Vec<u8> = []
+    priv char_count: u64 = 0
+}
+
+pub fn PasswordBuf.new() -> PasswordBuf { PasswordBuf {} }
+
+pub fn PasswordBuf.len(b: PasswordBuf) -> u64 { b.bytes.len() }
+
+pub fn PasswordBuf.chars(b: PasswordBuf) -> u64 { b.char_count }
+
+pub fn PasswordBuf.is_empty(b: PasswordBuf) -> bool { b.bytes.is_empty() }
+
+pub fn PasswordBuf.view(b: PasswordBuf) -> [u8] { b.bytes }
+
+/// Appends printable UTF-8 text to the buffer, rejecting NUL bytes, ASCII control characters,
+/// and anything that would exceed [[MAX_PASSWORD_BYTES]].
+pub fn PasswordBuf.push_text(mut b: PasswordBuf, text: str) -> bool {
+    if text.is_empty() { return false }
+    let raw: [u8] = text
+    for byte in raw {
+        if byte == 0 || byte < 0x20 || byte == 0x7f { return false }
+    }
+    if b.bytes.len() + raw.len() > MAX_PASSWORD_BYTES { return false }
+    let added_chars: u64 = 0
+    for byte in raw {
+        // Count UTF-8 leading bytes (non-continuation bytes).
+        if (byte & 0xc0) != 0x80 { added_chars += 1 }
+        b.bytes.push(byte)
+    }
+    b.char_count += added_chars
+    true
+}
+
+/// Removes the last UTF-8 character from the buffer and wipes its bytes with `explicit_bzero`.
+pub fn PasswordBuf.pop_char(mut b: PasswordBuf) -> bool needs { pam.Native } {
+    let end = b.bytes.len()
+    if end == 0 { return false }
+    let start = end - 1
+    while start > 0 && (b.bytes[start] & 0xc0) == 0x80 {
+        start -= 1
+    }
+    pam.wipe_bytes(mut b.bytes.items.slice_mut(start, end))
+    let count = end - start
+    for _ in 0..count {
+        let _ = b.bytes.pop() catch { std.NotFound { .. } => break }
+    }
+    if b.char_count > 0 { b.char_count -= 1 }
+    true
+}
+
+/// Wipes all bytes in the buffer with `explicit_bzero` and resets it to empty.
+pub fn PasswordBuf.wipe(mut b: PasswordBuf) needs { pam.Native } {
+    pam.wipe_bytes(mut b.bytes)
+    b.bytes.clear()
+    b.char_count = 0
+}
+
+// --- Lock state machine ---
+
+/// Current authentication phase of the lock screen.
+@derive(Eq, Show, Copy)
+pub enum Phase {
+    Typing
+    Checking
+    Unlocked
+}
+
+/// Result of handling one decoded key press.
+@derive(Eq, Show, Copy)
+pub enum KeyOutcome {
+    Unchanged
+    Redraw
+    Submit
+}
+
+/// Pure authentication and input state machine for the lock screen.
+pub struct State {
+    pub phase: Phase = .Typing
+    pub status: Status = .Idle
+    pub password: PasswordBuf = PasswordBuf {}
+}
+
+pub fn State.new() -> State { State {} }
+
+/// Handles a pressed key event.
+///
+/// When this returns [[KeyOutcome.Submit]], the caller must immediately submit `s.password.view()`
+/// to `pam.Authenticator.start` and then call [[State.begin_auth]] (or
+/// [[State.on_auth_start_failed]]), which wipes the password buffer.
+pub fn State.on_key(mut s: State, ev: xkb.KeyEvent) -> KeyOutcome needs { pam.Native } {
+    if s.phase != .Typing { return .Unchanged }
+
+    if ev.sym == xkb.RETURN || ev.sym == KP_ENTER {
+        if s.password.is_empty() { return .Unchanged }
+        return .Submit
+    }
+
+    if ev.sym == xkb.ESCAPE || (ev.mods.ctrl && (ev.sym == xkb.U || ev.sym == KEY_UPPER_U)) {
+        if s.password.is_empty() && s.status is .Idle { return .Unchanged }
+        s.password.wipe()
+        s.status = .Idle
+        return .Redraw
+    }
+
+    if ev.sym == xkb.BACKSPACE {
+        if !s.password.pop_char() { return .Unchanged }
+        if s.status is .Denied | .AuthError { s.status = .Idle }
+        return .Redraw
+    }
+
+    if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo && !ev.text.is_empty() {
+        if s.password.push_text(ev.text) {
+            if s.status is .Denied | .AuthError { s.status = .Idle }
+            return .Redraw
+        }
+    }
+
+    .Unchanged
+}
+
+/// Transitions to `Checking` and immediately wipes the password buffer.
+pub fn State.begin_auth(mut s: State) needs { pam.Native } {
+    s.password.wipe()
+    s.phase = .Checking
+    s.status = .Checking
+}
+
+/// Records that starting the PAM worker failed and immediately wipes the password buffer.
+pub fn State.on_auth_start_failed(mut s: State) needs { pam.Native } {
+    s.password.wipe()
+    s.phase = .Typing
+    s.status = .AuthError
+}
+
+/// Applies the result of a completed PAM authentication attempt.
+pub fn State.on_auth_result(mut s: State, res: pam.AuthResult) {
+    match res {
+        .Ok => {
+            s.phase = .Unlocked
+            s.status = .Idle
+        }
+        .Denied => {
+            s.phase = .Typing
+            s.status = .Denied
+        }
+        .Error { .. } => {
+            s.phase = .Typing
+            s.status = .AuthError
+        }
+    }
+}
+
+// --- Settings and optional background ---
+
+/// Loaded theme and `[lock]` configuration.
+struct Settings {
+    theme: bolts.settings.Theme
+    lock: bolts.settings.LockConfig
+}
+
+/// Reads `settings.toml` (and its optional Base16 scheme) from `config_dir`, falling back to defaults.
+fn load_settings(config_dir: str) -> Settings needs { std.sys.Fs } {
+    let fallback = Settings { theme: bolts.settings.Theme.default(), lock: bolts.settings.LockConfig {} }
+    let text = std.sys.Fs.read(std.path.join(config_dir, "settings.toml")) catch {
+        std.sys.IoError { .. } => return fallback
+    }
+    let reading = bolts.settings.read(text, bolts.settings.Theme.default(), bolts.settings.Services {})
+    let theme = reading.theme
+    if reading.scheme is .Some(scheme_path) {
+        let full_path = resolve_config_path(config_dir, scheme_path)
+        let scheme_res = try { std.sys.Fs.read(full_path)? }
+        if scheme_res is .Ok(scheme_bytes) {
+            theme = bolts.settings.read_scheme(scheme_bytes, theme).theme
+        }
+    }
+    Settings { theme, lock: reading.lock }
+}
+
+priv fn resolve_config_path(config_dir: str, rel_or_abs: str) -> str {
+    if rel_or_abs.starts_with("/") { rel_or_abs.clone() } else { std.path.join(config_dir, rel_or_abs) }
+}
+
+/// Loads and decodes an optional `[lock].background` regular file via `bolts.pictures`.
+priv fn load_background(config_dir: str, background: Option<str>) -> Option<bolts.pictures.Pixels> needs { std.sys.Fs } {
+    let .Some(raw_path) = background else { return .None }
+    let path = resolve_config_path(config_dir, raw_path)
+    let bytes = std.sys.Fs.read_regular_bounded(path, bolts.pictures.MAX_BYTES) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let pixels = bolts.pictures.decode(bytes.view_of(), bolts.pictures.MAX_SIDE) catch {
+        bolts.pictures.Error.Unsupported | bolts.pictures.Error.Damaged | bolts.pictures.Error.TooLarge => return .None
+    }
+    .Some(move pixels)
+}
+
+// --- Wayland session lock ---
+
+@derive(Copy)
+priv struct Globals {
+    registry: wayland.protocols.WlRegistry
+    compositor: wayland.protocols.WlCompositor
+    seat: wayland.protocols.WlSeat
+    lock_manager: wayland.protocols.ExtSessionLockManagerV1
+    fractional: Option<(wayland.protocols.WpFractionalScaleManagerV1, wayland.protocols.WpViewporter)>
+}
+
+@derive(Copy)
+priv struct OutputSurface {
+    global: u32
+    output: wayland.protocols.WlOutput
+    wl_surface: wayland.protocols.WlSurface
+    lock_surface: wayland.protocols.ExtSessionLockSurfaceV1
+    fractional: Option<(wayland.protocols.WpFractionalScaleV1, wayland.protocols.WpViewport)>
+    size: bolts.gfx.Size
+    scale: bolts.gfx.Scale
+    configured: bool
+    dirty: bool
+}
+
+priv linear struct SurfaceRenderer {
+    global: u32
+    renderer: bolts.gfx.Renderer
+}
+
+priv fn SurfaceRenderer.close(move sr: SurfaceRenderer) needs { bolts.gfx.Native } {
+    let SurfaceRenderer { renderer, .. } = move sr
+    renderer.close()
+}
+
+/// Runs the standalone Wayland `ext_session_lock_v1` lock screen.
+///
+/// Refuses to lock and returns `1` without contacting Wayland if the configured PAM service does
+/// not exist or the current user cannot be resolved.
+///
+/// If `ready_fd` is `.Some(fd)`, writes a single byte `1` and closes `fd` only after
+/// `ext_session_lock_v1.locked` is received and at least one lock surface has been drawn.
+pub fn run(config_dir: str, ready_fd: Option<i32> = .None) -> u8 needs {
+    Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native
+    std.sys.Clock, std.sys.Fs, std.sys.Stdio
+} {
+    let pending_ready = ready_fd
+    defer {
+        if pending_ready is .Some(fd) { close_fd(fd) }
+    }
+
+    let settings = load_settings(config_dir)
+    if !pam.service_exists(settings.lock.pam_service) {
+        std.sys.Stdio.eprintln("bolts lock: PAM service '${settings.lock.pam_service}' not found; refusing to lock")
+        return 1
+    }
+    let .Some(user) = pam.current_user() else {
+        std.sys.Stdio.eprintln("bolts lock: failed to determine current user; refusing to lock")
+        return 1
+    }
+    let background = load_background(config_dir, settings.lock.background)
+
+    let conn = wayland.libwayland.Connection.open() catch {
+        e => {
+            std.sys.Stdio.eprintln("bolts lock: Wayland connection failed: $e")
+            return 1
+        }
+    }
+    defer conn.close()
+
+    run_locked(mut conn, settings.theme, settings.lock.pam_service, user, background, mut pending_ready) catch {
+        e => {
+            std.sys.Stdio.eprintln("bolts lock: Wayland error: $e")
+            1
+        }
+    }
+}
+
+priv fn run_locked(
+    mut conn: wayland.libwayland.Connection
+    theme: bolts.settings.Theme
+    pam_service: str
+    user: str
+    background: Option<bolts.pictures.Pixels>
+    mut pending_ready: Option<i32>
+) -> u8 needs {
+    Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native
+    std.sys.Clock, std.sys.Stdio
+} fails { wayland.Error } {
+    let found: Vec<(str, u32, u32)> = []
+    let registry = conn.display().get_registry(mut conn)?
+    let .Some(globals) = discover_globals(mut conn, registry, mut found)? else {
+        return 1
+    }
+
+    let lock = globals.lock_manager.lock(mut conn)?
+    let surfaces: Vec<OutputSurface> = []
+    let renderers: Vec<SurfaceRenderer> = Vec.new_linear<SurfaceRenderer>()
+    let xkb_states: Vec<xkb.State> = Vec.new_linear<xkb.State>()
+    let auth = pam.Authenticator.new()
+    let lock_state = State.new()
+    let keyboard: Option<wayland.protocols.WlKeyboard> = .None
+    let is_locked = false
+    let any_drawn = false
+
+    defer {
+        lock_state.password.wipe()
+        auth.close()
+        xkb_states.drain_with { move s => s.close() }
+        renderers.drain_with { move sr => sr.close() }
+    }
+
+    // Immediately create a lock surface for every existing wl_output.
+    for (iface, global, version) in found {
+        if iface == "wl_output" {
+            add_output_surface(mut conn, globals, lock, global, version, mut surfaces)?
+        }
+    }
+
+    let clock_text = current_clock_text()
+
+    loop {
+        // 1. Check PAM completion first.
+        if auth.poll_result() is .Some(res) {
+            lock_state.on_auth_result(res)
+            if lock_state.phase == .Unlocked {
+                // ONLY path that may ever call unlock_and_destroy.
+                close_all_renderers(mut renderers)
+                destroy_all_surfaces(mut conn, mut surfaces)?
+                lock.unlock_and_destroy(mut conn)?
+                roundtrip(mut conn)?
+                return 0
+            }
+            mark_all_dirty(mut surfaces)
+        }
+
+        // 2. Update clock once per minute.
+        let now_text = current_clock_text()
+        if now_text != clock_text {
+            clock_text = now_text
+            mark_all_dirty(mut surfaces)
+        }
+
+        // 3. Draw every configured dirty lock surface immediately.
+        let view = View {
+            time_text: clock_text.clone()
+            user: user.clone()
+            bullet_count: lock_state.password.chars()
+            status: lock_state.status
+            has_background: background is .Some(_)
+        }
+        for i in 0..surfaces.len() {
+            if surfaces[i].configured && surfaces[i].dirty {
+                if draw_surface(mut conn, surfaces[i], view, theme, background, mut renderers)? {
+                    surfaces[i].dirty = false
+                    any_drawn = true
+                }
+            }
+        }
+
+        // 4. Signal readiness only after locked event AND at least one drawn frame.
+        if is_locked && any_drawn {
+            if std.mem.replace(mut pending_ready, .None) is .Some(fd) {
+                signal_ready_fd(fd)
+            }
+        }
+
+        // 5. Prepare Wayland read and poll Wayland fd + PAM notification pipe + 1s clock tick.
+        let quiet = conn.prepare()?
+        let fds: [PollWait; 2] = [
+            PollWait { fd: conn.poll_fd(), write: conn.wants_write() }
+            PollWait { fd: auth.poll_fd(), write: false }
+        ]
+        let timeout = if quiet { 1000 } else { 0 }
+        let ready = poll_fds(fds, timeout)
+        conn.finish(ready[0])?
+
+        // 6. Drain all Wayland events.
+        while conn.next()? is .Some(e) {
+            if globals.registry.event(e) is .Some(reg_ev) {
+                match reg_ev {
+                    .Global { name, interface, version } => {
+                        if interface == "wl_output" {
+                            add_output_surface(mut conn, globals, lock, name, version, mut surfaces)?
+                        }
+                    }
+                    .GlobalRemove { name } => {
+                        remove_output_surface(mut conn, name, mut surfaces, mut renderers)?
+                    }
+                }
+                continue
+            }
+
+            if lock.event(e) is .Some(lock_ev) {
+                match lock_ev {
+                    .Locked => {
+                        is_locked = true
+                        if any_drawn {
+                            if std.mem.replace(mut pending_ready, .None) is .Some(fd) {
+                                signal_ready_fd(fd)
+                            }
+                        }
+                    }
+                    .Finished => {
+                        // Never call unlock_and_destroy on Finished without PAM Ok.
+                        close_all_renderers(mut renderers)
+                        destroy_all_surfaces(mut conn, mut surfaces)?
+                        if !is_locked {
+                            lock.destroy(mut conn) catch { e => std.sys.Stdio.eprintln("bolts lock: destroy failed: $e") }
+                            conn.submit() catch { e => std.sys.Stdio.eprintln("bolts lock: submit failed: $e") }
+                        }
+                        std.sys.Stdio.eprintln("bolts lock: compositor finished session lock")
+                        return 1
+                    }
+                }
+                continue
+            }
+
+            if globals.seat.event(e) is .Some(.Capabilities { capabilities }) {
+                let has_kb = capabilities.has(wayland.protocols.WlSeat.Capability.KEYBOARD)
+                if has_kb && keyboard is .None {
+                    keyboard = .Some(globals.seat.get_keyboard(mut conn)?)
+                } else if !has_kb && keyboard is .Some(kb) {
+                    keyboard = .None
+                    if (wayland.Backend.version(conn, kb.id) ?? 0) >= 3 {
+                        kb.release(mut conn)?
+                    }
+                }
+                continue
+            }
+
+            if keyboard is .Some(kb) && kb.event(e) is .Some(kb_ev) {
+                match kb_ev {
+                    .Keymap { format, fd, size } => {
+                        if format is .XkbV1 {
+                            if conn.take_fd(fd) is .Some(owned) {
+                                if read_keymap_fd(std.os.into_raw(move owned), size) is .Some(bytes) {
+                                    replace_keymap(mut xkb_states, bytes)
+                                }
+                            }
+                        }
+                    }
+                    .Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
+                        if xkb_states.len_linear() > 0 {
+                            xkb_states[0].update_mask(mods_depressed, mods_latched, mods_locked, group)
+                        }
+                    }
+                    .Key { key, state, .. } => {
+                        let is_press = state is .Pressed | .Repeated
+                        if is_press && xkb_states.len_linear() > 0 {
+                            let decoded = xkb_states[0].key(key, true)
+                            match lock_state.on_key(decoded) {
+                                .Unchanged => ()
+                                .Redraw => mark_all_dirty(mut surfaces)
+                                .Submit => {
+                                    let started = auth.start(pam_service, user, lock_state.password.view())
+                                    if started {
+                                        lock_state.begin_auth()
+                                    } else {
+                                        lock_state.on_auth_start_failed()
+                                    }
+                                    mark_all_dirty(mut surfaces)
+                                }
+                            }
+                        }
+                    }
+                    .Enter { .. } | .Leave { .. } | .RepeatInfo { .. } => ()
+                }
+                continue
+            }
+
+            // Per-output and per-lock-surface events.
+            for i in 0..surfaces.len() {
+                if surfaces[i].lock_surface.event(e) is .Some(.Configure { serial, width, height }) {
+                    surfaces[i].lock_surface.ack_configure(mut conn, serial)?
+                    surfaces[i].size = bolts.gfx.Size { width: std.num.max(width, 1), height: std.num.max(height, 1) }
+                    surfaces[i].configured = true
+                    surfaces[i].dirty = true
+                    break
+                }
+                if surfaces[i].fractional is .Some((scaler, _)) && scaler.event(e) is .Some(.PreferredScale { scale }) {
+                    surfaces[i].scale = bolts.gfx.Scale { in_120ths: std.num.max(scale, 60) }
+                    surfaces[i].dirty = true
+                    break
+                }
+                if surfaces[i].output.event(e) is .Some(.Scale { factor }) {
+                    if surfaces[i].fractional is .None && factor > 0 {
+                        surfaces[i].scale = bolts.gfx.Scale { in_120ths: factor.to_u32() * 120 }
+                        surfaces[i].dirty = true
+                    }
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn discover_globals(
+    mut conn: wayland.libwayland.Connection
+    registry: wayland.protocols.WlRegistry
+    mut found: Vec<(str, u32, u32)>
+) -> Option<Globals> needs { wayland.libwayland.Native, std.sys.Stdio } fails { wayland.Error } {
+    let listed = conn.display().sync(mut conn)?
+    let waiting = true
+    while waiting {
+        conn.wait(-1)?
+        while conn.next()? is .Some(e) {
+            if registry.event(e) is .Some(.Global { name, interface, version }) {
+                found.push((interface.clone(), name, version))
+            }
+            if listed.event(e) is .Some(_) { waiting = false }
+        }
+    }
+    let .Some(compositor): Option<wayland.protocols.WlCompositor> = bind_global(mut conn, registry, found)? else {
+        std.sys.Stdio.eprintln("bolts lock: compositor is missing wl_compositor")
+        return .None
+    }
+    let .Some(seat): Option<wayland.protocols.WlSeat> = bind_global(mut conn, registry, found)? else {
+        std.sys.Stdio.eprintln("bolts lock: compositor is missing wl_seat")
+        return .None
+    }
+    let .Some(lock_manager): Option<wayland.protocols.ExtSessionLockManagerV1> = bind_global(mut conn, registry, found)? else {
+        std.sys.Stdio.eprintln("bolts lock: compositor does not support ext_session_lock_manager_v1")
+        return .None
+    }
+    let scales: Option<wayland.protocols.WpFractionalScaleManagerV1> = bind_global(mut conn, registry, found)?
+    let viewports: Option<wayland.protocols.WpViewporter> = bind_global(mut conn, registry, found)?
+    let fractional: Option<(wayland.protocols.WpFractionalScaleManagerV1, wayland.protocols.WpViewporter)> =
+        if scales is .Some(s) && viewports is .Some(v) { .Some((s, v)) } else { .None }
+    .Some(Globals { registry, compositor, seat, lock_manager, fractional })
+}
+
+priv fn bind_global<T: wayland.Object>(
+    mut conn: wayland.libwayland.Connection
+    registry: wayland.protocols.WlRegistry
+    found: Vec<(str, u32, u32)>
+) -> Option<T> fails { wayland.Error } {
+    let ours = wayland.Object.interface<T>()
+    for (interface, global, version) in found {
+        if interface == ours.name {
+            return .Some(registry.bind(mut conn, global, std.num.min(version, ours.version))?)
+        }
+    }
+    .None
+}
+
+priv fn add_output_surface(
+    mut conn: wayland.libwayland.Connection
+    globals: Globals
+    lock: wayland.protocols.ExtSessionLockV1
+    global: u32
+    version: u32
+    mut surfaces: Vec<OutputSurface>
+) fails { wayland.Error } {
+    if surfaces.any({ s => s.global == global }) { return }
+    let output: wayland.protocols.WlOutput = globals.registry.bind(
+        mut conn
+        global
+        std.num.min(version, wayland.protocols.WL_OUTPUT.version)
+    )?
+    let wl_surface = globals.compositor.create_surface(mut conn)?
+    let lock_surface = lock.get_lock_surface(mut conn, wl_surface, output)?
+    let fractional: Option<(wayland.protocols.WpFractionalScaleV1, wayland.protocols.WpViewport)> = if globals.fractional is .Some((scales, viewports)) {
+        .Some((scales.get_fractional_scale(mut conn, wl_surface)?, viewports.get_viewport(mut conn, wl_surface)?))
+    } else {
+        .None
+    }
+    surfaces.push(OutputSurface {
+        global
+        output
+        wl_surface
+        lock_surface
+        fractional
+        size: bolts.gfx.Size { width: 0, height: 0 }
+        scale: bolts.gfx.Scale {}
+        configured: false
+        dirty: false
+    })
+}
+
+priv fn remove_output_surface(
+    mut conn: wayland.libwayland.Connection
+    global: u32
+    mut surfaces: Vec<OutputSurface>
+    mut renderers: Vec<SurfaceRenderer>
+) needs { bolts.gfx.Native } fails { wayland.Error } {
+    close_renderer(mut renderers, global)
+    let .Some(i) = surfaces.find_index({ s => s.global == global }) else { return }
+    let s = surfaces[i]
+    surfaces.retain { x => x.global != global }
+    destroy_surface_objects(mut conn, s)?
+}
+
+priv fn destroy_all_surfaces(mut conn: wayland.libwayland.Connection, mut surfaces: Vec<OutputSurface>) fails { wayland.Error } {
+    for s in std.mem.take(mut surfaces) {
+        destroy_surface_objects(mut conn, s)?
+    }
+}
+
+priv fn destroy_surface_objects(mut conn: wayland.libwayland.Connection, s: OutputSurface) fails { wayland.Error } {
+    if s.fractional is .Some((scaler, viewport)) {
+        scaler.destroy(mut conn)?
+        viewport.destroy(mut conn)?
+    }
+    s.lock_surface.destroy(mut conn)?
+    s.wl_surface.destroy(mut conn)?
+    if (wayland.Backend.version(conn, s.output.id) ?? 0) >= 3 {
+        s.output.release(mut conn)?
+    }
+}
+
+priv fn draw_surface(
+    mut conn: wayland.libwayland.Connection
+    s: OutputSurface
+    view: View
+    theme: bolts.settings.Theme
+    background: Option<bolts.pictures.Pixels>
+    mut renderers: Vec<SurfaceRenderer>
+) -> bool needs { wayland.libwayland.Native, bolts.gfx.Native, std.sys.Stdio } fails { wayland.Error } {
+    if find_renderer(renderers, s.global) is .None {
+        let target = bolts.gfx.Target.Window {
+            display: conn.raw_display()
+            surface: conn.raw_object(s.wl_surface.id)?
+        }
+        let renderer = bolts.gfx.Renderer.open(target, s.size, s.scale, false) catch {
+            e => {
+                std.sys.Stdio.eprintln("bolts lock: renderer open failed: $e")
+                return false
+            }
+        }
+        if theme.font is .Some(font_name) {
+            let _ = renderer.use_font(THEME_FACE, font_name, ui.FACE_REGULAR)
+        }
+        if background is .Some(px) {
+            renderer.put_image(ui.ImageId { raw: BG_IMAGE_ID }, bolts.gfx.Size { width: px.width, height: px.height }, px.rgba) catch {
+                e => std.sys.Stdio.eprintln("bolts lock: background upload failed: $e")
+            }
+        }
+        renderers.push_linear(SurfaceRenderer { global: s.global, renderer: move renderer })
+    }
+
+    if s.fractional is .Some((_, viewport)) {
+        viewport.set_destination(mut conn, s.size.width.to_i32(), s.size.height.to_i32())?
+    } else {
+        s.wl_surface.set_buffer_scale(mut conn, std.num.max((s.scale.in_120ths / 120).to_i32(), 1))?
+    }
+    conn.submit()?
+
+    let frame = render_frame(view, theme, s.size)
+    if find_renderer(renderers, s.global) is .Some(idx) {
+        renderers[idx].renderer.resize(s.size, s.scale)
+        let ok = try { renderers[idx].renderer.draw(frame.buffers, frame.text)? }
+        if ok is .Err(_) {
+            close_renderer(mut renderers, s.global)
+            return false
+        }
+        return true
+    }
+    false
+}
+
+priv fn find_renderer(renderers: Vec<SurfaceRenderer>, global: u32) -> Option<u64> {
+    for i in 0..renderers.len_linear() {
+        if renderers[i].global == global { return .Some(i) }
+    }
+    .None
+}
+
+priv fn close_renderer(mut renderers: Vec<SurfaceRenderer>, global: u32) needs { bolts.gfx.Native } {
+    if find_renderer(renderers, global) is .Some(idx) {
+        let sr = renderers.remove(idx) catch { std.NotFound { .. } => return }
+        sr.close()
+    }
+}
+
+priv fn close_all_renderers(mut renderers: Vec<SurfaceRenderer>) needs { bolts.gfx.Native } {
+    while renderers.len_linear() > 0 {
+        let sr = renderers.pop_linear() catch { std.NotFound { .. } => break }
+        sr.close()
+    }
+}
+
+priv fn replace_keymap(mut xkb_states: Vec<xkb.State>, bytes: [u8]) needs { xkb.Native } {
+    let next = xkb.State.from_bytes(bytes) catch {
+        xkb.Error.ContextFailed | xkb.Error.KeymapFailed | xkb.Error.StateFailed => return
+    }
+    while xkb_states.len_linear() > 0 {
+        let old = xkb_states.pop_linear() catch { std.NotFound { .. } => break }
+        old.close()
+    }
+    xkb_states.push_linear(move next)
+}
+
+priv fn mark_all_dirty(mut surfaces: Vec<OutputSurface>) {
+    for s in mut surfaces {
+        s.dirty = true
+    }
+}
+
+priv fn current_clock_text() -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(wall) ?? 0
+    format_clock(wall.ns / 1_000_000_000, offset)
+}
+
+priv fn roundtrip(mut conn: wayland.libwayland.Connection) needs { wayland.libwayland.Native } fails { wayland.Error } {
+    let done = conn.display().sync(mut conn)?
+    let waiting = true
+    while waiting {
+        conn.wait(-1)?
+        while conn.next()? is .Some(e) {
+            if done.event(e) is .Some(_) { waiting = false }
+        }
+    }
+}
