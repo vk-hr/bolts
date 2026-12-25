@@ -183,6 +183,29 @@ pub fn Panel.card<Msg>(mut p: Panel<Msg>, id: str, tone: Tone, move click: Optio
     p.sheet.join(key, .Card { tone }, place, move c.sheet)
 }
 
+/// A scrollable vertical container capped at `max_height` logical pixels.
+pub fn Panel.scroll<Msg>(mut p: Panel<Msg>, id: str, max_height: f32, body: |mut Panel<Msg>| -> ()) {
+    let key = p.sheet.named_key(id)
+    let inner = Panel<Msg> { sheet: p.sheet.part(key) }
+    body(mut inner)
+    p.sheet.join(key, .Scroll { max_height }, .None, move inner.sheet)
+}
+
+/// A column container with per-widget style overrides (`pad`, `radius`, `bg`, `fg`, `animate_ms`).
+pub fn Panel.styled<Msg>(mut p: Panel<Msg>, id: str, style: Style, body: |mut Panel<Msg>| -> ()) {
+    let key = p.sheet.named_key(id)
+    let inner = Panel<Msg> { sheet: p.sheet.part(key) }
+    body(mut inner)
+    p.sheet.join_styled(key, .Column, .None, .Some(style), move inner.sheet)
+}
+
+/// A live preview image box (`width` × `height` logical pixels). Shows `picture` when loaded
+/// (`picture.id != 0`), or a themed placeholder box when `picture.id == 0`.
+pub fn Panel.preview<Msg>(mut p: Panel<Msg>, id: str, width: u32, height: u32, picture: Picture) {
+    let key = p.sheet.named_key(id)
+    p.sheet.put(key, Label { picture }, .Preview { width, height }, .None)
+}
+
 /// A notification with its picture and buttons. Its edge says how urgent it is. A click on it does
 /// what the program offers for that, or else closes it.
 pub fn Panel.notification<Msg>(mut p: Panel<Msg>, n: Notification) { p.sheet.notification(n) }
@@ -430,11 +453,15 @@ fn Sheet.part<Msg>(mut s: Sheet<Msg>, key: str) -> Sheet<Msg> {
 }
 
 fn Sheet.join<Msg>(mut s: Sheet<Msg>, key: str, kind: bolts.boundary.Kind, target: Option<u32>, move part: Sheet<Msg>) {
+    s.join_styled(key, kind, target, .None, move part)
+}
+
+priv fn Sheet.join_styled<Msg>(mut s: Sheet<Msg>, key: str, kind: bolts.boundary.Kind, target: Option<u32>, style: Option<Style>, move part: Sheet<Msg>) {
     let Sheet { known, items, targets, popups, .. } = move part
     s.known = move known
     s.targets.append_move(move targets)
     s.popups.append_move(move popups)
-    s.items.push(bolts.boundary.Item { key: key.clone(), label: Label {}, kind, target, items: move items })
+    s.items.push(bolts.boundary.Item { key: key.clone(), label: Label {}, kind, target, items: move items, style })
 }
 
 /// Adds what a click does, and returns its number.
