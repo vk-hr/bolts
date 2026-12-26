@@ -86,9 +86,62 @@ xkb_keymap {
 
 // Modifier bits in the test keymap: Shift=1, Lock=2, Control=4, Mod1=8, Mod4=64.
 priv const MOD_SHIFT: u32 = 1
+priv const MOD_LOCK: u32 = 2
 priv const MOD_CTRL: u32 = 4
 priv const MOD_ALT: u32 = 8
 priv const MOD_LOGO: u32 = 64
+
+/// A self-contained two-layout (`us,de`) XKB v1 keymap with Caps Lock and swapped Y/Z keys.
+priv const MULTI_LAYOUT_KEYMAP: str = """
+xkb_keymap {
+    xkb_keycodes "multi" {
+        minimum = 8;
+        maximum = 255;
+        <AD06> = 29;
+        <AC01> = 38;
+        <LFSH> = 50;
+        <AB01> = 52;
+        <CAPS> = 66;
+    };
+    xkb_types "multi" {
+        type "ALPHABETIC" {
+            modifiers = Shift + Lock;
+            map[Shift] = Level2;
+            map[Lock] = Level2;
+            level_name[Level1] = "Base";
+            level_name[Level2] = "Caps";
+        };
+        type "ONE_LEVEL" {
+            modifiers = none;
+            level_name[Level1] = "Any";
+        };
+    };
+    xkb_compatibility "multi" {
+        interpret.useModMapMods = AnyLevel;
+        interpret.repeat = False;
+        interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods,clearLocks); };
+    };
+    xkb_symbols "multi" {
+        name[group1] = "English (US)";
+        name[group2] = "German";
+        key <AD06> {
+            type = "ALPHABETIC",
+            symbols[Group1] = [ y, Y ],
+            symbols[Group2] = [ z, Z ]
+        };
+        key <AB01> {
+            type = "ALPHABETIC",
+            symbols[Group1] = [ z, Z ],
+            symbols[Group2] = [ y, Y ]
+        };
+        key <AC01> { type = "ALPHABETIC", [ a, A ] };
+        key <LFSH> { repeat = No, [ Shift_L ] };
+        key <CAPS> { repeat = No, [ Caps_Lock ] };
+        modifier_map Shift { <LFSH> };
+        modifier_map Lock  { <CAPS> };
+    };
+};
+"""
 
 test "ascii, shift, and release" {
     provide { Native } {
@@ -190,4 +243,52 @@ test "from_bytes handles trailing NUL bytes and rejects invalid keymap" {
         assert (try { let bad = State.from_bytes([])?; bad.close(); true } catch { Error.KeymapFailed => false, Error.ContextFailed | Error.StateFailed => true }) == false
         assert (try { let bad = State.from_string("not a keymap")?; bad.close(); true } catch { Error.KeymapFailed => false, Error.ContextFailed | Error.StateFailed => true }) == false
     }
+}
+
+test "multi-layout (us,de) queries, switching, and caps_lock" {
+    provide { Native } {
+        let s = State.from_string(MULTI_LAYOUT_KEYMAP)?
+        defer s.close()
+
+        assert s.layout_count() == 2
+        assert s.layout_index() == 0
+        assert s.layout_name_at(0) == .Some("English (US)")
+        assert s.layout_name_at(1) == .Some("German")
+        assert s.layout_name_at(2) is .None
+        assert s.active_layout_name() == .Some("English (US)")
+        assert !s.caps_lock()
+
+        // Evdev 21 + 8 = 29 (<AD06>): 'y' in US, 'z' in DE
+        assert s.key(21, true).text == "y"
+        assert s.key(21, true).sym == Y
+
+        // Switch to German (group 1)
+        s.update_mask(0, 0, 0, 1)
+        assert s.layout_index() == 1
+        assert s.active_layout_name() == .Some("German")
+        assert s.key(21, true).text == "z"
+        assert s.key(21, true).sym == Z
+        assert !s.caps_lock()
+
+        // Activate Caps Lock via locked_mods while in German layout
+        s.update_mask(0, 0, MOD_LOCK, 1)
+        assert s.caps_lock()
+        assert s.layout_index() == 1
+        assert s.key(21, true).text == "Z"
+        assert s.key(30, true).text == "A"
+
+        // Clear Caps Lock and return to US layout
+        s.update_mask(0, 0, 0, 0)
+        assert !s.caps_lock()
+        assert s.layout_index() == 0
+        assert s.active_layout_name() == .Some("English (US)")
+        assert s.key(21, true).text == "y"
+    }
+}
+
+test "media keysym constants" {
+    assert XF86_AUDIO_PLAY == 0x1008ff14
+    assert XF86_AUDIO_PAUSE == 0x1008ff31
+    assert XF86_AUDIO_NEXT == 0x1008ff17
+    assert XF86_AUDIO_PREV == 0x1008ff16
 }

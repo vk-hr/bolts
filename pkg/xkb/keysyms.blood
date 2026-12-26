@@ -45,3 +45,9 @@ pub const W: u32 = 0x0077
 pub const X: u32 = 0x0078
 pub const Y: u32 = 0x0079
 pub const Z: u32 = 0x007a
+
+/// Media transport keysyms (`XF86Audio*`).
+pub const XF86_AUDIO_PLAY: u32 = 0x1008ff14
+pub const XF86_AUDIO_PAUSE: u32 = 0x1008ff31
+pub const XF86_AUDIO_NEXT: u32 = 0x1008ff17
+pub const XF86_AUDIO_PREV: u32 = 0x1008ff16

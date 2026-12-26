@@ -1,0 +1,90 @@
+/// Real-time PipeWire audio peak meter backed by `libpipewire-0.3`.
+namespace pwmeter
+
+/// Maximum number of concurrent peak-meter monitor streams per [[Meter]].
+pub const MAX_STREAMS: u64 = 8
+
+/// Why opening a PipeWire peak meter failed.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    OpenFailed
+}
+
+/// A single node's latest peak audio level in `0.0..=1.0`.
+@derive(Eq, Show, Copy)
+pub struct Reading {
+    pub node_id: u32
+    pub peak: f32
+}
+
+/// PipeWire peak-meter FFI service. Provide it at the root: `provide { pwmeter.Native } { ... }`.
+pub extern service Native {
+    priv fn bolts_pwmeter_open() -> u64 = "bolts_pwmeter_open"
+    priv fn bolts_pwmeter_close(ctx: u64) = "bolts_pwmeter_close"
+    priv fn bolts_pwmeter_wakeup_fd(ctx: u64) -> i32 = "bolts_pwmeter_wakeup_fd"
+    priv fn bolts_pwmeter_watch(ctx: u64, node_id: u32, is_sink: i32) -> i32 = "bolts_pwmeter_watch"
+    priv fn bolts_pwmeter_unwatch(ctx: u64, node_id: u32) -> i32 = "bolts_pwmeter_unwatch"
+    priv fn bolts_pwmeter_read(
+        ctx: u64
+        @ptr mut out_ids: [u32]
+        @ptr mut out_peaks: [f32]
+        max_n: i32
+    ) -> i32 = "bolts_pwmeter_read"
+}
+
+/// Real-time PipeWire peak meter managing up to [[MAX_STREAMS]] monitor streams on a
+/// `pw_thread_loop`.
+///
+/// Always release resources with [[Meter.close]].
+pub linear struct Meter {
+    priv ctx: u64
+}
+
+/// Connects to the local PipeWire daemon and starts the peak-meter thread loop.
+pub fn Meter.open() -> Meter needs { Native } fails { Error } {
+    let ctx = Native.bolts_pwmeter_open()
+    if ctx == 0 { fail .OpenFailed }
+    Meter { ctx }
+}
+
+/// Returns the non-blocking `eventfd` descriptor that becomes readable when peak levels change.
+/// Include this descriptor in `poll()` without polling on a timer.
+pub fn Meter.wakeup_fd(m: Meter) -> i32 needs { Native } {
+    Native.bolts_pwmeter_wakeup_fd(m.ctx)
+}
+
+/// Starts monitoring peak audio levels for PipeWire node `node_id`.
+///
+/// Set `is_sink` to `true` for output sinks (captures monitor ports) and `false` for sources or
+/// playback streams. Returns `false` if all [[MAX_STREAMS]] slots are in use or connecting failed.
+pub fn Meter.watch(mut m: Meter, node_id: u32, is_sink: bool) -> bool needs { Native } {
+    Native.bolts_pwmeter_watch(m.ctx, node_id, if is_sink { 1 } else { 0 }) != 0
+}
+
+/// Stops monitoring `node_id`. Returns `true` if the node was being watched.
+pub fn Meter.unwatch(mut m: Meter, node_id: u32) -> bool needs { Native } {
+    Native.bolts_pwmeter_unwatch(m.ctx, node_id) != 0
+}
+
+/// Drains the wakeup `eventfd` and returns the latest clamped peak level (`0.0..=1.0`) for each
+/// watched node.
+pub fn Meter.read(m: Meter) -> Vec<Reading> needs { Native } {
+    let ids: Vec<u32> = [0 for _ in 0..MAX_STREAMS]
+    let peaks: Vec<f32> = [0.0 for _ in 0..MAX_STREAMS]
+    let n = Native.bolts_pwmeter_read(m.ctx, mut ids, mut peaks, MAX_STREAMS.to_i32())
+    if n <= 0 { return [] }
+    let count = std.num.min(n.to_u64(), MAX_STREAMS)
+    let out = Vec.with_capacity<Reading>(count)
+    for i in 0..count {
+        let p = peaks[i]
+        let clamped = if std.f32.is_nan(p) || p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+        out.push(Reading { node_id: ids[i], peak: clamped })
+    }
+    out
+}
+
+/// Stops the PipeWire thread loop, destroys all monitor streams, and closes the wakeup fd.
+pub fn Meter.close(move m: Meter) needs { Native } {
+    let Meter { ctx } = move m
+    Native.bolts_pwmeter_close(ctx)
+}

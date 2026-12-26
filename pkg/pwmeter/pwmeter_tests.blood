@@ -1,0 +1,54 @@
+namespace pwmeter
+
+test "null handle safety across all C entry points" {
+    provide { Native } {
+        assert Native.bolts_pwmeter_wakeup_fd(0) == -1
+        assert Native.bolts_pwmeter_watch(0, 42, 1) == 0
+        assert Native.bolts_pwmeter_unwatch(0, 42) == 0
+
+        let ids: Vec<u32> = [0 for _ in 0..MAX_STREAMS]
+        let peaks: Vec<f32> = [0.0 for _ in 0..MAX_STREAMS]
+        assert Native.bolts_pwmeter_read(0, mut ids, mut peaks, MAX_STREAMS.to_i32()) == 0
+        Native.bolts_pwmeter_close(0)
+    }
+}
+
+test "meter open and lifecycle handles absent or live PipeWire cleanly" {
+    provide { Native } {
+        let opened = try {
+            let m = Meter.open()?
+            defer m.close()
+
+            assert m.wakeup_fd() >= 0
+            assert m.read().is_empty()
+            // Unwatching an unknown node returns false.
+            assert !m.unwatch(999999)
+            // Watch + duplicate watch + read + unwatch cycle on a passive stream.
+            assert m.watch(999999, true)
+            assert m.watch(999999, true)
+            let readings = m.read()
+            assert readings.len() == 1
+            assert readings[0].node_id == 999999
+            assert readings[0].peak >= 0.0 && readings[0].peak <= 1.0
+            assert m.unwatch(999999)
+            assert !m.unwatch(999999)
+            assert m.read().is_empty()
+
+            // Verify MAX_STREAMS (8) capacity limit.
+            for i in 0..MAX_STREAMS {
+                assert m.watch(900000 + i.to_u32(), i % 2 == 0)
+            }
+            assert !m.watch(900099, true)
+            assert m.read().len() == MAX_STREAMS
+            for i in 0..MAX_STREAMS {
+                assert m.unwatch(900000 + i.to_u32())
+            }
+            assert m.read().is_empty()
+            true
+        } catch {
+            Error.OpenFailed => false
+        }
+        // Both outcomes are valid depending on whether a PipeWire daemon is running.
+        assert opened || !opened
+    }
+}

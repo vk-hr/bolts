@@ -286,3 +286,284 @@ test "link tracking, create_link, and destroy_link" {
     assert conn.next()? == .Some(.LinkRemoved { id: 201 })
     assert conn.links() == [pipewire.LinkInfo { id: 199, output_node: 40, input_node: 51 }]
 }
+
+test "pod as_i32_array and as_id_array" {
+    let ints = pipewire.Pod.int_array([-1, 0, 7, 42])
+    let dec_ints = pipewire.Pod.decode(ints.encode().view_of())?
+    assert dec_ints.as_i32_array() == .Some([-1, 0, 7, 42])
+    assert dec_ints.as_id_array() is .None
+
+    let ids = pipewire.Pod.id_array([3, 4, 5, 6])
+    let dec_ids = pipewire.Pod.decode(ids.encode().view_of())?
+    assert dec_ids.as_id_array() == .Some([3, 4, 5, 6])
+    assert dec_ids.as_i32_array() is .None
+}
+
+test "channel volumes, channel map, balance, and ratio-preserving set_volume" {
+    let conn = pipewire.Connection.new("test-balance")
+    conn.sent(conn.output().len())
+
+    // Announce a stereo sink attached to device 40
+    let srv = std.bytes.Bytes.new()
+    pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL, 1, .Struct([
+        .Int(60), .Int(0x1f8), .String(pipewire.INTERFACE_NODE.clone()), .Int(3),
+        pipewire.encode_dict([
+            ("media.class", "Audio/Sink")
+            ("node.name", "stereo-sink")
+            ("node.description", "Stereo Sink")
+            ("device.id", "40")
+        ])
+    ]), mut srv)
+    // Proxy 3 receives channel map [FL, FR] and unbalanced volumes [50%, 100%]
+    pipewire.encode_frame(3, pipewire.NODE_EVENT_PARAM, 2, .Struct([
+        .Int(0), .Id(pipewire.SPA_PARAM_PROPS), .Int(0), .Int(1),
+        pipewire.Pod.Object {
+            object_type: pipewire.SPA_TYPE_OBJECT_PROPS
+            object_id: pipewire.SPA_PARAM_PROPS
+            props: [
+                pipewire.PodProp { key: pipewire.SPA_PROP_CHANNEL_MAP, flags: 0, value: pipewire.Pod.id_array([3, 4]) }
+                pipewire.PodProp { key: pipewire.SPA_PROP_CHANNEL_VOLUMES, flags: 0, value: pipewire.Pod.float_array([0.125, 1.0]) }
+            ]
+        }
+    ]), mut srv)
+    conn.feed(srv.view_of())
+    let _ = conn.next()?
+    let _ = conn.next()?
+    conn.sent(conn.output().len())
+
+    let .Some(node) = conn.node(60) else { assert false; return }
+    assert node.device_id == .Some(40)
+    assert node.channel_map == ["FL", "FR"]
+    assert node.channel_volumes == [50, 100]
+    assert node.volume == 100
+    assert node.balance > 0.49 && node.balance < 0.51
+
+    // set_volume(60, 80) preserves 1:2 channel ratio -> [40%, 80%]
+    assert conn.set_volume(60, 80)
+    let out_reader = pipewire.FrameReader.new()
+    out_reader.feed(conn.output().view_of())
+    conn.sent(conn.output().len())
+    let .Some(vol_frame) = out_reader.next()? else { assert false; return }
+    assert vol_frame.id == 3 && vol_frame.opcode == pipewire.NODE_METHOD_SET_PARAM
+    let vol_items = pipewire.decode_frame_struct(vol_frame.payload.view_of())?
+    let .Object { props: vol_props, .. } = vol_items[2].clone() else { assert false; return }
+    let .Some(sent_vols) = vol_props[0].value.as_f32_array() else { assert false; return }
+    assert sent_vols.len() == 2
+    assert pipewire.linear_to_volume(sent_vols[0]) == 40
+    assert pipewire.linear_to_volume(sent_vols[1]) == 80
+
+    // set_balance preserves peak channel level (100%), clamps > 1.0 / < -1.0, sanitizes NaN/Inf
+    assert conn.set_balance(60, -0.5)
+    assert conn.set_balance(60, std.f32.NAN)
+    assert conn.set_balance(60, std.f32.INFINITY)
+    assert conn.set_balance(60, -std.f32.INFINITY)
+    assert conn.set_balance(60, 2.5)
+    assert conn.set_balance(60, -2.5)
+    assert conn.set_channel_volumes(60, [30, 90])
+    assert !conn.set_channel_volumes(60, [])
+    assert !conn.set_balance(999, 0.0)
+
+    out_reader.feed(conn.output().view_of())
+    conn.sent(conn.output().len())
+
+    // 1) balance -0.5 -> left=100%, right=50%
+    let .Some(b1) = out_reader.next()? else { assert false; return }
+    let b1_items = pipewire.decode_frame_struct(b1.payload.view_of())?
+    let .Object { props: b1_props, .. } = b1_items[2].clone() else { assert false; return }
+    let .Some(b1_vols) = b1_props[0].value.as_f32_array() else { assert false; return }
+    assert pipewire.linear_to_volume(b1_vols[0]) == 100
+    assert pipewire.linear_to_volume(b1_vols[1]) == 50
+
+    // 2) balance NaN -> sanitized to 0.0 -> [100%, 100%]
+    let .Some(b2) = out_reader.next()? else { assert false; return }
+    let b2_items = pipewire.decode_frame_struct(b2.payload.view_of())?
+    let .Object { props: b2_props, .. } = b2_items[2].clone() else { assert false; return }
+    let .Some(b2_vols) = b2_props[0].value.as_f32_array() else { assert false; return }
+    assert pipewire.linear_to_volume(b2_vols[0]) == 100
+    assert pipewire.linear_to_volume(b2_vols[1]) == 100
+
+    // 3) balance +Inf -> sanitized to 0.0 -> [100%, 100%]
+    let .Some(b_pos_inf) = out_reader.next()? else { assert false; return }
+    let b_pos_inf_items = pipewire.decode_frame_struct(b_pos_inf.payload.view_of())?
+    let .Object { props: b_pos_inf_props, .. } = b_pos_inf_items[2].clone() else { assert false; return }
+    let .Some(b_pos_inf_vols) = b_pos_inf_props[0].value.as_f32_array() else { assert false; return }
+    assert pipewire.linear_to_volume(b_pos_inf_vols[0]) == 100
+    assert pipewire.linear_to_volume(b_pos_inf_vols[1]) == 100
+
+    // 4) balance -Inf -> sanitized to 0.0 -> [100%, 100%]
+    let .Some(b_neg_inf) = out_reader.next()? else { assert false; return }
+    let b_neg_inf_items = pipewire.decode_frame_struct(b_neg_inf.payload.view_of())?
+    let .Object { props: b_neg_inf_props, .. } = b_neg_inf_items[2].clone() else { assert false; return }
+    let .Some(b_neg_inf_vols) = b_neg_inf_props[0].value.as_f32_array() else { assert false; return }
+    assert pipewire.linear_to_volume(b_neg_inf_vols[0]) == 100
+    assert pipewire.linear_to_volume(b_neg_inf_vols[1]) == 100
+
+    // 5) balance 2.5 -> clamped to 1.0 -> [0%, 100%]
+    let .Some(b3) = out_reader.next()? else { assert false; return }
+    let b3_items = pipewire.decode_frame_struct(b3.payload.view_of())?
+    let .Object { props: b3_props, .. } = b3_items[2].clone() else { assert false; return }
+    let .Some(b3_vols) = b3_props[0].value.as_f32_array() else { assert false; return }
+    assert pipewire.linear_to_volume(b3_vols[0]) == 0
+    assert pipewire.linear_to_volume(b3_vols[1]) == 100
+
+    // 6) balance -2.5 -> clamped to -1.0 -> [100%, 0%]
+    let .Some(b_neg_clamp) = out_reader.next()? else { assert false; return }
+    let b_neg_clamp_items = pipewire.decode_frame_struct(b_neg_clamp.payload.view_of())?
+    let .Object { props: b_neg_clamp_props, .. } = b_neg_clamp_items[2].clone() else { assert false; return }
+    let .Some(b_neg_clamp_vols) = b_neg_clamp_props[0].value.as_f32_array() else { assert false; return }
+    assert pipewire.linear_to_volume(b_neg_clamp_vols[0]) == 100
+    assert pipewire.linear_to_volume(b_neg_clamp_vols[1]) == 0
+
+    // 7) set_channel_volumes([30, 90])
+    let .Some(c4) = out_reader.next()? else { assert false; return }
+    let c4_items = pipewire.decode_frame_struct(c4.payload.view_of())?
+    let .Object { props: c4_props, .. } = c4_items[2].clone() else { assert false; return }
+    let .Some(c4_vols) = c4_props[0].value.as_f32_array() else { assert false; return }
+    assert pipewire.linear_to_volume(c4_vols[0]) == 30
+    assert pipewire.linear_to_volume(c4_vols[1]) == 90
+    assert out_reader.next()? is .None
+}
+
+test "device tracking, profiles, routes, and setters" {
+    let conn = pipewire.Connection.new("test-devices")
+    conn.sent(conn.output().len())
+
+    // Announce one Audio/Device (id 40) and one Video/Device (ignored)
+    let srv = std.bytes.Bytes.new()
+    pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL, 1, .Struct([
+        .Int(40), .Int(0x1f8), .String(pipewire.INTERFACE_DEVICE.clone()), .Int(3),
+        pipewire.encode_dict([
+            ("media.class", "Audio/Device")
+            ("device.name", "alsa_card.pci-0000")
+            ("device.description", "Built-in Audio")
+        ])
+    ]), mut srv)
+    pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL, 2, .Struct([
+        .Int(41), .Int(0x1f8), .String(pipewire.INTERFACE_DEVICE.clone()), .Int(3),
+        pipewire.encode_dict([
+            ("media.class", "Video/Device")
+            ("device.name", "v4l2_device.video0")
+        ])
+    ]), mut srv)
+
+    // Device proxy is 3; send EnumProfile, active Profile, EnumRoute, active Route
+    pipewire.encode_frame(3, pipewire.DEVICE_EVENT_PARAM, 3, .Struct([
+        .Int(0), .Id(pipewire.SPA_PARAM_ENUM_PROFILE), .Int(0), .Int(1),
+        pipewire.Pod.Object {
+            object_type: pipewire.SPA_TYPE_OBJECT_PARAM_PROFILE
+            object_id: pipewire.SPA_PARAM_ENUM_PROFILE
+            props: [
+                pipewire.PodProp { key: pipewire.SPA_PARAM_PROFILE_INDEX, flags: 0, value: .Int(1) }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_PROFILE_NAME, flags: 0, value: .String("output:analog-stereo") }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_PROFILE_DESCRIPTION, flags: 0, value: .String("Analog Stereo Output") }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_PROFILE_PRIORITY, flags: 0, value: .Int(6500) }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_PROFILE_AVAILABLE, flags: 0, value: .Id(pipewire.SPA_PARAM_AVAILABILITY_YES) }
+            ]
+        }
+    ]), mut srv)
+    pipewire.encode_frame(3, pipewire.DEVICE_EVENT_PARAM, 4, .Struct([
+        .Int(0), .Id(pipewire.SPA_PARAM_PROFILE), .Int(0), .Int(1),
+        pipewire.Pod.Object {
+            object_type: pipewire.SPA_TYPE_OBJECT_PARAM_PROFILE
+            object_id: pipewire.SPA_PARAM_PROFILE
+            props: [
+                pipewire.PodProp { key: pipewire.SPA_PARAM_PROFILE_INDEX, flags: 0, value: .Int(1) }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_PROFILE_NAME, flags: 0, value: .String("output:analog-stereo") }
+            ]
+        }
+    ]), mut srv)
+    pipewire.encode_frame(3, pipewire.DEVICE_EVENT_PARAM, 5, .Struct([
+        .Int(0), .Id(pipewire.SPA_PARAM_ENUM_ROUTE), .Int(0), .Int(1),
+        pipewire.Pod.Object {
+            object_type: pipewire.SPA_TYPE_OBJECT_PARAM_ROUTE
+            object_id: pipewire.SPA_PARAM_ENUM_ROUTE
+            props: [
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_INDEX, flags: 0, value: .Int(2) }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_DIRECTION, flags: 0, value: .Id(pipewire.SPA_DIRECTION_OUTPUT) }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_NAME, flags: 0, value: .String("analog-output-headphones") }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_DESCRIPTION, flags: 0, value: .String("Headphones") }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_PRIORITY, flags: 0, value: .Int(9900) }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_AVAILABLE, flags: 0, value: .Id(pipewire.SPA_PARAM_AVAILABILITY_YES) }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_PROFILES, flags: 0, value: pipewire.Pod.int_array([1]) }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_DEVICES, flags: 0, value: pipewire.Pod.int_array([0]) }
+            ]
+        }
+    ]), mut srv)
+    pipewire.encode_frame(3, pipewire.DEVICE_EVENT_PARAM, 6, .Struct([
+        .Int(0), .Id(pipewire.SPA_PARAM_ROUTE), .Int(0), .Int(1),
+        pipewire.Pod.Object {
+            object_type: pipewire.SPA_TYPE_OBJECT_PARAM_ROUTE
+            object_id: pipewire.SPA_PARAM_ROUTE
+            props: [
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_INDEX, flags: 0, value: .Int(2) }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_DEVICE, flags: 0, value: .Int(0) }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_DIRECTION, flags: 0, value: .Id(pipewire.SPA_DIRECTION_OUTPUT) }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_NAME, flags: 0, value: .String("analog-output-headphones") }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_DESCRIPTION, flags: 0, value: .String("Headphones") }
+            ]
+        }
+    ]), mut srv)
+
+    conn.feed(srv.view_of())
+    let dev_events: u32 = 0
+    while conn.next()? is .Some(ev) {
+        assert ev == .DeviceChanged { id: 40 }
+        dev_events += 1
+    }
+    assert dev_events == 5
+    conn.sent(conn.output().len())
+
+    let devs = conn.devices()
+    assert devs.len() == 1
+    assert devs[0].id == 40
+    assert devs[0].name == "alsa_card.pci-0000"
+    assert devs[0].description == "Built-in Audio"
+    assert devs[0].active_profile == .Some(1)
+    assert devs[0].profiles.len() == 1
+    assert devs[0].profiles[0].description == "Analog Stereo Output"
+    assert devs[0].routes.len() == 1
+    assert devs[0].routes[0].index == 2
+    assert devs[0].routes[0].device == 0
+    assert devs[0].routes[0].profiles == [1]
+    assert devs[0].active_routes.len() == 1
+    assert devs[0].active_routes[0].name == "analog-output-headphones"
+
+    // set_device_profile and set_device_route encode SetParam with save = true
+    assert conn.set_device_profile(40, 2)
+    assert conn.set_device_route(40, 3, 0)
+    assert !conn.set_device_profile(999, 1)
+    assert !conn.set_device_route(999, 1, 0)
+
+    let out_reader = pipewire.FrameReader.new()
+    out_reader.feed(conn.output().view_of())
+    conn.sent(conn.output().len())
+
+    let .Some(pf) = out_reader.next()? else { assert false; return }
+    assert pf.id == 3 && pf.opcode == pipewire.DEVICE_METHOD_SET_PARAM
+    let pf_items = pipewire.decode_frame_struct(pf.payload.view_of())?
+    assert pf_items[0].as_u32() == .Some(pipewire.SPA_PARAM_PROFILE)
+    let .Object { object_type: pt, object_id: pid, props: pprops } = pf_items[2].clone() else { assert false; return }
+    assert pt == pipewire.SPA_TYPE_OBJECT_PARAM_PROFILE && pid == pipewire.SPA_PARAM_PROFILE
+    assert pprops.len() == 2
+    assert pprops[0].key == pipewire.SPA_PARAM_PROFILE_INDEX && pprops[0].value.as_i32() == .Some(2)
+    assert pprops[1].key == pipewire.SPA_PARAM_PROFILE_SAVE && pprops[1].value.as_bool() == .Some(true)
+
+    let .Some(rf) = out_reader.next()? else { assert false; return }
+    assert rf.id == 3 && rf.opcode == pipewire.DEVICE_METHOD_SET_PARAM
+    let rf_items = pipewire.decode_frame_struct(rf.payload.view_of())?
+    assert rf_items[0].as_u32() == .Some(pipewire.SPA_PARAM_ROUTE)
+    let .Object { object_type: rt, object_id: rid, props: rprops } = rf_items[2].clone() else { assert false; return }
+    assert rt == pipewire.SPA_TYPE_OBJECT_PARAM_ROUTE && rid == pipewire.SPA_PARAM_ROUTE
+    assert rprops.len() == 3
+    assert rprops[0].key == pipewire.SPA_PARAM_ROUTE_INDEX && rprops[0].value.as_i32() == .Some(3)
+    assert rprops[1].key == pipewire.SPA_PARAM_ROUTE_DEVICE && rprops[1].value.as_i32() == .Some(0)
+    assert rprops[2].key == pipewire.SPA_PARAM_ROUTE_SAVE && rprops[2].value.as_bool() == .Some(true)
+    assert out_reader.next()? is .None
+
+    // GlobalRemove emits DeviceRemoved
+    let rm = std.bytes.Bytes.new()
+    pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL_REMOVE, 7, .Struct([.Int(40)]), mut rm)
+    conn.feed(rm.view_of())
+    assert conn.next()? == .Some(.DeviceRemoved { id: 40 })
+    assert conn.devices().is_empty()
+}

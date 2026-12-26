@@ -1,0 +1,14 @@
+/// `pwmeter`: real-time PipeWire audio peak meter backed by `libpipewire-0.3` monitor streams.
+Package {
+    name: "pwmeter"
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: ["bolts_pwmeter_*"]
+        linux: Link {
+            c_sources: ["meter.c"]
+            c_flags: ["-std=gnu11", "-Wall", "-Wextra"]
+            libs: ["pipewire-0.3", "pthread"]
+        }
+    }
+}

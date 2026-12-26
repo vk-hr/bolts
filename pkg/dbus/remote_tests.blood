@@ -1,0 +1,127 @@
+/// Unit tests for [[Remote.get_property]] and [[Remote.set_property]].
+namespace dbus.remote_tests
+
+const BUS: str = "org.freedesktop.DBus"
+const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+const OK: str = "DATA\r\nOK 0123456789abcdef0123456789abcdef\r\n"
+
+fn encode_messages(messages: [dbus.Message]) -> Vec<u8> fails { dbus.Invalid } {
+    let out: Vec<u8> = []
+    for m in messages { out.push_bytes(m.encode(.Little)?) }
+    out
+}
+
+fn reply_msg(sender: str, to: u32, body: [dbus.Value]) -> dbus.Message {
+    dbus.Message { kind: .Return, serial: 9, reply_to: to, sender: sender.clone(), body: body.to_vec() }
+}
+
+fn open_connection() -> dbus.Connection fails { dbus.Invalid, dbus.Ended } {
+    let c = dbus.Connection.new()
+    c.feed(std.bytes.of_str(OK))
+    c.feed(encode_messages([reply_msg(BUS, 1, [.Str(":1.1")])])?)
+    assert c.next()? == .Some(.Connected(":1.1"))
+    assert c.next()? is .None
+    c.sent(c.output().len())
+    c
+}
+
+fn drain_sent(mut c: dbus.Connection) -> Vec<dbus.Message> fails { dbus.Invalid, std.NotFound } {
+    let out: Vec<dbus.Message> = []
+    let bytes = c.output().view_of().to_vec()
+    c.sent(bytes.len())
+    let at: u64 = 0
+    while at < bytes.len() {
+        let size = dbus.Message.size(bytes[at..])? ?? { fail std.NotFound {} }
+        out.push(dbus.Message.decode(bytes[at..at + size])? ?? { fail std.NotFound {} })
+        at += size
+    }
+    out
+}
+
+test "Remote.get_property and Remote.set_property encode Properties calls" {
+    let bus = open_connection()?
+    let remote = dbus.Remote.new(mut bus, "org.mpris.MediaPlayer2.mpv", "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player")?
+    let setup = drain_sent(mut bus)?
+    // Matches: AddMatch (owner), AddMatch (signal), GetNameOwner
+    assert setup.len() == 3
+    let find_serial = setup[2].serial
+
+    // Before owner is resolved, calls target the well-known name.
+    let get_before = remote.get_property(mut bus, "Volume")?
+    let set_before = remote.set_property(mut bus, "Volume", .Double(0.75))?
+    let msgs_before = drain_sent(mut bus)?
+    assert msgs_before.len() == 2
+
+    assert msgs_before[0].serial == get_before
+    assert msgs_before[0].to == "org.mpris.MediaPlayer2.mpv"
+    assert msgs_before[0].path == "/org/mpris/MediaPlayer2"
+    assert msgs_before[0].named(PROPERTIES, "Get")
+    assert msgs_before[0].signature() == "ss"
+    assert msgs_before[0].body == [.Str("org.mpris.MediaPlayer2.Player"), .Str("Volume")]
+
+    assert msgs_before[1].serial == set_before
+    assert msgs_before[1].to == "org.mpris.MediaPlayer2.mpv"
+    assert msgs_before[1].path == "/org/mpris/MediaPlayer2"
+    assert msgs_before[1].named(PROPERTIES, "Set")
+    assert msgs_before[1].signature() == "ssv"
+    assert msgs_before[1].body == [
+        .Str("org.mpris.MediaPlayer2.Player")
+        .Str("Volume")
+        dbus.variant(.Double(0.75))
+    ]
+
+    // Once owner is known, calls target the unique owner name.
+    bus.feed(encode_messages([reply_msg(BUS, find_serial, [.Str(":1.42")])])?)
+    while bus.next()? is .Some(ev) {
+        let _ = remote.handle(mut bus, ev)
+    }
+    // Drain the automatic GetAll issued when owner appeared.
+    let _ = drain_sent(mut bus)?
+    assert remote.owner() == .Some(":1.42")
+
+    let get_after = remote.get_property(mut bus, "Shuffle")?
+    let set_after = remote.set_property(mut bus, "Shuffle", .Bool(true))?
+    let msgs_after = drain_sent(mut bus)?
+    assert msgs_after.len() == 2
+
+    assert msgs_after[0].serial == get_after
+    assert msgs_after[0].to == ":1.42"
+    assert msgs_after[0].named(PROPERTIES, "Get")
+    assert msgs_after[0].body == [.Str("org.mpris.MediaPlayer2.Player"), .Str("Shuffle")]
+
+    assert msgs_after[1].serial == set_after
+    assert msgs_after[1].to == ":1.42"
+    assert msgs_after[1].named(PROPERTIES, "Set")
+    assert msgs_after[1].signature() == "ssv"
+    assert msgs_after[1].body == [
+        .Str("org.mpris.MediaPlayer2.Player")
+        .Str("Shuffle")
+        dbus.variant(.Bool(true))
+    ]
+
+    // Replies come back keyed by the returned serials.
+    bus.feed(encode_messages([
+        reply_msg(":1.42", get_after, [dbus.variant(.Bool(false))])
+        reply_msg(":1.42", set_after, [])
+    ])?)
+    let r1 = bus.next()?
+    let r2 = bus.next()?
+    assert r1 == .Some(.Reply { serial: get_after, result: .Ok([dbus.variant(.Bool(false))]) })
+    assert r2 == .Some(.Reply { serial: set_after, result: .Ok([]) })
+
+    remote.close(mut bus)
+}
+
+test "Remote.get_property and Remote.set_property reject invalid property names" {
+    let bus = open_connection()?
+    let remote = dbus.Remote.new(mut bus, "org.example.App", "/org/example/App", "org.example.Iface")?
+    let _ = drain_sent(mut bus)?
+
+    assert (try { let _ = remote.get_property(mut bus, "")?; true } catch { dbus.Invalid { .. } => false }) == false
+    assert (try { let _ = remote.get_property(mut bus, "bad.name")?; true } catch { dbus.Invalid { .. } => false }) == false
+    assert (try { let _ = remote.set_property(mut bus, "", .Bool(true))?; true } catch { dbus.Invalid { .. } => false }) == false
+    assert (try { let _ = remote.set_property(mut bus, "1bad", .Bool(true))?; true } catch { dbus.Invalid { .. } => false }) == false
+    assert bus.output().is_empty()
+
+    remote.close(mut bus)
+}
