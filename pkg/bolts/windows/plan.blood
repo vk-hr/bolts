@@ -18,6 +18,105 @@ pub enum KeyboardInteractivity {
     Exclusive
 }
 
+/// Layer-shell stacking layer (`zwlr_layer_shell_v1.layer`).
+@derive(Eq, Show, Copy)
+pub enum Layer { Background, Bottom, Top, Overlay }
+
+/// Converts [[Layer]] to the wire `zwlr_layer_shell_v1.layer` enum.
+pub fn Layer.to_protocol(l: Layer) -> wayland.protocols.ZwlrLayerShellV1.Layer {
+    match l {
+        .Background => .Background
+        .Bottom => .Bottom
+        .Top => .Top
+        .Overlay => .Overlay
+    }
+}
+
+/// A rectangle in surface-local logical pixels.
+@derive(Eq, Show, Copy)
+pub struct Rect { pub x: i32, pub y: i32, pub width: u32, pub height: u32 }
+
+/// Per-edge anchor margins in surface-local logical pixels (`zwlr_layer_surface_v1.set_margin`).
+@derive(Eq, Show, Copy)
+pub struct Margins { pub top: i32 = 0, pub right: i32 = 0, pub bottom: i32 = 0, pub left: i32 = 0 }
+
+/// How a layer surface reserves space against other windows (`zwlr_layer_surface_v1.set_exclusive_zone`).
+@derive(Eq, Show, Copy)
+pub enum ExclusiveZone {
+    /// Derived from `Place` (`size` for reserved bars, `-1` for `Background`, `0` otherwise).
+    Auto
+    /// Reserve no space, while avoiding other exclusive surfaces (`0`).
+    None
+    /// Ignore other surfaces' exclusive zones and stretch to anchored edges (`-1`).
+    Ignore
+    /// Reserve `pixels` from the anchored edge.
+    Size { pixels: u32 }
+}
+
+/// Which parts of a surface accept pointer/touch input (`wl_surface.set_input_region`).
+@derive(Eq, Show)
+pub enum InputMask {
+    /// Whole surface receives input (`set_input_region(None)`).
+    Full
+    /// Input passes completely through the surface (empty `wl_region`).
+    Empty
+    /// Only the listed rectangles accept input (clamped to [[MAX_REGION_RECTS]]).
+    Regions(Vec<Rect>)
+}
+
+/// Compositor background blur behind a translucent surface.
+@derive(Eq, Show)
+pub enum BlurMode {
+    /// No background blur.
+    Off
+    /// Blur the entire surface area.
+    Full
+    /// Blur only the listed rectangles in surface-local coordinates (clamped to [[MAX_REGION_RECTS]]).
+    Regions(Vec<Rect>)
+}
+
+/// Maximum number of rectangles added to a single `wl_region`.
+pub const MAX_REGION_RECTS: u64 = 64
+
+/// Creates a `wl_region` populated with up to [[MAX_REGION_RECTS]] positive-area rectangles from
+/// `rects`, skipping entries with zero width or height. The caller owns the returned region and
+/// should destroy it after attaching it to a surface or blur object.
+pub fn build_region<B: wayland.Backend>(compositor: wayland.protocols.WlCompositor, rects: [Rect], mut conn: B) -> wayland.protocols.WlRegion fails { wayland.Error } {
+    let reg = compositor.create_region(mut conn)?
+    let added: u64 = 0
+    for r in rects {
+        if r.width == 0 || r.height == 0 { continue }
+        if added >= MAX_REGION_RECTS { break }
+        reg.add(mut conn, r.x, r.y, clamp_i32(r.width), clamp_i32(r.height))?
+        added += 1
+    }
+    reg
+}
+
+/// Applies an [[InputMask]] to `surface` via `wl_surface.set_input_region`.
+pub fn apply_input_mask<B: wayland.Backend>(
+    compositor: wayland.protocols.WlCompositor
+    surface: wayland.protocols.WlSurface
+    mask: InputMask
+    mut conn: B
+) fails { wayland.Error } {
+    match mask {
+        .Full => surface.set_input_region(mut conn, .None)?
+        .Empty => {
+            let reg = compositor.create_region(mut conn)?
+            surface.set_input_region(mut conn, .Some(reg))?
+            reg.destroy(mut conn)?
+        }
+        .Regions(rects) => {
+            let reg = build_region(compositor, rects, mut conn)?
+            surface.set_input_region(mut conn, .Some(reg))?
+            reg.destroy(mut conn)?
+        }
+    }
+}
+
+priv fn clamp_i32(v: u32) -> i32 { std.num.min(v, std.i32.MAX.to_u32()).to_i32() }
+
 /// A part of a surface, in logical pixels from its top left.
 @derive(Eq, Show, Copy)
 pub struct Area { pub x: u32, pub y: u32, pub width: u32, pub height: u32 }
@@ -57,6 +156,12 @@ pub struct Surface {
     /// Whether it is over everything else, even over fullscreen windows. Popups are where their parent
     /// is.
     pub above: bool = false
+    /// Explicit layer-shell stacking layer override. When `None`, derived from `place` and `above`.
+    pub layer: Option<Layer> = .None
+    /// Per-edge margins override for layer surfaces. When `None`, derived from `place`.
+    pub margins: Option<Margins> = .None
+    /// Exclusive zone policy for layer surfaces.
+    pub exclusive_zone: ExclusiveZone = .Auto
     /// Whether what is behind it shows where nothing is drawn.
     pub transparent: bool = false
     /// How this layer surface receives keyboard focus. Ignored for popups.
@@ -65,8 +170,55 @@ pub struct Surface {
     pub opacity: f32 = 1.0
     /// Whether input events pass through the surface (empty `wl_region` input region).
     pub pass_through: bool = false
+    /// Explicit input mask. When `None`, falls back to `pass_through` (`Empty` if true, `Full` otherwise).
+    pub input_mask: Option<InputMask> = .None
+    /// Compositor background blur mode (`ext_background_effect_v1` or `org_kde_kwin_blur`).
+    pub blur: BlurMode = .Off
     /// Whether compositor keyboard shortcuts are inhibited while this surface has focus.
     pub inhibit_shortcuts: bool = false
+    /// Whether the surface is running a continuous animation.
+    pub animating: bool = false
+}
+
+/// The effective input mask, honoring `input_mask` if explicitly set or falling back to `pass_through`.
+pub fn Surface.effective_input_mask(s: Surface) -> InputMask {
+    if s.input_mask is .Some(mask) { mask.clone() }
+    else if s.pass_through { .Empty }
+    else { .Full }
+}
+
+/// The effective layer-shell stacking layer for this surface.
+pub fn Surface.effective_layer(s: Surface) -> Layer {
+    if s.layer is .Some(l) { return l }
+    if s.place is .Background { .Background }
+    else if s.above || s.place is .Overlay { .. } { .Overlay }
+    else { .Top }
+}
+
+/// The effective per-edge margins for this layer surface.
+pub fn Surface.effective_margins(s: Surface) -> Margins {
+    if s.margins is .Some(m) { return m }
+    match s.place {
+        .Corner { margin, .. } => {
+            let m = clamp_i32(margin)
+            Margins { top: m, right: m, bottom: m, left: m }
+        }
+        _ => Margins {}
+    }
+}
+
+/// The effective `zwlr_layer_surface_v1.set_exclusive_zone` value for this layer surface.
+pub fn Surface.effective_exclusive_zone(s: Surface) -> i32 {
+    match s.exclusive_zone {
+        .Auto => match s.place {
+            .Bar { size, reserve: true, .. } => clamp_i32(size)
+            .Background => -1
+            _ => 0
+        }
+        .None => 0
+        .Ignore => -1
+        .Size { pixels } => clamp_i32(pixels)
+    }
 }
 
 /// A connected monitor. The size is in logical pixels.
@@ -119,6 +271,17 @@ struct Plan {
     /// What `windows.blood` still has to do, in order.
     todo: Vec<Step> = []
     last: u64 = 0
+    /// Bound `zwlr_layer_shell_v1` version. Versions `< 2` lack `set_layer` and must recreate
+    /// layer surfaces when their effective layer changes.
+    layer_shell_version: u32 = 4
+}
+
+/// Records the bound `zwlr_layer_shell_v1` protocol version.
+fn Plan.set_layer_shell_version(mut p: Plan, version: u32) { p.layer_shell_version = version }
+
+/// Whether the open surface with `key` is currently marked as animating.
+fn Plan.is_animating(p: Plan, key: u64) -> bool {
+    if p.find(key) is .Some(i) { p.shown[i].surface.animating } else { false }
 }
 
 /// Replaces what is wanted.
@@ -174,21 +337,33 @@ priv fn Plan.update(mut p: Plan) {
     }
     // First those that go, so that new ones find the space free. Popups have to close in the reverse of
     // the order that they opened in, and before their parent.
+    let kept_keys: Vec<u64> = []
+    let kept_ids: Vec<str> = []
+    for s in p.shown {
+        let parent_ok = match s.surface.place {
+            .Popup { parent, .. } => kept_ids.any({ id => id == parent })
+            _ => true
+        }
+        if parent_ok && stays(s, targets, p.layer_shell_version) {
+            kept_keys.push(s.key)
+            kept_ids.push(s.surface.id.clone())
+        }
+    }
     for i in 0..p.shown.len() {
         let s = p.shown[p.shown.len() - 1 - i].clone()
-        if !stays(s, targets) && !s.closed { p.todo.push(.Close { key: s.key }) }
+        if !kept_keys.any({ k => k == s.key }) && !s.closed { p.todo.push(.Close { key: s.key }) }
     }
-    p.shown.retain { s => stays(s, targets) }
+    p.shown.retain { s => kept_keys.any({ k => k == s.key }) }
     for (global, surface) in targets {
         if p.shown.find_index({ s => s.surface.id == surface.id }) is .Some(i) {
             let old = p.shown[i].surface.clone()
             if old == surface { continue }
             p.shown[i].surface = surface.clone()
             if p.shown[i].closed { continue }
-            if old.transparent != surface.transparent { p.shown[i].changed = true }
-            if old.place != surface.place || old.above != surface.above || old.keyboard != surface.keyboard
-                || old.opacity != surface.opacity || old.pass_through != surface.pass_through || old.inhibit_shortcuts != surface.inhibit_shortcuts
-            {
+            if old.transparent != surface.transparent || (!old.animating && surface.animating) {
+                p.shown[i].changed = true
+            }
+            if surface_props_changed(old, surface) {
                 p.todo.push(.Change { key: p.shown[i].key, surface: surface.clone() })
             }
         } else {
@@ -201,15 +376,31 @@ priv fn Plan.update(mut p: Plan) {
     }
 }
 
+/// Whether Wayland-side surface configuration differs between `old` and `next`.
+priv fn surface_props_changed(old: Surface, next: Surface) -> bool {
+    old.place != next.place
+        || old.above != next.above
+        || old.layer != next.layer
+        || old.margins != next.margins
+        || old.exclusive_zone != next.exclusive_zone
+        || old.keyboard != next.keyboard
+        || old.opacity != next.opacity
+        || old.pass_through != next.pass_through
+        || old.input_mask != next.input_mask
+        || old.blur != next.blur
+        || old.inhibit_shortcuts != next.inhibit_shortcuts
+}
+
 /// Whether an open surface can become one of those that are wanted now.
-priv fn stays(s: Shown, targets: Vec<(u32, Surface)>) -> bool {
+priv fn stays(s: Shown, targets: Vec<(u32, Surface)>, layer_shell_version: u32) -> bool {
     let .Some(i) = targets.find_index({ t => t.1.id == s.surface.id && t.0 == s.global }) else { return false }
-    match (s.surface.place, targets[i].1.place) {
+    let next = targets[i].1
+    match (s.surface.place, next.place) {
         (.Popup { parent, .. }, .Popup { parent: other, .. }) => parent == other
         (.Popup { .. }, _) | (_, .Popup { .. }) => false
         (.Window { .. }, .Window { .. }) => true
         (.Window { .. }, _) | (_, .Window { .. }) => false
-        _ => true
+        _ => s.closed || layer_shell_version >= 2 || s.surface.effective_layer() == next.effective_layer()
     }
 }
 

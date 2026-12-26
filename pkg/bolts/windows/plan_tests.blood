@@ -311,3 +311,363 @@ test "background placement covers the full output" {
     p.configure(1, 0, 0)
     assert p.ready()[0].size == bolts.gfx.Size { width: 1920, height: 1080 }
 }
+
+// --- Wave 1A: Surface options, region builder, blur, and animating ---
+
+/// Recorded Wayland request for pure unit tests without a socket.
+@derive(Eq, Show)
+priv struct RecordedCall {
+    on: u64
+    opcode: u32
+    created: Option<str>
+    args: Vec<wayland.Arg>
+}
+
+priv struct MockConn {
+    calls: Vec<RecordedCall> = []
+    next_id: u64 = 100
+}
+
+impl wayland.Backend for MockConn {
+    fn send(mut b: MockConn, on: wayland.ObjectId, opcode: u32, args: [wayland.Arg]) fails { wayland.Error } {
+        let copied: Vec<wayland.Arg> = [a.clone() for a in args]
+        b.calls.push(RecordedCall { on: on.raw, opcode, created: .None, args: copied })
+    }
+    fn create(mut b: MockConn, on: wayland.ObjectId, opcode: u32, args: [wayland.Arg], interface: wayland.Interface, version: Option<u32>) -> wayland.ObjectId fails { wayland.Error } {
+        let _ = version
+        let id = b.next_id
+        b.next_id += 1
+        let copied: Vec<wayland.Arg> = [a.clone() for a in args]
+        b.calls.push(RecordedCall { on: on.raw, opcode, created: .Some(interface.name.clone()), args: copied })
+        wayland.ObjectId { raw: id }
+    }
+    fn next(mut b: MockConn) -> Option<wayland.Event> fails { wayland.Error } { .None }
+    fn version(b: MockConn, id: wayland.ObjectId) -> Option<u32> { let _ = id; .None }
+}
+
+test "effective_layer defaults and overrides, and layer-shell v1 vs v2+ layer changes" {
+    // Effective layer resolution and protocol mapping.
+    assert bar("b", "A").effective_layer() == .Top
+    assert Surface { above: true, ..bar("b", "A") }.effective_layer() == .Overlay
+    assert Surface { id: "o", output: "A", place: .Overlay { width: 100, height: 100 } }.effective_layer() == .Overlay
+    assert Surface { id: "bg", output: "A", place: .Background }.effective_layer() == .Background
+    assert Surface { layer: .Some(.Bottom), above: true, ..bar("b", "A") }.effective_layer() == .Bottom
+    assert Layer.Background.to_protocol() == .Background
+    assert Layer.Bottom.to_protocol() == .Bottom
+    assert Layer.Top.to_protocol() == .Top
+    assert Layer.Overlay.to_protocol() == .Overlay
+
+    // Layer-shell v2+ (default v4) updates layer in-place via Change.
+    let p = on_screen()
+    p.want([Surface { layer: .Some(.Bottom), ..bar("bar", "A") }])
+    assert done(mut p) == ["change 1"]
+    p.want([Surface { layer: .Some(.Overlay), ..bar("bar", "A") }])
+    assert done(mut p) == ["change 1"]
+
+    // Layer-shell v1 lacks set_layer: changing effective layer recreates the surface.
+    let p1 = on_screen()
+    p1.set_layer_shell_version(1)
+    // Setting explicit layer equal to current effective layer (.Top) does NOT recreate.
+    p1.want([Surface { layer: .Some(.Top), ..bar("bar", "A") }])
+    assert done(mut p1) == ["change 1"]
+    // Changing effective layer from .Top -> .Bottom closes key 1 and opens key 2.
+    p1.want([Surface { layer: .Some(.Bottom), ..bar("bar", "A") }])
+    assert done(mut p1) == ["close 1", "open 2 bar on 7"]
+
+    // On v1, recreating a parent closes its open popups first in reverse order.
+    let pw = with_popups()
+    let _ = done(mut pw)
+    pw.set_layer_shell_version(1)
+    pw.want([Surface { layer: .Some(.Overlay), ..bar("bar", "A") }, popup("menu", "bar", 5), popup("sub", "menu", 5)])
+    assert done(mut pw) == ["close 3", "close 2", "close 1", "open 4 bar on 7"]
+}
+
+test "margins defaults, overrides, and Plan.update change detection" {
+    assert Margins {} == Margins { top: 0, right: 0, bottom: 0, left: 0 }
+    assert bar("b", "A").effective_margins() == Margins { top: 0, right: 0, bottom: 0, left: 0 }
+    let corner = Surface { id: "c", output: "A", place: .Corner { corner: .TopRight, width: 300, height: 200, margin: 16 } }
+    assert corner.effective_margins() == Margins { top: 16, right: 16, bottom: 16, left: 16 }
+    let custom = Margins { top: 8, right: 12, bottom: -4, left: 12 }
+    assert Surface { margins: .Some(custom), ..corner }.effective_margins() == custom
+
+    let p = on_screen()
+    p.want([Surface { margins: .Some(custom), ..bar("bar", "A") }])
+    assert done(mut p) == ["change 1"]
+    p.want([Surface { margins: .Some(custom), ..bar("bar", "A") }])
+    assert done(mut p) == []
+    p.want([Surface { margins: .None, ..bar("bar", "A") }])
+    assert done(mut p) == ["change 1"]
+}
+
+test "exclusive_zone policies, clamping, and Plan.update change detection" {
+    assert bar("b", "A").effective_exclusive_zone() == 30
+    assert Surface { place: .Bar { edge: .Top, size: 30, reserve: false }, ..bar("b", "A") }.effective_exclusive_zone() == 0
+    assert Surface { id: "bg", output: "A", place: .Background }.effective_exclusive_zone() == -1
+    assert Surface { id: "ov", output: "A", place: .Overlay { width: 200, height: 100 } }.effective_exclusive_zone() == 0
+
+    assert Surface { exclusive_zone: .None, ..bar("b", "A") }.effective_exclusive_zone() == 0
+    assert Surface { exclusive_zone: .Ignore, ..bar("b", "A") }.effective_exclusive_zone() == -1
+    assert Surface { exclusive_zone: .Size { pixels: 48 }, ..bar("b", "A") }.effective_exclusive_zone() == 48
+    assert Surface { exclusive_zone: .Size { pixels: std.u32.MAX }, ..bar("b", "A") }.effective_exclusive_zone() == std.i32.MAX
+
+    let p = on_screen()
+    p.want([Surface { exclusive_zone: .Ignore, ..bar("bar", "A") }])
+    assert done(mut p) == ["change 1"]
+    p.want([Surface { exclusive_zone: .Size { pixels: 40 }, ..bar("bar", "A") }])
+    assert done(mut p) == ["change 1"]
+    p.want([Surface { exclusive_zone: .None, ..bar("bar", "A") }])
+    assert done(mut p) == ["change 1"]
+}
+
+test "effective_input_mask fallback and build_region with 0, 1, 3, and >64 rects" {
+    assert bar("b", "A").effective_input_mask() == .Full
+    assert Surface { pass_through: true, ..bar("b", "A") }.effective_input_mask() == .Empty
+    assert Surface { pass_through: true, input_mask: .Some(.Full), ..bar("b", "A") }.effective_input_mask() == .Full
+    let r1 = Rect { x: 10, y: 20, width: 100, height: 40 }
+    let r2 = Rect { x: -5, y: 0, width: 50, height: 30 }
+    let r3 = Rect { x: 200, y: 10, width: 60, height: 25 }
+    assert Surface { input_mask: .Some(.Regions([r1])), ..bar("b", "A") }.effective_input_mask() == .Regions([r1])
+
+    let comp = wayland.protocols.WlCompositor { id: wayland.ObjectId { raw: 10 } }
+    let surf = wayland.protocols.WlSurface { id: wayland.ObjectId { raw: 11 } }
+
+    // 0 rects -> creates empty wl_region, 0 add requests.
+    let c0 = MockConn {}
+    let reg0 = build_region(comp, [], mut c0)?
+    assert reg0.id.raw == 100
+    assert c0.calls.len() == 1
+    assert c0.calls[0].on == 10 && c0.calls[0].opcode == 1 && c0.calls[0].created == .Some("wl_region")
+
+    // 1 rect -> creates wl_region + 1 add request.
+    let c1 = MockConn {}
+    let reg1 = build_region(comp, [r1], mut c1)?
+    assert c1.calls.len() == 2
+    assert c1.calls[1] == RecordedCall {
+        on: reg1.id.raw
+        opcode: 1
+        created: .None
+        args: [.Int { value: 10 }, .Int { value: 20 }, .Int { value: 100 }, .Int { value: 40 }]
+    }
+
+    // 3 valid rects mixed with zero-width and zero-height rects -> skips non-positive dims.
+    let c3 = MockConn {}
+    let mixed = [
+        Rect { x: 0, y: 0, width: 0, height: 10 }
+        r1
+        Rect { x: 5, y: 5, width: 20, height: 0 }
+        r2
+        r3
+        Rect { x: 9, y: 9, width: 0, height: 0 }
+    ]
+    let reg3 = build_region(comp, mixed, mut c3)?
+    assert c3.calls.len() == 4 // 1 create_region + 3 add
+    assert c3.calls[1].on == reg3.id.raw && c3.calls[1].opcode == 1
+    assert c3.calls[2].args == [.Int { value: -5 }, .Int { value: 0 }, .Int { value: 50 }, .Int { value: 30 }]
+    assert c3.calls[3].args == [.Int { value: 200 }, .Int { value: 10 }, .Int { value: 60 }, .Int { value: 25 }]
+
+    // >64 rects -> clamps to MAX_REGION_RECTS (64) adds.
+    let many: Vec<Rect> = [Rect { x: i.to_i32(), y: 0, width: 10, height: 10 } for i in 0..80u64]
+    let c64 = MockConn {}
+    let _ = build_region(comp, many, mut c64)?
+    assert c64.calls.len() == 1 + MAX_REGION_RECTS
+    assert c64.calls[64].args == [.Int { value: 63 }, .Int { value: 0 }, .Int { value: 10 }, .Int { value: 10 }]
+
+    // apply_input_mask for Full, Empty, and Regions.
+    let cm = MockConn {}
+    apply_input_mask(comp, surf, .Full, mut cm)?
+    assert cm.calls.len() == 1
+    assert cm.calls[0] == RecordedCall { on: 11, opcode: 5, created: .None, args: [.Object { value: .None }] }
+
+    let ce = MockConn {}
+    apply_input_mask(comp, surf, .Empty, mut ce)?
+    assert ce.calls.len() == 3 // create_region, set_input_region(Some), destroy
+    assert ce.calls[1] == RecordedCall { on: 11, opcode: 5, created: .None, args: [.Object { value: .Some(wayland.ObjectId { raw: 100 }) }] }
+    assert ce.calls[2] == RecordedCall { on: 100, opcode: 0, created: .None, args: [] }
+
+    // Plan.update detects input_mask changes.
+    let p = on_screen()
+    p.want([Surface { input_mask: .Some(.Regions([r1, r2])), ..bar("bar", "A") }])
+    assert done(mut p) == ["change 1"]
+    p.want([Surface { input_mask: .Some(.Empty), ..bar("bar", "A") }])
+    assert done(mut p) == ["change 1"]
+}
+
+test "blur prefers ext_background_effect_v1 when capable, updates Full on resize, and handles Regions and Off" {
+    let comp = wayland.protocols.WlCompositor { id: wayland.ObjectId { raw: 10 } }
+    let surf = wayland.protocols.WlSurface { id: wayland.ObjectId { raw: 11 } }
+    let ext_mgr = wayland.protocols.ExtBackgroundEffectManagerV1 { id: wayland.ObjectId { raw: 20 } }
+    let kde_mgr = wayland.protocols.OrgKdeKwinBlurManager { id: wayland.ObjectId { raw: 30 } }
+    let support = BlurSupport {
+        compositor: comp
+        ext_manager: .Some(ext_mgr)
+        ext_blur_capable: true
+        kde_manager: .Some(kde_mgr)
+    }
+
+    let handle: Option<BlurHandle> = .None
+    let conn = MockConn {}
+
+    // Full blur before surface has a configured size does nothing yet (avoids 0x0 or NULL disable).
+    assert !apply_blur(support, surf, mut handle, .Full, .None, mut conn)?
+    assert handle == .None && conn.calls.is_empty()
+
+    // Full blur with size (800, 40) creates ExtBackgroundEffectSurfaceV1 and passes wl_region(0, 0, 800, 40).
+    let sz1 = bolts.gfx.Size { width: 800, height: 40 }
+    assert apply_blur(support, surf, mut handle, .Full, .Some(sz1), mut conn)?
+    assert handle == .Some(.Ext { surface: wayland.protocols.ExtBackgroundEffectSurfaceV1 { id: wayland.ObjectId { raw: 100 } }, full_size: .Some(sz1) })
+    assert conn.calls.len() == 5
+    // 0: ext_mgr.get_background_effect -> id 100
+    assert conn.calls[0].on == 20 && conn.calls[0].opcode == 1 && conn.calls[0].created == .Some("ext_background_effect_surface_v1")
+    // 1: compositor.create_region -> id 101
+    assert conn.calls[1].on == 10 && conn.calls[1].opcode == 1 && conn.calls[1].created == .Some("wl_region")
+    // 2: region.add(0, 0, 800, 40)
+    assert conn.calls[2] == RecordedCall { on: 101, opcode: 1, created: .None, args: [.Int { value: 0 }, .Int { value: 0 }, .Int { value: 800 }, .Int { value: 40 }] }
+    // 3: ext_surf.set_blur_region(Some(101))
+    assert conn.calls[3] == RecordedCall { on: 100, opcode: 1, created: .None, args: [.Object { value: .Some(wayland.ObjectId { raw: 101 }) }] }
+    // 4: region.destroy()
+    assert conn.calls[4] == RecordedCall { on: 101, opcode: 0, created: .None, args: [] }
+
+    // Same size resize is a no-op.
+    conn.calls.clear()
+    assert !resize_blur(support, surf, mut handle, .Full, sz1, mut conn)?
+    assert conn.calls.is_empty()
+
+    // New size (1280, 50) reuses the existing ExtBackgroundEffectSurfaceV1 (id 100) and updates wl_region.
+    let sz2 = bolts.gfx.Size { width: 1280, height: 50 }
+    assert resize_blur(support, surf, mut handle, .Full, sz2, mut conn)?
+    assert handle == .Some(.Ext { surface: wayland.protocols.ExtBackgroundEffectSurfaceV1 { id: wayland.ObjectId { raw: 100 } }, full_size: .Some(sz2) })
+    assert conn.calls.len() == 4 // create_region(102), add(0,0,1280,50), set_blur_region(102), destroy(102)
+    assert conn.calls[1].args == [.Int { value: 0 }, .Int { value: 0 }, .Int { value: 1280 }, .Int { value: 50 }]
+    assert conn.calls[2] == RecordedCall { on: 100, opcode: 1, created: .None, args: [.Object { value: .Some(wayland.ObjectId { raw: 102 }) }] }
+
+    // Switch to Regions -> sets multi-rect region and clears full_size.
+    conn.calls.clear()
+    let rects: Vec<Rect> = [Rect { x: 4, y: 4, width: 100, height: 20 }, Rect { x: 200, y: 4, width: 80, height: 20 }]
+    assert apply_blur(support, surf, mut handle, .Regions(rects), .Some(sz2), mut conn)?
+    assert handle == .Some(.Ext { surface: wayland.protocols.ExtBackgroundEffectSurfaceV1 { id: wayland.ObjectId { raw: 100 } }, full_size: .None })
+    assert conn.calls.len() == 5 // create_region(103), 2x add, set_blur_region(103), destroy(103)
+
+    // Switch to Off -> destroys ExtBackgroundEffectSurfaceV1 (opcode 0) and clears handle.
+    conn.calls.clear()
+    assert apply_blur(support, surf, mut handle, .Off, .Some(sz2), mut conn)?
+    assert handle == .None
+    assert conn.calls == [RecordedCall { on: 100, opcode: 0, created: .None, args: [] }]
+    // Off again is a no-op.
+    conn.calls.clear()
+    assert !apply_blur(support, surf, mut handle, .Off, .Some(sz2), mut conn)?
+    assert conn.calls.is_empty()
+}
+
+test "blur respects ext capability flag, falls back to org_kde_kwin_blur, and transitions cleanly" {
+    let comp = wayland.protocols.WlCompositor { id: wayland.ObjectId { raw: 10 } }
+    let surf = wayland.protocols.WlSurface { id: wayland.ObjectId { raw: 11 } }
+    let ext_mgr = wayland.protocols.ExtBackgroundEffectManagerV1 { id: wayland.ObjectId { raw: 20 } }
+    let kde_mgr = wayland.protocols.OrgKdeKwinBlurManager { id: wayland.ObjectId { raw: 30 } }
+
+    // Ext present but NOT capable, and no KDE manager -> no-op.
+    let no_cap = BlurSupport { compositor: comp, ext_manager: .Some(ext_mgr), ext_blur_capable: false, kde_manager: .None }
+    let h0: Option<BlurHandle> = .None
+    let c0 = MockConn {}
+    assert !apply_blur(no_cap, surf, mut h0, .Full, .Some(bolts.gfx.Size { width: 400, height: 30 }), mut c0)?
+    assert h0 == .None && c0.calls.is_empty()
+
+    // Ext present but NOT capable, WITH KDE manager -> falls back to org_kde_kwin_blur.
+    let support = BlurSupport { compositor: comp, ext_manager: .Some(ext_mgr), ext_blur_capable: false, kde_manager: .Some(kde_mgr) }
+    let handle: Option<BlurHandle> = .None
+    let conn = MockConn {}
+    let sz = bolts.gfx.Size { width: 400, height: 30 }
+
+    // KDE Full blur sends create + set_region(None) + commit (no wl_region created).
+    assert apply_blur(support, surf, mut handle, .Full, .Some(sz), mut conn)?
+    assert handle == .Some(.Kde { blur: wayland.protocols.OrgKdeKwinBlur { id: wayland.ObjectId { raw: 100 } }, full: true })
+    assert conn.calls.len() == 3
+    assert conn.calls[0].on == 30 && conn.calls[0].opcode == 0 && conn.calls[0].created == .Some("org_kde_kwin_blur")
+    assert conn.calls[1] == RecordedCall { on: 100, opcode: 1, created: .None, args: [.Object { value: .None }] }
+    assert conn.calls[2] == RecordedCall { on: 100, opcode: 0, created: .None, args: [] }
+
+    // Resize on KDE Full blur is a no-op (set_region(None) already covers whole surface).
+    conn.calls.clear()
+    assert !resize_blur(support, surf, mut handle, .Full, bolts.gfx.Size { width: 800, height: 60 }, mut conn)?
+    assert conn.calls.is_empty()
+
+    // KDE Regions blur sets region, commits, then destroys region.
+    conn.calls.clear()
+    assert apply_blur(support, surf, mut handle, .Regions([Rect { x: 1, y: 2, width: 30, height: 40 }]), .Some(sz), mut conn)?
+    assert handle == .Some(.Kde { blur: wayland.protocols.OrgKdeKwinBlur { id: wayland.ObjectId { raw: 100 } }, full: false })
+    assert conn.calls.len() == 5 // create_region(101), add, set_region(101), commit, destroy(101)
+    assert conn.calls[2] == RecordedCall { on: 100, opcode: 1, created: .None, args: [.Object { value: .Some(wayland.ObjectId { raw: 101 }) }] }
+    assert conn.calls[3] == RecordedCall { on: 100, opcode: 0, created: .None, args: [] }
+    assert conn.calls[4] == RecordedCall { on: 101, opcode: 0, created: .None, args: [] }
+
+    // Compositor advertises BLUR capability via event -> handle_event flips ext_blur_capable and upgrades KDE -> Ext.
+    assert support.handle_event(wayland.Event { target: ext_mgr.id, opcode: 0, args: [.Uint { value: 1 }] })
+    assert support.ext_blur_capable
+    assert !support.handle_event(wayland.Event { target: ext_mgr.id, opcode: 0, args: [.Uint { value: 1 }] })
+    conn.calls.clear()
+    assert apply_blur(support, surf, mut handle, .Full, .Some(sz), mut conn)?
+    // Should release KDE blur (id 100, opcode 2), call kde_mgr.unset(surf) (id 30, opcode 1), then create Ext (id 102).
+    assert conn.calls[0] == RecordedCall { on: 100, opcode: 2, created: .None, args: [] }
+    assert conn.calls[1] == RecordedCall { on: 30, opcode: 1, created: .None, args: [.Object { value: .Some(surf.id) }] }
+    assert conn.calls[2].on == 20 && conn.calls[2].opcode == 1 && conn.calls[2].created == .Some("ext_background_effect_surface_v1")
+    assert handle is .Some(.Ext { .. })
+
+    // Capability revoked -> destroys Ext handle and falls back to KDE.
+    assert support.handle_event(wayland.Event { target: ext_mgr.id, opcode: 0, args: [.Uint { value: 0 }] })
+    assert !support.ext_blur_capable
+    conn.calls.clear()
+    assert apply_blur(support, surf, mut handle, .Full, .Some(sz), mut conn)?
+    assert conn.calls[0] == RecordedCall { on: 102, opcode: 0, created: .None, args: [] } // ext.destroy
+    assert conn.calls[1].on == 30 && conn.calls[1].opcode == 0 && conn.calls[1].created == .Some("org_kde_kwin_blur")
+    assert handle is .Some(.Kde { full: true, .. })
+
+    // KDE Off releases handle and calls kde_mgr.unset.
+    conn.calls.clear()
+    assert apply_blur(support, surf, mut handle, .Off, .Some(sz), mut conn)?
+    assert handle == .None
+    assert conn.calls[0].opcode == 2 // release
+    assert conn.calls[1] == RecordedCall { on: 30, opcode: 1, created: .None, args: [.Object { value: .Some(surf.id) }] }
+
+    // destroy_blur sends the right destructor for each handle variant.
+    conn.calls.clear()
+    destroy_blur(.Ext { surface: wayland.protocols.ExtBackgroundEffectSurfaceV1 { id: wayland.ObjectId { raw: 50 } }, full_size: .None }, mut conn)?
+    destroy_blur(.Kde { blur: wayland.protocols.OrgKdeKwinBlur { id: wayland.ObjectId { raw: 51 } }, full: true }, mut conn)?
+    assert conn.calls == [
+        RecordedCall { on: 50, opcode: 0, created: .None, args: [] }
+        RecordedCall { on: 51, opcode: 2, created: .None, args: [] }
+    ]
+
+    // Plan.update detects blur mode changes.
+    let p = on_screen()
+    p.want([Surface { blur: .Full, ..bar("bar", "A") }])
+    assert done(mut p) == ["change 1"]
+    p.want([Surface { blur: .Regions([Rect { x: 0, y: 0, width: 10, height: 10 }]), ..bar("bar", "A") }])
+    assert done(mut p) == ["change 1"]
+    p.want([Surface { blur: .Off, ..bar("bar", "A") }])
+    assert done(mut p) == ["change 1"]
+}
+
+test "is_animating tracks animating state without emitting Wayland Change steps" {
+    let p = on_screen()
+    assert !p.is_animating(1)
+    assert !p.is_animating(99)
+
+    // Enabling animating marks surface ready to draw without emitting a Change step.
+    p.want([Surface { animating: true, ..bar("bar", "A") }])
+    assert p.is_animating(1)
+    assert done(mut p) == []
+    assert ready(p) == ["bar"]
+
+    // Draw and present, then turn animating off -> no Change, no redraw.
+    p.drew(1)
+    p.presented(1)
+    p.want([Surface { animating: false, ..bar("bar", "A") }])
+    assert !p.is_animating(1)
+    assert done(mut p) == []
+    assert ready(p) == []
+
+    // Closed surface reports is_animating == false.
+    p.want([Surface { animating: true, ..bar("bar", "A") }])
+    assert p.is_animating(1)
+    let _ = p.closed(1)
+    assert !p.is_animating(1)
+}
