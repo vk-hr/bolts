@@ -34,10 +34,28 @@
 
       blood-ui = blood-nix.packages.${system}.blood-ui.override { inherit wgpu-native; };
 
+      # PipeWire installs headers under include/pipewire-0.3 and include/spa-0.2 rather than
+      # include/ directly; expose both via NIX_CFLAGS_COMPILE like blood-ui does for harfbuzz/freetype.
+      pipewire-lib = pkgs.stdenvNoCC.mkDerivation {
+        pname = "bolts-pipewire-lib";
+        inherit (pkgs.pipewire) version;
+        dontUnpack = true;
+        dontBuild = true;
+        propagatedBuildInputs = [ pkgs.pipewire ];
+        setupHook = pkgs.writeText "pipewire-setup-hook.sh" ''
+          export NIX_CFLAGS_COMPILE+=" -isystem ${pkgs.pipewire.dev}/include/pipewire-0.3 -isystem ${pkgs.pipewire.dev}/include/spa-0.2"
+          export INCLUDE="${pkgs.pipewire.dev}/include/pipewire-0.3''${INCLUDE:+;$INCLUDE}"
+        '';
+        installPhase = ''
+          mkdir -p "$out"
+        '';
+      };
+
       libraries = [
         blood-ui
         pkgs.fribidi
         pkgs.linux-pam
+        pipewire-lib
       ];
 
       # A bus for tests. It starts no services, and everyone may do everything on it.

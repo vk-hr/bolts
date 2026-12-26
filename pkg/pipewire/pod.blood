@@ -32,17 +32,58 @@ pub const SPA_TYPE_POD: u32 = 20
 /// SPA object type identifiers (`spa/utils/type.h`).
 pub const SPA_TYPE_OBJECT_PROP_INFO: u32 = 0x40001
 pub const SPA_TYPE_OBJECT_PROPS: u32 = 0x40002
+pub const SPA_TYPE_OBJECT_PARAM_PROFILE: u32 = 0x40007
+pub const SPA_TYPE_OBJECT_PARAM_ROUTE: u32 = 0x40009
 
 /// SPA parameter identifiers (`spa/param/param.h`).
 pub const SPA_PARAM_PROP_INFO: u32 = 1
 pub const SPA_PARAM_PROPS: u32 = 2
+pub const SPA_PARAM_ENUM_PROFILE: u32 = 8
+pub const SPA_PARAM_PROFILE: u32 = 9
+pub const SPA_PARAM_ENUM_ROUTE: u32 = 12
+pub const SPA_PARAM_ROUTE: u32 = 13
+
+/// SPA direction identifiers (`spa/utils/defs.h`).
+pub const SPA_DIRECTION_INPUT: u32 = 0
+pub const SPA_DIRECTION_OUTPUT: u32 = 1
+
+/// SPA parameter availability identifiers (`spa/param/param.h`).
+pub const SPA_PARAM_AVAILABILITY_UNKNOWN: u32 = 0
+pub const SPA_PARAM_AVAILABILITY_NO: u32 = 1
+pub const SPA_PARAM_AVAILABILITY_YES: u32 = 2
 
 /// SPA audio property keys (`spa/param/props.h`).
 pub const SPA_PROP_VOLUME: u32 = 0x10003
 pub const SPA_PROP_MUTE: u32 = 0x10004
 pub const SPA_PROP_CHANNEL_VOLUMES: u32 = 0x10008
+pub const SPA_PROP_CHANNEL_MAP: u32 = 0x1000b
 pub const SPA_PROP_SOFT_MUTE: u32 = 0x1000e
 pub const SPA_PROP_SOFT_VOLUMES: u32 = 0x1000f
+
+/// SPA profile property keys (`spa/param/profile.h`).
+pub const SPA_PARAM_PROFILE_INDEX: u32 = 1
+pub const SPA_PARAM_PROFILE_NAME: u32 = 2
+pub const SPA_PARAM_PROFILE_DESCRIPTION: u32 = 3
+pub const SPA_PARAM_PROFILE_PRIORITY: u32 = 4
+pub const SPA_PARAM_PROFILE_AVAILABLE: u32 = 5
+pub const SPA_PARAM_PROFILE_INFO: u32 = 6
+pub const SPA_PARAM_PROFILE_CLASSES: u32 = 7
+pub const SPA_PARAM_PROFILE_SAVE: u32 = 8
+
+/// SPA route property keys (`spa/param/route.h`).
+pub const SPA_PARAM_ROUTE_INDEX: u32 = 1
+pub const SPA_PARAM_ROUTE_DIRECTION: u32 = 2
+pub const SPA_PARAM_ROUTE_DEVICE: u32 = 3
+pub const SPA_PARAM_ROUTE_NAME: u32 = 4
+pub const SPA_PARAM_ROUTE_DESCRIPTION: u32 = 5
+pub const SPA_PARAM_ROUTE_PRIORITY: u32 = 6
+pub const SPA_PARAM_ROUTE_AVAILABLE: u32 = 7
+pub const SPA_PARAM_ROUTE_INFO: u32 = 8
+pub const SPA_PARAM_ROUTE_PROFILES: u32 = 9
+pub const SPA_PARAM_ROUTE_PROPS: u32 = 10
+pub const SPA_PARAM_ROUTE_DEVICES: u32 = 11
+pub const SPA_PARAM_ROUTE_PROFILE: u32 = 12
+pub const SPA_PARAM_ROUTE_SAVE: u32 = 13
 
 /// Safety limits for decoding untrusted PODs.
 pub const MAX_POD_SIZE: u64 = 1048576
@@ -90,13 +131,22 @@ pub fn Pod.float_array(values: Vec<f32>) -> Pod {
     .Array { child_type: SPA_TYPE_FLOAT, child_size: 4, raw: b.into_vec() }
 }
 
-/// Builds a `Pod.Array` of `u32` SPA IDs (used for `Node.SubscribeParams`).
+/// Builds a `Pod.Array` of `u32` SPA IDs (used for `Node.SubscribeParams`, `SPA_PROP_channelMap`).
 pub fn Pod.id_array(ids: Vec<u32>) -> Pod {
     let b = std.bytes.Bytes.with_capacity(ids.len() * 4)
     for id in ids {
         b.push_u32_le(id)
     }
     .Array { child_type: SPA_TYPE_ID, child_size: 4, raw: b.into_vec() }
+}
+
+/// Builds a `Pod.Array` of `i32` SPA ints (used for `SPA_PARAM_ROUTE_profiles` / `devices`).
+pub fn Pod.int_array(values: Vec<i32>) -> Pod {
+    let b = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for v in values {
+        b.push_u32_le(v.to_u32())
+    }
+    .Array { child_type: SPA_TYPE_INT, child_size: 4, raw: b.into_vec() }
 }
 
 /// Extracts `f32` values from a `Pod.Array` of `SPA_TYPE_FLOAT`.
@@ -111,6 +161,42 @@ pub fn Pod.as_f32_array(p: Pod) -> Option<Vec<f32>> {
                 let off = i * 4
                 let bits = read_u32_le_unchecked(raw.view_of(), off)
                 out.push(std.f32.from_bits(bits))
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+/// Extracts `i32` values from a `Pod.Array` of `SPA_TYPE_INT`.
+pub fn Pod.as_i32_array(p: Pod) -> Option<Vec<i32>> {
+    match p {
+        .Array { child_type, child_size, raw } => {
+            if child_type != SPA_TYPE_INT || child_size != 4 { return .None }
+            if raw.len() % 4 != 0 { return .None }
+            let count = raw.len() / 4
+            let out = Vec.with_capacity<i32>(count)
+            for i in 0..count {
+                let off = i * 4
+                out.push(read_u32_le_unchecked(raw.view_of(), off).to_i32())
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+/// Extracts `u32` values from a `Pod.Array` of `SPA_TYPE_ID`.
+pub fn Pod.as_id_array(p: Pod) -> Option<Vec<u32>> {
+    match p {
+        .Array { child_type, child_size, raw } => {
+            if child_type != SPA_TYPE_ID || child_size != 4 { return .None }
+            if raw.len() % 4 != 0 { return .None }
+            let count = raw.len() / 4
+            let out = Vec.with_capacity<u32>(count)
+            for i in 0..count {
+                let off = i * 4
+                out.push(read_u32_le_unchecked(raw.view_of(), off))
             }
             .Some(out)
         }

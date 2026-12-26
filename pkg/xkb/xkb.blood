@@ -3,6 +3,8 @@ namespace xkb
 
 /// Wayland evdev keycodes are offset by +8 to form XKB keycodes.
 priv const EVDEV_OFFSET: u32 = 8
+/// Maximum number of bytes copied from an XKB layout name C string.
+priv const MAX_LAYOUT_NAME_LEN: u64 = 128
 
 /// Why creating an XKB context, keymap, or state failed.
 @derive(Eq, Show, Copy)
@@ -94,6 +96,38 @@ pub fn State.key(s: State, evdev_keycode: u32, pressed: bool) -> KeyEvent needs 
 pub fn State.key_repeats(s: State, evdev_keycode: u32) -> bool needs { Native } {
     let xkb_code = evdev_keycode.wrapping_add(EVDEV_OFFSET)
     Native.xkb_keymap_key_repeats(s.keymap, xkb_code) != 0
+}
+
+/// Returns the total number of layouts (groups) defined in the compiled keymap.
+pub fn State.layout_count(s: State) -> u32 needs { Native } {
+    Native.xkb_keymap_num_layouts(s.keymap)
+}
+
+/// Returns the currently active effective layout (group) index.
+pub fn State.layout_index(s: State) -> u32 needs { Native } {
+    Native.xkb_state_serialize_layout(s.state, STATE_LAYOUT_EFFECTIVE)
+}
+
+/// Returns the name of layout `idx` (bounded to 128 bytes), or `.None` if `idx` is out of range
+/// or unnamed.
+pub fn State.layout_name_at(s: State, idx: u32) -> Option<str> needs { Native } {
+    let ptr = Native.xkb_keymap_layout_get_name(s.keymap, idx)
+    if ptr == 0 { return .None }
+    let len = Native.strnlen(ptr, MAX_LAYOUT_NAME_LEN)
+    if len == 0 { return .Some("") }
+    let buf: Vec<u8> = [0 for _ in 0..len]
+    let _ = Native.read_bytes(mut buf, ptr, len)
+    .Some(std.text.from_utf8_lossy(buf[0..len]))
+}
+
+/// Returns the name of the currently active layout (bounded to 128 bytes), if available.
+pub fn State.active_layout_name(s: State) -> Option<str> needs { Native } {
+    s.layout_name_at(s.layout_index())
+}
+
+/// Reports whether Caps Lock (`Lock`) is currently active.
+pub fn State.caps_lock(s: State) -> bool needs { Native } {
+    Native.xkb_state_mod_name_is_active(s.state, c"Lock", STATE_MODS_EFFECTIVE) > 0
 }
 
 /// Frees the underlying `xkb_state`, `xkb_keymap`, and `xkb_context`.

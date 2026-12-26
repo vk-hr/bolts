@@ -104,6 +104,34 @@ pub fn Remote.call(r: Remote, mut bus: Connection, member: str, move body: Vec<V
     bus.call(Call { to, path: r.path.clone(), interface: r.interface.clone(), member: member.clone(), body })?
 }
 
+/// Reads a single property via `org.freedesktop.DBus.Properties.Get`. The answer is an
+/// [[Event.Reply]] with the returned serial, carrying a single variant value.
+pub fn Remote.get_property(r: Remote, mut bus: Connection, name: str) -> u32 fails { Invalid } {
+    if !is_member(name) { fail Invalid { reason: "$name can't be the name of a property" } }
+    let to = if r.owner == "" { r.name.clone() } else { r.owner.clone() }
+    bus.call(Call {
+        to
+        path: r.path.clone()
+        interface: PROPERTIES.clone()
+        member: "Get"
+        body: [.Str(r.interface.clone()), .Str(name.clone())]
+    })?
+}
+
+/// Sets a property via `org.freedesktop.DBus.Properties.Set`. Don't wrap `value` in a variant;
+/// this wraps it. The answer is an [[Event.Reply]] with the returned serial.
+pub fn Remote.set_property(r: Remote, mut bus: Connection, name: str, value: Value) -> u32 fails { Invalid } {
+    if !is_member(name) { fail Invalid { reason: "$name can't be the name of a property" } }
+    let to = if r.owner == "" { r.name.clone() } else { r.owner.clone() }
+    bus.call(Call {
+        to
+        path: r.path.clone()
+        interface: PROPERTIES.clone()
+        member: "Set"
+        body: [.Str(r.interface.clone()), .Str(name.clone()), variant(value.clone())]
+    })?
+}
+
 /// Asks for all properties again. For programs that have a signal of their own for changes, such as
 /// tray icons.
 pub fn Remote.refresh(mut r: Remote, mut bus: Connection) {

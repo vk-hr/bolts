@@ -5,6 +5,7 @@ priv const CONTEXT_NO_FLAGS: u32 = 0
 priv const KEYMAP_FORMAT_TEXT_V1: u32 = 1
 priv const KEYMAP_COMPILE_NO_FLAGS: u32 = 0
 priv const STATE_MODS_EFFECTIVE: u32 = 8
+priv const STATE_LAYOUT_EFFECTIVE: u32 = 128
 
 /// `libxkbcommon` FFI service. Provide it at the root: `provide { xkb.Native } { ... }`.
 pub extern service Native {
@@ -13,6 +14,8 @@ pub extern service Native {
     priv fn xkb_keymap_new_from_buffer(ctx: u64, @ptr buffer: [u8], length: u64, format: u32, flags: u32) -> u64 = "xkb_keymap_new_from_buffer"
     priv fn xkb_keymap_unref(keymap: u64) = "xkb_keymap_unref"
     priv fn xkb_keymap_key_repeats(keymap: u64, key: u32) -> i32 = "xkb_keymap_key_repeats"
+    priv fn xkb_keymap_num_layouts(keymap: u64) -> u32 = "xkb_keymap_num_layouts"
+    priv fn xkb_keymap_layout_get_name(keymap: u64, idx: u32) -> u64 = "xkb_keymap_layout_get_name"
     priv fn xkb_state_new(keymap: u64) -> u64 = "xkb_state_new"
     priv fn xkb_state_unref(state: u64) = "xkb_state_unref"
     priv fn xkb_state_update_mask(
@@ -27,4 +30,7 @@ pub extern service Native {
     priv fn xkb_state_key_get_one_sym(state: u64, key: u32) -> u32 = "xkb_state_key_get_one_sym"
     priv fn xkb_state_key_get_utf8(state: u64, key: u32, @ptr mut buffer: [u8], size: u64) -> i32 = "xkb_state_key_get_utf8"
     priv fn xkb_state_mod_name_is_active(state: u64, name: std.ffi.CStr, kind: u32) -> i32 = "xkb_state_mod_name_is_active"
+    priv fn xkb_state_serialize_layout(state: u64, components: u32) -> u32 = "xkb_state_serialize_layout"
+    priv fn strnlen(ptr: u64, max_len: u64) -> u64 = "strnlen"
+    priv fn read_bytes(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
 }

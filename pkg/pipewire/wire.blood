@@ -9,12 +9,14 @@ pub const INTERFACE_CORE: str = "PipeWire:Interface:Core"
 pub const INTERFACE_REGISTRY: str = "PipeWire:Interface:Registry"
 pub const INTERFACE_CLIENT: str = "PipeWire:Interface:Client"
 pub const INTERFACE_NODE: str = "PipeWire:Interface:Node"
+pub const INTERFACE_DEVICE: str = "PipeWire:Interface:Device"
 pub const INTERFACE_METADATA: str = "PipeWire:Interface:Metadata"
 pub const INTERFACE_LINK: str = "PipeWire:Interface:Link"
 
 pub const VERSION_CORE: u32 = 4
 pub const VERSION_REGISTRY: u32 = 3
 pub const VERSION_NODE: u32 = 3
+pub const VERSION_DEVICE: u32 = 3
 pub const VERSION_METADATA: u32 = 3
 pub const VERSION_LINK: u32 = 3
 
@@ -51,6 +53,13 @@ pub const NODE_METHOD_ENUM_PARAMS: u8 = 2
 pub const NODE_METHOD_SET_PARAM: u8 = 3
 pub const NODE_EVENT_INFO: u8 = 0
 pub const NODE_EVENT_PARAM: u8 = 1
+
+/// Device method and event opcodes (`pipewire/device.h`).
+pub const DEVICE_METHOD_SUBSCRIBE_PARAMS: u8 = 1
+pub const DEVICE_METHOD_ENUM_PARAMS: u8 = 2
+pub const DEVICE_METHOD_SET_PARAM: u8 = 3
+pub const DEVICE_EVENT_INFO: u8 = 0
+pub const DEVICE_EVENT_PARAM: u8 = 1
 
 /// Metadata method and event opcodes (`pipewire/extensions/metadata.h`).
 pub const METADATA_METHOD_SET_PROPERTY: u8 = 1

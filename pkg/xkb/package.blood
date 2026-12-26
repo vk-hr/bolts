@@ -4,7 +4,7 @@ Package {
     caps: []
     deps: []
     ffi: Ffi {
-        symbols: ["xkb_*"]
+        symbols: ["xkb_*", "strnlen", "memcpy"]
         linux: Link { libs: ["xkbcommon"] }
     }
 }

@@ -15,6 +15,7 @@ One file per major choice. Add a new file to change a decision, and link the old
 | [9](0009-pipewire.md) | Try PipeWire in Blood first | Accepted, trial pending |
 | [10](0010-blood-versions.md) | Pin the release and also test `dev` | Accepted |
 | [11](0011-repository.md) | One repository, MIT | Accepted |
+| [12](0012-pipewire-meter.md) | C shim for PipeWire audio peak metering | Accepted |
 
 ## C we allow
 
@@ -26,5 +27,6 @@ One file per major choice. Add a new file to change a decision, and link the old
 | HarfBuzz, FreeType, Fontconfig, FriBidi | `bolts.gfx` | [7](0007-text-and-keyboard-libraries.md) |
 | `libxkbcommon` | `xkb` | [7](0007-text-and-keyboard-libraries.md) |
 | `libpam` | `pam` | [8](0008-pam.md) |
+| `libpipewire-0.3` | `pwmeter` | [12](0012-pipewire-meter.md) |
 
 Calling libc functions from Blood, with no C source of our own, needs no entry.
