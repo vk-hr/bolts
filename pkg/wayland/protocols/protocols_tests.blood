@@ -5,7 +5,32 @@ const FOLDER: str = "pkg/wayland/protocols"
 test "the files here are what wayland.scan writes from xml/" {
     provide { std.sys.Host } {
         let protocols: Vec<wayland.scan.Protocol> = []
-        for name in ["cursor-shape-v1", "ext-data-control-v1", "ext-idle-notify-v1", "ext-session-lock-v1", "fractional-scale-v1", "idle-inhibit-unstable-v1", "text-input-unstable-v3", "viewporter", "wayland", "wlr-layer-shell-unstable-v1", "xdg-activation-v1", "xdg-shell"] {
+        for name in [
+            "alpha-modifier-v1"
+            "blur"
+            "cursor-shape-v1"
+            "ext-background-effect-v1"
+            "ext-data-control-v1"
+            "ext-foreign-toplevel-list-v1"
+            "ext-idle-notify-v1"
+            "ext-image-capture-source-v1"
+            "ext-image-copy-capture-v1"
+            "ext-session-lock-v1"
+            "ext-workspace-v1"
+            "fractional-scale-v1"
+            "hyprland-focus-grab-v1"
+            "hyprland-global-shortcuts-v1"
+            "idle-inhibit-unstable-v1"
+            "keyboard-shortcuts-inhibit-unstable-v1"
+            "text-input-unstable-v3"
+            "viewporter"
+            "wayland"
+            "wlr-foreign-toplevel-management-unstable-v1"
+            "wlr-layer-shell-unstable-v1"
+            "wlr-screencopy-unstable-v1"
+            "xdg-activation-v1"
+            "xdg-shell"
+        ] {
             protocols.push(wayland.scan.parse(std.sys.Fs.read("$FOLDER/xml/$name.xml")?)?)
         }
         for f in wayland.scan.generate(protocols, "wayland.protocols", [])? {
@@ -48,4 +73,53 @@ test "events are typed, and only for their own object" {
     assert seat.event(wayland.Event { target: seat.id, opcode: 99, args: [] }) == .None
     assert WlOutput.Transform.from_u32(1) == .N90 && WlOutput.Transform.from_u32(77) == .Unrecognized { value: 77 }
     assert WlOutput.Transform.Unrecognized { value: 77 }.to_u32() == 77
+}
+
+test "m9 and hyprland protocols bind, send requests, and decode events" {
+    let conn = Recorder { sent: [] }
+    let registry = WlRegistry { id: wayland.ObjectId { raw: 2 } }
+    let surface = WlSurface { id: wayland.ObjectId { raw: 3 } }
+    let output = WlOutput { id: wayland.ObjectId { raw: 4 } }
+    let buffer = WlBuffer { id: wayland.ObjectId { raw: 5 } }
+    let seat = WlSeat { id: wayland.ObjectId { raw: 6 } }
+
+    let screencopy: ZwlrScreencopyManagerV1 = registry.bind(mut conn, 10, 3)?
+    let frame = screencopy.capture_output(mut conn, 1, output)?
+    frame.copy_(mut conn, buffer)?
+    assert frame.event(wayland.Event { target: frame.id, opcode: 1, args: [.Uint { value: 1 }] })
+        is .Some(.Flags { flags }) && flags.has(ZwlrScreencopyFrameV1.Flags.Y_INVERT)
+    assert frame.event(wayland.Event { target: frame.id, opcode: 6, args: [] }) == .Some(.BufferDone)
+
+    let bg_mgr: ExtBackgroundEffectManagerV1 = registry.bind(mut conn, 11, 1)?
+    let bg_surface = bg_mgr.get_background_effect(mut conn, surface)?
+    bg_surface.set_blur_region(mut conn, .None)?
+    assert bg_mgr.event(wayland.Event { target: bg_mgr.id, opcode: 0, args: [.Uint { value: 1 }] })
+        is .Some(.Capabilities { flags }) && flags.has(ExtBackgroundEffectManagerV1.Capability.BLUR)
+
+    let kde_blur_mgr: OrgKdeKwinBlurManager = registry.bind(mut conn, 12, 1)?
+    let kde_blur = kde_blur_mgr.create(mut conn, surface)?
+    kde_blur.set_region(mut conn, .None)?
+    kde_blur.commit(mut conn)?
+    kde_blur.release(mut conn)?
+
+    let toplevel_mgr: ZwlrForeignToplevelManagerV1 = registry.bind(mut conn, 13, 3)?
+    let toplevel = ZwlrForeignToplevelHandleV1 { id: wayland.ObjectId { raw: 20 } }
+    assert toplevel_mgr.event(wayland.Event { target: toplevel_mgr.id, opcode: 0, args: [.Object { value: .Some(toplevel.id) }] })
+        == .Some(.Toplevel { toplevel })
+    toplevel.activate(mut conn, seat)?
+    assert ZwlrForeignToplevelHandleV1.State.from_u32(3) == .Fullscreen
+
+    let shortcuts_mgr: HyprlandGlobalShortcutsManagerV1 = registry.bind(mut conn, 14, 1)?
+    let shortcut = shortcuts_mgr.register_shortcut(mut conn, "launcher", "bolts", "Open launcher", "Super+Space")?
+    assert shortcut.event(wayland.Event {
+        target: shortcut.id
+        opcode: 0
+        args: [.Uint { value: 1 }, .Uint { value: 2 }, .Uint { value: 3 }]
+    }) == .Some(.Pressed { tv_sec_hi: 1, tv_sec_lo: 2, tv_nsec: 3 })
+
+    let grab_mgr: HyprlandFocusGrabManagerV1 = registry.bind(mut conn, 15, 1)?
+    let grab = grab_mgr.create_grab(mut conn)?
+    grab.add_surface(mut conn, surface)?
+    grab.commit(mut conn)?
+    assert grab.event(wayland.Event { target: grab.id, opcode: 0, args: [] }) == .Some(.Cleared)
 }
