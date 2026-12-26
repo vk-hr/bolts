@@ -23,6 +23,36 @@ pub enum Event {
     /// surface it was on is gone. Leave it out of the next [[Windows.want]]. To open it again, want it
     /// after that. A click on one of our own surfaces closes nothing.
     Dismissed { id: str }
+    /// A compositor frame callback fired for a surface that is currently animating.
+    Frame { id: str, time_ms: u32 }
+}
+
+/// Specification for a compositor-managed global shortcut (`hyprland_global_shortcuts_v1`).
+@derive(Eq, Show)
+pub struct GlobalShortcutSpec {
+    pub id: str
+    pub app_id: str
+    pub description: str
+    pub trigger: str
+}
+
+/// A press or release event for a registered global shortcut (`hyprland_global_shortcuts_v1`).
+@derive(Eq, Show)
+pub struct GlobalShortcutEvent {
+    pub id: str
+    pub pressed: bool
+}
+
+priv const MAX_GLOBAL_SHORTCUTS: u64 = 64
+
+priv struct ActiveShortcut {
+    spec: GlobalShortcutSpec
+    handle: wayland.protocols.HyprlandGlobalShortcutV1
+}
+
+priv struct ActiveFocusGrab {
+    grab: wayland.protocols.HyprlandFocusGrabV1
+    keys: Vec<u64>
 }
 
 /// The compositor's globals, for windows.
@@ -49,6 +79,12 @@ priv struct Globals {
     output_capture_source: Option<wayland.protocols.ExtOutputImageCaptureSourceManagerV1>
     toplevel_capture_source: Option<wayland.protocols.ExtForeignToplevelImageCaptureSourceManagerV1>
     copy_capture: Option<wayland.protocols.ExtImageCopyCaptureManagerV1>
+    screencopy: Option<wayland.protocols.ZwlrScreencopyManagerV1>
+    ext_background_effect: Option<wayland.protocols.ExtBackgroundEffectManagerV1>
+    kde_blur: Option<wayland.protocols.OrgKdeKwinBlurManager>
+    wlr_toplevel_mgr: Option<wayland.protocols.ZwlrForeignToplevelManagerV1>
+    global_shortcuts: Option<wayland.protocols.HyprlandGlobalShortcutsManagerV1>
+    focus_grab: Option<wayland.protocols.HyprlandFocusGrabManagerV1>
 }
 
 /// An idle notification event from `ext_idle_notifier_v1`.
@@ -112,10 +148,20 @@ priv struct Window {
     fractional: Option<(wayland.protocols.WpFractionalScaleV1, wayland.protocols.WpViewport)>
     alpha: Option<wayland.protocols.WpAlphaModifierSurfaceV1>
     shortcut_inhibitor: Option<wayland.protocols.ZwpKeyboardShortcutsInhibitorV1>
-    pass_through: bool
     opacity: f32
     /// Answered when the surface may be drawn again.
     frame: Option<wayland.protocols.WlCallback>
+    /// True when `frame` is a `wl_display.sync` retry callback rather than a `wl_surface.frame`.
+    frame_is_sync: bool = false
+}
+
+/// Non-Copy per-window state stored parallel to `Windows.windows`.
+priv struct WindowExtras {
+    key: u64
+    input_mask: InputMask = .Full
+    blur_mode: BlurMode = .Off
+    blur_handle: Option<BlurHandle> = .None
+    focus_grab: bool = false
 }
 
 /// `pictures` are the numbers of those that its renderer has. `copy` is true when presenting via
@@ -133,6 +179,7 @@ pub linear struct Windows {
     priv screens: Vec<Screen>
     priv plan: Plan
     priv windows: Vec<Window>
+    priv extras: Vec<WindowExtras>
     /// Renderers of the windows that were drawn. They use the window's surface, so they go first.
     priv drawings: Vec<Drawing>
     priv fonts: Vec<Font>
@@ -173,6 +220,10 @@ pub linear struct Windows {
     priv copy_reason: Option<str>
     priv wm: WmState
     priv capture: CaptureManager
+    priv blur: BlurSupport
+    priv global_shortcuts: Vec<ActiveShortcut>
+    priv shortcut_events: std.VecDeque<GlobalShortcutEvent>
+    priv focus_grab: Option<ActiveFocusGrab>
 }
 
 /// Connects to the compositor and waits until it has described its monitors. `name` tells the
@@ -186,14 +237,25 @@ fn Windows.connect(move conn: wayland.libwayland.Connection, name: str, mut foun
     let globals = connect(mut conn, registry, mut found) catch {
         e => { conn.close(); fail e }
     }
+    let shell_ver = wayland.Backend.version(conn, globals.shell.id) ?? 1
+    let plan = Plan {}
+    plan.set_layer_shell_version(shell_ver)
+    let capture = CaptureManager.new()
+    capture.shm = globals.shm
+    let blur = BlurSupport {
+        compositor: globals.compositor
+        ext_manager: globals.ext_background_effect
+        ext_blur_capable: false
+        kde_manager: globals.kde_blur
+    }
     let w = Windows {
-        conn: move conn, namespace_: name.clone(), globals, screens: [], plan: Plan {}, windows: [], drawings: Vec.new_linear<Drawing>(), fonts: [], pictures: []
+        conn: move conn, namespace_: name.clone(), globals, screens: [], plan, windows: [], extras: [], drawings: Vec.new_linear<Drawing>(), fonts: [], pictures: []
         pointer: Pointer {}, over: .None, mouse: .None, pressed: .None, moves: 0, cursor: .Arrow, events: std.VecDeque.new(), reading: false
         keyboard: .None, kb_focus: .None, text_input: .None, ti_focus: .None, ti_state: TextInputState {}, raw_kb: std.VecDeque.new()
         clip_enabled: false, clip_device: .None, clip_pending: [], clip_current: .None, clip_source: .None, clip_events: std.VecDeque.new()
         idle_dim_secs: 0, idle_lock_secs: 0, idle_dim: .None, idle_lock: .None, idle_events: std.VecDeque.new()
         idle_inhibited: false, idle_inhibitor: .None, copy_pool: CopyPool.new(), force_copy: false, copy_reason: .None
-        wm: WmState.new(), capture: CaptureManager.new()
+        wm: WmState.new(), capture, blur, global_shortcuts: [], shortcut_events: std.VecDeque.new(), focus_grab: .None
     }
     errdefer w.close()
     if w.globals.text_input_manager is .Some(manager) {
@@ -254,6 +316,12 @@ priv fn connect(mut conn: wayland.libwayland.Connection, registry: wayland.proto
         output_capture_source: bind(mut conn, registry, found)?
         toplevel_capture_source: bind(mut conn, registry, found)?
         copy_capture: bind(mut conn, registry, found)?
+        screencopy: bind(mut conn, registry, found)?
+        ext_background_effect: bind(mut conn, registry, found)?
+        kde_blur: bind(mut conn, registry, found)?
+        wlr_toplevel_mgr: bind(mut conn, registry, found)?
+        global_shortcuts: bind(mut conn, registry, found)?
+        focus_grab: bind(mut conn, registry, found)?
     }
 }
 
@@ -272,12 +340,18 @@ priv fn require<T: wayland.Object>(move bound: Option<T>) -> T fails { Missing }
 
 /// Closes everything and ends the connection.
 pub fn Windows.close(move w: Windows) needs { wayland.libwayland.Native, bolts.gfx.Native, Native } {
-    let Windows { conn, globals, windows, drawings, idle_dim, idle_lock, idle_inhibitor, copy_pool, wm, capture, .. } = move w
+    let Windows { conn, globals, windows, extras, drawings, idle_dim, idle_lock, idle_inhibitor, copy_pool, wm, capture, global_shortcuts, focus_grab, .. } = move w
     capture.close_all(mut conn)
     wm.close_all(globals.workspace_manager, globals.toplevel_list, mut conn)
+    wm.close_wlr_manager(globals.wlr_toplevel_mgr, mut conn)
+    if focus_grab is .Some(fg) { destroy_focus_grab_quiet(mut conn, fg.grab) }
+    for sc in global_shortcuts { destroy_global_shortcut_quiet(mut conn, sc.handle) }
     if idle_dim is .Some(n) { destroy_idle_quiet(mut conn, n) }
     if idle_lock is .Some(n) { destroy_idle_quiet(mut conn, n) }
     if idle_inhibitor is .Some((_, inh)) { destroy_inhibitor_quiet(mut conn, inh) }
+    for extra in extras {
+        if extra.blur_handle is .Some(bh) { destroy_blur_quiet(bh, mut conn) }
+    }
     for win in windows {
         if win.alpha is .Some(a) { destroy_alpha_quiet(mut conn, a) }
         if win.shortcut_inhibitor is .Some(inh) { destroy_shortcut_inhibitor_quiet(mut conn, inh) }
@@ -285,6 +359,20 @@ pub fn Windows.close(move w: Windows) needs { wayland.libwayland.Native, bolts.g
     copy_pool.close_all(mut conn)
     drawings.drain_with { move d => d.close() }
     conn.close()
+}
+
+priv fn destroy_global_shortcut_quiet(mut conn: wayland.libwayland.Connection, s: wayland.protocols.HyprlandGlobalShortcutV1) {
+    let _ = try { s.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
+}
+
+priv fn destroy_focus_grab_quiet(mut conn: wayland.libwayland.Connection, g: wayland.protocols.HyprlandFocusGrabV1) {
+    let _ = try { g.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
 }
 
 priv fn destroy_alpha_quiet(mut conn: wayland.libwayland.Connection, a: wayland.protocols.WpAlphaModifierSurfaceV1) {
@@ -538,8 +626,9 @@ pub fn Windows.has_wm_workspaces(w: Windows) -> bool { w.globals.workspace_manag
 /// Committed workspaces reported via `ext_workspace_v1`.
 pub fn Windows.wm_workspaces(w: Windows) -> Vec<WmWorkspace> { w.wm.workspaces_snapshot(w.screens) }
 
-/// Committed toplevel windows reported via `ext_foreign_toplevel_list_v1`.
-pub fn Windows.wm_toplevels(w: Windows) -> Vec<WmToplevel> { w.wm.toplevels_snapshot() }
+/// Committed toplevel windows reported via `ext_foreign_toplevel_list_v1` and/or
+/// `zwlr_foreign_toplevel_management_v1`, with resolved output names.
+pub fn Windows.wm_toplevels(w: Windows) -> Vec<WmToplevel> { w.wm.toplevels_snapshot_with_screens(w.screens) }
 
 /// Returns and clears whether WM workspaces or toplevels have changed since the last check.
 pub fn Windows.wm_changed(mut w: Windows) -> bool { w.wm.take_dirty() }
@@ -549,7 +638,13 @@ pub fn Windows.activate_wm_workspace(mut w: Windows, id: u64) fails { wayland.Er
     w.wm.activate_workspace(w.globals.workspace_manager, id, mut w.conn)?
 }
 
-// --- Live preview capture (`ext_image_copy_capture_v1`) ---
+/// Dispatches a toplevel window-management action via `zwlr_foreign_toplevel_management_v1`.
+/// Returns whether a matching toplevel handle was found.
+pub fn Windows.act_toplevel(mut w: Windows, id: str, op: ToplevelOp) -> bool fails { wayland.Error } {
+    w.wm.act_toplevel(id, op, w.globals.seat, mut w.conn)?
+}
+
+// --- Live preview capture (`ext_image_copy_capture_v1` + `zwlr_screencopy_manager_v1`) ---
 
 /// Requests a live preview capture of the connected output named `output_name`.
 /// Returns whether the capture was started (false if protocols/shm are absent or output is unknown).
@@ -565,8 +660,80 @@ pub fn Windows.request_output_preview(mut w: Windows, output_name: str) -> bool 
     false
 }
 
+/// Requests a persistent live preview capture of the connected output named `output_name`,
+/// downsampled to fit within `max_w x max_h`. Prefers `ext_image_copy_capture_v1` and falls back
+/// to `zwlr_screencopy_manager_v1` when unavailable.
+pub fn Windows.request_output_preview_sized(mut w: Windows, output_name: str, max_w: u32, max_h: u32) -> bool fails { wayland.Error } {
+    if w.globals.shm is .None { return false }
+    for s in w.screens {
+        if s.details.name != output_name { continue }
+        if w.globals.output_capture_source is .Some(src_mgr) && w.globals.copy_capture is .Some(copy_mgr) {
+            return w.capture.request_output_preview_sized(output_name, s.output, max_w, max_h, src_mgr, copy_mgr, mut w.conn)?
+        }
+        if w.globals.screencopy is .Some(sc_mgr) {
+            return w.capture.request_screencopy_preview(output_name, s.output, max_w, max_h, sc_mgr, mut w.conn)?
+        }
+        return false
+    }
+    false
+}
+
+/// Requests a persistent live preview capture of the foreign toplevel `ext_id` (accepting either an
+/// `ext_foreign_toplevel_list_v1` identifier or a correlated `zwlr` toplevel id), downsampled to
+/// fit within `max_w x max_h`.
+pub fn Windows.request_toplevel_preview(mut w: Windows, ext_id: str, max_w: u32, max_h: u32) -> bool fails { wayland.Error } {
+    if w.globals.shm is .None { return false }
+    let .Some(src_mgr) = w.globals.toplevel_capture_source else { return false }
+    let .Some(copy_mgr) = w.globals.copy_capture else { return false }
+    let .Some(handle) = w.wm.toplevel_handle(ext_id) else { return false }
+    w.capture.request_toplevel_preview(ext_id, handle, max_w, max_h, src_mgr, copy_mgr, mut w.conn)?
+}
+
+/// Triggers a fresh frame capture on an existing persistent preview session identified by `key`.
+pub fn Windows.retrigger_preview(mut w: Windows, key: str) -> bool needs { Native } fails { wayland.Error } {
+    w.capture.shm = w.globals.shm
+    w.capture.retrigger_capture(key, mut w.conn)?
+}
+
+/// Cancels and tears down the active preview capture for `key`, if any.
+pub fn Windows.cancel_preview(mut w: Windows, key: str) needs { Native } fails { wayland.Error } {
+    let _ = w.capture.cancel_preview(key, mut w.conn)?
+}
+
 /// Returns the next completed preview frame, if any.
 pub fn Windows.next_preview(mut w: Windows) -> Option<PreviewFrame> { w.capture.next_preview() }
+
+// --- Hyprland global shortcuts (`hyprland_global_shortcuts_v1`) ---
+
+/// Synchronizes registered compositor global shortcuts with `specs` (capped at 64 entries,
+/// deduplicated by `(app_id, id)`). Removed or changed shortcuts are destroyed before new ones
+/// are registered.
+pub fn Windows.set_global_shortcuts(mut w: Windows, specs: [GlobalShortcutSpec]) fails { wayland.Error } {
+    let .Some(mgr) = w.globals.global_shortcuts else { return }
+    let desired: Vec<GlobalShortcutSpec> = []
+    for s in specs {
+        if desired.len() >= MAX_GLOBAL_SHORTCUTS { break }
+        if desired.any({ d => d.id == s.id && d.app_id == s.app_id }) { continue }
+        desired.push(s.clone())
+    }
+    let kept: Vec<ActiveShortcut> = []
+    for active in std.mem.take(mut w.global_shortcuts) {
+        if desired.any({ d => d == active.spec }) {
+            kept.push(ActiveShortcut { spec: active.spec.clone(), handle: active.handle })
+        } else {
+            active.handle.destroy(mut w.conn)?
+        }
+    }
+    w.global_shortcuts = kept
+    for spec in desired {
+        if w.global_shortcuts.any({ a => a.spec == spec }) { continue }
+        let handle = mgr.register_shortcut(mut w.conn, spec.id, spec.app_id, spec.description, spec.trigger)?
+        w.global_shortcuts.push(ActiveShortcut { spec: spec.clone(), handle })
+    }
+}
+
+/// Returns the next global shortcut press or release event, if any.
+pub fn Windows.next_global_shortcut(mut w: Windows) -> Option<GlobalShortcutEvent> { w.shortcut_events.pop_front() }
 
 // --- Waiting ---
 
@@ -610,9 +777,10 @@ pub fn Windows.prepare(mut w: Windows) -> bool needs { wayland.libwayland.Native
             .Close { key } => w.close_window(key)?
         }
     }
+    w.sync_focus_grab()?
     let quiet = w.conn.prepare()?
     w.reading = true
-    quiet && w.events.is_empty() && w.raw_kb.is_empty() && w.clip_events.is_empty() && w.idle_events.is_empty() && !w.wm.dirty && !w.capture.has_ready()
+    quiet && w.events.is_empty() && w.raw_kb.is_empty() && w.clip_events.is_empty() && w.idle_events.is_empty() && w.shortcut_events.is_empty() && !w.wm.dirty && !w.capture.has_ready()
 }
 
 /// Reads what the compositor sent, if the descriptor could be read. Then look at [[Windows.next]]
@@ -659,6 +827,7 @@ pub fn Windows.draw(mut w: Windows, id: str, frame: ui.engine.FrameBuffers, text
         w.close_drawing(key)
         // The answer comes after everything the compositor has to say about the window.
         w.windows[i].frame = .Some(w.conn.display().sync(mut w.conn)?)
+        w.windows[i].frame_is_sync = true
         if w.plan.failed(key) { fail problem }
         return
     }
@@ -694,6 +863,7 @@ priv fn Windows.present_direct(mut w: Windows, i: u64, r: Ready, transparent: bo
     }
     if w.upload_images(window.key, frame) is .Some(e) { return .Some(e) }
     w.windows[i].frame = .Some(window.begin(mut w.conn, r)?)
+    w.windows[i].frame_is_sync = false
     w.conn.submit()?
     if w.drawing(window.key) is .Some(d) {
         w.drawings[d].renderer.resize(r.size, r.scale)
@@ -724,6 +894,7 @@ priv fn Windows.present_copy(mut w: Windows, i: u64, r: Ready, transparent: bool
         return .Some(.NotDrawn)
     }
     w.windows[i].frame = .Some(window.begin(mut w.conn, r)?)
+    w.windows[i].frame_is_sync = false
     window.surface.attach(mut w.conn, .Some(buffer), 0, 0)?
     window.surface.damage_buffer(mut w.conn, 0, 0, px.width.to_i32(), px.height.to_i32())?
     window.surface.commit(mut w.conn)?
@@ -778,14 +949,14 @@ priv fn Windows.open_window(mut w: Windows, key: u64, global: u32, wanted: Surfa
             Role.Toplevel { xdg, toplevel, size: bolts.gfx.Size { width: 0, height: 0 } }
         }
         _ => {
-            let layer = w.globals.shell.get_layer_surface(mut w.conn, surface, .Some(output), layer_kind(wanted), w.namespace_)?
+            let layer = w.globals.shell.get_layer_surface(mut w.conn, surface, .Some(output), wanted.effective_layer().to_protocol(), w.namespace_)?
             lay_out(layer, mut w.conn, wanted)?
             Role.Layer { layer }
         }
     }
     let window = Window {
         key, global, surface, role, fractional: .None
-        alpha: .None, shortcut_inhibitor: .None, pass_through: false, opacity: 1.0, frame: .None
+        alpha: .None, shortcut_inhibitor: .None, opacity: 1.0, frame: .None
     }
     if w.globals.fractional is .Some((scales, viewports)) {
         window.fractional = .Some((scales.get_fractional_scale(mut w.conn, surface)?, viewports.get_viewport(mut w.conn, surface)?))
@@ -793,11 +964,82 @@ priv fn Windows.open_window(mut w: Windows, key: u64, global: u32, wanted: Surfa
         w.plan.rescale(key, w.screens[s].details.whole_scale())
     }
     w.windows.push(window)
+    w.extras.push(WindowExtras { key })
     let idx = w.windows.len() - 1
     let _ = w.apply_extras(idx, wanted)?
     // Nothing may be drawn before the compositor answers this with `configure`.
     surface.commit(mut w.conn)?
     w.sync_idle_inhibitor()?
+}
+
+priv fn Windows.window_size(w: Windows, key: u64) -> Option<bolts.gfx.Size> {
+    if w.plan.find(key) is .Some(s) { w.plan.shown[s].size } else { .None }
+}
+
+priv fn Windows.on_configure_resize(mut w: Windows, i: u64) fails { wayland.Error } {
+    let key = w.windows[i].key
+    let .Some(size) = w.window_size(key) else { return }
+    if w.extras[i].blur_mode is .Full {
+        let handle = w.extras[i].blur_handle
+        let _ = resize_blur(w.blur, w.windows[i].surface, mut handle, .Full, size, mut w.conn)?
+        w.extras[i].blur_handle = handle
+    }
+}
+
+priv fn Windows.reapply_all_blurs(mut w: Windows) fails { wayland.Error } {
+    for i in 0..w.windows.len() {
+        let mode = w.extras[i].blur_mode.clone()
+        if mode is .Off && w.extras[i].blur_handle is .None { continue }
+        let handle = w.extras[i].blur_handle
+        let size = w.window_size(w.windows[i].key)
+        let changed = apply_blur(w.blur, w.windows[i].surface, mut handle, mode, size, mut w.conn)?
+        w.extras[i].blur_handle = handle
+        if changed {
+            w.windows[i].surface.commit(mut w.conn)?
+        }
+    }
+}
+
+priv fn Windows.sync_focus_grab(mut w: Windows) fails { wayland.Error } {
+    let .Some(mgr) = w.globals.focus_grab else { return }
+    let wanted_keys: Vec<u64> = []
+    for i in 0..w.windows.len() {
+        if w.extras[i].focus_grab { wanted_keys.push(w.windows[i].key) }
+    }
+    if wanted_keys.is_empty() {
+        if std.mem.replace(mut w.focus_grab, .None) is .Some(fg) {
+            for k in fg.keys {
+                if w.windows.find_index({ x => x.key == k }) is .Some(wi) {
+                    fg.grab.remove_surface(mut w.conn, w.windows[wi].surface)?
+                }
+            }
+            fg.grab.destroy(mut w.conn)?
+        }
+        return
+    }
+    let fg = match std.mem.replace(mut w.focus_grab, .None) {
+        .Some(existing) => existing
+        .None => ActiveFocusGrab { grab: mgr.create_grab(mut w.conn)?, keys: [] }
+    }
+    let dirty = false
+    for k in fg.keys {
+        if !wanted_keys.any({ x => x == k }) {
+            if w.windows.find_index({ x => x.key == k }) is .Some(wi) {
+                fg.grab.remove_surface(mut w.conn, w.windows[wi].surface)?
+                dirty = true
+            }
+        }
+    }
+    for k in wanted_keys {
+        if !fg.keys.any({ x => x == k }) {
+            if w.windows.find_index({ x => x.key == k }) is .Some(wi) {
+                fg.grab.add_surface(mut w.conn, w.windows[wi].surface)?
+                dirty = true
+            }
+        }
+    }
+    if dirty { fg.grab.commit(mut w.conn)? }
+    w.focus_grab = .Some(ActiveFocusGrab { grab: fg.grab, keys: wanted_keys })
 }
 
 priv fn alpha_multiplier(opacity: f32) -> u32 {
@@ -806,21 +1048,25 @@ priv fn alpha_multiplier(opacity: f32) -> u32 {
     (opacity.to_f64() * std.u32.MAX.to_f64()).to_u32()
 }
 
-/// Applies `pass_through`, `opacity`, and `inhibit_shortcuts` changes to window `i`.
-/// Returns whether double-buffered surface state was modified (requiring a `wl_surface.commit`).
+/// Applies `input_mask`/`pass_through`, `blur`, `opacity`, `inhibit_shortcuts`, and `focus_grab`
+/// changes to window `i`. Returns whether double-buffered surface state was modified (requiring a
+/// `wl_surface.commit`).
 priv fn Windows.apply_extras(mut w: Windows, i: u64, surface: Surface) -> bool fails { wayland.Error } {
     let wl_surface = w.windows[i].surface
     let needs_commit = false
-    if w.windows[i].pass_through != surface.pass_through {
-        if surface.pass_through {
-            let input_region = w.globals.compositor.create_region(mut w.conn)?
-            wl_surface.set_input_region(mut w.conn, .Some(input_region))?
-            input_region.destroy(mut w.conn)?
-        } else {
-            wl_surface.set_input_region(mut w.conn, .None)?
-        }
-        w.windows[i].pass_through = surface.pass_through
+    let next_mask = surface.effective_input_mask()
+    if w.extras[i].input_mask != next_mask {
+        apply_input_mask(w.globals.compositor, wl_surface, next_mask.clone(), mut w.conn)?
+        w.extras[i].input_mask = next_mask
         needs_commit = true
+    }
+    if w.extras[i].blur_mode != surface.blur || (surface.blur != .Off && w.extras[i].blur_handle is .None) {
+        let size = w.window_size(w.windows[i].key)
+        let handle = w.extras[i].blur_handle
+        let blur_changed = apply_blur(w.blur, wl_surface, mut handle, surface.blur.clone(), size, mut w.conn)?
+        w.extras[i].blur_handle = handle
+        w.extras[i].blur_mode = surface.blur.clone()
+        if blur_changed { needs_commit = true }
     }
     if surface.opacity < 1.0 {
         if w.globals.alpha_modifier is .Some(mgr) {
@@ -851,13 +1097,8 @@ priv fn Windows.apply_extras(mut w: Windows, i: u64, surface: Surface) -> bool f
         inh.destroy(mut w.conn)?
         w.windows[i].shortcut_inhibitor = .None
     }
+    w.extras[i].focus_grab = surface.focus_grab
     needs_commit
-}
-
-priv fn layer_kind(s: Surface) -> wayland.protocols.ZwlrLayerShellV1.Layer {
-    if s.place is .Background { .Background }
-    else if s.above || s.place is .Overlay { .. } { .Overlay }
-    else { .Top }
 }
 
 /// Takes effect with the next commit.
@@ -865,32 +1106,31 @@ priv fn lay_out(layer: wayland.protocols.ZwlrLayerSurfaceV1, mut conn: wayland.l
     let (top, bottom) = (wayland.protocols.ZwlrLayerSurfaceV1.Anchor.TOP, wayland.protocols.ZwlrLayerSurfaceV1.Anchor.BOTTOM)
     let (left, right) = (wayland.protocols.ZwlrLayerSurfaceV1.Anchor.LEFT, wayland.protocols.ZwlrLayerSurfaceV1.Anchor.RIGHT)
     // The compositor chooses a length of 0.
-    let (anchor, width, height, zone, margin) = match s.place {
-        .Bar { edge, size, reserve } => {
-            let (anchor, width, height) = match edge {
-                .Top => (top.with(left).with(right), 0u32, size)
-                .Bottom => (bottom.with(left).with(right), 0u32, size)
-                .Left => (left.with(top).with(bottom), size, 0u32)
-                .Right => (right.with(top).with(bottom), size, 0u32)
-            }
-            (anchor, width, height, if reserve { size.to_i32() } else { 0 }, 0i32)
+    let (anchor, width, height) = match s.place {
+        .Bar { edge, size, .. } => match edge {
+            .Top => (top.with(left).with(right), 0u32, size)
+            .Bottom => (bottom.with(left).with(right), 0u32, size)
+            .Left => (left.with(top).with(bottom), size, 0u32)
+            .Right => (right.with(top).with(bottom), size, 0u32)
         }
-        .Corner { corner, width, height, margin } => {
+        .Corner { corner, width, height, .. } => {
             let anchor = match corner { .TopLeft => top.with(left), .TopRight => top.with(right), .BottomLeft => bottom.with(left), .BottomRight => bottom.with(right) }
-            (anchor, width, height, 0i32, margin.to_i32())
+            (anchor, width, height)
         }
-        .Overlay { width, height } => (wayland.protocols.ZwlrLayerSurfaceV1.Anchor { bits: 0 }, width, height, 0i32, 0i32)
-        .Background => (top.with(bottom).with(left).with(right), 0u32, 0u32, -1i32, 0i32)
+        .Overlay { width, height } => (wayland.protocols.ZwlrLayerSurfaceV1.Anchor { bits: 0 }, width, height)
+        .Background => (top.with(bottom).with(left).with(right), 0u32, 0u32)
         .Popup { .. } | .Window { .. } => return
     }
     let version = wayland.Backend.version(conn, layer.id) ?? 1
     if version >= 2 {
-        layer.set_layer(mut conn, layer_kind(s))?
+        layer.set_layer(mut conn, s.effective_layer().to_protocol())?
     }
+    let margins = s.effective_margins()
+    let zone = s.effective_exclusive_zone()
     layer.set_anchor(mut conn, anchor)?
     layer.set_size(mut conn, width, height)?
     layer.set_exclusive_zone(mut conn, zone)?
-    layer.set_margin(mut conn, margin, margin, margin, margin)?
+    layer.set_margin(mut conn, margins.top, margins.right, margins.bottom, margins.left)?
     layer.set_keyboard_interactivity(mut conn, layer_interactivity(s.keyboard, version))?
 }
 
@@ -960,7 +1200,8 @@ priv fn Windows.position(mut w: Windows, place: Place) -> wayland.protocols.XdgP
 priv fn Windows.close_window(mut w: Windows, key: u64) needs { bolts.gfx.Native, Native } fails { wayland.Error } {
     let .Some(i) = w.windows.find_index({ x => x.key == key }) else { return }
     let window = w.windows[i]
-    w.windows.retain { x => x.key != key }
+    let _ = w.windows.remove(i) catch { std.NotFound { .. } => return }
+    let extra = w.extras.remove(i) catch { std.NotFound { .. } => WindowExtras { key } }
     w.sync_idle_inhibitor()?
     if w.over == .Some(key) { w.over = .None; w.pointer.leave(); w.push_inputs() }
     if w.kb_focus == .Some(key) {
@@ -978,6 +1219,22 @@ priv fn Windows.close_window(mut w: Windows, key: u64) needs { bolts.gfx.Native,
     }
     w.close_drawing(key)
     w.copy_pool.close_surface(key, mut w.conn)?
+    if std.mem.replace(mut w.focus_grab, .None) is .Some(fg) {
+        if fg.keys.any({ k => k == key }) {
+            fg.grab.remove_surface(mut w.conn, window.surface)?
+            let remaining: Vec<u64> = []
+            for k in fg.keys { if k != key { remaining.push(k) } }
+            if remaining.is_empty() {
+                fg.grab.destroy(mut w.conn)?
+            } else {
+                fg.grab.commit(mut w.conn)?
+                w.focus_grab = .Some(ActiveFocusGrab { grab: fg.grab, keys: remaining })
+            }
+        } else {
+            w.focus_grab = .Some(fg)
+        }
+    }
+    if extra.blur_handle is .Some(bh) { destroy_blur(bh, mut w.conn)? }
     if window.alpha is .Some(a) { a.destroy(mut w.conn)? }
     if window.shortcut_inhibitor is .Some(inh) { inh.destroy(mut w.conn)? }
     if window.fractional is .Some((scaler, viewport)) {
@@ -1019,8 +1276,37 @@ priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Nativ
     if w.keyboard is .Some(kb) && kb.event(e) is .Some(event) { w.handle_keyboard(event); return }
     if w.text_input is .Some(ti) && ti.event(e) is .Some(event) { w.handle_text_input(event); return }
     if w.handle_clipboard(e)? { return }
+    if w.blur.handle_event(e) {
+        w.reapply_all_blurs()?
+        return
+    }
     if w.wm.handle_event(e, mut w.globals.workspace_manager, mut w.globals.toplevel_list, mut w.conn)? { return }
+    if w.wm.handle_wlr_event(e, mut w.globals.wlr_toplevel_mgr, mut w.conn)? { return }
     if w.capture.handle_event(e, w.globals.shm, mut w.conn)? { return }
+    for sc in w.global_shortcuts {
+        if sc.handle.event(e) is .Some(event) {
+            match event {
+                .Pressed { .. } => w.shortcut_events.push_back(GlobalShortcutEvent { id: sc.spec.id.clone(), pressed: true })
+                .Released { .. } => w.shortcut_events.push_back(GlobalShortcutEvent { id: sc.spec.id.clone(), pressed: false })
+            }
+            return
+        }
+    }
+    if std.mem.replace(mut w.focus_grab, .None) is .Some(fg) {
+        if fg.grab.event(e) is .Some(.Cleared) {
+            fg.grab.destroy(mut w.conn)?
+            for k in fg.keys {
+                if w.surface_id(k) is .Some(id) {
+                    w.events.push_back(.Dismissed { id })
+                }
+                if w.windows.find_index({ x => x.key == k }) is .Some(wi) {
+                    w.extras[wi].focus_grab = false
+                }
+            }
+            return
+        }
+        w.focus_grab = .Some(fg)
+    }
     if w.idle_dim is .Some(n) && n.event(e) is .Some(event) {
         match event {
             .Idled => w.idle_events.push_back(.DimIdle)
@@ -1043,6 +1329,7 @@ priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Nativ
                     .Configure { serial, width, height } => {
                         layer.ack_configure(mut w.conn, serial)?
                         w.plan.configure(window.key, width, height)
+                        w.on_configure_resize(i)?
                     }
                     .Closed => w.closed(window.key)?
                 }
@@ -1061,6 +1348,7 @@ priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Nativ
                     xdg.ack_configure(mut w.conn, serial)?
                     w.plan.configure(window.key, size.width, size.height)
                     w.plan.moved(window.key)
+                    w.on_configure_resize(i)?
                     return
                 }
             }
@@ -1080,6 +1368,7 @@ priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Nativ
                 if xdg.event(e) is .Some(.Configure { serial }) {
                     xdg.ack_configure(mut w.conn, serial)?
                     w.plan.configure(window.key, size.width, size.height)
+                    w.on_configure_resize(i)?
                     return
                 }
             }
@@ -1088,9 +1377,16 @@ priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Nativ
             w.plan.rescale(window.key, bolts.gfx.Scale { in_120ths: scale })
             return
         }
-        if window.frame is .Some(frame) && frame.event(e) is .Some(_) {
+        if window.frame is .Some(frame) && frame.event(e) is .Some(.Done { callback_data }) {
+            let was_sync = window.frame_is_sync
             w.windows[i].frame = .None
+            w.windows[i].frame_is_sync = false
             w.plan.presented(window.key)
+            if !was_sync && w.plan.is_animating(window.key) {
+                if w.surface_id(window.key) is .Some(id) {
+                    w.events.push_back(.Frame { id, time_ms: callback_data })
+                }
+            }
             return
         }
     }

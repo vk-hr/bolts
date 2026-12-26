@@ -178,6 +178,9 @@ pub struct Surface {
     pub inhibit_shortcuts: bool = false
     /// Whether the surface is running a continuous animation.
     pub animating: bool = false
+    /// Whether this surface requests an active compositor focus grab (`hyprland_focus_grab_v1`),
+    /// dismissing the surface when the user clicks outside grabbed surfaces.
+    pub focus_grab: bool = false
 }
 
 /// The effective input mask, honoring `input_mask` if explicitly set or falling back to `pass_through`.
@@ -389,6 +392,7 @@ priv fn surface_props_changed(old: Surface, next: Surface) -> bool {
         || old.input_mask != next.input_mask
         || old.blur != next.blur
         || old.inhibit_shortcuts != next.inhibit_shortcuts
+        || old.focus_grab != next.focus_grab
 }
 
 /// Whether an open surface can become one of those that are wanted now.
