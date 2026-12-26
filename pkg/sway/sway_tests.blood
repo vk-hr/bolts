@@ -96,7 +96,8 @@ test "state updates from GET_WORKSPACES, GET_TREE, workspace and window events" 
 
     let tree_json = r#"{"id":1,"type":"root","nodes":[{"id":2,"type":"output","nodes":[{"id":3,"type":"workspace","nodes":[{"id":10,"type":"con","name":"Alacritty","app_id":"Alacritty","focused":true,"nodes":[]}],"floating_nodes":[]}]}],"floating_nodes":[]}"#
     s.apply_packet(.Frame { kind: sway.GET_TREE, payload: tree_json })?
-    assert s.focused_window == .Some(sway.Window { id: 10, name: .Some("Alacritty"), app_id: .Some("Alacritty") })
+    assert s.focused_window == .Some(sway.Window { id: 10, name: .Some("Alacritty"), app_id: .Some("Alacritty"), focused: true })
+    assert s.windows == [sway.Window { id: 10, name: .Some("Alacritty"), app_id: .Some("Alacritty"), focused: true }]
 
     // Focus workspace 2 on DP-1: workspace 1 loses focus and visibility, HDMI-A-1 stays visible
     s.apply_packet(.Frame {
@@ -137,17 +138,120 @@ test "state updates from GET_WORKSPACES, GET_TREE, workspace and window events" 
         kind: sway.EVENT_WINDOW
         payload: r#"{"change":"focus","container":{"id":20,"name":"Firefox","app_id":"firefox","focused":true}}"#
     })?
-    assert s.focused_window == .Some(sway.Window { id: 20, name: .Some("Firefox"), app_id: .Some("firefox") })
+    assert s.focused_window == .Some(sway.Window {
+        id: 20, name: .Some("Firefox"), app_id: .Some("firefox"), focused: true
+        workspace: .Some("2:web"), output: .Some("DP-1")
+    })
 
     s.apply_packet(.Frame {
         kind: sway.EVENT_WINDOW
         payload: r#"{"change":"title","container":{"id":20,"name":"Blood Docs - Firefox","app_id":"firefox","focused":true}}"#
     })?
-    assert s.focused_window == .Some(sway.Window { id: 20, name: .Some("Blood Docs - Firefox"), app_id: .Some("firefox") })
+    assert s.focused_window == .Some(sway.Window {
+        id: 20, name: .Some("Blood Docs - Firefox"), app_id: .Some("firefox"), focused: true
+        workspace: .Some("2:web"), output: .Some("DP-1")
+    })
 
     s.apply_packet(.Frame {
         kind: sway.EVENT_WINDOW
         payload: r#"{"change":"close","container":{"id":20,"name":"Blood Docs - Firefox","app_id":"firefox","focused":false}}"#
     })?
     assert s.focused_window is .None
+}
+
+test "GET_TREE extracts all tiled and floating leaf windows with workspace, output, and fullscreen" {
+    let s = sway.State {}
+    let tree = r#"{
+        "id": 1, "type": "root",
+        "nodes": [
+            {
+                "id": 2, "type": "output", "name": "DP-1",
+                "nodes": [
+                    {
+                        "id": 3, "type": "workspace", "name": "1:code",
+                        "nodes": [
+                            {
+                                "id": 4, "type": "con", "name": null, "focused": false,
+                                "nodes": [
+                                    {"id": 10, "type": "con", "name": "vim", "app_id": "foot", "focused": true, "fullscreen_mode": 0, "nodes": [], "floating_nodes": []},
+                                    {"id": 11, "type": "con", "name": "docs", "app_id": "firefox", "focused": false, "fullscreen_mode": 1, "nodes": [], "floating_nodes": []}
+                                ],
+                                "floating_nodes": []
+                            }
+                        ],
+                        "floating_nodes": [
+                            {"id": 12, "type": "floating_con", "name": "Calculator", "app_id": "calc", "focused": false, "fullscreen_mode": 0, "nodes": [], "floating_nodes": []}
+                        ]
+                    }
+                ],
+                "floating_nodes": []
+            },
+            {
+                "id": 5, "type": "output", "name": "HDMI-A-1",
+                "nodes": [
+                    {
+                        "id": 6, "type": "workspace", "name": "2:media",
+                        "nodes": [
+                            {"id": 13, "type": "con", "name": "mpv", "app_id": "mpv", "focused": false, "fullscreen_mode": 2, "nodes": [], "floating_nodes": []}
+                        ],
+                        "floating_nodes": []
+                    }
+                ],
+                "floating_nodes": []
+            }
+        ],
+        "floating_nodes": []
+    }"#
+    s.apply_packet(.Frame { kind: sway.GET_TREE, payload: tree })?
+    assert s.windows == [
+        sway.Window { id: 10, name: .Some("vim"), app_id: .Some("foot"), focused: true, fullscreen: false, workspace: .Some("1:code"), output: .Some("DP-1") }
+        sway.Window { id: 11, name: .Some("docs"), app_id: .Some("firefox"), focused: false, fullscreen: true, workspace: .Some("1:code"), output: .Some("DP-1") }
+        sway.Window { id: 12, name: .Some("Calculator"), app_id: .Some("calc"), focused: false, fullscreen: false, workspace: .Some("1:code"), output: .Some("DP-1") }
+        sway.Window { id: 13, name: .Some("mpv"), app_id: .Some("mpv"), focused: false, fullscreen: true, workspace: .Some("2:media"), output: .Some("HDMI-A-1") }
+    ]
+    assert s.focused_window == .Some(s.windows[0].clone())
+
+    // EVENT_WINDOW fullscreen_mode, focus, new, title, close keep s.windows in sync.
+    s.apply_packet(.Frame {
+        kind: sway.EVENT_WINDOW
+        payload: r#"{"change":"fullscreen_mode","container":{"id":10,"name":"vim","app_id":"foot","focused":true,"fullscreen_mode":1}}"#
+    })?
+    assert s.windows[0].fullscreen && s.focused_window is .Some(fw) && fw.fullscreen
+
+    s.apply_packet(.Frame {
+        kind: sway.EVENT_WINDOW
+        payload: r#"{"change":"focus","container":{"id":13,"name":"mpv","app_id":"mpv","focused":true,"fullscreen_mode":2}}"#
+    })?
+    assert !s.windows[0].focused && s.windows[3].focused
+    assert s.windows[3].workspace == .Some("2:media") && s.windows[3].output == .Some("HDMI-A-1")
+
+    s.apply_packet(.Frame {
+        kind: sway.EVENT_WINDOW
+        payload: r#"{"change":"new","container":{"id":14,"name":"htop","app_id":"foot","focused":false,"fullscreen_mode":0}}"#
+    })?
+    assert s.windows.len() == 5 && s.windows[4].id == 14
+
+    s.apply_packet(.Frame {
+        kind: sway.EVENT_WINDOW
+        payload: r#"{"change":"close","container":{"id":14,"name":"htop","app_id":"foot","focused":false}}"#
+    })?
+    assert s.windows.len() == 4
+}
+
+test "validated window command encoders produce injection-free frames" {
+    let f = sway.encode_focus_window(42)
+    assert std.bytes.load_u32_le(f, 10) == sway.RUN_COMMAND
+    assert std.bytes.to_str(f[14..])? == "[con_id=42] focus"
+
+    let c = sway.encode_close_window(42)
+    assert std.bytes.to_str(c[14..])? == "[con_id=42] kill"
+
+    let fs_on = sway.encode_fullscreen_window(42, true)
+    assert std.bytes.to_str(fs_on[14..])? == "[con_id=42] fullscreen enable"
+
+    let fs_off = sway.encode_fullscreen_window(42, false)
+    assert std.bytes.to_str(fs_off[14..])? == "[con_id=42] fullscreen disable"
+
+    let mv = sway.encode_move_window_to_workspace(42, 3)
+    assert std.bytes.to_str(mv[14..])? == "[con_id=42] move container to workspace number 3"
 }

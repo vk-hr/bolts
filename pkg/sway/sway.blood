@@ -47,6 +47,27 @@ pub fn encode_command(command: str) -> Vec<u8> {
     encode_frame(RUN_COMMAND, command)
 }
 
+/// Encodes a validated command to focus the container with `con_id`.
+pub fn encode_focus_window(con_id: u64) -> Vec<u8> {
+    encode_command("[con_id=$con_id] focus")
+}
+
+/// Encodes a validated command to close the container with `con_id`.
+pub fn encode_close_window(con_id: u64) -> Vec<u8> {
+    encode_command("[con_id=$con_id] kill")
+}
+
+/// Encodes a validated command to enable or disable fullscreen on the container with `con_id`.
+pub fn encode_fullscreen_window(con_id: u64, fullscreen: bool) -> Vec<u8> {
+    let mode = if fullscreen { "enable" } else { "disable" }
+    encode_command("[con_id=$con_id] fullscreen $mode")
+}
+
+/// Encodes a validated command to move the container with `con_id` to workspace `workspace_num`.
+pub fn encode_move_window_to_workspace(con_id: u64, workspace_num: i64) -> Vec<u8> {
+    encode_command("[con_id=$con_id] move container to workspace number $workspace_num")
+}
+
 pub fn encode_get_workspaces() -> Vec<u8> {
     encode_frame(GET_WORKSPACES, "")
 }
@@ -135,12 +156,16 @@ pub struct Workspace {
     pub urgent: bool = false
 }
 
-/// A focused Sway/i3 window (container).
+/// A Sway/i3 leaf window (container).
 @derive(std.Json, Eq, Show)
 pub struct Window {
     pub id: u64
-    pub name: Option<str>
-    pub app_id: Option<str>
+    pub name: Option<str> = .None
+    pub app_id: Option<str> = .None
+    pub focused: bool = false
+    pub fullscreen: bool = false
+    pub workspace: Option<str> = .None
+    pub output: Option<str> = .None
 }
 
 /// A `workspace` event payload.
@@ -158,6 +183,7 @@ pub struct WindowContainer {
     pub name: Option<str>
     pub app_id: Option<str>
     pub focused: bool = false
+    pub fullscreen_mode: u32 = 0
 }
 
 /// A `window` event payload.
@@ -175,6 +201,7 @@ priv struct TreeNode {
     name: Option<str>
     app_id: Option<str>
     focused: bool = false
+    fullscreen_mode: u32 = 0
     nodes: Vec<TreeNode> = []
     floating_nodes: Vec<TreeNode> = []
 }
@@ -184,30 +211,58 @@ pub fn decode_workspaces(payload: str) -> Vec<Workspace> fails { std.json.Bad } 
     std.json.decode<Vec<Workspace>>(payload)?
 }
 
-/// Decodes a `GET_TREE` JSON reply and extracts the focused window, if any.
-pub fn decode_focused_window_from_tree(payload: str) -> Option<Window> fails { std.json.Bad } {
+/// Decodes a `GET_TREE` JSON reply and extracts all leaf window containers.
+pub fn decode_windows_from_tree(payload: str) -> Vec<Window> fails { std.json.Bad } {
     let root = std.json.decode<TreeNode>(payload)?
-    find_focused_window(root)
+    let out: Vec<Window> = []
+    collect_windows(root, .None, .None, mut out)
+    out
 }
 
-priv fn find_focused_window(node: TreeNode) -> Option<Window> {
-    for child in node.nodes {
-        if find_focused_window(child) is .Some(w) { return .Some(w) }
-    }
-    for child in node.floating_nodes {
-        if find_focused_window(child) is .Some(w) { return .Some(w) }
-    }
-    if node.focused && (node.node_type == "con" || node.node_type == "floating_con") && node.nodes.is_empty() {
-        return .Some(Window { id: node.id, name: node.name.clone(), app_id: node.app_id.clone() })
+/// Decodes a `GET_TREE` JSON reply and extracts the focused window, if any.
+pub fn decode_focused_window_from_tree(payload: str) -> Option<Window> fails { std.json.Bad } {
+    let wins = decode_windows_from_tree(payload)?
+    for w in wins {
+        if w.focused { return .Some(w.clone()) }
     }
     .None
 }
 
-/// Workspaces and focused window kept up to date from replies and events.
+priv fn non_empty_opt(v: Option<str>) -> Option<str> {
+    if v is .Some(s) && !s.is_empty() { .Some(s.clone()) } else { .None }
+}
+
+priv fn collect_windows(node: TreeNode, output: Option<str>, workspace: Option<str>, mut out: Vec<Window>) {
+    let cur_output = if node.node_type == "output" { non_empty_opt(node.name) } else { output }
+    let cur_workspace = if node.node_type == "workspace" { non_empty_opt(node.name) } else { workspace }
+
+    if (node.node_type == "con" || node.node_type == "floating_con") && node.nodes.is_empty() && node.floating_nodes.is_empty() {
+        out.push(Window {
+            id: node.id
+            name: node.name.clone()
+            app_id: node.app_id.clone()
+            focused: node.focused
+            fullscreen: node.fullscreen_mode != 0
+            workspace: cur_workspace.clone()
+            output: cur_output.clone()
+        })
+        return
+    }
+
+    for child in node.nodes {
+        collect_windows(child, cur_output, cur_workspace, mut out)
+    }
+    for child in node.floating_nodes {
+        collect_windows(child, cur_output, cur_workspace, mut out)
+    }
+}
+
+/// Workspaces and windows kept up to date from replies and events.
 @derive(Eq, Show, Default)
 pub struct State {
     pub workspaces: Vec<Workspace> = []
     pub focused_window: Option<Window> = .None
+    pub windows: Vec<Window> = []
 }
 
 /// Applies a decoded [[Packet]] (replies to `GET_WORKSPACES`/`GET_TREE`, or `workspace`/`window` events).
@@ -224,7 +279,15 @@ pub fn State.apply_frame(mut s: State, kind: u32, payload: str) fails { std.json
     if kind == GET_WORKSPACES {
         s.workspaces = decode_workspaces(payload)?
     } else if kind == GET_TREE {
-        s.focused_window = decode_focused_window_from_tree(payload)?
+        let wins = decode_windows_from_tree(payload)?
+        s.focused_window = .None
+        for w in wins {
+            if w.focused {
+                s.focused_window = .Some(w.clone())
+                break
+            }
+        }
+        s.windows = move wins
     } else if kind == EVENT_WORKSPACE {
         let ev = std.json.decode<WorkspaceEvent>(payload)?
         s.apply_workspace_event(move ev)
@@ -296,21 +359,62 @@ pub fn State.apply_workspace_event(mut s: State, move event: WorkspaceEvent) {
     }
 }
 
+priv fn State.focused_workspace_location(s: State) -> (Option<str>, Option<str>) {
+    for ws in s.workspaces {
+        if ws.focused {
+            let ws_name: Option<str> = if !ws.name.is_empty() { .Some(ws.name.clone()) } else { .None }
+            let out: Option<str> = if !ws.output.is_empty() { .Some(ws.output.clone()) } else { .None }
+            return (ws_name, out)
+        }
+    }
+    (.None, .None)
+}
+
 /// Applies a decoded `window` event to state.
 pub fn State.apply_window_event(mut s: State, move event: WindowEvent) {
     let change = event.change.clone()
     let c = move event.container
-    if change == "focus" {
-        s.focused_window = .Some(Window { id: c.id, name: move c.name, app_id: move c.app_id })
-    } else if change == "title" {
-        if s.focused_window is .Some(w) && w.id == c.id {
-            s.focused_window = .Some(Window { id: c.id, name: move c.name, app_id: move c.app_id })
-        }
-    } else if change == "close" {
+    let fullscreen = c.fullscreen_mode != 0
+    if change == "close" {
+        s.windows.retain { w => w.id != c.id }
         if s.focused_window is .Some(w) && w.id == c.id {
             s.focused_window = .None
         }
-    } else if c.focused {
-        s.focused_window = .Some(Window { id: c.id, name: move c.name, app_id: move c.app_id })
+        return
+    }
+    let is_focus = change == "focus" || c.focused
+    if is_focus {
+        for w in mut s.windows { w.focused = false }
+    }
+    let (ws_fallback, out_fallback) = s.focused_workspace_location()
+    if s.windows.find_index({ w => w.id == c.id }) is .Some(i) {
+        s.windows[i].name = c.name.clone()
+        s.windows[i].app_id = c.app_id.clone()
+        s.windows[i].fullscreen = fullscreen
+        if is_focus {
+            s.windows[i].focused = true
+        } else if change != "title" && change != "fullscreen_mode" && change != "urgent" && change != "mark" {
+            s.windows[i].focused = c.focused
+        }
+        let updated = s.windows[i].clone()
+        if is_focus || (s.focused_window is .Some(w) && w.id == c.id) {
+            s.focused_window = .Some(move updated)
+        }
+    } else {
+        let win = Window {
+            id: c.id
+            name: c.name.clone()
+            app_id: c.app_id.clone()
+            focused: is_focus
+            fullscreen
+            workspace: ws_fallback
+            output: out_fallback
+        }
+        if change == "new" || is_focus {
+            s.windows.push(win.clone())
+        }
+        if is_focus || (s.focused_window is .Some(w) && w.id == c.id) {
+            s.focused_window = .Some(move win)
+        }
     }
 }

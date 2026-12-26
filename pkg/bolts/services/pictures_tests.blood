@@ -86,3 +86,58 @@ test "there are 256 pictures at most" {
     let _ = p.show(["256"])
     assert p.load(true) == ["256"] && p.show(["256"]) == ([1], [])
 }
+
+test "pinned preview slots survive end/renew, never collide with icons, and cap at 8" {
+    let p = Pictures.new()
+    // Pin a preview and verify idempotency.
+    let .Some(id1) = p.pin_preview("output:DP-1") else { assert false; return }
+    assert id1 >= 1 && id1 <= 256
+    assert p.pin_preview("output:DP-1") == .Some(id1)
+
+    // Icons allocated across rounds never collide with pinned preview IDs and end() never evicts them.
+    let _ = p.show(["a", "b"])
+    let _ = p.load(true)
+    let (shown, freed) = p.show(["a", "b"])
+    assert freed == []
+    assert !shown.contains(id1)
+
+    // Empty round + renew(true) frees icons, never pinned previews.
+    p.renew(true)
+    let (_, freed2) = p.show([])
+    assert !freed2.contains(id1)
+    assert p.pin_preview("output:DP-1") == .Some(id1)
+
+    // Pin up to MAX_PINNED_PREVIEWS (8) total slots; 9th distinct key is refused.
+    let pinned_ids: Vec<u32> = [id1]
+    for i in 1..MAX_PINNED_PREVIEWS {
+        let .Some(pid) = p.pin_preview("win:$i") else { assert false; return }
+        assert !pinned_ids.contains(pid)
+        pinned_ids.push(pid)
+    }
+    assert p.pin_preview("win:overflow") is .None
+
+    // With 8 previews pinned, at most 248 icons fit in the shared 1..=256 pool with zero collisions.
+    let names = ["icon-$i" for i in 0..260u64]
+    let _ = p.show(names)
+    let _ = p.load(true)
+    let (icon_ids, _) = p.show(names)
+    assert icon_ids.count({ id => id != 0 }) == 248
+    for pid in pinned_ids {
+        assert !icon_ids.contains(pid)
+    }
+
+    // Unpinning a slot frees it for a new preview and for the shared pool.
+    let _ = p.show([])
+    p.unpin_preview("win:1")
+    p.unpin_preview("nonexistent") // safe no-op
+    assert p.pin_preview("win:replacement") is .Some(_)
+}
+
+test "pin_preview returns None when all 256 slots are occupied by icons" {
+    let p = Pictures.new()
+    let names = ["$i" for i in 0..256u64]
+    let _ = p.show(names)
+    let _ = p.load(true)
+    let _ = p.show(names)
+    assert p.pin_preview("output:eDP-1") is .None
+}

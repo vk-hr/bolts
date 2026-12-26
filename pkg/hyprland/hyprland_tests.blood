@@ -127,3 +127,160 @@ test "state tracks workspaces and active window across socket1 and socket2" {
     assert s.focused_monitor == .Some("HDMI-A-1")
     assert s.workspaces[1].focused
 }
+
+test "j/clients and j/devices encoders and decoders" {
+    assert hyprland.encode_clients() == "j/clients"
+    assert hyprland.encode_devices() == "j/devices"
+
+    let clients_json = r#"[{
+        "address": "0x55a1bc0",
+        "mapped": true,
+        "hidden": false,
+        "at": [10, 40],
+        "size": [1900, 1030],
+        "workspace": {"id": 2, "name": "2:code"},
+        "floating": false,
+        "pseudo": true,
+        "monitor": 0,
+        "class": "foot",
+        "title": "nvim - wm.blood",
+        "initialClass": "foot",
+        "initialTitle": "foot",
+        "pid": 12345,
+        "xwayland": false,
+        "pinned": true,
+        "fullscreen": 2,
+        "fullscreenClient": 1,
+        "grouped": ["0x55a1bc0", "0x55a1bd0"],
+        "focusHistoryID": 0
+    }]"#
+    let clients = hyprland.decode_clients(clients_json)?
+    assert clients.len() == 1
+    assert clients[0] == hyprland.Client {
+        address: "0x55a1bc0"
+        mapped: true
+        hidden: false
+        at: [10, 40]
+        size: [1900, 1030]
+        workspace: hyprland.MonitorWorkspace { id: 2, name: "2:code" }
+        floating: false
+        pseudo: true
+        monitor: 0
+        class: "foot"
+        title: "nvim - wm.blood"
+        initial_class: "foot"
+        initial_title: "foot"
+        pid: 12345
+        xwayland: false
+        pinned: true
+        fullscreen: 2
+        fullscreen_client: 1
+        grouped: ["0x55a1bc0", "0x55a1bd0"]
+        focus_history_id: 0
+    }
+
+    let devices_json = r#"{"keyboards":[{"name":"virtual","active_keymap":"English (US)","main":false},{"name":"main-kb","active_keymap":"German (nodeadkeys)","main":true}]}"#
+    assert hyprland.decode_active_keymap(devices_json)? == .Some("German (nodeadkeys)")
+
+    let fallback_json = r#"{"keyboards":[{"name":"kb0","active_keymap":"English (US)"}]}"#
+    assert hyprland.decode_active_keymap(fallback_json)? == .Some("English (US)")
+    assert hyprland.decode_active_keymap(r#"{"keyboards":[]}"#)? is .None
+}
+
+test "validated dispatchers and address checks reject injection attempts" {
+    assert hyprland.is_valid_address("0x0")
+    assert hyprland.is_valid_address("0x55a1Bc0DeF123456")
+    assert !hyprland.is_valid_address("")
+    assert !hyprland.is_valid_address("0x")
+    assert !hyprland.is_valid_address("55a1bc0")
+    assert !hyprland.is_valid_address("0X55a1bc0")
+    assert !hyprland.is_valid_address("0x1234567890abcdef0") // 17 hex digits > 16
+    assert !hyprland.is_valid_address("0x55a1bc0;exec pwn")
+    assert !hyprland.is_valid_address("0x55g1")
+
+    assert hyprland.encode_dispatch("focuswindow", "address:0x55a1bc0") == .Some("dispatch focuswindow address:0x55a1bc0")
+    assert hyprland.encode_dispatch("killactive", "") == .Some("dispatch killactive")
+    assert hyprland.encode_dispatch("", "1") is .None
+    assert hyprland.encode_dispatch("bad dispatcher", "1") is .None
+    assert hyprland.encode_dispatch("exec;evil", "1") is .None
+    assert hyprland.encode_dispatch("focuswindow", "address:0x1;exec pwn") is .None
+    assert hyprland.encode_dispatch("focuswindow", "address:0x1\nexec pwn") is .None
+    assert hyprland.encode_dispatch("focuswindow", "address:0x1\rexec pwn") is .None
+    let nul_arg = std.bytes.Bytes.new()
+    nul_arg.push_str("address:0x1")
+    nul_arg.push_byte(0)
+    assert hyprland.encode_dispatch("focuswindow", std.bytes.to_str(nul_arg.view_of())?) is .None
+
+    assert hyprland.encode_focus_window("0x55a1bc0") == .Some("dispatch focuswindow address:0x55a1bc0")
+    assert hyprland.encode_close_window("0x55a1bc0") == .Some("dispatch closewindow address:0x55a1bc0")
+    assert hyprland.encode_move_window_to_workspace_silent("0x55a1bc0", 3) == .Some("dispatch movetoworkspacesilent 3,address:0x55a1bc0")
+    assert hyprland.encode_fullscreen(0) == .Some("dispatch fullscreen 0")
+    assert hyprland.encode_fullscreen(1) == .Some("dispatch fullscreen 1")
+    assert hyprland.encode_fullscreen(2) is .None
+    assert hyprland.encode_fullscreen(-1) is .None
+
+    assert hyprland.encode_focus_window("55a1bc0") is .None
+    assert hyprland.encode_close_window("0x1;kill") is .None
+    assert hyprland.encode_move_window_to_workspace_silent("invalid", 3) is .None
+}
+
+test "socket2 client and keyboard layout events update hyprland.State" {
+    let stream = "openwindow>>55a1bc0,2,foot,Editor, Main\nwindowtitlev2>>55a1bc0,New, Title\nmovewindowv2>>55a1bc0,3,3:dev\nchangefloatingmode>>55a1bc0,1\npin>>55a1bc0,1\nactivewindowv2>>55a1bc0\nfullscreen>>1\nactivelayout>>at-translated-set-2-keyboard,English (US, intl.)\nfullscreen>>0\nclosewindow>>55a1bc0\n"
+    let whole = read_all(stream, stream.len())
+    assert whole == [
+        .Event { event: .OpenWindow { address: "55a1bc0", workspace_name: "2", class: "foot", title: "Editor, Main" } }
+        .Event { event: .WindowTitleV2 { address: "55a1bc0", title: "New, Title" } }
+        .Event { event: .MoveWindowV2 { address: "55a1bc0", workspace_id: 3, workspace_name: "3:dev" } }
+        .Event { event: .ChangeFloatingMode { address: "55a1bc0", floating: true } }
+        .Event { event: .Pin { address: "55a1bc0", pinned: true } }
+        .Event { event: .ActiveWindowV2 { address: "55a1bc0" } }
+        .Event { event: .Fullscreen { active: true } }
+        .Event { event: .ActiveLayout { keyboard: "at-translated-set-2-keyboard", layout: "English (US, intl.)" } }
+        .Event { event: .Fullscreen { active: false } }
+        .Event { event: .CloseWindow { address: "55a1bc0" } }
+    ]
+    assert read_all(stream, 7) == whole
+
+    // Reject malformed new events cleanly.
+    let bad = "openwindow>>only,two\nmovewindowv2>>abc,notnum,name\nchangefloatingmode>>abc,2\nfullscreen>>maybe\npin>>abc,x\n"
+    let bad_msgs = read_all(bad, 64)
+    assert bad_msgs.len() == 5
+    for m in bad_msgs { assert m is .Invalid }
+
+    // Apply lifecycle to State.
+    let s = hyprland.State {}
+    s.apply_active_layout(.Some("English (US)"))
+    assert s.active_layout == .Some("English (US)")
+
+    s.apply(.OpenWindow { address: "55a1bc0", workspace_name: "2", class: "foot", title: "Editor, Main" })
+    assert s.clients.len() == 1
+    assert s.clients[0].address == "0x55a1bc0"
+    assert s.clients[0].workspace == hyprland.MonitorWorkspace { id: 2, name: "2" }
+    assert s.clients[0].title == "Editor, Main" && s.clients[0].mapped
+
+    s.apply(.WindowTitleV2 { address: "55a1bc0", title: "Renamed" })
+    assert s.clients[0].title == "Renamed"
+
+    s.apply(.MoveWindowV2 { address: "55a1bc0", workspace_id: 3, workspace_name: "3:dev" })
+    assert s.clients[0].workspace == hyprland.MonitorWorkspace { id: 3, name: "3:dev" }
+
+    s.apply(.ChangeFloatingMode { address: "55a1bc0", floating: true })
+    assert s.clients[0].floating
+
+    s.apply(.Pin { address: "55a1bc0", pinned: true })
+    assert s.clients[0].pinned
+
+    s.apply(.ActiveWindowV2 { address: "55a1bc0" })
+    s.apply(.Fullscreen { active: true })
+    assert s.clients[0].fullscreen == 1
+
+    s.apply(.Fullscreen { active: false })
+    assert s.clients[0].fullscreen == 0
+
+    s.apply(.ActiveLayout { keyboard: "at-translated-set-2-keyboard", layout: "German" })
+    assert s.active_layout == .Some("German")
+
+    s.apply(.CloseWindow { address: "55a1bc0" })
+    assert s.clients.is_empty()
+    assert s.active_window is .None
+}

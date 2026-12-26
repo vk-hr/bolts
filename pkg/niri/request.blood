@@ -8,6 +8,14 @@ pub enum Request {
     EventStream
     /// Focus the workspace with this `id`, not `idx`.
     FocusWorkspace { id: u64 }
+    /// Focus the window with this `id`.
+    FocusWindow { id: u64 }
+    /// Close the window with this `id`.
+    CloseWindow { id: u64 }
+    /// Toggle fullscreen on the window with this `id`.
+    FullscreenWindow { id: u64 }
+    /// Move the window with `window_id` to the workspace with `workspace_id`.
+    MoveWindowToWorkspace { window_id: u64, workspace_id: u64 }
 }
 
 /// The bytes to send, with the newline that ends a request.
@@ -15,6 +23,10 @@ pub fn Request.encode(r: Request) -> str {
     match r {
         .EventStream => "\"EventStream\"\n"
         .FocusWorkspace { id } => "{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Id\":$id}}}}\n"
+        .FocusWindow { id } => "{\"Action\":{\"FocusWindow\":{\"id\":$id}}}\n"
+        .CloseWindow { id } => "{\"Action\":{\"CloseWindow\":{\"id\":$id}}}\n"
+        .FullscreenWindow { id } => "{\"Action\":{\"FullscreenWindow\":{\"id\":$id}}}\n"
+        .MoveWindowToWorkspace { window_id, workspace_id } => "{\"Action\":{\"MoveWindowToWorkspace\":{\"window_id\":$window_id,\"reference\":{\"Id\":$workspace_id},\"focus\":false}}}\n"
     }
 }
 
