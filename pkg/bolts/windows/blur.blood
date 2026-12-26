@@ -1,0 +1,209 @@
+/// Compositor background blur (`ext_background_effect_v1` with `org_kde_kwin_blur` fallback).
+namespace bolts.windows
+
+/// Compositor globals relevant to background blur.
+@derive(Copy, Eq, Show)
+pub struct BlurSupport {
+    pub compositor: wayland.protocols.WlCompositor
+    pub ext_manager: Option<wayland.protocols.ExtBackgroundEffectManagerV1> = .None
+    /// Whether the compositor currently advertises `ExtBackgroundEffectManagerV1.Capability.BLUR`.
+    pub ext_blur_capable: bool = false
+    pub kde_manager: Option<wayland.protocols.OrgKdeKwinBlurManager> = .None
+}
+
+/// Updates `ext_blur_capable` from an `ext_background_effect_manager_v1` event.
+/// Returns whether the blur capability changed.
+pub fn BlurSupport.handle_event(mut s: BlurSupport, e: wayland.Event) -> bool {
+    let .Some(mgr) = s.ext_manager else { return false }
+    let .Some(.Capabilities { flags }) = mgr.event(e) else { return false }
+    let capable = flags.has(wayland.protocols.ExtBackgroundEffectManagerV1.Capability.BLUR)
+    if s.ext_blur_capable == capable { return false }
+    s.ext_blur_capable = capable
+    true
+}
+
+/// Active compositor blur object attached to a `wl_surface`.
+@derive(Copy, Eq, Show)
+pub enum BlurHandle {
+    /// `ext_background_effect_v1` (preferred when `ext_blur_capable` is true).
+    /// `full_size` records the last `(width, height)` applied for `BlurMode.Full` so resizes can
+    /// update the `wl_region` (`set_blur_region(None)` disables blur in this protocol).
+    Ext { surface: wayland.protocols.ExtBackgroundEffectSurfaceV1, full_size: Option<bolts.gfx.Size> }
+    /// `org_kde_kwin_blur` fallback (`set_region(None)` blurs the entire surface).
+    Kde { blur: wayland.protocols.OrgKdeKwinBlur, full: bool }
+}
+
+/// Applies `mode` to `wl_surface`, creating, updating, or destroying `handle` as needed.
+///
+/// - Prefers `ext_background_effect_v1` when `support.ext_manager` is present and
+///   `support.ext_blur_capable` is true. Because `set_blur_region(None)` disables blur in
+///   `ext_background_effect_v1`, `BlurMode.Full` passes a `wl_region` covering `(0, 0, width,
+///   height)` and must be re-applied whenever the surface size changes.
+/// - Falls back to `org_kde_kwin_blur` when `support.kde_manager` is present (`set_region(None)`
+///   blurs the whole surface, followed by `commit()`).
+/// - Returns whether double-buffered surface state changed (requiring a `wl_surface.commit`).
+pub fn apply_blur<B: wayland.Backend>(
+    support: BlurSupport
+    wl_surface: wayland.protocols.WlSurface
+    mut handle: Option<BlurHandle>
+    mode: BlurMode
+    size: Option<bolts.gfx.Size>
+    mut conn: B
+) -> bool fails { wayland.Error } {
+    if mode is .Off {
+        return clear_blur(support, wl_surface, mut handle, mut conn)?
+    }
+    if support.ext_manager is .Some(ext_mgr) && support.ext_blur_capable {
+        return apply_ext_blur(support, ext_mgr, wl_surface, mut handle, mode, size, mut conn)?
+    }
+    let cleared = false
+    if handle is .Some(.Ext { surface, .. }) {
+        surface.destroy(mut conn)?
+        handle = .None
+        cleared = true
+    }
+    if support.kde_manager is .Some(kde_mgr) {
+        return apply_kde_blur(support.compositor, kde_mgr, wl_surface, mut handle, mode, mut conn)? || cleared
+    }
+    cleared
+}
+
+/// Re-applies full-surface blur after a surface resize. Only sends protocol requests when
+/// `ext_background_effect_v1` is active for `BlurMode.Full` and the size changed.
+pub fn resize_blur<B: wayland.Backend>(
+    support: BlurSupport
+    wl_surface: wayland.protocols.WlSurface
+    mut handle: Option<BlurHandle>
+    mode: BlurMode
+    size: bolts.gfx.Size
+    mut conn: B
+) -> bool fails { wayland.Error } {
+    if mode is .Full { apply_blur(support, wl_surface, mut handle, .Full, .Some(size), mut conn)? }
+    else { false }
+}
+
+/// Destroys an active [[BlurHandle]] (used when closing a window).
+pub fn destroy_blur<B: wayland.Backend>(handle: BlurHandle, mut conn: B) fails { wayland.Error } {
+    match handle {
+        .Ext { surface, .. } => surface.destroy(mut conn)?
+        .Kde { blur, .. } => blur.release(mut conn)?
+    }
+}
+
+/// Destroys an active [[BlurHandle]], ignoring connection/protocol teardown errors (for `Windows.close`).
+pub fn destroy_blur_quiet<B: wayland.Backend>(handle: BlurHandle, mut conn: B) {
+    let _ = try { destroy_blur(handle, mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
+}
+
+priv fn clear_blur<B: wayland.Backend>(
+    support: BlurSupport
+    wl_surface: wayland.protocols.WlSurface
+    mut handle: Option<BlurHandle>
+    mut conn: B
+) -> bool fails { wayland.Error } {
+    let .Some(h) = std.mem.replace(mut handle, .None) else { return false }
+    match h {
+        .Ext { surface, .. } => surface.destroy(mut conn)?
+        .Kde { blur, .. } => {
+            blur.release(mut conn)?
+            if support.kde_manager is .Some(kde_mgr) { kde_mgr.unset(mut conn, wl_surface)? }
+        }
+    }
+    true
+}
+
+priv fn apply_ext_blur<B: wayland.Backend>(
+    support: BlurSupport
+    ext_mgr: wayland.protocols.ExtBackgroundEffectManagerV1
+    wl_surface: wayland.protocols.WlSurface
+    mut handle: Option<BlurHandle>
+    mode: BlurMode
+    size: Option<bolts.gfx.Size>
+    mut conn: B
+) -> bool fails { wayland.Error } {
+    let cleared = false
+    if handle is .Some(.Kde { blur, .. }) {
+        blur.release(mut conn)?
+        if support.kde_manager is .Some(kde_mgr) { kde_mgr.unset(mut conn, wl_surface)? }
+        handle = .None
+        cleared = true
+    }
+    match mode {
+        .Full => {
+            let valid_size: Option<bolts.gfx.Size> = match size {
+                .Some(sz) => if sz.width > 0 && sz.height > 0 { .Some(sz) } else { .None }
+                .None => .None
+            }
+            let .Some(sz) = valid_size else {
+                if handle is .Some(.Ext { surface, full_size: .Some(_) }) {
+                    surface.set_blur_region(mut conn, .None)?
+                    handle = .Some(.Ext { surface, full_size: .None })
+                    return true
+                }
+                return cleared
+            }
+            if handle is .Some(.Ext { full_size: .Some(prev), .. }) && prev == sz { return cleared }
+            let ext_surf = match handle {
+                .Some(.Ext { surface, .. }) => surface
+                _ => ext_mgr.get_background_effect(mut conn, wl_surface)?
+            }
+            let rect = Rect { x: 0, y: 0, width: sz.width, height: sz.height }
+            let reg = build_region(support.compositor, [rect], mut conn)?
+            ext_surf.set_blur_region(mut conn, .Some(reg))?
+            reg.destroy(mut conn)?
+            handle = .Some(.Ext { surface: ext_surf, full_size: .Some(sz) })
+            true
+        }
+        .Regions(rects) => {
+            let ext_surf = match handle {
+                .Some(.Ext { surface, .. }) => surface
+                _ => ext_mgr.get_background_effect(mut conn, wl_surface)?
+            }
+            let reg = build_region(support.compositor, rects, mut conn)?
+            ext_surf.set_blur_region(mut conn, .Some(reg))?
+            reg.destroy(mut conn)?
+            handle = .Some(.Ext { surface: ext_surf, full_size: .None })
+            true
+        }
+        .Off => cleared
+    }
+}
+
+priv fn apply_kde_blur<B: wayland.Backend>(
+    compositor: wayland.protocols.WlCompositor
+    kde_mgr: wayland.protocols.OrgKdeKwinBlurManager
+    wl_surface: wayland.protocols.WlSurface
+    mut handle: Option<BlurHandle>
+    mode: BlurMode
+    mut conn: B
+) -> bool fails { wayland.Error } {
+    match mode {
+        .Full => {
+            if handle is .Some(.Kde { full: true, .. }) { return false }
+            let kde_blur = match handle {
+                .Some(.Kde { blur, .. }) => blur
+                _ => kde_mgr.create(mut conn, wl_surface)?
+            }
+            kde_blur.set_region(mut conn, .None)?
+            kde_blur.commit(mut conn)?
+            handle = .Some(.Kde { blur: kde_blur, full: true })
+            true
+        }
+        .Regions(rects) => {
+            let kde_blur = match handle {
+                .Some(.Kde { blur, .. }) => blur
+                _ => kde_mgr.create(mut conn, wl_surface)?
+            }
+            let reg = build_region(compositor, rects, mut conn)?
+            kde_blur.set_region(mut conn, .Some(reg))?
+            kde_blur.commit(mut conn)?
+            reg.destroy(mut conn)?
+            handle = .Some(.Kde { blur: kde_blur, full: false })
+            true
+        }
+        .Off => false
+    }
+}
