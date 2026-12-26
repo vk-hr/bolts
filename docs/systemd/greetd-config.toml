@@ -1,0 +1,26 @@
+# Example /etc/greetd/config.toml for running `bolts greeter`.
+#
+# Install to /etc/greetd/config.toml (root:root, mode 0644) and enable greetd:
+#   systemctl enable --now greetd.service
+#
+# Ensure the `greeter` user exists and has access to video/input/seatd (or logind).
+# See docs/greeter.md for details and NixOS `services.greetd` configuration.
+
+[terminal]
+# The VT to run the greeter on. Can be "next", "current", or a number like 1.
+vt = 1
+
+[default_session]
+# Recommended kiosk setup: `cage` hosts a single fullscreen xdg_toplevel window,
+# and `bolts greeter` automatically falls back to `xdg_wm_base` when
+# `zwlr_layer_shell_v1` is not advertised.
+command = "cage -s -- bolts greeter"
+
+# Alternative: run inside a layer-shell compositor (uses zwlr_layer_shell_v1
+# fullscreen Overlay surfaces per output, with multi-monitor hotplug support):
+# command = "sway --config /etc/greetd/sway-config"
+# where /etc/greetd/sway-config runs:
+#   exec "bolts greeter; swaymsg exit"
+
+# Unprivileged system user that runs the greeter UI (never root).
+user = "greeter"

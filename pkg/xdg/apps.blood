@@ -29,6 +29,7 @@ pub struct App {
     pub startup_notify: bool = false
     pub only_show_in: Vec<str> = []
     pub not_show_in: Vec<str> = []
+    pub desktop_names: Vec<str> = []
     pub categories: Vec<str> = []
     pub keywords: Vec<str> = []
 }
@@ -95,6 +96,7 @@ pub fn parse(text: str, id: str, file_path: str) -> Option<App> {
             "StartupNotify" => app.startup_notify = value == "true"
             "OnlyShowIn" => app.only_show_in = parse_list(value)
             "NotShowIn" => app.not_show_in = parse_list(value)
+            "DesktopNames" => app.desktop_names = parse_list(value)
             "Categories" => app.categories = parse_list(value)
             "Keywords" => app.keywords = parse_list(value)
             _ => ()

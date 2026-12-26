@@ -1,0 +1,215 @@
+/// Low-level libc helpers for keymap shared memory, secret wiping, polling, and non-blocking
+/// Unix socket I/O for `greetd`.
+namespace bolts.greeter
+
+priv const PROT_READ: i32 = 1
+priv const MAP_PRIVATE: i32 = 2
+priv const MAP_FAILED: u64 = 0xffffffffffffffff
+priv const SEEK_END: i32 = 2
+/// Maximum keymap size we will map (4 MiB).
+priv const MAX_KEYMAP_BYTES: u32 = 4_194_304
+/// Linux `sockaddr_un.sun_path` limit (108 bytes including NUL terminator).
+pub const MAX_UNIX_PATH_LEN: u64 = 108
+
+priv const MSG_DONTWAIT: i32 = 0x40
+priv const MSG_NOSIGNAL: i32 = 0x4000
+priv const RECV_CHUNK_BYTES: u64 = 8192
+
+/// Libc `mmap`/`munmap`/`lseek`/`memcpy`/`close`/`poll`/`recv`/`send`/`explicit_bzero` service.
+pub extern service Native {
+    priv fn mmap(addr: u64, length: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    priv fn munmap(addr: u64, length: u64) -> i32 = "munmap"
+    priv fn lseek(fd: i32, offset: i64, whence: i32) -> i64 = "lseek"
+    priv fn read_bytes(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
+    priv fn close(fd: i32) -> i32 = "close"
+    priv fn poll(@ptr mut fds: [u32], n: u64, timeout_ms: i32) -> i32 = "poll"
+    priv fn recv(fd: i32, mut to: [u8], flags: i32) -> i64 = "recv"
+    priv fn send(fd: i32, from: [u8], flags: i32) -> i64 = "send"
+    priv fn explicit_bzero(@ptr mut buf: [u8], len: u64) = "explicit_bzero"
+}
+
+/// Overwrites `buf` with zeroes using `explicit_bzero` so sensitive bytes do not linger in memory.
+pub fn wipe_bytes(mut buf: [u8]) needs { Native } {
+    let len = buf.len()
+    if len == 0 { return }
+    Native.explicit_bzero(mut buf, len)
+}
+
+/// Maps `fd` with `MAP_PRIVATE`, copies `size` bytes, unmaps, and closes `fd`.
+/// Rejects empty, oversized (> 4 MiB), or truncated descriptors.
+pub fn read_keymap_fd(fd: i32, size: u32) -> Option<Vec<u8>> needs { Native } {
+    defer { let _ = Native.close(fd) }
+    if size == 0 || size > MAX_KEYMAP_BYTES { return .None }
+    let len = size.to_u64()
+    let actual = Native.lseek(fd, 0, SEEK_END)
+    if actual < len.to_i64() { return .None }
+    let ptr = Native.mmap(0, len, PROT_READ, MAP_PRIVATE, fd, 0)
+    if ptr == 0 || ptr == MAP_FAILED { return .None }
+    let out: Vec<u8> = [0 for _ in 0..len]
+    let _ = Native.read_bytes(mut out, ptr, len)
+    let _ = Native.munmap(ptr, len)
+    .Some(move out)
+}
+
+/// Validates a `$GREETD_SOCK` path: absolute, `< 108` bytes, and free of NUL or ASCII control bytes.
+pub fn validate_socket_path(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") || path.len() >= MAX_UNIX_PATH_LEN {
+        return false
+    }
+    let raw: [u8] = path
+    for b in raw {
+        if b < 0x20 || b == 0x7f { return false }
+    }
+    true
+}
+
+/// A descriptor to wait for in [[poll_fds]].
+@derive(Copy)
+pub struct PollWait {
+    pub fd: i32
+    pub write: bool = false
+}
+
+/// Readiness flags returned per descriptor by [[poll_fds]].
+@derive(Copy, Eq, Show)
+pub struct PollReady {
+    pub read: bool = false
+    pub write: bool = false
+    pub hangup: bool = false
+}
+
+/// Waits until one of `fds` is readable, writable (when requested), or has ended.
+pub fn poll_fds(fds: [PollWait], timeout_ms: i32) -> Vec<PollReady> needs { Native } {
+    // struct pollfd { int fd; short events, revents; }, with POLLIN=1, POLLOUT=4, POLLERR=8, POLLHUP=16, POLLNVAL=32.
+    let polled: Vec<u32> = []
+    for w in fds {
+        polled.push(w.fd.to_u32())
+        polled.push(if w.write { 5 } else { 1 })
+    }
+    if Native.poll(mut polled, fds.len(), timeout_ms) <= 0 {
+        return [PollReady {} for _ in fds]
+    }
+    let out: Vec<PollReady> = []
+    for i in 0..fds.len() {
+        let rev = polled[i * 2 + 1] >> 16
+        out.push(PollReady {
+            read: (rev & (1 | 8 | 16 | 32)) != 0
+            write: (rev & 4) != 0
+            hangup: (rev & (8 | 16 | 32)) != 0
+        })
+    }
+    out
+}
+
+/// Result of a non-blocking socket read attempt.
+@derive(Copy, Eq, Show)
+pub enum RecvOutcome {
+    Data
+    WouldBlock
+    Closed
+}
+
+/// Non-blocking Unix domain socket connection to `greetd`.
+///
+/// Outgoing buffers are wiped with `explicit_bzero` as soon as bytes are sent and on close.
+pub struct UnixSocket {
+    priv fd: i32 = -1
+    priv out: Vec<u8> = []
+    priv out_off: u64 = 0
+}
+
+/// Connects non-blockingly to a validated Unix domain socket path.
+pub fn UnixSocket.connect(path: str) -> Result<UnixSocket, str> needs { std.os.Libc } {
+    if !validate_socket_path(path) {
+        return .Err("invalid Unix socket path (must be absolute, < 108 bytes, and contain no control characters)")
+    }
+    let owned = std.os.unix_connect_nonblocking(path) catch {
+        std.os.Errno { code } => return .Err(std.sys.io_of(code, path).kind.message())
+    }
+    .Ok(UnixSocket { fd: std.os.into_raw(move owned), out: [], out_off: 0 })
+}
+
+pub fn UnixSocket.is_open(s: UnixSocket) -> bool { s.fd >= 0 }
+
+pub fn UnixSocket.poll_fd(s: UnixSocket) -> i32 { s.fd }
+
+pub fn UnixSocket.wants_write(s: UnixSocket) -> bool {
+    s.fd >= 0 && s.out_off < s.out.len()
+}
+
+/// Sends `frame` non-blockingly (queueing any remainder for `POLLOUT`), and immediately wipes
+/// `frame` with `explicit_bzero` before returning.
+pub fn UnixSocket.send_frame(mut s: UnixSocket, mut frame: Vec<u8>) -> bool needs { Native } {
+    defer wipe_bytes(mut frame)
+    if s.fd < 0 { return false }
+
+    let start: u64 = 0
+    if s.out_off >= s.out.len() {
+        // Fast path: write directly from `frame` and wipe each sent slice immediately.
+        while start < frame.len() {
+            let n = Native.send(s.fd, frame[start..frame.len()], MSG_NOSIGNAL | MSG_DONTWAIT)
+            if n > 0 {
+                let next = start + n.to_u64()
+                wipe_bytes(mut frame.items.slice_mut(start, next))
+                start = next
+            } else {
+                break
+            }
+        }
+    }
+    if start < frame.len() {
+        for i in start..frame.len() {
+            s.out.push(frame[i])
+        }
+        let _ = s.flush()
+    }
+    true
+}
+
+/// Flushes queued outgoing bytes non-blockingly, wiping every sent byte via `explicit_bzero`.
+pub fn UnixSocket.flush(mut s: UnixSocket) -> bool needs { Native } {
+    if s.fd < 0 { return false }
+    while s.out_off < s.out.len() {
+        let n = Native.send(s.fd, s.out[s.out_off..s.out.len()], MSG_NOSIGNAL | MSG_DONTWAIT)
+        if n > 0 {
+            let next = s.out_off + n.to_u64()
+            wipe_bytes(mut s.out.items.slice_mut(s.out_off, next))
+            s.out_off = next
+        } else {
+            break
+        }
+    }
+    if s.out_off >= s.out.len() {
+        wipe_bytes(mut s.out)
+        s.out.clear()
+        s.out_off = 0
+    }
+    true
+}
+
+/// Reads available bytes non-blockingly via `recv(..., MSG_DONTWAIT)` into `into`.
+/// Pass `hangup = true` when `poll` reported `POLLHUP`/`POLLERR` on this descriptor.
+pub fn UnixSocket.recv_into(mut s: UnixSocket, mut into: std.bytes.Bytes, hangup: bool = false) -> RecvOutcome needs { Native } {
+    if s.fd < 0 { return .Closed }
+    let chunk: Vec<u8> = [0 for _ in 0..RECV_CHUNK_BYTES]
+    let n = Native.recv(s.fd, mut chunk, MSG_DONTWAIT)
+    if n > 0 {
+        into.push_bytes(chunk.view_of()[0..n.to_u64()])
+        .Data
+    } else if n == 0 || hangup {
+        .Closed
+    } else {
+        .WouldBlock
+    }
+}
+
+/// Wipes any unsent outgoing buffer with `explicit_bzero` and closes the socket descriptor.
+pub fn UnixSocket.close(mut s: UnixSocket) needs { Native } {
+    wipe_bytes(mut s.out)
+    s.out.clear()
+    s.out_off = 0
+    if s.fd >= 0 {
+        let _ = Native.close(s.fd)
+        s.fd = -1
+    }
+}

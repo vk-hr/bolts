@@ -1,0 +1,316 @@
+/// Greeter login card layout, clickable hit regions, and GPU frame generation using `ui` and
+/// `bolts.settings`.
+namespace bolts.greeter
+
+/// Image slot used for an optional background wallpaper.
+pub const BG_IMAGE_ID: u32 = 1
+/// Maximum number of masked bullet dots shown inside a secret prompt field.
+pub const MAX_VISIBLE_BULLETS: u64 = 32
+/// Font face slot registered when `theme.font` is set.
+pub const THEME_FACE: u8 = ui.FACE_USER
+
+priv const ALIGN_CENTER: u8 = 1
+
+/// Clickable UI targets inside the login card.
+@derive(Eq, Show, Copy)
+pub enum HitTarget {
+    None
+    SessionPrev
+    SessionNext
+    InputField
+    SubmitButton
+}
+
+/// Interactive hit-test rectangles produced alongside each rendered frame.
+@derive(Copy)
+pub struct HitRects {
+    pub session_prev: ui.Rect
+    pub session_next: ui.Rect
+    pub input_field: ui.Rect
+    pub submit_button: ui.Rect
+}
+
+pub fn HitRects.empty() -> HitRects {
+    HitRects {
+        session_prev: ui.Rect.zero()
+        session_next: ui.Rect.zero()
+        input_field: ui.Rect.zero()
+        submit_button: ui.Rect.zero()
+    }
+}
+
+/// Resolves a pointer click `(x, y)` in logical surface coordinates to a [[HitTarget]].
+pub fn HitRects.hit(h: HitRects, x: f32, y: f32) -> HitTarget {
+    if h.session_prev.contains(x, y) { return .SessionPrev }
+    if h.session_next.contains(x, y) { return .SessionNext }
+    if h.input_field.contains(x, y) { return .InputField }
+    if h.submit_button.contains(x, y) { return .SubmitButton }
+    .None
+}
+
+/// Pure view model for rendering one greeter frame. Secret bytes are never placed in `View`.
+@derive(Eq, Show)
+pub struct View {
+    pub time_text: str
+    pub session_name: str
+    pub session_count: u64
+    pub prompt_label: str
+    pub input_text: str
+    pub secret_bullets: u64
+    pub is_secret: bool
+    pub is_busy: bool
+    pub focus: FocusTarget = .Input
+    pub status_message: str = ""
+    pub status_kind: StatusKind = .Info
+    pub has_background: bool = false
+}
+
+/// Encoded GPU primitives, UTF-8 text buffer, and hit-test rects for one greeter frame.
+pub struct Frame {
+    pub buffers: ui.engine.FrameBuffers
+    pub text: Vec<u8>
+    pub hits: HitRects
+}
+
+/// Formats `unix` seconds at `offset` seconds from UTC as `HH:MM`.
+pub fn format_clock(unix: i64, offset: i64) -> str {
+    let seconds = std.num.clamp(unix, -9_000_000_000, 9_000_000_000)
+    let clamped_offset = std.num.clamp(offset, -86_400, 86_400)
+    let civil = std.time.at_offset(std.time.Timestamp { ns: seconds * 1_000_000_000 }, clamped_offset)
+    std.time.format_civil(civil, "%H:%M")
+}
+
+/// Builds a secret-safe [[View]] snapshot from `state`.
+pub fn build_view(state: State, time_text: str, has_background: bool) -> View {
+    let session_name = match state.current_session() {
+        .Some(sess) => sess.name.clone()
+        .None => "No sessions"
+    }
+    let (prompt_label, input_text, secret_bullets, is_secret, is_busy) = match state.phase {
+        .Username => ("Username", state.username.clone(), 0u64, false, false)
+        .Prompt { kind, message } => {
+            let label = if message.trim().is_empty() {
+                if kind == .Secret { "Password" } else { "Response" }
+            } else {
+                message.trim()
+            }
+            match kind {
+                .Secret => (label, "", state.secret.chars(), true, false)
+                .Visible => (label, std.text.from_utf8_lossy(state.secret.view()), 0u64, false, false)
+            }
+        }
+        .Waiting => ("Authenticating...", "", 0u64, false, true)
+        .Starting => ("Starting session...", "", 0u64, false, true)
+        .Authenticated => ("Signed in", "", 0u64, false, true)
+    }
+    View {
+        time_text: time_text.clone()
+        session_name
+        session_count: state.sessions.len()
+        prompt_label
+        input_text
+        secret_bullets
+        is_secret
+        is_busy
+        focus: state.focus
+        status_message: state.status_message.clone()
+        status_kind: state.status_kind
+        has_background
+    }
+}
+
+/// Renders a centered login card using the Base16 colors in `theme`.
+pub fn render_frame(view: View, theme: bolts.settings.Theme, size: bolts.gfx.Size) -> Frame {
+    let b = ui.engine.FrameBuffers.empty()
+    let text = std.bytes.Bytes.new()
+
+    let w = std.f32.max(size.width.to_f32(), 1.0)
+    let h = std.f32.max(size.height.to_f32(), 1.0)
+    let full = ui.Rect.new(0.0, 0.0, w, h)
+    let zero_clip = ui.Rect.zero()
+
+    let c_bg = color_of(theme.bg(), 1.0)
+    let c_card = color_of(theme.colors[1], if view.has_background { 0.92 } else { 0.98 })
+    let c_border = color_of(theme.colors[2], 1.0)
+    let c_input_bg = color_of(theme.colors[0], 1.0)
+    let c_accent = color_of(theme.accent(), 1.0)
+    let c_urgent = color_of(theme.urgent(), 1.0)
+
+    let session_border = if view.focus == .SessionPicker { c_accent } else { c_border }
+    let input_border = if view.status_kind == .Error && !view.status_message.is_empty() {
+        c_urgent
+    } else if view.is_busy || view.focus == .Input {
+        c_accent
+    } else {
+        c_border
+    }
+
+    // Full-screen solid backdrop.
+    push_quad(mut b, full, 0.0, 0.0, c_bg, ui.Color.clear(), 0.0, 0.0, 0.0)
+
+    // Optional background wallpaper with dark contrast scrim.
+    if view.has_background {
+        b.images.push(ui.engine.image_inst(full, zero_clip, ui.ImageId { raw: BG_IMAGE_ID }, 0, 1.0))
+        push_quad(mut b, full, 0.0, 0.0, ui.Color.srgb(0, 0, 0, 0.35), ui.Color.clear(), 0.0, 0.0, 0.0)
+    }
+
+    // Centered login card.
+    let card_w = std.f32.min(420.0, std.f32.max(w - 32.0, 180.0))
+    let card_h = std.f32.min(352.0, std.f32.max(h - 32.0, 220.0))
+    let card_x = (w - card_w) * 0.5
+    let card_y = (h - card_h) * 0.5
+    let card_rect = ui.Rect.new(card_x, card_y, card_w, card_h)
+
+    push_quad(mut b, card_rect, 16.0, 1.0, c_card, c_border, 24.0, 8.0, 0.45)
+
+    let face = if theme.font is .Some(_) { THEME_FACE } else { ui.FACE_REGULAR }
+    let pad: f32 = 28.0
+    let inner_x = card_x + pad
+    let inner_w = std.f32.max(card_w - pad * 2.0, 1.0)
+
+    // Clock (HH:MM).
+    let clock_rect = ui.Rect.new(inner_x, card_y + 22.0, inner_w, 54.0)
+    push_text(mut b, mut text, clock_rect, card_rect, view.time_text, 42.0, face, ALIGN_CENTER, theme.fg())
+
+    // Session picker pill: < Session >
+    let sess_h: f32 = 38.0
+    let sess_y = card_y + 88.0
+    let sess_rect = ui.Rect.new(inner_x, sess_y, inner_w, sess_h)
+    push_quad(mut b, sess_rect, 10.0, 1.5, c_input_bg, session_border, 0.0, 0.0, 0.0)
+
+    let arrow_w = std.f32.min(38.0, inner_w * 0.25)
+    let session_prev = ui.Rect.new(inner_x, sess_y, arrow_w, sess_h)
+    let session_next = ui.Rect.new(inner_x + inner_w - arrow_w, sess_y, arrow_w, sess_h)
+    let arrow_color = if view.session_count > 1 { theme.fg() } else { theme.colors[3] }
+    push_text(
+        mut b, mut text
+        ui.Rect.new(session_prev.x, sess_y + 8.0, arrow_w, 22.0), sess_rect
+        "<", 15.0, face, ALIGN_CENTER, arrow_color
+    )
+    push_text(
+        mut b, mut text
+        ui.Rect.new(session_next.x, sess_y + 8.0, arrow_w, 22.0), sess_rect
+        ">", 15.0, face, ALIGN_CENTER, arrow_color
+    )
+    let sess_label_rect = ui.Rect.new(inner_x + arrow_w, sess_y + 9.0, std.f32.max(inner_w - arrow_w * 2.0, 1.0), 22.0)
+    let sess_color = if view.session_count > 0 { theme.fg() } else { theme.muted() }
+    push_text(mut b, mut text, sess_label_rect, sess_rect, view.session_name, 14.0, face, ALIGN_CENTER, sess_color)
+
+    // Prompt label.
+    let label_rect = ui.Rect.new(inner_x, card_y + 138.0, inner_w, 22.0)
+    push_text(mut b, mut text, label_rect, card_rect, view.prompt_label, 13.0, face, ALIGN_CENTER, theme.muted())
+
+    // Username / PAM prompt input pill.
+    let pill_h: f32 = 44.0
+    let pill_y = card_y + 164.0
+    let pill_rect = ui.Rect.new(inner_x, pill_y, inner_w, pill_h)
+    push_quad(mut b, pill_rect, 10.0, 1.5, c_input_bg, input_border, 0.0, 0.0, 0.0)
+
+    let field_rect = ui.Rect.new(inner_x + 12.0, pill_y + 10.0, std.f32.max(inner_w - 24.0, 1.0), 24.0)
+    if view.is_secret {
+        if view.secret_bullets > 0 {
+            let shown = std.num.min(view.secret_bullets, MAX_VISIBLE_BULLETS)
+            let dots = std.bytes.Bytes.new()
+            for _ in 0..shown { dots.push_str("•") }
+            let mask = dots.to_str() ?? ""
+            push_text(mut b, mut text, field_rect, pill_rect, mask, 18.0, face, ALIGN_CENTER, theme.fg())
+        } else {
+            push_text(mut b, mut text, field_rect, pill_rect, "Password", 14.0, face, ALIGN_CENTER, theme.colors[3])
+        }
+    } else if !view.input_text.is_empty() {
+        push_text(mut b, mut text, field_rect, pill_rect, view.input_text, 15.0, face, ALIGN_CENTER, theme.fg())
+    } else if !view.is_busy {
+        push_text(mut b, mut text, field_rect, pill_rect, view.prompt_label, 14.0, face, ALIGN_CENTER, theme.colors[3])
+    }
+
+    // Submit button pill.
+    let btn_w = std.f32.min(168.0, inner_w)
+    let btn_h: f32 = 38.0
+    let btn_x = card_x + (card_w - btn_w) * 0.5
+    let btn_y = card_y + 222.0
+    let btn_rect = ui.Rect.new(btn_x, btn_y, btn_w, btn_h)
+    let btn_fill = if view.is_busy { c_border } else { c_accent }
+    push_quad(mut b, btn_rect, 10.0, 0.0, btn_fill, ui.Color.clear(), 0.0, 0.0, 0.0)
+    let btn_text = if view.is_busy { "Working..." } else { "Sign in" }
+    let btn_text_color = if view.is_busy { theme.muted() } else { theme.colors[0] }
+    push_text(
+        mut b, mut text
+        ui.Rect.new(btn_x + 8.0, btn_y + 9.0, std.f32.max(btn_w - 16.0, 1.0), 22.0), btn_rect
+        btn_text, 14.0, face, ALIGN_CENTER, btn_text_color
+    )
+
+    // Status / error banner.
+    if !view.status_message.is_empty() {
+        let status_color = if view.status_kind == .Error { theme.urgent() } else { theme.accent() }
+        let status_rect = ui.Rect.new(inner_x, card_y + 276.0, inner_w, 48.0)
+        push_text(mut b, mut text, status_rect, card_rect, view.status_message, 13.0, face, ALIGN_CENTER, status_color)
+    }
+
+    let hits = HitRects {
+        session_prev
+        session_next
+        input_field: pill_rect
+        submit_button: btn_rect
+    }
+    Frame { buffers: move b, text: text.view_of().to_vec(), hits }
+}
+
+priv fn color_of(c: bolts.settings.Color, alpha: f32) -> ui.Color {
+    ui.Color.srgb(c.red, c.green, c.blue, alpha)
+}
+
+priv fn push_quad(
+    mut b: ui.engine.FrameBuffers
+    rect: ui.Rect
+    radius: f32
+    border_w: f32
+    fill: ui.Color
+    border: ui.Color
+    shadow_blur: f32
+    shadow_dy: f32
+    shadow_alpha: f32
+) {
+    b.quads.push(ui.engine.quad(
+        rect
+        ui.Rect.zero()
+        ui.engine.QUAD_RECT
+        0
+        radius
+        border_w
+        fill
+        border
+        shadow_blur
+        shadow_dy
+        shadow_alpha
+        1.0
+    ))
+}
+
+priv fn push_text(
+    mut b: ui.engine.FrameBuffers
+    mut text: std.bytes.Bytes
+    rect: ui.Rect
+    clip: ui.Rect
+    content: str
+    size_pt: f32
+    face: u8
+    align: u8
+    color: bolts.settings.Color
+) {
+    if content.is_empty() { return }
+    let off = text.len().to_u32()
+    text.push_str(content)
+    b.runs.push(ui.engine.text_run(
+        rect
+        clip
+        off
+        content.len().to_u32()
+        size_pt
+        face
+        align
+        color.red
+        color.green
+        color.blue
+        255
+    ))
+}
