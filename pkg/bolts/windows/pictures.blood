@@ -1,10 +1,35 @@
-/// Pictures fit the squares that widgets have for them. Pure code.
+/// Pictures fit the squares that widgets have for them, while live previews upload at their exact
+/// non-square dimensions up to [[MAX_PREVIEW_SIDE]].
 namespace bolts.windows
 
 priv const MAX_SIDE: u32 = 256
 
-/// Whether it has a size that we show, and as many bytes as that needs.
-fn usable(p: bolts.gfx.Size, rgba: [u8]) -> bool { p.width > 0 && p.height > 0 && p.width <= MAX_SIDE && p.height <= MAX_SIDE && p.fits(rgba) }
+/// Whether a standard icon/cover picture has a size that we show, and as many bytes as that needs.
+fn usable(p: bolts.gfx.Size, rgba: [u8]) -> bool {
+    p.width > 0 && p.height > 0 && p.width <= MAX_SIDE && p.height <= MAX_SIDE && p.fits(rgba)
+}
+
+/// Whether a live preview picture has valid non-square dimensions (`1..=MAX_PREVIEW_SIDE`) and
+/// exact RGBA8888 byte length.
+fn usable_preview(p: bolts.gfx.Size, rgba: [u8]) -> bool {
+    p.width > 0 && p.height > 0 && p.width <= MAX_PREVIEW_SIDE && p.height <= MAX_PREVIEW_SIDE && p.fits(rgba)
+}
+
+/// Keeps a live preview picture by `id` (`1..=MAX_IMAGES`) at its exact non-square `width x height`
+/// RGBA pixels (`1..=MAX_PREVIEW_SIDE` per side) without square-padding to 256x256. Replaces any
+/// existing picture with the same `id`; surfaces showing it need [[Windows.redraw]].
+pub fn Windows.put_preview_picture(
+    mut w: Windows,
+    id: u32,
+    width: u32,
+    height: u32,
+    rgba: [u8]
+) needs { bolts.gfx.Native } fails { bolts.gfx.Error } {
+    let size = bolts.gfx.Size { width, height }
+    if id == 0 || id > bolts.gfx.MAX_IMAGES || !usable_preview(size, rgba) { fail .BadImage }
+    w.remove_picture(id)
+    w.pictures.push(Picture { id, size, rgba: rgba.to_vec() })
+}
 
 /// Makes a picture a square with the same middle.
 fn square(p: bolts.gfx.Size, rgba: [u8]) -> (bolts.gfx.Size, Vec<u8>) {
