@@ -242,3 +242,100 @@ fn m3_widgets(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Fs, std.sys.Proces
     let pk_off = l.set_state(s)?
     assert [x.id.clone() for x in pk_off.surfaces] == ["eDP-1:top"]
 }
+
+priv const M9_CONFIG: str = r#"namespace shell
+
+@derive(std.Json)
+pub struct State { active: bool = false }
+
+pub enum Msg { Toggle }
+
+pub fn update(mut my: State, move msg: Msg, mut _cmds: bolts.Cmds<Msg>) {
+    match msg {
+        .Toggle => my.active = !my.active
+    }
+}
+
+pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
+    let out = s.primary()
+    v.bar(out, .Top, 32) { mut b =>
+        b.opacity(0.9)
+        b.blur(true)
+        b.margins(bolts.Margins.xy(8, 4))
+        b.exclusive_zone(.Size { pixels: 36 })
+        b.send("Pulse", .Toggle)
+        b.popup("wins", "Windows") { mut p =>
+            p.bg_alpha(0.7)
+            p.live_preview_fps("out-prev", .Output { name: out.name.clone() }, 200, 112, 20)
+            p.button("Min", .SetToplevelMinimized { id: "w1", minimized: true })
+            p.button("Focus", .FocusToplevel { id: "w1" })
+        }
+    }
+    let col = if my.active {
+        bolts.settings.Color { red: 40, green: 140, blue: 220 }
+    } else {
+        bolts.settings.Color { red: 200, green: 60, blue: 60 }
+    }
+    v.panel("anim", out, .TopRight, 200) { mut p =>
+        p.styled("card", bolts.Style { pad: .Some(8.0), radius: .Some(if my.active { 14.0 } else { 4.0 }), bg: .Some(col), animate_ms: 150 }) { mut inner =>
+            inner.text(if my.active { "On" } else { "Off" })
+        }
+    }
+}
+"#
+
+/// End-to-end ABI v10 test: SurfaceOptions propagation, live_preview visibility filtering,
+/// Toplevel action popup behavior, and `Library.tick` settling opt-in animations back to idle.
+fn m9_dsl(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, bolts.glue.Error } {
+    let path = build("m9_dsl", file(M9_CONFIG))?
+    let l = load(path, fonts.handle(NORMAL))?
+    defer l.close()
+    let s = state()
+    s.previews = [bolts.Preview { target: .Output { name: "eDP-1" }, picture: bolts.Picture { id: 55 }, width: 200, height: 112 }]
+
+    let r0 = l.open([], [], s)?
+    assert [x.id.clone() for x in r0.surfaces] == ["eDP-1:top", "eDP-1:panel:anim"]
+    assert r0.surfaces[0].options.opacity == 0.9
+    assert r0.surfaces[0].options.blur
+    assert r0.surfaces[0].options.margins == .Some(bolts.Margins { top: 4, right: 8, bottom: 4, left: 8 })
+    assert r0.surfaces[0].options.exclusive_zone == .Size { pixels: 36 }
+    // Popup is closed, so live_preview inside it must not be requested.
+    assert r0.previews.is_empty()
+    assert !r0.has_animations && !r0.surfaces[1].animating
+
+    // Open popup -> preview appears in Reply.previews and popup options propagate.
+    let pop = l.click("eDP-1:top", "Windows")?
+    let win_pop = "eDP-1:top/=wins"
+    assert [x.id.clone() for x in pop.surfaces] == ["eDP-1:top", win_pop.clone(), "eDP-1:panel:anim"]
+    assert pop.surfaces[1].options.bg_alpha == .Some(0.7)
+    assert pop.previews == [bolts.PreviewRequest { target: .Output { name: "eDP-1" }, width: 200, height: 112, max_fps: 20 }]
+
+    // SetToplevelMinimized keeps popup open; FocusToplevel closes it and clears Reply.previews.
+    let min_r = l.click(win_pop, "Min")?
+    assert min_r.actions == [.SetToplevelMinimized { id: "w1", minimized: true }]
+    assert min_r.surfaces.len() == 3 && min_r.previews.len() == 1
+    let foc_r = l.click(win_pop, "Focus")?
+    assert foc_r.actions == [.FocusToplevel { id: "w1" }]
+    assert foc_r.surfaces.len() == 2 && foc_r.previews.is_empty()
+
+    // Trigger opt-in animation via state toggle and drive it to completion with `Library.tick`.
+    let t: u64 = 5_000_000_000
+    let _ = l.input_at("eDP-1:panel:anim", .Leave, t)?
+    let toggled = l.click("eDP-1:top", "Pulse")?
+    assert toggled.has_animations && toggled.surfaces[1].animating
+
+    let settled = false
+    for _ in 0..80 {
+        t += 50_000_000
+        let tr = l.tick("eDP-1:panel:anim", t)?
+        let _ = l.draw("eDP-1:panel:anim")?
+        if !tr.has_animations && !tr.surfaces[1].animating {
+            settled = true
+            break
+        }
+    }
+    assert settled
+    // Once settled, ticking again produces no redraw and stays idle.
+    let idle = l.tick("eDP-1:panel:anim", t + 16_000_000)?
+    assert !idle.has_animations && !idle.surfaces[1].animating && !idle.surfaces[1].redraw
+}

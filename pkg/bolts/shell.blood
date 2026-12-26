@@ -10,6 +10,67 @@ pub enum Edge { Top, Bottom, Left, Right }
 @derive(Eq, Show, Copy, std.Json)
 pub enum Corner { TopLeft, TopRight, BottomLeft, BottomRight }
 
+/// Explicit Wayland layer-shell layer for a surface.
+@derive(Eq, Show, Copy, std.Json)
+pub enum Layer { Background, Bottom, Top, Overlay }
+
+/// An axis-aligned rectangle in surface-local logical pixels (for input/blur regions).
+@derive(Eq, Show, Copy, std.Json)
+pub struct Rect { pub x: i32, pub y: i32, pub width: u32, pub height: u32 }
+
+/// Layer-shell margins around a surface, in logical pixels.
+@derive(Eq, Show, Copy, std.Json)
+pub struct Margins {
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+    pub left: i32 = 0
+}
+
+/// Uniform margins of `px` logical pixels on all four sides.
+pub fn Margins.all(px: i32) -> Margins { Margins { top: px, right: px, bottom: px, left: px } }
+
+/// Symmetric horizontal (`x`) and vertical (`y`) margins in logical pixels.
+pub fn Margins.xy(x: i32, y: i32) -> Margins { Margins { top: y, right: x, bottom: y, left: x } }
+
+/// How a layer-shell surface reserves exclusive screen space.
+@derive(Eq, Show, Copy, std.Json)
+pub enum ExclusiveZone {
+    /// Default behavior for the surface role (bars reserve their size, others reserve nothing).
+    Auto
+    /// Do not reserve exclusive space (`exclusive_zone = 0`).
+    None
+    /// Ignore other surfaces' exclusive zones (`exclusive_zone = -1`).
+    Ignore
+    /// Reserve an explicit number of logical pixels.
+    Size { pixels: u32 }
+}
+
+/// Optional compositor and rendering options for a surface.
+@derive(Eq, Show, std.Json)
+pub struct SurfaceOptions {
+    /// Whole-surface opacity multiplier (`wp_alpha_modifier_v1`), clamped to `0.0..=1.0`.
+    pub opacity: f32 = 1.0
+    /// When true, sets an empty `wl_region` input mask so pointer events pass through.
+    pub pass_through: bool = false
+    /// Explicit multi-rectangle `wl_region` input mask in surface-local logical pixels.
+    pub input_regions: Option<Vec<Rect>> = .None
+    /// When true, inhibits compositor keyboard shortcuts (`zwp_keyboard_shortcuts_inhibit_manager_v1`).
+    pub inhibit_shortcuts: bool = false
+    /// Optional explicit layer-shell layer override.
+    pub layer: Option<Layer> = .None
+    /// Optional layer-shell margins override.
+    pub margins: Option<Margins> = .None
+    /// Exclusive zone policy for layer-shell surfaces.
+    pub exclusive_zone: ExclusiveZone = .Auto
+    /// When true, requests compositor background blur where advertised.
+    pub blur: bool = false
+    /// Optional multi-rectangle blur mask in surface-local logical pixels.
+    pub blur_regions: Option<Vec<Rect>> = .None
+    /// Root background alpha override (`0.0..=1.0`). Defaults to `0.75` when `blur` is true, else `1.0`.
+    pub bg_alpha: Option<f32> = .None
+}
+
 /// Describes the whole desktop. `Msg` is the config's own message type, if it has one.
 pub struct Shell<Msg = ()> {
     priv known: Known
@@ -176,10 +237,10 @@ priv fn Shell.free_id<Msg>(v: Shell<Msg>, id: str) -> str {
 
 /// Takes in a surface and its popups, each after the one it belongs to.
 priv fn Shell.add<Msg>(mut v: Shell<Msg>, move s: Sheet<Msg>, move shape: bolts.boundary.Shape) {
-    let Sheet { known, id, output, items, targets, popups, .. } = move s
+    let Sheet { known, id, output, items, targets, popups, options, previews, .. } = move s
     v.known = move known
     if (shape is .Panel { .. } || shape is .Overlay { .. }) && items.is_empty() { return }
-    v.surfaces.push(bolts.boundary.Drawn<Msg> { id: move id, output: move output, shape: move shape, items: move items, targets: move targets })
+    v.surfaces.push(bolts.boundary.Drawn<Msg> { id: move id, output: move output, shape: move shape, items: move items, targets: move targets, options: move options, previews: move previews })
     v.surfaces.append_move(move popups)
 }
 
@@ -191,7 +252,7 @@ fn Shell.new<Msg>(state: State, open: Vec<str>) -> Shell<Msg> {
 fn Shell.new_with<Msg>(state: State, open: Vec<str>, overlays: Vec<str>, fields: Map<str, bolts.boundary.FieldState>, focused_field: Option<str>) -> Shell<Msg> {
     let known = Known {
         workspaces: state.workspaces.clone(), window: state.window.clone(), tray: state.tray.clone(), toasts: state.toasts()
-        osd: state.osd.clone(), open: open.clone(), overlays: overlays.clone(), fields: fields.clone(), focused_field: focused_field.clone()
+        osd: state.osd.clone(), previews: state.previews.clone(), open: open.clone(), overlays: overlays.clone(), fields: fields.clone(), focused_field: focused_field.clone()
     }
     Shell<Msg> { known, surfaces: [] }
 }

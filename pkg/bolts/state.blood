@@ -42,6 +42,8 @@ pub struct State {
     pub polkit: Option<PolkitPrompt> = .None
     /// Whether Bolts is currently inhibiting compositor idle timers (`zwp_idle_inhibit_manager_v1`).
     pub idle_inhibited: bool = false
+    /// Live compositor preview frames delivered by the host for currently requested targets.
+    pub previews: Vec<Preview> = []
     pub clock: Clock
     pub theme: bolts.settings.Theme
 }
@@ -75,6 +77,11 @@ pub struct Toplevel {
     pub title: str
     pub app: str = ""
     pub focused: bool = false
+    pub maximized: bool = false
+    pub minimized: bool = false
+    pub fullscreen: bool = false
+    pub output: Option<str> = .None
+    pub workspace: Option<u64> = .None
 }
 
 /// An individual UPower battery device (e.g. wireless mouse, headset, or laptop battery).
@@ -196,6 +203,14 @@ pub struct MenuItem {
 
 /// The notifications whose time on screen isn't over, newest first.
 pub fn State.toasts(s: State) -> Vec<Notification> { [n.clone() for n in s.notifications if n.toast] }
+
+/// Returns the live preview [[Picture]] for `target`, or an empty `Picture {}` if not yet captured.
+pub fn State.preview_for(s: State, target: PreviewTarget) -> Picture {
+    for p in s.previews {
+        if p.target == target { return p.picture }
+    }
+    Picture {}
+}
 
 @derive(Eq, Show, std.Json)
 pub struct Audio {
@@ -439,6 +454,16 @@ pub enum Action {
     PowerOff
     /// Focuses an open toplevel window by [[Toplevel.id]].
     FocusToplevel { id: str }
+    /// Closes an open toplevel window by [[Toplevel.id]].
+    CloseToplevel { id: str }
+    /// Minimizes or restores a toplevel window by [[Toplevel.id]].
+    SetToplevelMinimized { id: str, minimized: bool }
+    /// Maximizes or unmaximizes a toplevel window by [[Toplevel.id]].
+    SetToplevelMaximized { id: str, maximized: bool }
+    /// Enters or exits fullscreen for a toplevel window by [[Toplevel.id]].
+    SetToplevelFullscreen { id: str, fullscreen: bool }
+    /// Moves a toplevel window to the workspace identified by [[Workspace.id]].
+    MoveToplevelToWorkspace { id: str, workspace: u64 }
     /// Creates or removes a PipeWire graph link between nodes.
     CreateAudioLink { output_node: u32, input_node: u32 }
     RemoveAudioLink { id: u32 }

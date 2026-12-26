@@ -17,6 +17,10 @@ pub struct Switched {
     pub reset: Vec<str>
     /// The new config crashed with the old state, so all of it was reset.
     pub from_defaults: bool
+    /// Live preview targets requested by visible surfaces.
+    pub previews: Vec<bolts.PreviewRequest> = []
+    /// Whether any visible surface currently has active opt-in animations.
+    pub has_animations: bool = false
 }
 
 /// Loads the library at `path` and puts it in the place of `current`, with the user's state. If
@@ -54,6 +58,8 @@ priv fn Library.start(mut l: Library, saved: [u8], popups: Vec<str>, sizes: Vec<
         }
     }
     out.menus = reply.menus.clone()
+    out.previews = reply.previews.clone()
+    out.has_animations = reply.has_animations
     for s in reply.surfaces { out.surfaces.push(Drawn { frame: l.draw(s.id)?, surface: bolts.boundary.Surface { redraw: false, ..s.clone() } }) }
     out
 }
