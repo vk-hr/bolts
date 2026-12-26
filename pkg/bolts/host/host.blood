@@ -100,6 +100,7 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
                 // Now, because the next event may open it again.
                 windows.want(wanted(h.surfaces, h.problems.lines().len(), h.state))
             }
+            .Frame { .. } => ()
         }
     }
     let now = std.sys.Clock.now()

@@ -58,6 +58,7 @@ priv fn Demo.run(mut demo: Demo, mut windows: bolts.windows.Windows) needs { std
                     demo.hide(id)
                     windows.want(demo.surfaces.clone())
                 }
+                .Frame { .. } => ()
             }
         }
         for r in windows.ready() { demo.draw(mut windows, r)? }

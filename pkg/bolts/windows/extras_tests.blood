@@ -370,3 +370,744 @@ test "CaptureManager handles BufferSize + ShmFormat + Done + Ready lifecycle and
         assert has_message(clean_reqs, [src_id, 8 << 16 | 0])
     }
 }
+
+priv fn push_globals_v(mut out: std.bytes.Bytes, globals: Vec<(str, u32)>) {
+    for i in 0..globals.len() {
+        let (name, ver) = globals[i]
+        let padded = (name.len() + 4) / 4 * 4
+        // wl_registry is object 2, event 0 (global).
+        for word in [2u32, (20 + padded).to_u32() << 16, (i + 1).to_u32(), (name.len() + 1).to_u32()] { out.push_u32_le(word) }
+        out.push_str(name)
+        for _ in name.len()..padded { out.push_byte(0) }
+        out.push_u32_le(ver)
+    }
+    // wl_callback.done for object 3 (sync).
+    for word in [3u32, 12 << 16, 0] { out.push_u32_le(word) }
+}
+
+priv fn find_created_id(words: Vec<u32>, object: u32, opcode: u32) -> u32 {
+    let i: u64 = 0
+    while i + 2 <= words.len() {
+        let size_words = (words[i + 1] >> 16).to_u64() / 4
+        if size_words < 2 || i + size_words > words.len() { break }
+        if words[i] == object && (words[i + 1] & 0xffff) == opcode && size_words >= 3 {
+            return words[i + 2]
+        }
+        i += size_words
+    }
+    0
+}
+
+test "multi-rect InputMask creates wl_region, adds rectangles, sets input_region, and resets to Full" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals_v(mut out, [
+            ("wl_compositor", 4), ("zwlr_layer_shell_v1", 4), ("wl_seat", 5), ("xdg_wm_base", 3), ("wl_output", 4)
+        ])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 5, 1)?
+        w.screens.push(Screen { global: 5, output, logical: .None, details: Details { name: "DP-1" } })
+        let _ = w.plan.connect(5, Output { name: "DP-1", width: 1920, height: 1080 })
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        let mask = InputMask.Regions([
+            Rect { x: 10, y: 20, width: 100, height: 40 }
+            Rect { x: 200, y: 0, width: 50, height: 30 }
+        ])
+        let s = Surface {
+            id: "hud", output: "DP-1", place: .Overlay { width: 400, height: 200 }
+            input_mask: .Some(mask)
+        }
+        w.want([s.clone()])
+        assert w.prepare()?
+        w.finish(false)?
+        let reqs = read_words(theirs)?
+
+        let comp_id = w.globals.compositor.id.raw.to_u32()
+        let surf_id = w.windows[0].surface.id.raw.to_u32()
+        let reg_id = find_created_id(reqs, comp_id, 1) // wl_compositor.create_region
+        assert reg_id != 0
+        // wl_region.add (opcode 1): x, y, width, height
+        assert has_message(reqs, [reg_id, 24 << 16 | 1, 10u32, 20u32, 100u32, 40u32])
+        assert has_message(reqs, [reg_id, 24 << 16 | 1, 200u32, 0u32, 50u32, 30u32])
+        assert has_message(reqs, [surf_id, 12 << 16 | 5, reg_id]) // set_input_region(Some(reg))
+        assert has_message(reqs, [reg_id, 8 << 16 | 0]) // region.destroy
+
+        // Reset back to Full -> set_input_region(None).
+        w.want([Surface { input_mask: .Some(.Full), ..s }])
+        assert w.prepare()?
+        w.finish(false)?
+        let upd = read_words(theirs)?
+        assert has_message(upd, [surf_id, 12 << 16 | 5, 0u32])
+    }
+}
+
+test "explicit Layer, Margins, and ExclusiveZone wire to zwlr_layer_surface_v1 and update layer on v2+" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals_v(mut out, [
+            ("wl_compositor", 4), ("zwlr_layer_shell_v1", 4), ("wl_seat", 5), ("xdg_wm_base", 3), ("wl_output", 4)
+        ])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        assert w.plan.layer_shell_version == 4
+        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 5, 1)?
+        w.screens.push(Screen { global: 5, output, logical: .None, details: Details { name: "DP-1" } })
+        let _ = w.plan.connect(5, Output { name: "DP-1", width: 1920, height: 1080 })
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        let s = Surface {
+            id: "bar", output: "DP-1"
+            place: .Bar { edge: .Top, size: 32, reserve: true }
+            layer: .Some(.Bottom)
+            margins: .Some(Margins { top: 4, right: 8, bottom: 12, left: 16 })
+            exclusive_zone: .Size { pixels: 44 }
+        }
+        w.want([s.clone()])
+        assert w.prepare()?
+        w.finish(false)?
+        let reqs = read_words(theirs)?
+
+        let .Layer { layer } = w.windows[0].role else { assert false; return }
+        let layer_id = layer.id.raw.to_u32()
+        // set_layer (opcode 8) = Bottom (1)
+        assert has_message(reqs, [layer_id, 12 << 16 | 8, 1u32])
+        // set_exclusive_zone (opcode 2) = 44
+        assert has_message(reqs, [layer_id, 12 << 16 | 2, 44u32])
+        // set_margin (opcode 3) = (top=4, right=8, bottom=12, left=16)
+        assert has_message(reqs, [layer_id, 24 << 16 | 3, 4u32, 8u32, 12u32, 16u32])
+
+        // Update layer to Overlay (3) and exclusive_zone to Ignore (-1) on v4 -> keeps same layer surface!
+        let old_key = w.windows[0].key
+        w.want([Surface { layer: .Some(.Overlay), exclusive_zone: .Ignore, ..s }])
+        assert w.prepare()?
+        w.finish(false)?
+        let upd = read_words(theirs)?
+        assert w.windows[0].key == old_key
+        assert has_message(upd, [layer_id, 12 << 16 | 8, 3u32]) // Overlay
+        assert has_message(upd, [layer_id, 12 << 16 | 2, (-1i32).to_u32()]) // Ignore (-1)
+    }
+}
+
+test "ext_background_effect_v1 applies Full blur on configure, updates on resize, and destroys on close" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals_v(mut out, [
+            ("wl_compositor", 4), ("zwlr_layer_shell_v1", 4), ("wl_seat", 5), ("xdg_wm_base", 3), ("wl_output", 4)
+            ("ext_background_effect_manager_v1", 1)
+        ])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        let .Some(ext_mgr) = w.globals.ext_background_effect else { assert false; return }
+        let ext_mgr_id = ext_mgr.id.raw.to_u32()
+        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 5, 1)?
+        w.screens.push(Screen { global: 5, output, logical: .None, details: Details { name: "DP-1" } })
+        let _ = w.plan.connect(5, Output { name: "DP-1", width: 1920, height: 1080 })
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        // Compositor advertises BLUR capability (flags = 1).
+        let cap = std.bytes.Bytes.new()
+        push_wl_u32(mut cap, ext_mgr_id, 0, 1)
+        std.os.write_all(theirs, cap.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+        assert w.blur.ext_blur_capable
+
+        // Open layer surface with BlurMode.Full. Before configure, size is unknown so ext blur waits.
+        w.want([Surface {
+            id: "bar", output: "DP-1", place: .Bar { edge: .Top, size: 32, reserve: true }
+            transparent: true, blur: .Full
+        }])
+        assert w.prepare()?
+        w.finish(false)?
+        let open_reqs = read_words(theirs)?
+        assert !has_opcode(open_reqs, ext_mgr_id, 1) // no get_background_effect before size is known
+        assert w.extras[0].blur_handle is .None
+
+        let .Layer { layer } = w.windows[0].role else { assert false; return }
+        let layer_id = layer.id.raw.to_u32()
+        let surf_id = w.windows[0].surface.id.raw.to_u32()
+        let comp_id = w.globals.compositor.id.raw.to_u32()
+
+        // First configure (1920 x 32) -> creates ext_background_effect_surface_v1 and sets blur region.
+        let cfg1 = std.bytes.Bytes.new()
+        for word in [layer_id, 20 << 16 | 0, 1u32, 1920u32, 32u32] { cfg1.push_u32_le(word) }
+        std.os.write_all(theirs, cfg1.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+        assert w.prepare()?
+        w.finish(false)?
+        let reqs1 = read_words(theirs)?
+
+        let .Some(.Ext { surface: ext_surf, full_size }) = w.extras[0].blur_handle else { assert false; return }
+        let ext_surf_id = ext_surf.id.raw.to_u32()
+        assert full_size == .Some(bolts.gfx.Size { width: 1920, height: 32 })
+        assert has_message(reqs1, [ext_mgr_id, 16 << 16 | 1, ext_surf_id, surf_id]) // get_background_effect
+        let reg1_id = find_created_id(reqs1, comp_id, 1)
+        assert reg1_id != 0
+        assert has_message(reqs1, [reg1_id, 24 << 16 | 1, 0u32, 0u32, 1920u32, 32u32]) // region.add
+        assert has_message(reqs1, [ext_surf_id, 12 << 16 | 1, reg1_id]) // set_blur_region
+        assert has_message(reqs1, [reg1_id, 8 << 16 | 0]) // region.destroy
+
+        // Resize configure (1920 x 48) -> reuses ext_surf and updates blur region to 1920x48.
+        let cfg2 = std.bytes.Bytes.new()
+        for word in [layer_id, 20 << 16 | 0, 2u32, 1920u32, 48u32] { cfg2.push_u32_le(word) }
+        std.os.write_all(theirs, cfg2.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+        assert w.prepare()?
+        w.finish(false)?
+        let reqs2 = read_words(theirs)?
+
+        assert !has_opcode(reqs2, ext_mgr_id, 1) // reused existing ext_surf
+        let reg2_id = find_created_id(reqs2, comp_id, 1)
+        assert reg2_id != 0
+        assert has_message(reqs2, [reg2_id, 24 << 16 | 1, 0u32, 0u32, 1920u32, 48u32])
+        assert has_message(reqs2, [ext_surf_id, 12 << 16 | 1, reg2_id])
+
+        // Closing the window destroys ext_background_effect_surface_v1.
+        w.want([])
+        assert w.prepare()?
+        w.finish(false)?
+        let close_reqs = read_words(theirs)?
+        assert has_message(close_reqs, [ext_surf_id, 8 << 16 | 0]) // destroy
+    }
+}
+
+test "org_kde_kwin_blur fallback applies blur when ext is absent and releases/unsets on Off" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals_v(mut out, [
+            ("wl_compositor", 4), ("zwlr_layer_shell_v1", 4), ("wl_seat", 5), ("xdg_wm_base", 3), ("wl_output", 4)
+            ("org_kde_kwin_blur_manager", 1)
+        ])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        let .Some(kde_mgr) = w.globals.kde_blur else { assert false; return }
+        let kde_mgr_id = kde_mgr.id.raw.to_u32()
+        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 5, 1)?
+        w.screens.push(Screen { global: 5, output, logical: .None, details: Details { name: "DP-1" } })
+        let _ = w.plan.connect(5, Output { name: "DP-1", width: 1920, height: 1080 })
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        let s = Surface {
+            id: "panel", output: "DP-1", place: .Overlay { width: 300, height: 200 }
+            transparent: true, blur: .Full
+        }
+        w.want([s.clone()])
+        assert w.prepare()?
+        w.finish(false)?
+        let reqs = read_words(theirs)?
+
+        let surf_id = w.windows[0].surface.id.raw.to_u32()
+        let .Some(.Kde { blur: kde_blur, full: true }) = w.extras[0].blur_handle else { assert false; return }
+        let kde_blur_id = kde_blur.id.raw.to_u32()
+        assert has_message(reqs, [kde_mgr_id, 16 << 16 | 0, kde_blur_id, surf_id]) // create
+        assert has_message(reqs, [kde_blur_id, 12 << 16 | 1, 0u32]) // set_region(None)
+        assert has_message(reqs, [kde_blur_id, 8 << 16 | 0]) // commit
+
+        // Turning blur Off releases org_kde_kwin_blur and calls kde_mgr.unset.
+        w.want([Surface { blur: .Off, ..s }])
+        assert w.prepare()?
+        w.finish(false)?
+        let off_reqs = read_words(theirs)?
+        assert w.extras[0].blur_handle is .None
+        assert has_message(off_reqs, [kde_blur_id, 8 << 16 | 2]) // release
+        assert has_message(off_reqs, [kde_mgr_id, 12 << 16 | 1, surf_id]) // unset
+    }
+}
+
+test "Event.Frame is emitted iff animating == true and suppressed for idle or sync callbacks" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals_v(mut out, [
+            ("wl_compositor", 4), ("zwlr_layer_shell_v1", 4), ("wl_seat", 5), ("xdg_wm_base", 3), ("wl_output", 4)
+        ])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 5, 1)?
+        w.screens.push(Screen { global: 5, output, logical: .None, details: Details { name: "DP-1" } })
+        let _ = w.plan.connect(5, Output { name: "DP-1", width: 1920, height: 1080 })
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        let s = Surface { id: "bar", output: "DP-1", place: .Bar { edge: .Top, size: 32, reserve: true }, animating: false }
+        w.want([s.clone()])
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        // Simulate a surface frame callback while animating == false -> no Event.Frame emitted.
+        let cb1 = w.windows[0].surface.frame(mut w.conn)?
+        w.windows[0].frame = .Some(cb1)
+        w.windows[0].frame_is_sync = false
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        let done1 = std.bytes.Bytes.new()
+        push_wl_u32(mut done1, cb1.id.raw.to_u32(), 0, 1111)
+        std.os.write_all(theirs, done1.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+        assert w.windows[0].frame is .None
+        assert w.next() == .None
+
+        // Enable animating == true -> WlCallback.Done emits Event.Frame { id: "bar", time_ms: 2222 }.
+        w.want([Surface { animating: true, ..s }])
+        let cb2 = w.windows[0].surface.frame(mut w.conn)?
+        w.windows[0].frame = .Some(cb2)
+        w.windows[0].frame_is_sync = false
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        let done2 = std.bytes.Bytes.new()
+        push_wl_u32(mut done2, cb2.id.raw.to_u32(), 0, 2222)
+        std.os.write_all(theirs, done2.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+        assert !w.prepare()?
+        w.finish(false)?
+        assert w.next() == .Some(.Frame { id: "bar", time_ms: 2222 })
+        assert w.next() == .None
+
+        // Sync retry callback (frame_is_sync == true) must NOT emit Event.Frame even while animating.
+        let cb3 = w.conn.display().sync(mut w.conn)?
+        w.windows[0].frame = .Some(cb3)
+        w.windows[0].frame_is_sync = true
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        let done3 = std.bytes.Bytes.new()
+        push_wl_u32(mut done3, cb3.id.raw.to_u32(), 0, 3333)
+        std.os.write_all(theirs, done3.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+        assert w.next() == .None
+    }
+}
+
+test "request_output_preview_sized uses ext_image_copy_capture_v1 with retrigger and cancel" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals_v(mut out, [
+            ("wl_compositor", 4), ("zwlr_layer_shell_v1", 4), ("wl_seat", 5), ("xdg_wm_base", 3), ("wl_output", 4)
+            ("wl_shm", 1), ("ext_output_image_capture_source_manager_v1", 1), ("ext_image_copy_capture_manager_v1", 1)
+        ])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 5, 1)?
+        w.screens.push(Screen { global: 5, output, logical: .None, details: Details { name: "DP-1" } })
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        assert w.request_output_preview_sized("DP-1", 2, 2)?
+        assert w.capture.jobs.len() == 1
+        let sess_id = w.capture.jobs[0].session.id.raw.to_u32()
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        // Send 4x4 ARGB8888 constraints -> should downsample to 2x2.
+        let constraints = std.bytes.Bytes.new()
+        for word in [sess_id, 16 << 16 | 0, 4u32, 4u32, sess_id, 12 << 16 | 1, 0u32, sess_id, 8 << 16 | 4] {
+            constraints.push_u32_le(word)
+        }
+        std.os.write_all(theirs, constraints.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+
+        let .Some(frame1) = w.capture.jobs[0].frame else { assert false; return }
+        let .Some(buf) = w.capture.jobs[0].buf else { assert false; return }
+        let pixels: Vec<u8> = []
+        for _ in 0..16 { pixels.push(0x10); pixels.push(0x20); pixels.push(0x30); pixels.push(0xff) }
+        let _ = Native.write_bytes(buf.ptr, pixels, 64)
+
+        let r1 = std.bytes.Bytes.new()
+        push_wl_empty(mut r1, frame1.id.raw.to_u32(), 3) // ready
+        std.os.write_all(theirs, r1.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+
+        let .Some(pf1) = w.next_preview() else { assert false; return }
+        assert pf1.target_id == "DP-1"
+        assert pf1.width == 2 && pf1.height == 2
+        assert pf1.rgba.len() == 16
+        assert pf1.rgba[0] == 0x30 && pf1.rgba[1] == 0x20 && pf1.rgba[2] == 0x10 && pf1.rgba[3] == 0xff
+
+        // Persistent session stays active -> retrigger_preview starts a second frame reusing buffer.
+        assert w.capture.jobs.len() == 1
+        assert w.retrigger_preview("DP-1")?
+        let .Some(frame2) = w.capture.jobs[0].frame else { assert false; return }
+        assert frame2 != frame1
+
+        // cancel_preview tears down the session.
+        w.cancel_preview("DP-1")?
+        assert w.capture.jobs.is_empty()
+    }
+}
+
+test "request_output_preview_sized falls back to zwlr_screencopy_manager_v1 v3 and retrigger/cancel work" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals_v(mut out, [
+            ("wl_compositor", 4), ("zwlr_layer_shell_v1", 4), ("wl_seat", 5), ("xdg_wm_base", 3), ("wl_output", 4)
+            ("wl_shm", 1), ("zwlr_screencopy_manager_v1", 3)
+        ])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        let .Some(sc_mgr) = w.globals.screencopy else { assert false; return }
+        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 5, 1)?
+        w.screens.push(Screen { global: 5, output, logical: .None, details: Details { name: "HDMI-1" } })
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        assert w.request_output_preview_sized("HDMI-1", 64, 64)?
+        assert w.capture.screencopy_jobs.len() == 1
+        let .Some(sc_frame) = w.capture.screencopy_jobs[0].frame else { assert false; return }
+        let sc_frame_id = sc_frame.id.raw.to_u32()
+
+        assert w.prepare()?
+        w.finish(false)?
+        let reqs = read_words(theirs)?
+        // capture_output(frame, overlay_cursor=0, output)
+        assert has_message(reqs, [sc_mgr.id.raw.to_u32(), 20 << 16 | 0, sc_frame_id, 0u32, output.id.raw.to_u32()])
+
+        // Compositor sends buffer(Xrgb8888=1, 2, 1, 8) + buffer_done (opcode 6).
+        let evs = std.bytes.Bytes.new()
+        for word in [sc_frame_id, 24 << 16 | 0, 1u32, 2u32, 1u32, 8u32] { evs.push_u32_le(word) }
+        push_wl_empty(mut evs, sc_frame_id, 6) // buffer_done
+        std.os.write_all(theirs, evs.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+
+        let .Some(buf) = w.capture.screencopy_jobs[0].buf else { assert false; return }
+        let xrgb: Vec<u8> = [0x01, 0x02, 0x03, 0x00, 0x04, 0x05, 0x06, 0x00]
+        let _ = Native.write_bytes(buf.ptr, xrgb, 8)
+
+        assert w.prepare()?
+        w.finish(false)?
+        let copy_reqs = read_words(theirs)?
+        // v3 uses copy_with_damage (opcode 2).
+        assert has_message(copy_reqs, [sc_frame_id, 12 << 16 | 2, buf.buffer.id.raw.to_u32()])
+
+        // Compositor sends ready(tv_sec_hi, tv_sec_lo, tv_nsec) (opcode 2).
+        let ready = std.bytes.Bytes.new()
+        for word in [sc_frame_id, 20 << 16 | 2, 0u32, 1u32, 2u32] { ready.push_u32_le(word) }
+        std.os.write_all(theirs, ready.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+
+        assert w.next_preview() == .Some(PreviewFrame {
+            target_id: "HDMI-1"
+            width: 2
+            height: 1
+            rgba: [0x03, 0x02, 0x01, 0xff, 0x06, 0x05, 0x04, 0xff]
+        })
+
+        // Retrigger and cancel.
+        assert w.retrigger_preview("HDMI-1")?
+        assert w.capture.screencopy_jobs[0].frame is .Some(_)
+        w.cancel_preview("HDMI-1")?
+        assert w.capture.screencopy_jobs.is_empty()
+    }
+}
+
+test "wlr toplevel management, correlated toplevel preview capture, and act_toplevel" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals_v(mut out, [
+            ("wl_compositor", 4), ("zwlr_layer_shell_v1", 4), ("wl_seat", 5), ("xdg_wm_base", 3), ("wl_output", 4)
+            ("wl_shm", 1), ("ext_foreign_toplevel_list_v1", 1), ("zwlr_foreign_toplevel_manager_v1", 3)
+            ("ext_foreign_toplevel_image_capture_source_manager_v1", 1), ("ext_image_copy_capture_manager_v1", 1)
+        ])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        let .Some(ext_list) = w.globals.toplevel_list else { assert false; return }
+        let .Some(wlr_mgr) = w.globals.wlr_toplevel_mgr else { assert false; return }
+        let .Some(tl_src_mgr) = w.globals.toplevel_capture_source else { assert false; return }
+        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 5, 1)?
+        w.screens.push(Screen { global: 5, output, logical: .None, details: Details { name: "DP-1" } })
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        // Send matching ext and wlr toplevels (server-allocated IDs start sequentially at 0xff000000).
+        let ext_tl_id: u32 = 0xff000000
+        let wlr_tl_id: u32 = 0xff000001
+        let evs = std.bytes.Bytes.new()
+        push_wl_u32(mut evs, ext_list.id.raw.to_u32(), 0, ext_tl_id) // ext toplevel
+        push_wl_str(mut evs, ext_tl_id, 4, "ext-term-1") // identifier
+        push_wl_str(mut evs, ext_tl_id, 2, "Terminal") // title
+        push_wl_str(mut evs, ext_tl_id, 3, "foot") // app_id
+        push_wl_empty(mut evs, ext_tl_id, 1) // done
+
+        push_wl_u32(mut evs, wlr_mgr.id.raw.to_u32(), 0, wlr_tl_id) // wlr toplevel
+        push_wl_str(mut evs, wlr_tl_id, 0, "Terminal") // title
+        push_wl_str(mut evs, wlr_tl_id, 1, "foot") // app_id
+        push_wl_u32(mut evs, wlr_tl_id, 2, output.id.raw.to_u32()) // output_enter
+        push_wl_u32_array(mut evs, wlr_tl_id, 4, [0, 2]) // Maximized (0) + Activated (2)
+        push_wl_empty(mut evs, wlr_tl_id, 5) // done
+        std.os.write_all(theirs, evs.view_of())?
+
+        assert w.prepare()?
+        w.finish(true)?
+        assert w.wm_changed()
+
+        let tls = w.wm_toplevels()
+        assert tls.len() == 1
+        assert tls[0] == WmToplevel {
+            id: "wlr:1", title: "Terminal", app: "foot"
+            focused: true, maximized: true, minimized: false, fullscreen: false
+            output: .Some("DP-1"), ext_id: .Some("ext-term-1")
+        }
+
+        // Request toplevel preview using ext_id.
+        assert w.request_toplevel_preview("ext-term-1", 128, 128)?
+        assert w.capture.jobs.len() == 1
+
+        // Dispatch act_toplevel operations.
+        let seat_id = w.globals.seat.id.raw.to_u32()
+        assert w.act_toplevel("wlr:1", .Activate)?
+        assert w.act_toplevel("ext-term-1", .SetMinimized(true))?
+        assert w.act_toplevel("wlr:1", .SetMaximized(false))?
+        assert w.act_toplevel("wlr:1", .SetFullscreen(true))?
+        assert w.act_toplevel("wlr:1", .Close)?
+        assert !w.act_toplevel("unknown-id", .Close)?
+
+        assert w.prepare()?
+        w.finish(false)?
+        let reqs = read_words(theirs)?
+        let wire_src_id = find_created_id(reqs, tl_src_mgr.id.raw.to_u32(), 0)
+        assert wire_src_id != 0
+        assert has_message(reqs, [tl_src_mgr.id.raw.to_u32(), 16 << 16 | 0, wire_src_id, ext_tl_id]) // create_source
+        assert has_message(reqs, [wlr_tl_id, 12 << 16 | 4, seat_id]) // activate
+        assert has_message(reqs, [wlr_tl_id, 8 << 16 | 2]) // set_minimized
+        assert has_message(reqs, [wlr_tl_id, 8 << 16 | 1]) // unset_maximized
+        assert has_message(reqs, [wlr_tl_id, 12 << 16 | 8, 0u32]) // set_fullscreen(None)
+        assert has_message(reqs, [wlr_tl_id, 8 << 16 | 5]) // close
+
+        w.cancel_preview("ext-term-1")?
+        assert w.capture.jobs.is_empty()
+    }
+}
+
+test "hyprland_global_shortcuts_v1 registers, diffs, emits press/release, caps at 64, and destroys" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals_v(mut out, [
+            ("wl_compositor", 4), ("zwlr_layer_shell_v1", 4), ("wl_seat", 5), ("xdg_wm_base", 3)
+            ("hyprland_global_shortcuts_manager_v1", 1)
+        ])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        let .Some(sc_mgr) = w.globals.global_shortcuts else { assert false; return }
+        let sc_mgr_id = sc_mgr.id.raw.to_u32()
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        let s1 = GlobalShortcutSpec { id: "launcher", app_id: "bolts", description: "Open launcher", trigger: "SUPER+SPACE" }
+        let s2 = GlobalShortcutSpec { id: "lock", app_id: "bolts", description: "Lock screen", trigger: "SUPER+L" }
+        w.set_global_shortcuts([s1.clone(), s2.clone()])?
+        assert w.global_shortcuts.len() == 2
+        let h1_id = w.global_shortcuts[0].handle.id.raw.to_u32()
+        let h2_id = w.global_shortcuts[1].handle.id.raw.to_u32()
+
+        assert w.prepare()?
+        w.finish(false)?
+        let reqs = read_words(theirs)?
+        assert has_opcode(reqs, sc_mgr_id, 0) // register_shortcut
+
+        // Setting the exact same list is a no-op (keeps same handles).
+        w.set_global_shortcuts([s1.clone(), s2.clone()])?
+        assert w.global_shortcuts.len() == 2
+        assert w.global_shortcuts[0].handle.id.raw.to_u32() == h1_id
+        assert w.global_shortcuts[1].handle.id.raw.to_u32() == h2_id
+
+        // Compositor sends Pressed (opcode 0) then Released (opcode 1) on h1.
+        let evs = std.bytes.Bytes.new()
+        for word in [h1_id, 20 << 16 | 0, 0u32, 10u32, 500u32, h1_id, 20 << 16 | 1, 0u32, 10u32, 900u32] {
+            evs.push_u32_le(word)
+        }
+        std.os.write_all(theirs, evs.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+
+        // Queued shortcut events make prepare() return false.
+        assert !w.prepare()?
+        w.finish(false)?
+        assert w.next_global_shortcut() == .Some(GlobalShortcutEvent { id: "launcher", pressed: true })
+        assert w.next_global_shortcut() == .Some(GlobalShortcutEvent { id: "launcher", pressed: false })
+        assert w.next_global_shortcut() == .None
+        assert w.prepare()?
+        w.finish(false)?
+
+        // Removing s1 destroys h1 and keeps h2.
+        w.set_global_shortcuts([s2.clone()])?
+        assert w.global_shortcuts.len() == 1
+        assert w.global_shortcuts[0].handle.id.raw.to_u32() == h2_id
+        assert w.prepare()?
+        w.finish(false)?
+        let rm_reqs = read_words(theirs)?
+        assert has_message(rm_reqs, [h1_id, 8 << 16 | 0]) // h1.destroy
+        assert !has_message(rm_reqs, [h2_id, 8 << 16 | 0])
+
+        // Cap at 64 entries.
+        let many: Vec<GlobalShortcutSpec> = [
+            GlobalShortcutSpec { id: "k-$i", app_id: "bolts", description: "d", trigger: "t" }
+            for i in 0..70
+        ]
+        w.set_global_shortcuts(many)?
+        assert w.global_shortcuts.len() == 64
+
+        // Clear all destroys all active handles.
+        w.set_global_shortcuts([])?
+        assert w.global_shortcuts.is_empty()
+    }
+}
+
+test "hyprland_focus_grab_v1 adds/removes surfaces, commits, and emits Dismissed on Cleared" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals_v(mut out, [
+            ("wl_compositor", 4), ("zwlr_layer_shell_v1", 4), ("wl_seat", 5), ("xdg_wm_base", 3), ("wl_output", 4)
+            ("hyprland_focus_grab_manager_v1", 1)
+        ])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        let .Some(fg_mgr) = w.globals.focus_grab else { assert false; return }
+        let fg_mgr_id = fg_mgr.id.raw.to_u32()
+        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 5, 1)?
+        w.screens.push(Screen { global: 5, output, logical: .None, details: Details { name: "DP-1" } })
+        let _ = w.plan.connect(5, Output { name: "DP-1", width: 1920, height: 1080 })
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        // Open two surfaces with focus_grab: true.
+        let s1 = Surface { id: "launcher", output: "DP-1", place: .Overlay { width: 400, height: 300 }, focus_grab: true }
+        let s2 = Surface { id: "drawer", output: "DP-1", place: .Corner { corner: .TopRight, width: 200, height: 200, margin: 8 }, focus_grab: true }
+        w.want([s1.clone(), s2.clone()])
+        assert w.prepare()?
+        w.finish(false)?
+        let reqs = read_words(theirs)?
+
+        let .Some(fg) = w.focus_grab else { assert false; return }
+        let grab_id = fg.grab.id.raw.to_u32()
+        let surf1_id = w.windows[0].surface.id.raw.to_u32()
+        let surf2_id = w.windows[1].surface.id.raw.to_u32()
+        assert has_message(reqs, [fg_mgr_id, 12 << 16 | 0, grab_id]) // create_grab
+        assert has_message(reqs, [grab_id, 12 << 16 | 0, surf1_id]) // add_surface(s1)
+        assert has_message(reqs, [grab_id, 12 << 16 | 0, surf2_id]) // add_surface(s2)
+        assert has_message(reqs, [grab_id, 8 << 16 | 2]) // commit
+
+        // Remove s2 from grab -> sends remove_surface(s2) + commit while keeping grab alive for s1.
+        w.want([s1.clone(), Surface { focus_grab: false, ..s2 }])
+        assert w.prepare()?
+        w.finish(false)?
+        let upd = read_words(theirs)?
+        assert has_message(upd, [grab_id, 12 << 16 | 1, surf2_id]) // remove_surface(s2)
+        assert has_message(upd, [grab_id, 8 << 16 | 2]) // commit
+        assert w.focus_grab is .Some(_)
+
+        // Compositor sends Cleared (opcode 0) -> destroys grab and emits Event.Dismissed only for s1.
+        let cleared = std.bytes.Bytes.new()
+        push_wl_empty(mut cleared, grab_id, 0)
+        std.os.write_all(theirs, cleared.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+
+        assert w.focus_grab is .None
+        assert !w.prepare()?
+        w.finish(false)?
+        let clr_reqs = read_words(theirs)?
+        assert has_message(clr_reqs, [grab_id, 8 << 16 | 3]) // grab.destroy
+        assert w.next() == .Some(.Dismissed { id: "launcher" })
+        assert w.next() == .None
+    }
+}
