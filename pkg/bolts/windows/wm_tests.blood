@@ -253,3 +253,217 @@ test "WM methods are safe no-ops when ext_workspace_v1 and ext_foreign_toplevel_
         w.activate_wm_workspace(1)?
     }
 }
+
+test "zwlr_foreign_toplevel_management_v1 tracks states, outputs, ext correlation, and actions" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, [
+            "wl_compositor"
+            "zwlr_layer_shell_v1"
+            "wl_seat"
+            "xdg_wm_base"
+            "wl_output"
+            "ext_foreign_toplevel_list_v1"
+            "zwlr_foreign_toplevel_manager_v1"
+        ])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 5, 1)?
+        let output_id = output.id.raw.to_u32()
+        w.screens.push(Screen { global: 5, output, logical: .None, details: Details { name: "DP-1" } })
+
+        let wlr_mgr_opt: Option<wayland.protocols.ZwlrForeignToplevelManagerV1> =
+            .Some(w.globals.registry.bind(mut w.conn, 7, 3)?)
+        let .Some(wlr_mgr) = wlr_mgr_opt else { assert false; return }
+        let wlr_mgr_id = wlr_mgr.id.raw.to_u32()
+        let .Some(ext_list) = w.globals.toplevel_list else { assert false; return }
+        let ext_list_id = ext_list.id.raw.to_u32()
+        let seat_id = w.globals.seat.id.raw.to_u32()
+
+        // Flush bind requests and drain peer socket.
+        let _ = w.conn.prepare()?
+        w.conn.finish(false)?
+        let _ = read_words(theirs)?
+
+        // Send ext toplevels (two identical (foot, Terminal)) and two wlr toplevels.
+        let ext1_id: u32 = 0xff000000
+        let ext2_id: u32 = 0xff000001
+        let wlr1_id: u32 = 0xff000002
+        let wlr2_id: u32 = 0xff000003
+        let evs = std.bytes.Bytes.new()
+        // ext1
+        push_wl_u32(mut evs, ext_list_id, 0, ext1_id)
+        push_wl_str(mut evs, ext1_id, 4, "ext-1")
+        push_wl_str(mut evs, ext1_id, 2, "Terminal")
+        push_wl_str(mut evs, ext1_id, 3, "foot")
+        push_wl_empty(mut evs, ext1_id, 1) // done
+        // ext2 (same app+title to verify 1-to-1 correlation)
+        push_wl_u32(mut evs, ext_list_id, 0, ext2_id)
+        push_wl_str(mut evs, ext2_id, 4, "ext-2")
+        push_wl_str(mut evs, ext2_id, 2, "Terminal")
+        push_wl_str(mut evs, ext2_id, 3, "foot")
+        push_wl_empty(mut evs, ext2_id, 1) // done
+        // wlr1 (not done yet -> double-buffered)
+        push_wl_u32(mut evs, wlr_mgr_id, 0, wlr1_id)
+        push_wl_str(mut evs, wlr1_id, 0, "Terminal") // title
+        push_wl_str(mut evs, wlr1_id, 1, "foot") // app_id
+        push_wl_u32(mut evs, wlr1_id, 2, output_id) // output_enter
+        push_wl_u32_array(mut evs, wlr1_id, 4, [0, 2, 3]) // Maximized | Activated | Fullscreen
+        std.os.write_all(theirs, evs.view_of())?
+
+        let _ = w.conn.wait(100)?
+        while w.conn.next()? is .Some(ev) {
+            if !w.wm.handle_event(ev, mut w.globals.workspace_manager, mut w.globals.toplevel_list, mut w.conn)? {
+                let _ = w.wm.handle_wlr_event(ev, mut wlr_mgr_opt, mut w.conn)?
+            }
+        }
+        // Before wlr1.done, only ext toplevels are visible and toplevel_handle works by ext id.
+        let ext_only = w.wm.toplevels_snapshot_with_screens(w.screens)
+        assert ext_only.len() == 2 && ext_only[0].id == "ext-1" && ext_only[0].ext_id is .None
+        assert w.wm.toplevel_handle("ext-1") == .Some(w.wm.toplevels[0].handle)
+
+        // Commit wlr1 and wlr2 (minimized).
+        let evs2 = std.bytes.Bytes.new()
+        push_wl_empty(mut evs2, wlr1_id, 5) // done
+        push_wl_u32(mut evs2, wlr_mgr_id, 0, wlr2_id)
+        push_wl_str(mut evs2, wlr2_id, 0, "Terminal")
+        push_wl_str(mut evs2, wlr2_id, 1, "foot")
+        push_wl_u32_array(mut evs2, wlr2_id, 4, [1]) // Minimized
+        push_wl_empty(mut evs2, wlr2_id, 5) // done
+        std.os.write_all(theirs, evs2.view_of())?
+
+        let _ = w.conn.wait(100)?
+        while w.conn.next()? is .Some(ev) {
+            let _ = w.wm.handle_wlr_event(ev, mut wlr_mgr_opt, mut w.conn)?
+        }
+        assert w.wm.take_dirty()
+        assert !w.wm.take_dirty()
+
+        let snap = w.wm.toplevels_snapshot_with_screens(w.screens)
+        assert snap.len() == 2
+        assert snap[0] == WmToplevel {
+            id: "wlr:1", title: "Terminal", app: "foot"
+            focused: true, maximized: true, minimized: false, fullscreen: true
+            output: .Some("DP-1"), ext_id: .Some("ext-1")
+        }
+        assert snap[1] == WmToplevel {
+            id: "wlr:2", title: "Terminal", app: "foot"
+            focused: false, maximized: false, minimized: true, fullscreen: false
+            output: .None, ext_id: .Some("ext-2")
+        }
+
+        // toplevel_handle resolves both wlr IDs and ext IDs to distinct ExtForeignToplevelHandleV1 handles.
+        assert w.wm.toplevels[0].handle != w.wm.toplevels[1].handle
+        assert w.wm.toplevel_handle("wlr:1") == .Some(w.wm.toplevels[0].handle)
+        assert w.wm.toplevel_handle("wlr:2") == .Some(w.wm.toplevels[1].handle)
+        assert w.wm.toplevel_handle("missing") is .None
+
+        // on_output_changed marks dirty when an output of a wlr toplevel changes.
+        w.wm.on_output_changed(output)
+        assert w.wm.take_dirty()
+
+        // Dispatch all ToplevelOp variants via wlr ID and correlated ext ID.
+        assert w.wm.act_toplevel("wlr:1", .Activate, w.globals.seat, mut w.conn)?
+        assert w.wm.act_toplevel("wlr:1", .SetMaximized(true), w.globals.seat, mut w.conn)?
+        assert w.wm.act_toplevel("wlr:1", .SetMaximized(false), w.globals.seat, mut w.conn)?
+        assert w.wm.act_toplevel("wlr:1", .SetMinimized(true), w.globals.seat, mut w.conn)?
+        assert w.wm.act_toplevel("wlr:1", .SetMinimized(false), w.globals.seat, mut w.conn)?
+        assert w.wm.act_toplevel("wlr:1", .SetFullscreen(true), w.globals.seat, mut w.conn)?
+        assert w.wm.act_toplevel("wlr:1", .SetFullscreen(false), w.globals.seat, mut w.conn)?
+        assert w.wm.act_toplevel("ext-2", .Close, w.globals.seat, mut w.conn)?
+        assert !w.wm.act_toplevel("no-such-id", .Activate, w.globals.seat, mut w.conn)?
+
+        let _ = w.conn.prepare()?
+        w.conn.finish(false)?
+        let reqs = read_words(theirs)?
+        assert has_message(reqs, [wlr1_id, 12 << 16 | 4, seat_id]) // activate
+        assert has_message(reqs, [wlr1_id, 8 << 16 | 0]) // set_maximized
+        assert has_message(reqs, [wlr1_id, 8 << 16 | 1]) // unset_maximized
+        assert has_message(reqs, [wlr1_id, 8 << 16 | 2]) // set_minimized
+        assert has_message(reqs, [wlr1_id, 8 << 16 | 3]) // unset_minimized
+        assert has_message(reqs, [wlr1_id, 12 << 16 | 8, 0]) // set_fullscreen(null)
+        assert has_message(reqs, [wlr1_id, 8 << 16 | 9]) // unset_fullscreen
+        assert has_message(reqs, [wlr2_id, 8 << 16 | 5]) // close via correlated ext-2
+
+        // Output leave + close wlr1 -> removes wlr1 and sends destroy (opcode 7).
+        let cls = std.bytes.Bytes.new()
+        push_wl_u32(mut cls, wlr1_id, 3, output_id) // output_leave
+        push_wl_empty(mut cls, wlr1_id, 6) // closed
+        std.os.write_all(theirs, cls.view_of())?
+        let _ = w.conn.wait(100)?
+        while w.conn.next()? is .Some(ev) {
+            let _ = w.wm.handle_wlr_event(ev, mut wlr_mgr_opt, mut w.conn)?
+        }
+        assert w.wm.take_dirty()
+        assert w.wm.toplevels_snapshot_with_screens(w.screens).len() == 1
+        let _ = w.conn.prepare()?
+        w.conn.finish(false)?
+        let cls_reqs = read_words(theirs)?
+        assert has_message(cls_reqs, [wlr1_id, 8 << 16 | 7]) // destroy
+
+        // Clean up wlr manager cleanly.
+        w.wm.close_wlr_manager(wlr_mgr_opt, mut w.conn)
+        let _ = w.conn.prepare()?
+        w.conn.finish(false)?
+        let stop_reqs = read_words(theirs)?
+        assert has_message(stop_reqs, [wlr2_id, 8 << 16 | 7]) // destroy remaining handle
+        assert has_message(stop_reqs, [wlr_mgr_id, 8 << 16 | 0]) // manager.stop
+    }
+}
+
+test "zwlr_foreign_toplevel_management_v1 enforces MAX_WLR_TOPLEVELS cap" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, [
+            "wl_compositor"
+            "zwlr_layer_shell_v1"
+            "wl_seat"
+            "xdg_wm_base"
+            "zwlr_foreign_toplevel_manager_v1"
+        ])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        let wlr_mgr_opt: Option<wayland.protocols.ZwlrForeignToplevelManagerV1> =
+            .Some(w.globals.registry.bind(mut w.conn, 5, 3)?)
+        let .Some(wlr_mgr) = wlr_mgr_opt else { assert false; return }
+        let wlr_mgr_id = wlr_mgr.id.raw.to_u32()
+        let _ = w.conn.prepare()?
+        w.conn.finish(false)?
+        let _ = read_words(theirs)?
+
+        // Send MAX_WLR_TOPLEVELS + 1 toplevel handles.
+        let evs = std.bytes.Bytes.new()
+        for i in 0..(MAX_WLR_TOPLEVELS + 1) {
+            let oid = 0xff000000u32 + i.to_u32()
+            push_wl_u32(mut evs, wlr_mgr_id, 0, oid)
+        }
+        std.os.write_all(theirs, evs.view_of())?
+
+        let _ = w.conn.wait(100)?
+        while w.conn.next()? is .Some(ev) {
+            let _ = w.wm.handle_wlr_event(ev, mut wlr_mgr_opt, mut w.conn)?
+        }
+        assert w.wm.wlr_toplevels.len() == MAX_WLR_TOPLEVELS
+
+        // Overflow handle (index 256) must be immediately destroyed (opcode 7).
+        let _ = w.conn.prepare()?
+        w.conn.finish(false)?
+        let reqs = read_words(theirs)?
+        let overflow_id = 0xff000000u32 + MAX_WLR_TOPLEVELS.to_u32()
+        assert has_message(reqs, [overflow_id, 8 << 16 | 7])
+    }
+}

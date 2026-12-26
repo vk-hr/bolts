@@ -1,5 +1,9 @@
-/// Generic Wayland window-manager tracking via `ext_workspace_v1` and `ext_foreign_toplevel_list_v1`.
+/// Generic Wayland window-manager tracking via `ext_workspace_v1`,
+/// `ext_foreign_toplevel_list_v1`, and `zwlr_foreign_toplevel_management_v1`.
 namespace bolts.windows
+
+/// Maximum number of `zwlr_foreign_toplevel_handle_v1` handles tracked concurrently.
+pub const MAX_WLR_TOPLEVELS: u64 = 256
 
 /// A compositor workspace tracked via `ext_workspace_v1`.
 @derive(Eq, Show)
@@ -13,12 +17,29 @@ pub struct WmWorkspace {
     pub hidden: bool
 }
 
-/// A mapped toplevel window tracked via `ext_foreign_toplevel_list_v1`.
+/// A mapped toplevel window tracked via `ext_foreign_toplevel_list_v1` and/or
+/// `zwlr_foreign_toplevel_management_v1`.
 @derive(Eq, Show)
 pub struct WmToplevel {
     pub id: str
     pub title: str
     pub app: str
+    pub focused: bool = false
+    pub maximized: bool = false
+    pub minimized: bool = false
+    pub fullscreen: bool = false
+    pub output: Option<str> = .None
+    pub ext_id: Option<str> = .None
+}
+
+/// A window management request dispatched via `zwlr_foreign_toplevel_handle_v1`.
+@derive(Copy, Eq, Show)
+pub enum ToplevelOp {
+    Activate
+    Close
+    SetMinimized(bool)
+    SetMaximized(bool)
+    SetFullscreen(bool)
 }
 
 priv struct WmGroup {
@@ -57,11 +78,33 @@ priv struct WmToplevelEntry {
     committed: bool = false
 }
 
+priv struct WlrToplevelEntry {
+    id: str
+    handle: wayland.protocols.ZwlrForeignToplevelHandleV1
+    pending_title: str = ""
+    pending_app: str = ""
+    pending_outputs: Vec<wayland.protocols.WlOutput> = []
+    pending_focused: bool = false
+    pending_maximized: bool = false
+    pending_minimized: bool = false
+    pending_fullscreen: bool = false
+    title: str = ""
+    app: str = ""
+    outputs: Vec<wayland.protocols.WlOutput> = []
+    focused: bool = false
+    maximized: bool = false
+    minimized: bool = false
+    fullscreen: bool = false
+    committed: bool = false
+}
+
 struct WmState {
     groups: Vec<WmGroup> = []
     workspaces: Vec<WmWorkspaceEntry> = []
     toplevels: Vec<WmToplevelEntry> = []
+    wlr_toplevels: Vec<WlrToplevelEntry> = []
     next_ws_id: u64 = 1
+    next_wlr_id: u64 = 1
     dirty: bool = false
 }
 
@@ -74,10 +117,16 @@ fn WmState.take_dirty(mut wm: WmState) -> bool {
     was
 }
 
-/// Marks WM state dirty when an output referenced by a committed workspace group changes.
+/// Marks WM state dirty when an output referenced by a committed workspace group or toplevel changes.
 fn WmState.on_output_changed(mut wm: WmState, output: wayland.protocols.WlOutput) {
     for g in wm.groups {
         if g.committed && g.outputs.any({ o => o == output }) {
+            wm.dirty = true
+            return
+        }
+    }
+    for tl in wm.wlr_toplevels {
+        if tl.committed && tl.outputs.any({ o => o == output }) {
             wm.dirty = true
             return
         }
@@ -103,25 +152,79 @@ fn WmState.workspaces_snapshot(wm: WmState, screens: Vec<Screen>) -> Vec<WmWorks
     out
 }
 
-priv fn WmState.workspace_output(wm: WmState, handle: wayland.protocols.ExtWorkspaceHandleV1, screens: Vec<Screen>) -> Option<str> {
-    for g in wm.groups {
-        if !g.committed { continue }
-        if !g.workspaces.any({ ws => ws == handle }) { continue }
-        for out in g.outputs {
-            for s in screens {
-                if s.output == out && s.details.name != "" {
-                    return .Some(s.details.name.clone())
-                }
+priv fn resolve_output_name(outputs: Vec<wayland.protocols.WlOutput>, screens: Vec<Screen>) -> Option<str> {
+    for out in outputs {
+        for s in screens {
+            if s.output == out && s.details.name != "" {
+                return .Some(s.details.name.clone())
             }
         }
-        return .None
     }
     .None
 }
 
-/// Returns committed toplevel windows.
+priv fn WmState.workspace_output(wm: WmState, handle: wayland.protocols.ExtWorkspaceHandleV1, screens: Vec<Screen>) -> Option<str> {
+    for g in wm.groups {
+        if !g.committed { continue }
+        if !g.workspaces.any({ ws => ws == handle }) { continue }
+        return resolve_output_name(g.outputs, screens)
+    }
+    .None
+}
+
+/// Correlates each committed `zwlr_foreign_toplevel_handle_v1` entry 1-to-1 with a committed
+/// `ext_foreign_toplevel_handle_v1` entry by `(app, title)`.
+priv fn WmState.correlate_wlr_to_ext(wm: WmState) -> Vec<Option<u64>> {
+    let used: Vec<bool> = [false for _ in 0..wm.toplevels.len()]
+    let mapping: Vec<Option<u64>> = []
+    for wlr in wm.wlr_toplevels {
+        if !wlr.committed || (wlr.app.is_empty() && wlr.title.is_empty()) {
+            mapping.push(.None)
+            continue
+        }
+        let found: Option<u64> = .None
+        for j in 0..wm.toplevels.len() {
+            if used[j] || !wm.toplevels[j].committed { continue }
+            if wm.toplevels[j].app == wlr.app && wm.toplevels[j].title == wlr.title {
+                used[j] = true
+                found = .Some(j)
+                break
+            }
+        }
+        mapping.push(found)
+    }
+    mapping
+}
+
+/// Returns committed toplevel windows (without output name resolution).
 fn WmState.toplevels_snapshot(wm: WmState) -> Vec<WmToplevel> {
+    wm.toplevels_snapshot_with_screens([])
+}
+
+/// Returns committed toplevel windows with resolved output names and `ext` correlation.
+fn WmState.toplevels_snapshot_with_screens(wm: WmState, screens: Vec<Screen>) -> Vec<WmToplevel> {
     let out: Vec<WmToplevel> = []
+    if wm.wlr_toplevels.any({ tl => tl.committed }) {
+        let corr = wm.correlate_wlr_to_ext()
+        for i in 0..wm.wlr_toplevels.len() {
+            let tl = wm.wlr_toplevels[i]
+            if !tl.committed { continue }
+            let ext_id: Option<str> = if corr[i] is .Some(ei) { .Some(wm.toplevels[ei].id.clone()) } else { .None }
+            let output = resolve_output_name(tl.outputs, screens)
+            out.push(WmToplevel {
+                id: tl.id.clone()
+                title: tl.title.clone()
+                app: tl.app.clone()
+                focused: tl.focused
+                maximized: tl.maximized
+                minimized: tl.minimized
+                fullscreen: tl.fullscreen
+                output
+                ext_id
+            })
+        }
+        return out
+    }
     for tl in wm.toplevels {
         if !tl.committed { continue }
         out.push(WmToplevel {
@@ -131,6 +234,72 @@ fn WmState.toplevels_snapshot(wm: WmState) -> Vec<WmToplevel> {
         })
     }
     out
+}
+
+/// Returns the `ext_foreign_toplevel_handle_v1` for a committed toplevel `id` (accepting either
+/// an `ext_foreign_toplevel_list_v1` identifier or a correlated `zwlr` toplevel id).
+fn WmState.toplevel_handle(wm: WmState, id: str) -> Option<wayland.protocols.ExtForeignToplevelHandleV1> {
+    for tl in wm.toplevels {
+        if tl.committed && tl.id == id { return .Some(tl.handle) }
+    }
+    let corr = wm.correlate_wlr_to_ext()
+    for i in 0..wm.wlr_toplevels.len() {
+        if wm.wlr_toplevels[i].committed && wm.wlr_toplevels[i].id == id {
+            if corr[i] is .Some(ei) {
+                return .Some(wm.toplevels[ei].handle)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Dispatches a `zwlr_foreign_toplevel_handle_v1` management action for `id` (matching either a
+/// `wlr` toplevel id or a correlated `ext` identifier). Returns `true` when a handle was found.
+fn WmState.act_toplevel<B: wayland.Backend>(
+    wm: WmState,
+    id: str,
+    op: ToplevelOp,
+    seat: wayland.protocols.WlSeat,
+    mut conn: B
+) -> bool fails { wayland.Error } {
+    let target: Option<wayland.protocols.ZwlrForeignToplevelHandleV1> = .None
+    for tl in wm.wlr_toplevels {
+        if tl.committed && tl.id == id {
+            target = .Some(tl.handle)
+            break
+        }
+    }
+    if target is .None {
+        let ext_idx: Option<u64> = .None
+        for j in 0..wm.toplevels.len() {
+            if wm.toplevels[j].committed && wm.toplevels[j].id == id {
+                ext_idx = .Some(j)
+                break
+            }
+        }
+        if ext_idx is .Some(ei) {
+            let corr = wm.correlate_wlr_to_ext()
+            for i in 0..wm.wlr_toplevels.len() {
+                if corr[i] == .Some(ei) {
+                    target = .Some(wm.wlr_toplevels[i].handle)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(handle) = target else { return false }
+    match op {
+        .Activate => handle.activate(mut conn, seat)?
+        .Close => handle.close(mut conn)?
+        .SetMinimized(true) => handle.set_minimized(mut conn)?
+        .SetMinimized(false) => handle.unset_minimized(mut conn)?
+        .SetMaximized(true) => handle.set_maximized(mut conn)?
+        .SetMaximized(false) => handle.unset_maximized(mut conn)?
+        .SetFullscreen(true) => handle.set_fullscreen(mut conn, .None)?
+        .SetFullscreen(false) => handle.unset_fullscreen(mut conn)?
+    }
+    true
 }
 
 /// Requests activation of the workspace with `id` and commits the workspace manager.
@@ -258,6 +427,82 @@ fn WmState.handle_event<B: wayland.Backend>(
     false
 }
 
+/// Handles a Wayland event if it belongs to `zwlr_foreign_toplevel_management_v1`.
+fn WmState.handle_wlr_event<B: wayland.Backend>(
+    mut wm: WmState,
+    e: wayland.Event,
+    mut wlr_manager: Option<wayland.protocols.ZwlrForeignToplevelManagerV1>,
+    mut conn: B
+) -> bool fails { wayland.Error } {
+    if wlr_manager is .Some(mgr) && mgr.event(e) is .Some(event) {
+        match event {
+            .Toplevel { toplevel } => {
+                if wm.wlr_toplevels.len() >= MAX_WLR_TOPLEVELS {
+                    toplevel.destroy(mut conn)?
+                } else {
+                    let id = "wlr:${wm.next_wlr_id}"
+                    wm.next_wlr_id += 1
+                    wm.wlr_toplevels.push(WlrToplevelEntry { id, handle: toplevel })
+                }
+            }
+            .Finished => wlr_manager = .None
+        }
+        return true
+    }
+    for i in 0..wm.wlr_toplevels.len() {
+        if wm.wlr_toplevels[i].handle.event(e) is .Some(event) {
+            match event {
+                .Title { title } => wm.wlr_toplevels[i].pending_title = title.clone()
+                .AppId { app_id } => wm.wlr_toplevels[i].pending_app = app_id.clone()
+                .OutputEnter { output: .Some(out) } => {
+                    if !wm.wlr_toplevels[i].pending_outputs.any({ o => o == out }) {
+                        wm.wlr_toplevels[i].pending_outputs.push(out)
+                    }
+                }
+                .OutputEnter { output: .None } => ()
+                .OutputLeave { output: .Some(out) } => {
+                    wm.wlr_toplevels[i].pending_outputs.retain { o => o != out }
+                }
+                .OutputLeave { output: .None } => ()
+                .State { state } => {
+                    wm.wlr_toplevels[i].pending_maximized = false
+                    wm.wlr_toplevels[i].pending_minimized = false
+                    wm.wlr_toplevels[i].pending_focused = false
+                    wm.wlr_toplevels[i].pending_fullscreen = false
+                    for raw_val in parse_coordinates(state) {
+                        match wayland.protocols.ZwlrForeignToplevelHandleV1.State.from_u32(raw_val) {
+                            .Maximized => wm.wlr_toplevels[i].pending_maximized = true
+                            .Minimized => wm.wlr_toplevels[i].pending_minimized = true
+                            .Activated => wm.wlr_toplevels[i].pending_focused = true
+                            .Fullscreen => wm.wlr_toplevels[i].pending_fullscreen = true
+                            .Unrecognized { .. } => ()
+                        }
+                    }
+                }
+                .Done => {
+                    wm.wlr_toplevels[i].title = wm.wlr_toplevels[i].pending_title.clone()
+                    wm.wlr_toplevels[i].app = wm.wlr_toplevels[i].pending_app.clone()
+                    wm.wlr_toplevels[i].outputs = wm.wlr_toplevels[i].pending_outputs.clone()
+                    wm.wlr_toplevels[i].focused = wm.wlr_toplevels[i].pending_focused
+                    wm.wlr_toplevels[i].maximized = wm.wlr_toplevels[i].pending_maximized
+                    wm.wlr_toplevels[i].minimized = wm.wlr_toplevels[i].pending_minimized
+                    wm.wlr_toplevels[i].fullscreen = wm.wlr_toplevels[i].pending_fullscreen
+                    wm.wlr_toplevels[i].committed = true
+                    wm.dirty = true
+                }
+                .Closed => {
+                    let closed = wm.wlr_toplevels.remove(i) catch { std.NotFound { .. } => return true }
+                    closed.handle.destroy(mut conn)?
+                    if closed.committed { wm.dirty = true }
+                }
+                .Parent { .. } => ()
+            }
+            return true
+        }
+    }
+    false
+}
+
 priv fn WmState.commit_workspaces(mut wm: WmState) {
     wm.groups.retain { g => !g.removed }
     for g in mut wm.groups {
@@ -308,6 +553,35 @@ fn WmState.close_all<B: wayland.Backend>(
         destroy_toplevel_quiet(mut conn, tl.handle)
     }
     if list is .Some(l) { destroy_toplevel_list_quiet(mut conn, l) }
+    for tl in std.mem.take(mut wm.wlr_toplevels) {
+        destroy_wlr_toplevel_quiet(mut conn, tl.handle)
+    }
+}
+
+/// Cleans up `zwlr_foreign_toplevel_management_v1` handles and stops the manager quietly.
+fn WmState.close_wlr_manager<B: wayland.Backend>(
+    mut wm: WmState,
+    mgr: Option<wayland.protocols.ZwlrForeignToplevelManagerV1>,
+    mut conn: B
+) {
+    for tl in std.mem.take(mut wm.wlr_toplevels) {
+        destroy_wlr_toplevel_quiet(mut conn, tl.handle)
+    }
+    if mgr is .Some(m) { stop_wlr_toplevel_manager_quiet(mut conn, m) }
+}
+
+priv fn destroy_wlr_toplevel_quiet<B: wayland.Backend>(mut conn: B, h: wayland.protocols.ZwlrForeignToplevelHandleV1) {
+    let _ = try { h.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
+}
+
+priv fn stop_wlr_toplevel_manager_quiet<B: wayland.Backend>(mut conn: B, m: wayland.protocols.ZwlrForeignToplevelManagerV1) {
+    let _ = try { m.stop(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
 }
 
 priv fn destroy_workspace_quiet<B: wayland.Backend>(mut conn: B, h: wayland.protocols.ExtWorkspaceHandleV1) {

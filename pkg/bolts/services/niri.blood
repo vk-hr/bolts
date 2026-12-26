@@ -74,8 +74,28 @@ pub fn Niri.lost(mut n: Niri, mut s: bolts.State) -> Lost {
 pub fn niri_request(action: bolts.Action) -> Option<str> {
     match action {
         .FocusWorkspace { id } => .Some(niri.Request.FocusWorkspace { id }.encode())
+        .FocusToplevel { id } => parse_niri_window_id(id).map({ move wid => niri.Request.FocusWindow { id: wid }.encode() })
+        .CloseToplevel { id } => parse_niri_window_id(id).map({ move wid => niri.Request.CloseWindow { id: wid }.encode() })
+        .SetToplevelFullscreen { id, .. } => parse_niri_window_id(id).map({ move wid => niri.Request.FullscreenWindow { id: wid }.encode() })
+        .MoveToplevelToWorkspace { id, workspace } => parse_niri_window_id(id).map({ move wid =>
+            niri.Request.MoveWindowToWorkspace { window_id: wid, workspace_id: workspace }.encode()
+        })
         _ => .None
     }
+}
+
+/// Strictly parses a `"niri:<u64>"` toplevel identifier containing only ASCII decimal digits.
+priv fn parse_niri_window_id(id: str) -> Option<u64> {
+    if !id.starts_with("niri:") { return .None }
+    let rest = id[5..]
+    if rest.is_empty() { return .None }
+    for b in std.bytes.of_str(rest) {
+        if b < '0' || b > '9' { return .None }
+    }
+    let wid = std.num.parse_u64(rest) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(wid)
 }
 
 /// Puts what configs see in `s`, and says whether that changed it.
@@ -87,9 +107,17 @@ priv fn Niri.show(n: Niri, mut s: bolts.State) -> bool {
     let window: Option<bolts.Window> = if n.state.focused_window() is .Some(w) {
         .Some(bolts.Window { title: cut(w.title.clone() ?? ""), app: cut(w.app_id.clone() ?? "") })
     } else { .None }
-    if s.workspaces == workspaces && s.window == window { return false }
+    let toplevels: Vec<bolts.Toplevel> = [bolts.Toplevel {
+        id: "niri:${w.id}"
+        title: cut(w.title.clone() ?? "")
+        app: cut(w.app_id.clone() ?? "")
+        focused: w.is_focused
+        workspace: w.workspace_id
+    } for w in n.state.windows]
+    if s.workspaces == workspaces && s.window == window && s.toplevels == toplevels { return false }
     s.workspaces = workspaces
     s.window = window
+    s.toplevels = toplevels
     true
 }
 

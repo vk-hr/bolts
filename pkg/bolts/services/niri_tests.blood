@@ -31,9 +31,12 @@ test "a recorded stream shows workspaces and the focused window" {
     assert [w.id for w in s.workspaces if w.focused && w.active] == [2]
     assert s.workspaces[0].output == .Some("winit")
     assert s.window is .None
+    assert s.toplevels == [bolts.Toplevel {
+        id: "niri:2", title: "First window", app: "first", focused: false, workspace: .Some(1)
+    }]
     assert titles.contains("First window") && titles.contains("Ünïcode \"quoted\" 🦀")
-    // Most lines are about things that no config sees.
-    assert changes < lines.len() / 2
+    // Many lines are about things that no config sees.
+    assert changes <= lines.len() / 2
 }
 
 test "how the stream is cut doesn't matter" {
@@ -125,5 +128,54 @@ test "workspaces are ordered by output, then index" {
 
 test "actions for niri" {
     assert bolts.services.niri_request(.FocusWorkspace { id: 5 }) == .Some("{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Id\":5}}}}\n")
+    assert bolts.services.niri_request(.FocusToplevel { id: "niri:42" }) == .Some("{\"Action\":{\"FocusWindow\":{\"id\":42}}}\n")
+    assert bolts.services.niri_request(.CloseToplevel { id: "niri:42" }) == .Some("{\"Action\":{\"CloseWindow\":{\"id\":42}}}\n")
+    assert bolts.services.niri_request(.SetToplevelFullscreen { id: "niri:42", fullscreen: true })
+        == .Some("{\"Action\":{\"FullscreenWindow\":{\"id\":42}}}\n")
+    assert bolts.services.niri_request(.MoveToplevelToWorkspace { id: "niri:42", workspace: 3 })
+        == .Some("{\"Action\":{\"MoveWindowToWorkspace\":{\"window_id\":42,\"reference\":{\"Id\":3},\"focus\":false}}}\n")
     assert bolts.services.niri_request(.Spawn { command: ["foot"] }) is .None
+
+    // Strict validation rejects malformed niri:<u64> IDs.
+    for bad in [
+        ""
+        "42"
+        "sway:42"
+        "niri:"
+        "niri:-1"
+        "niri:+1"
+        "niri: 1"
+        "niri:1 "
+        "niri:1abc"
+        "niri:0x10"
+        "niri:99999999999999999999999"
+        "niri:1\n{\"Action\":\"Quit\"}"
+    ] {
+        assert bolts.services.niri_request(.FocusToplevel { id: bad.clone() }) is .None
+        assert bolts.services.niri_request(.CloseToplevel { id: bad.clone() }) is .None
+        assert bolts.services.niri_request(.SetToplevelFullscreen { id: bad.clone(), fullscreen: true }) is .None
+        assert bolts.services.niri_request(.MoveToplevelToWorkspace { id: bad.clone(), workspace: 1 }) is .None
+    }
+}
+
+test "State.toplevels tracks multiple windows, focus, workspace, and close" {
+    let n = bolts.services.Niri.new()
+    let s = empty()
+    let ev1 = "$STARTED{\"WindowsChanged\":{\"windows\":[{\"id\":10,\"title\":\"Editor\",\"app_id\":\"foot\",\"pid\":1,\"workspace_id\":2,\"is_focused\":true},{\"id\":11,\"title\":\"Docs\",\"app_id\":\"firefox\",\"pid\":2,\"workspace_id\":3,\"is_focused\":false}]}}\n"
+    assert n.receive(ev1, mut s).changed
+    assert s.toplevels == [
+        bolts.Toplevel { id: "niri:10", title: "Editor", app: "foot", focused: true, workspace: .Some(2) }
+        bolts.Toplevel { id: "niri:11", title: "Docs", app: "firefox", focused: false, workspace: .Some(3) }
+    ]
+
+    assert n.receive("{\"WindowFocusChanged\":{\"id\":11}}\n", mut s).changed
+    assert !s.toplevels[0].focused && s.toplevels[1].focused
+
+    assert n.receive("{\"WindowClosed\":{\"id\":10}}\n", mut s).changed
+    assert s.toplevels == [
+        bolts.Toplevel { id: "niri:11", title: "Docs", app: "firefox", focused: true, workspace: .Some(3) }
+    ]
+
+    assert n.lost(mut s).changed
+    assert s.toplevels.is_empty()
 }

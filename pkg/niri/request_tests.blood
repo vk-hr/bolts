@@ -3,6 +3,11 @@ namespace niri.request_tests
 test "requests are one line of JSON" {
     assert niri.Request.EventStream.encode() == "\"EventStream\"\n"
     assert niri.Request.FocusWorkspace { id: 5 }.encode() == "{\"Action\":{\"FocusWorkspace\":{\"reference\":{\"Id\":5}}}}\n"
+    assert niri.Request.FocusWindow { id: 42 }.encode() == "{\"Action\":{\"FocusWindow\":{\"id\":42}}}\n"
+    assert niri.Request.CloseWindow { id: 42 }.encode() == "{\"Action\":{\"CloseWindow\":{\"id\":42}}}\n"
+    assert niri.Request.FullscreenWindow { id: 42 }.encode() == "{\"Action\":{\"FullscreenWindow\":{\"id\":42}}}\n"
+    assert niri.Request.MoveWindowToWorkspace { window_id: 42, workspace_id: 7 }.encode()
+        == "{\"Action\":{\"MoveWindowToWorkspace\":{\"window_id\":42,\"reference\":{\"Id\":7},\"focus\":false}}}\n"
 }
 
 // These replies came from niri 26.04.

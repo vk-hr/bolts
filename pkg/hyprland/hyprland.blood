@@ -23,11 +23,36 @@ pub struct Window {
     pub class: str = ""
 }
 
-/// Active workspace reference inside a Hyprland `j/monitors` entry.
-@derive(std.Json, Eq, Show)
+/// Active workspace reference inside a Hyprland `j/monitors` or `j/clients` entry.
+@derive(std.Json, Eq, Show, Default)
 pub struct MonitorWorkspace {
-    pub id: i64
-    pub name: str
+    pub id: i64 = 0
+    pub name: str = ""
+}
+
+/// A Hyprland client (window) entry from `j/clients`.
+@derive(std.Json, Eq, Show)
+pub struct Client {
+    pub address: str
+    pub mapped: bool = false
+    pub hidden: bool = false
+    pub at: Vec<i64> = []
+    pub size: Vec<i64> = []
+    pub workspace: MonitorWorkspace = MonitorWorkspace {}
+    pub floating: bool = false
+    pub pseudo: bool = false
+    pub monitor: i64 = -1
+    pub class: str = ""
+    pub title: str = ""
+    @std.Json(rename: "initialClass") pub initial_class: str = ""
+    @std.Json(rename: "initialTitle") pub initial_title: str = ""
+    pub pid: i64 = 0
+    pub xwayland: bool = false
+    pub pinned: bool = false
+    pub fullscreen: i64 = 0
+    @std.Json(rename: "fullscreenClient") pub fullscreen_client: i64 = 0
+    pub grouped: Vec<str> = []
+    @std.Json(rename: "focusHistoryID") pub focus_history_id: i64 = 0
 }
 
 /// A Hyprland monitor entry from `j/monitors`.
@@ -55,6 +80,14 @@ pub enum Event {
     Urgent { address: str }
     MonitorAdded { name: str }
     MonitorRemoved { name: str }
+    OpenWindow { address: str, workspace_name: str, class: str, title: str }
+    CloseWindow { address: str }
+    MoveWindowV2 { address: str, workspace_id: i64, workspace_name: str }
+    WindowTitleV2 { address: str, title: str }
+    ChangeFloatingMode { address: str, floating: bool }
+    Fullscreen { active: bool }
+    ActiveLayout { keyboard: str, layout: str }
+    Pin { address: str, pinned: bool }
 }
 
 /// One line decoded from the socket2 event stream.
@@ -80,14 +113,119 @@ pub fn encode_monitors() -> str {
     "j/monitors"
 }
 
+/// Socket1 query encoder for `j/clients`.
+pub fn encode_clients() -> str {
+    "j/clients"
+}
+
+/// Socket1 query encoder for `j/devices`.
+pub fn encode_devices() -> str {
+    "j/devices"
+}
+
+/// Returns true iff `address` strictly matches `^0x[0-9a-fA-F]{1,16}$`.
+pub fn is_valid_address(address: str) -> bool {
+    let bytes = std.bytes.of_str(address)
+    if bytes.len() < 3 || bytes.len() > 18 { return false }
+    if bytes[0] != '0' || bytes[1] != 'x' { return false }
+    for i in 2..bytes.len() {
+        let b = bytes[i]
+        let is_digit = b >= '0' && b <= '9'
+        let is_lower = b >= 'a' && b <= 'f'
+        let is_upper = b >= 'A' && b <= 'F'
+        if !is_digit && !is_lower && !is_upper { return false }
+    }
+    true
+}
+
+priv fn has_forbidden_dispatch_chars(text: str) -> bool {
+    for b in std.bytes.of_str(text) {
+        if b == ';' || b == '\n' || b == '\r' || b == 0 { return true }
+    }
+    false
+}
+
+/// Validated socket1 dispatcher encoder. Rejects empty dispatchers, whitespace in `dispatcher`,
+/// and any `;`, `\n`, `\r`, or `\0` in `dispatcher` or `args`.
+pub fn encode_dispatch(dispatcher: str, args: str) -> Option<str> {
+    if dispatcher.is_empty() || has_forbidden_dispatch_chars(dispatcher) || has_forbidden_dispatch_chars(args) {
+        return .None
+    }
+    for b in std.bytes.of_str(dispatcher) {
+        if b == ' ' || b == '\t' { return .None }
+    }
+    if args.is_empty() {
+        .Some("dispatch $dispatcher")
+    } else {
+        .Some("dispatch $dispatcher $args")
+    }
+}
+
 /// Socket1 command encoder for `dispatch workspace <id>`.
 pub fn encode_dispatch_workspace(id: i64) -> str {
     "dispatch workspace $id"
 }
 
+/// Validated socket1 command encoder for `dispatch focuswindow address:<addr>`.
+pub fn encode_focus_window(address: str) -> Option<str> {
+    if !is_valid_address(address) { return .None }
+    encode_dispatch("focuswindow", "address:$address")
+}
+
+/// Validated socket1 command encoder for `dispatch closewindow address:<addr>`.
+pub fn encode_close_window(address: str) -> Option<str> {
+    if !is_valid_address(address) { return .None }
+    encode_dispatch("closewindow", "address:$address")
+}
+
+/// Validated socket1 command encoder for `dispatch movetoworkspacesilent <workspace_id>,address:<addr>`.
+pub fn encode_move_window_to_workspace_silent(address: str, workspace_id: i64) -> Option<str> {
+    if !is_valid_address(address) { return .None }
+    encode_dispatch("movetoworkspacesilent", "$workspace_id,address:$address")
+}
+
+/// Validated socket1 command encoder for `dispatch fullscreen <mode>` (`0` = fullscreen, `1` = maximize).
+pub fn encode_fullscreen(mode: i64) -> Option<str> {
+    if mode != 0 && mode != 1 { return .None }
+    encode_dispatch("fullscreen", "$mode")
+}
+
 /// Decodes a `j/workspaces` JSON reply.
 pub fn decode_workspaces(bytes: [u8]) -> Vec<Workspace> fails { std.json.Bad } {
     std.json.decode_bytes<Vec<Workspace>>(bytes)?
+}
+
+/// Decodes a `j/clients` JSON reply.
+pub fn decode_clients(bytes: [u8]) -> Vec<Client> fails { std.json.Bad } {
+    std.json.decode_bytes<Vec<Client>>(bytes)?
+}
+
+@derive(std.Json)
+priv struct KeyboardDeviceWire {
+    active_keymap: str = ""
+    main: bool = false
+}
+
+@derive(std.Json)
+priv struct DevicesWire {
+    keyboards: Vec<KeyboardDeviceWire> = []
+}
+
+/// Decodes a `j/devices` JSON reply and returns the active keyboard layout name (`active_keymap`)
+/// of the main keyboard (or the first keyboard with a non-empty keymap).
+pub fn decode_active_keymap(bytes: [u8]) -> Option<str> fails { std.json.Bad } {
+    let devs = std.json.decode_bytes<DevicesWire>(bytes)?
+    for kb in devs.keyboards {
+        if kb.main && !kb.active_keymap.is_empty() {
+            return .Some(kb.active_keymap.clone())
+        }
+    }
+    for kb in devs.keyboards {
+        if !kb.active_keymap.is_empty() {
+            return .Some(kb.active_keymap.clone())
+        }
+    }
+    .None
 }
 
 @derive(std.Json)
@@ -217,6 +355,28 @@ pub fn parse_line(line: str) -> Message {
         .Event { event: .MonitorAdded { name: move data } }
     } else if name == "monitorremoved" {
         .Event { event: .MonitorRemoved { name: move data } }
+    } else if name == "openwindow" {
+        parse_open_window(line, data)
+    } else if name == "closewindow" {
+        .Event { event: .CloseWindow { address: move data } }
+    } else if name == "movewindowv2" {
+        parse_move_window_v2(line, data)
+    } else if name == "windowtitlev2" {
+        parse_pair(line, data) { move address, move title => .WindowTitleV2 { address: move address, title: move title } }
+    } else if name == "changefloatingmode" {
+        parse_addr_bool(line, data) { move address, floating => .ChangeFloatingMode { address: move address, floating } }
+    } else if name == "fullscreen" {
+        if data == "1" {
+            .Event { event: .Fullscreen { active: true } }
+        } else if data == "0" {
+            .Event { event: .Fullscreen { active: false } }
+        } else {
+            .Invalid { line: line.clone(), reason: "invalid fullscreen state" }
+        }
+    } else if name == "activelayout" {
+        parse_pair(line, data) { move keyboard, move layout => .ActiveLayout { keyboard: move keyboard, layout: move layout } }
+    } else if name == "pin" {
+        parse_addr_bool(line, data) { move address, pinned => .Pin { address: move address, pinned } }
     } else if name.is_empty() {
         .Invalid { line: line.clone(), reason: "empty event name" }
     } else {
@@ -255,19 +415,103 @@ priv fn parse_mon_id(line: str, data: str) -> Message {
     .Event { event: .FocusedMonV2 { monitor: move monitor, workspace_id: id } }
 }
 
-/// Workspaces and active window kept up to date from socket1 replies and socket2 events.
+priv fn parse_open_window(line: str, data: str) -> Message {
+    let c1 = data.find(",") catch {
+        std.NotFound => return .Invalid { line: line.clone(), reason: "missing ',' separator" }
+    }
+    let rest1 = data[c1 + 1..]
+    let c2 = rest1.find(",") catch {
+        std.NotFound => return .Invalid { line: line.clone(), reason: "missing ',' separator" }
+    }
+    let rest2 = rest1[c2 + 1..]
+    let c3 = rest2.find(",") catch {
+        std.NotFound => return .Invalid { line: line.clone(), reason: "missing ',' separator" }
+    }
+    .Event {
+        event: .OpenWindow {
+            address: data[0..c1].clone()
+            workspace_name: rest1[0..c2].clone()
+            class: rest2[0..c3].clone()
+            title: rest2[c3 + 1..].clone()
+        }
+    }
+}
+
+priv fn parse_move_window_v2(line: str, data: str) -> Message {
+    let c1 = data.find(",") catch {
+        std.NotFound => return .Invalid { line: line.clone(), reason: "missing ',' separator" }
+    }
+    let rest1 = data[c1 + 1..]
+    let c2 = rest1.find(",") catch {
+        std.NotFound => return .Invalid { line: line.clone(), reason: "missing ',' separator" }
+    }
+    let ws_id = std.num.parse_i64(rest1[0..c2]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Invalid { line: line.clone(), reason: "invalid workspace id" }
+    }
+    .Event {
+        event: .MoveWindowV2 {
+            address: data[0..c1].clone()
+            workspace_id: ws_id
+            workspace_name: rest1[c2 + 1..].clone()
+        }
+    }
+}
+
+priv fn parse_addr_bool(line: str, data: str, build: (move str, bool) -> Event) -> Message {
+    let comma = data.find(",") catch {
+        std.NotFound => return .Invalid { line: line.clone(), reason: "missing ',' separator" }
+    }
+    let address = data[0..comma].clone()
+    let raw = data[comma + 1..]
+    let flag = if raw == "1" {
+        true
+    } else if raw == "0" {
+        false
+    } else {
+        return .Invalid { line: line.clone(), reason: "invalid boolean flag" }
+    }
+    .Event { event: build(move address, flag) }
+}
+
+priv fn strip_0x(addr: str) -> str {
+    if addr.starts_with("0x") { addr[2..].clone() } else { addr.clone() }
+}
+
+priv fn same_address(a: str, b: str) -> bool {
+    let sa = strip_0x(a)
+    let sb = strip_0x(b)
+    !sa.is_empty() && sa == sb
+}
+
+priv fn normalize_address(addr: str) -> str {
+    if addr.is_empty() || addr.starts_with("0x") { addr.clone() } else { "0x$addr" }
+}
+
+/// Workspaces, clients, active window, and keyboard layout kept up to date from socket1 replies and socket2 events.
 @derive(Eq, Show, Default)
 pub struct State {
     pub workspaces: Vec<Workspace> = []
     pub active_window: Option<Window> = .None
     pub focused_monitor: Option<str> = .None
     pub urgent_window: Option<str> = .None
+    pub clients: Vec<Client> = []
+    pub active_layout: Option<str> = .None
 }
 
 /// Replaces workspaces from a `j/workspaces` reply, sorted by `id`.
 pub fn State.apply_workspaces(mut s: State, move workspaces: Vec<Workspace>) {
     s.workspaces = move workspaces
     s.workspaces.sort_by({ a, b => a.id.cmp(b.id) })
+}
+
+/// Replaces `clients` from a `j/clients` reply.
+pub fn State.apply_clients(mut s: State, move clients: Vec<Client>) {
+    s.clients = move clients
+}
+
+/// Updates `active_layout` from a `j/devices` active keymap query.
+pub fn State.apply_active_layout(mut s: State, move layout: Option<str>) {
+    s.active_layout = move layout
 }
 
 /// Updates focused monitor and focused workspace from a `j/monitors` reply.
@@ -395,6 +639,79 @@ pub fn State.apply(mut s: State, move event: Event) {
         .MonitorAdded { .. } => ()
         .MonitorRemoved { name } => {
             if s.focused_monitor == .Some(name) { s.focused_monitor = .None }
+        }
+        .OpenWindow { address, workspace_name, class, title } => {
+            let norm = normalize_address(address)
+            let ws_id: i64 = if s.workspaces.find_index({ w => w.name == workspace_name }) is .Some(wi) {
+                s.workspaces[wi].id
+            } else {
+                std.num.parse_i64(workspace_name) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0
+                }
+            }
+            let ws = MonitorWorkspace { id: ws_id, name: move workspace_name }
+            if s.clients.find_index({ c => same_address(c.address, norm) }) is .Some(i) {
+                s.clients[i].mapped = true
+                s.clients[i].workspace = move ws
+                s.clients[i].class = move class
+                s.clients[i].title = move title
+            } else {
+                s.clients.push(Client {
+                    address: move norm
+                    mapped: true
+                    workspace: move ws
+                    class: move class
+                    title: move title
+                })
+            }
+        }
+        .CloseWindow { address } => {
+            s.clients.retain { c => !same_address(c.address, address) }
+            if s.active_window is .Some(w) && same_address(w.address, address) {
+                s.active_window = .None
+            }
+        }
+        .MoveWindowV2 { address, workspace_id, workspace_name } => {
+            for c in mut s.clients {
+                if same_address(c.address, address) {
+                    c.workspace = MonitorWorkspace { id: workspace_id, name: workspace_name.clone() }
+                }
+            }
+        }
+        .WindowTitleV2 { address, title } => {
+            for c in mut s.clients {
+                if same_address(c.address, address) { c.title = title.clone() }
+            }
+            if s.active_window is .Some(w) && same_address(w.address, address) {
+                s.active_window = .Some(Window {
+                    address: w.address.clone()
+                    title: move title
+                    class: w.class.clone()
+                })
+            }
+        }
+        .ChangeFloatingMode { address, floating } => {
+            for c in mut s.clients {
+                if same_address(c.address, address) { c.floating = floating }
+            }
+        }
+        .Fullscreen { active } => {
+            if s.active_window is .Some(w) {
+                let target = w.address.clone()
+                for c in mut s.clients {
+                    if same_address(c.address, target) {
+                        c.fullscreen = if active { 1 } else { 0 }
+                    }
+                }
+            }
+        }
+        .ActiveLayout { layout, .. } => {
+            s.active_layout = if layout.is_empty() { .None } else { .Some(move layout) }
+        }
+        .Pin { address, pinned } => {
+            for c in mut s.clients {
+                if same_address(c.address, address) { c.pinned = pinned }
+            }
         }
     }
 }

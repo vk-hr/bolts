@@ -14,11 +14,15 @@ pub enum Source {
 
 /// What the renderer holds.
 const MAX_PICTURES: u32 = 256
+/// Maximum number of simultaneously pinned live preview slots.
+pub const MAX_PINNED_PREVIEWS: u64 = 8
 
 @derive(Eq, Copy)
 priv enum Progress { Waiting, Ready, Failed, Old }
 
 priv struct Numbered { id: u32, source: Source, size: u32, used: bool = true, progress: Progress = .Waiting }
+
+priv struct PinnedPreview { key: str, id: u32 }
 
 /// Hands out the numbers of [[bolts.Picture]]. In each round, services ask for every picture they
 /// show, and those that nobody asked for become free.
@@ -29,6 +33,7 @@ priv struct Numbered { id: u32, source: Source, size: u32, used: bool = true, pr
 /// picture isn't there, so the state never has a number without a picture.
 pub struct Pictures {
     priv known: Vec<Numbered> = []
+    priv pinned: Vec<PinnedPreview> = []
     priv last: u32 = 0
 }
 
@@ -37,6 +42,41 @@ pub struct Pictures {
 pub struct Load { pub id: u32, pub source: Source, pub size: u32 }
 
 pub fn Pictures.new() -> Pictures { Pictures {} }
+
+priv fn Pictures.id_in_use(p: Pictures, id: u32) -> bool {
+    p.known.any({ n => n.id == id }) || p.pinned.any({ slot => slot.id == id })
+}
+
+priv fn Pictures.alloc_id(mut p: Pictures) -> Option<u32> {
+    let id = p.last
+    // In turn, so that a number isn't used again right after it became free.
+    for _ in 0..MAX_PICTURES {
+        id = id % MAX_PICTURES + 1
+        if p.id_in_use(id) { continue }
+        p.last = id
+        return .Some(id)
+    }
+    .None
+}
+
+/// Pins a dedicated picture ID from the shared `1..=256` pool for a live preview identified by
+/// `key`, up to [[MAX_PINNED_PREVIEWS]] concurrent slots. Pinned slots are never evicted by
+/// [[Pictures.end]] and never collide with icons or covers. Calling again with the same `key`
+/// returns its existing slot ID.
+pub fn Pictures.pin_preview(mut p: Pictures, key: str) -> Option<u32> {
+    for slot in p.pinned {
+        if slot.key == key { return .Some(slot.id) }
+    }
+    if p.pinned.len() >= MAX_PINNED_PREVIEWS { return .None }
+    let .Some(id) = p.alloc_id() else { return .None }
+    p.pinned.push(PinnedPreview { key: key.clone(), id })
+    .Some(id)
+}
+
+/// Releases the pinned preview slot for `key`, returning its ID to the shared pool.
+pub fn Pictures.unpin_preview(mut p: Pictures, key: str) {
+    p.pinned.retain { slot => slot.key != key }
+}
 
 pub fn Pictures.begin(mut p: Pictures) { for n in mut p.known { n.used = false } }
 
@@ -48,14 +88,8 @@ pub fn Pictures.number(mut p: Pictures, source: Source, size: u32) -> bolts.Pict
         n.used = true
         return bolts.Picture { id: if n.progress == .Ready { n.id } else { 0 } }
     }
-    let id = p.last
-    // In turn, so that a number isn't used again right after it became free.
-    for _ in 0..MAX_PICTURES {
-        id = id % MAX_PICTURES + 1
-        if p.known.any({ n => n.id == id }) { continue }
-        p.last = id
+    if p.alloc_id() is .Some(id) {
         p.known.push(Numbered { id, source: source.clone(), size })
-        break
     }
     bolts.Picture {}
 }
