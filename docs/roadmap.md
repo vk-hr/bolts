@@ -1,6 +1,6 @@
 # Roadmap
 
-Milestones 1 to 3 and 5 to 7 are prototype quality (with security-sensitive paths hardened). Milestones 4 and 8 (Security / Lock Screen) must be production grade before anyone uses them on a real session.
+Milestones 1 to 3, 5 to 7, and 9 to 11 are prototype quality (with security-sensitive paths hardened). Milestones 4, 8, and 12 (Security / Lock Screen) must be production grade before anyone uses them on a real session.
 
 ## Now
 
@@ -12,7 +12,7 @@ Milestones 1 to 3 and 5 to 7 are prototype quality (with security-sensitive path
 | Polish & remaining features | Completed: `wl_shm` copy fallback, `v.background` layer, `zwp_idle_inhibit_manager_v1` (`bolts ctl inhibit`), systemd session-ID fallback, architecture Mermaid diagrams |
 | Milestones 5–7 (Compositors, User I/O, Wayland Extras & Rich UI) | Implemented and verified (prototype quality): generic `ext_workspace_v1`/`ext_foreign_toplevel_list_v1`, Sway/i3 & Hyprland & `greetd` IPC, `PowerProfiles`, per-device UPower, `logind` power actions, PipeWire links, D-Bus `SCM_RIGHTS` FD passing, `bolts.io` (`Cmds` + `on_io` + `bolts ctl emit`), `v.window`, `wl_region` pass-through, `wp_alpha_modifier_v1`, shortcut inhibit, `ext_image_copy_capture_v1`, `Panel.scroll`/`styled`/`preview` |
 | Milestone 8 (Custom Lock Screen UI) | Implemented, independently security-audited (all findings fixed), and verified in KVM NixOS VM (`nix build .#vm-lock-test` Session 3: custom UI, crash fallback, 500 ms watchdog fallback) — **production grade** |
-| Next | Live dogfooding across compositors |
+| Next | Milestones 9–12 (close all remaining Quickshell gaps: full M5–M7 wiring & Wayland polish, service/compositor/I/O depth, rich UI & multi-instance & greeter, richer production-grade custom lock UI) |
 
 ## First three experiments
 
@@ -146,6 +146,59 @@ User-customizable lock screen layouts with fail-safe security guarantees.
 
 - [x] A dedicated security review audits all Milestone 8 code (all findings fixed).
 - [x] NixOS KVM VM tests (`tests/vm-lock.nix`) verify a custom `lock.blood` layout unlocks on the right password, rejects wrong passwords, covers hot-plugged monitors, and automatically falls back to the built-in lock UI (and still unlocks) when `lock.blood` deliberately crashes or hangs.
+
+## Milestone 9: Complete M5–M7 Wiring & Wayland Polish
+
+Finish end-to-end host/DSL plumbing for M5–M7 capabilities and close Wayland protocol gaps.
+
+- [ ] Expose surface options in the config DSL (`Shell` / surface modifiers): `opacity`, boolean `pass_through`, shaped multi-rect `wl_region` input masks, `inhibit_shortcuts`, explicit layer-shell layer (`Background`/`Bottom`/`Top`/`Overlay`), margins, and exclusive-zone control
+- [ ] Wire live previews end-to-end in `bolts.host`: `ext_image_copy_capture_v1` (outputs + `ext_foreign_toplevel_image_capture_source_manager_v1` toplevels) and `zwlr_screencopy_manager_v1` fallback into `Pictures` and `Panel.preview(...)`, with frame-rate throttling and zero idle capture cost
+- [ ] Wire compositor background blur (`ext_background_effect_v1` / `org_kde_kwin_blur_manager`) where advertised
+- [ ] Wire a `wl_surface.frame`-driven animation ticker in `bolts.host` so opt-in `Style.animate_ms > 0` transitions animate smoothly to completion and return to 0% idle CPU once settled
+- [ ] Wire `Action.FocusToplevel` and full window management actions (activate, close, minimize, maximize, fullscreen, move-to-workspace) via `zwlr_foreign_toplevel_management_v1` and WM IPC
+
+**Done when:**
+
+- [ ] Headless compositor tests verify config-set opacity, shaped multi-rect click-through regions, live output/toplevel preview rendering via `Panel.preview`, smooth spring transitions settling back to idle, and activating/closing a real toplevel window.
+
+## Milestone 10: Service, Compositor & I/O Depth
+
+Match Quickshell's depth across compositors, system services, and `bolts.io`.
+
+- [ ] Compositor depth: Hyprland `GlobalShortcut` (`hyprland_global_shortcuts_v1`), `HyprlandFocusGrab` (`hyprland_focus_grab_v1`), full `HyprlandToplevel` metadata & arbitrary dispatchers; active XKB keyboard layout (`s.keyboard_layout`) across compositors
+- [ ] MPRIS depth: track `position`/`length`, `Seek`/`SetPosition`, player `volume`, `Shuffle`, `LoopStatus`, `Raise`/`Quit`
+- [ ] PipeWire depth: real-time audio peak/level monitoring (`AudioNode.peak`), per-channel volume/balance, and card/device profile & port switching (e.g., Bluetooth A2DP vs HFP)
+- [ ] Notifications & Network depth: Do-Not-Disturb (`s.dnd` + `SetDnd`/`ToggleDnd`), inline reply, `resident`/`transient`/`expireTimeout` metadata; wired/VPN/IP/frequency details and saved-profile/hotspot controls in NetworkManager
+- [ ] `bolts.io` depth: listening Unix socket servers (`Cmds.listen_socket`), writing to running `Cmds.stream` child stdin (`Cmds.write_stdin`), and synchronous request/reply IPC (`bolts ctl call <target> [payload]` returning JSON from the config)
+
+**Done when:**
+
+- [ ] Private-bus, PipeWire, and headless compositor tests verify MPRIS seek/shuffle/loop, real non-zero `AudioNode.peak` updates, PipeWire profile switching, Notification DND + inline reply, `Cmds.listen_socket` + `Cmds.write_stdin`, and synchronous `bolts ctl call` responses with zero reload leaks.
+
+## Milestone 11: Rich UI Primitives, Multi-Instance & Greeter
+
+Close remaining UI expressiveness, multi-instance, and login greeter gaps.
+
+- [ ] Richer UI primitives: `grid` and `stack` (overlay) layout containers, `clip` (rounded clipping container), explicit sizing/margins/alignment, per-widget interaction handlers (hover state, middle/right click, double-click, tooltips), per-widget font family/weight, and lightweight vector/canvas primitives (progress rings, bar/sparkline meters for audio visualizers and system stats)
+- [ ] Multi-instance shells: named concurrent shell instances (`bolts run --name <id>`, `bolts ctl --name <id> ...`, per-instance `ctl-<name>.sock` with `0600` + `SO_PEERCRED`)
+- [ ] Standalone `bolts greeter` mode backed by `pkg/greetd` (isolated from `bolts.host`, sharing the same fail-safe boundary principles as `bolts lock`)
+
+**Done when:**
+
+- [ ] Headless tests verify grid/stack/clip/tooltip/bar-meter rendering, two concurrent named `bolts run --name` instances communicating over separate `ctl` sockets, and a mock-`greetd` integration test authenticating a session via `bolts greeter`.
+
+## Milestone 12: Rich Custom Lock Screen UI (Production Grade)
+
+Expand custom `lock/lock.blood` capabilities without weakening any Milestone 4/8 security invariant.
+
+- [ ] Extend password-free `bolts.lock.kit.LockState` with read-only session context: `battery`, `players` (MPRIS metadata + safe transport actions only), and `keyboard_layout` — sourced directly inside `bolts lock` with zero shell/host dependencies
+- [ ] Extend `bolts.lock.kit.LockView` with bounded image/icon commands (`Cmd.Image` referencing pre-decoded background/cover/icon slots) and richer layout/clipping/border primitives under strict per-frame resource caps
+- [ ] Keep every Milestone 4/8 invariant intact: zero password/PAM/unlock exposure to custom code, `sigaltstack` + thread-directed 500 ms watchdog, automatic built-in fallback
+
+**Done when:**
+
+- [ ] A dedicated security review audits all Milestone 12 code (including `bolts lock`'s read-only D-Bus/MPRIS/UPower intake).
+- [ ] NixOS KVM VM tests (`tests/vm-lock.nix`) verify a custom `lock.blood` displaying battery, keyboard layout, and images unlocks cleanly and falls back to the built-in screen on crash/hang or malformed image commands.
 
 ## Not planned
 
