@@ -102,12 +102,26 @@ fn SwayLink.focus_workspace(mut l: SwayLink, id: u64) needs { Native } {
     l.socket.flush()
 }
 
+fn SwayLink.act(mut l: SwayLink, action: bolts.Action) -> bool needs { Native } {
+    if action is .FocusWorkspace { id } {
+        l.focus_workspace(id)
+        return true
+    }
+    if sway_toplevel_command(l.state, action) is .Some(frame) {
+        if !l.socket.is_connected() { return false }
+        l.socket.queue(frame.view_of())
+        l.socket.flush()
+        return true
+    }
+    false
+}
+
 fn SwayLink.close(mut l: SwayLink) needs { Native } {
     l.socket.close()
 }
 
 @derive(Copy, Eq)
-priv enum HyprQueryKind { Workspaces, Monitors, ActiveWindow, Dispatch }
+priv enum HyprQueryKind { Workspaces, Monitors, ActiveWindow, Clients, Dispatch }
 
 priv struct HyprAsked {
     fd: i32
@@ -140,6 +154,7 @@ fn HyprlandLink.connect(mut l: HyprlandLink, now: u64, mut s: bolts.State) -> bo
     l.query(hyprland.encode_workspaces(), .Workspaces)
     l.query(hyprland.encode_monitors(), .Monitors)
     l.query(hyprland.encode_active_window(), .ActiveWindow)
+    l.query(hyprland.encode_clients(), .Clients)
     map_hyprland_state(l.state, mut s)
 }
 
@@ -210,6 +225,12 @@ fn HyprlandLink.hear_answers(mut l: HyprlandLink, ready: [bool], mut s: bolts.St
                     any_applied = true
                 } catch { std.json.Bad { .. } => std.sys.Stdio.eprintln("hyprland sent invalid activewindow JSON") }
             }
+            .Clients => {
+                try {
+                    l.state.apply_clients(hyprland.decode_clients(bytes)?)
+                    any_applied = true
+                } catch { std.json.Bad { .. } => std.sys.Stdio.eprintln("hyprland sent invalid clients JSON") }
+            }
             .Dispatch => ()
         }
     }
@@ -219,6 +240,17 @@ fn HyprlandLink.hear_answers(mut l: HyprlandLink, ready: [bool], mut s: bolts.St
 
 fn HyprlandLink.focus_workspace(mut l: HyprlandLink, id: u64) needs { Native, std.os.Libc, std.sys.Stdio } {
     l.query(hyprland.encode_dispatch_workspace(id.to_i64()), .Dispatch)
+}
+
+fn HyprlandLink.act(mut l: HyprlandLink, action: bolts.Action) -> bool needs { Native, std.os.Libc, std.sys.Stdio } {
+    if action is .FocusWorkspace { id } {
+        l.focus_workspace(id)
+        return true
+    }
+    let (handled, cmds) = hypr_toplevel_requests(l.state, action)
+    if !handled { return false }
+    for cmd in cmds { l.query(cmd, .Dispatch) }
+    true
 }
 
 fn HyprlandLink.close(mut l: HyprlandLink) needs { Native } {
@@ -336,35 +368,51 @@ fn WmLink.hear_answers(mut w: WmLink, ready: [bool], mut s: bolts.State) -> bool
     false
 }
 
-fn WmLink.act(mut w: WmLink, action: bolts.Action, mut windows: bolts.windows.Windows) needs { Native, std.os.Libc, std.sys.Unix, std.sys.Stdio } {
+fn WmLink.act(mut w: WmLink, action: bolts.Action, state_toplevels: Vec<bolts.Toplevel>, mut windows: bolts.windows.Windows) needs { Native, std.os.Libc, std.sys.Unix, std.sys.Stdio } {
+    if action_toplevel_id(action) is .Some(id) && is_malformed_ipc_toplevel_id(id) {
+        return
+    }
     if w.niri.take() is .Some(l) {
-        if bolts.services.niri_request(action) is .Some(request) { l.ask(request) }
+        let handled = false
+        if bolts.services.niri_request(action) is .Some(request) {
+            l.ask(request)
+            handled = true
+        }
         w.niri = .Some(l)
-        return
-    }
-    if w.sway.take() is .Some(l) {
-        if action is .FocusWorkspace { id } { l.focus_workspace(id) }
+        if handled { return }
+    } else if w.sway.take() is .Some(l) {
+        let handled = l.act(action)
         w.sway = .Some(l)
-        return
-    }
-    if w.hyprland.take() is .Some(l) {
-        if action is .FocusWorkspace { id } { l.focus_workspace(id) }
+        if handled { return }
+    } else if w.hyprland.take() is .Some(l) {
+        let handled = l.act(action)
         w.hyprland = .Some(l)
-        return
-    }
-    if action is .FocusWorkspace { id } {
+        if handled { return }
+    } else if action is .FocusWorkspace { id } {
         windows.activate_wm_workspace(id) catch {
             e => std.sys.Stdio.eprintln("workspace activation failed: $e")
+        }
+        return
+    }
+
+    if action_to_toplevel_op(action) is .Some((id, op)) {
+        let target = resolve_wlr_toplevel_id(id, state_toplevels, windows.wm_toplevels())
+        let _ = windows.act_toplevel(target, op) catch {
+            e => { std.sys.Stdio.eprintln("toplevel action failed: $e"); false }
         }
     }
 }
 
-/// Syncs `state.toplevels` from `ext_foreign_toplevel_list_v1` (always, for every backend),
-/// and `state.workspaces` from `ext_workspace_v1` when using the Wayland fallback backend.
+/// Syncs `state.workspaces` from `ext_workspace_v1` and `state.toplevels` from
+/// `ext_foreign_toplevel_list_v1` / `zwlr_foreign_toplevel_management_v1` when using the
+/// Wayland-only fallback backend. WM IPC backends populate `state.toplevels` from their own
+/// IPC state while `windows.wm_toplevels()` remains available for preview correlation and `wlr`
+/// action fallback.
 fn WmLink.sync_wayland(w: WmLink, mut windows: bolts.windows.Windows, mut s: bolts.State) -> bool {
     let _ = windows.wm_changed()
+    if w.kind != .Wayland { return false }
     let changed = false
-    if w.kind == .Wayland && windows.has_wm_workspaces() {
+    if windows.has_wm_workspaces() {
         if map_wayland_workspaces(windows.wm_workspaces(), mut s) { changed = true }
     }
     if map_wayland_toplevels(windows.wm_toplevels(), mut s) { changed = true }
@@ -380,7 +428,7 @@ fn WmLink.close(mut w: WmLink) needs { Native } {
     if w.hyprland.take() is .Some(l) { l.close() }
 }
 
-/// Maps `sway.State` into `bolts.State.workspaces` and `bolts.State.window`.
+/// Maps `sway.State` into `bolts.State.workspaces`, `bolts.State.window`, and `bolts.State.toplevels`.
 fn map_sway_state(sway_state: sway.State, mut s: bolts.State) -> bool {
     let workspaces: Vec<bolts.Workspace> = []
     let i: u64 = 0
@@ -404,10 +452,222 @@ fn map_sway_state(sway_state: sway.State, mut s: bolts.State) -> bool {
             app: cut_wm_text(w.app_id.clone() ?? "")
         })
     } else { .None }
-    if s.workspaces == workspaces && s.window == window { return false }
+    let toplevels: Vec<bolts.Toplevel> = []
+    for w in sway_state.windows {
+        let ws_id: Option<u64> = if w.workspace is .Some(ws_name) {
+            sway_workspace_id_by_name(sway_state, ws_name)
+        } else { .None }
+        toplevels.push(bolts.Toplevel {
+            id: "sway:${w.id}"
+            title: cut_wm_text(w.name.clone() ?? "")
+            app: cut_wm_text(w.app_id.clone() ?? "")
+            focused: w.focused
+            fullscreen: w.fullscreen
+            output: w.output.clone()
+            workspace: ws_id
+        })
+    }
+    if s.workspaces == workspaces && s.window == window && s.toplevels == toplevels { return false }
     s.workspaces = workspaces
     s.window = window
+    s.toplevels = toplevels
     true
+}
+
+priv fn sway_workspace_id_by_name(sway_state: sway.State, name: str) -> Option<u64> {
+    let i: u64 = 0
+    for w in sway_state.workspaces {
+        let id: u64 = if w.num > 0 { w.num.to_u64() } else { 1_000_000 + i + 1 }
+        if w.name == name { return .Some(id) }
+        i += 1
+    }
+    .None
+}
+
+/// Strictly parses `"sway:<u64>"` containing only ASCII decimal digits.
+fn parse_sway_window_id(id: str) -> Option<u64> {
+    if !id.starts_with("sway:") { return .None }
+    parse_ascii_u64(id[5..])
+}
+
+/// Strictly parses `"niri:<u64>"` containing only ASCII decimal digits.
+fn parse_niri_toplevel_id(id: str) -> Option<u64> {
+    if !id.starts_with("niri:") { return .None }
+    parse_ascii_u64(id[5..])
+}
+
+/// Strictly parses `"hypr:<0xHEX>"` validating the hex address with [[hyprland.is_valid_address]].
+fn parse_hypr_window_address(id: str) -> Option<str> {
+    if !id.starts_with("hypr:") { return .None }
+    let addr = id[5..]
+    if !hyprland.is_valid_address(addr) { return .None }
+    .Some(addr.clone())
+}
+
+priv fn parse_ascii_u64(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    for b in std.bytes.of_str(text) {
+        if b < '0' || b > '9' { return .None }
+    }
+    let v = std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+/// Returns whether `id` carries a WM IPC prefix (`niri:`, `sway:`, `hypr:`) with an invalid payload.
+fn is_malformed_ipc_toplevel_id(id: str) -> bool {
+    if id.starts_with("niri:") { return parse_niri_toplevel_id(id) is .None }
+    if id.starts_with("sway:") { return parse_sway_window_id(id) is .None }
+    if id.starts_with("hypr:") { return parse_hypr_window_address(id) is .None }
+    false
+}
+
+priv fn action_toplevel_id(action: bolts.Action) -> Option<str> {
+    match action {
+        .FocusToplevel { id } | .CloseToplevel { id }
+        | .SetToplevelMinimized { id, .. } | .SetToplevelMaximized { id, .. }
+        | .SetToplevelFullscreen { id, .. } | .MoveToplevelToWorkspace { id, .. } => .Some(id.clone())
+        _ => .None
+    }
+}
+
+/// Maps a toplevel action to a [[bolts.windows.ToplevelOp]] for `zwlr_foreign_toplevel_management_v1`.
+fn action_to_toplevel_op(action: bolts.Action) -> Option<(str, bolts.windows.ToplevelOp)> {
+    match action {
+        .FocusToplevel { id } => .Some((id.clone(), .Activate))
+        .CloseToplevel { id } => .Some((id.clone(), .Close))
+        .SetToplevelMinimized { id, minimized } => .Some((id.clone(), .SetMinimized(minimized)))
+        .SetToplevelMaximized { id, maximized } => .Some((id.clone(), .SetMaximized(maximized)))
+        .SetToplevelFullscreen { id, fullscreen } => .Some((id.clone(), .SetFullscreen(fullscreen)))
+        _ => .None
+    }
+}
+
+/// Resolves a WM IPC or Wayland toplevel ID to the ID expected by `windows.act_toplevel`.
+fn resolve_wlr_toplevel_id(
+    id: str,
+    state_toplevels: Vec<bolts.Toplevel>,
+    wm_toplevels: Vec<bolts.windows.WmToplevel>
+) -> str {
+    for w in wm_toplevels {
+        if w.id == id || w.ext_id == .Some(id.clone()) { return w.id.clone() }
+    }
+    for tl in state_toplevels {
+        if tl.id != id { continue }
+        if tl.app.is_empty() && tl.title.is_empty() { break }
+        for w in wm_toplevels {
+            if cut_wm_text(w.app) == tl.app && cut_wm_text(w.title) == tl.title {
+                return w.id.clone()
+            }
+        }
+        break
+    }
+    id.clone()
+}
+
+priv fn has_sway_forbidden_chars(text: str) -> bool {
+    for b in std.bytes.of_str(text) {
+        if b == ';' || b == '\n' || b == '\r' || b == 0 || b == '"' || b == '\\' || b == ',' || b == '[' || b == ']' {
+            return true
+        }
+    }
+    false
+}
+
+/// Encodes a validated Sway IPC frame for a toplevel action, or `.None` when unsupported or invalid.
+fn sway_toplevel_command(sway_state: sway.State, action: bolts.Action) -> Option<Vec<u8>> {
+    match action {
+        .FocusToplevel { id } => {
+            let .Some(con_id) = parse_sway_window_id(id) else { return .None }
+            .Some(sway.encode_focus_window(con_id))
+        }
+        .CloseToplevel { id } => {
+            let .Some(con_id) = parse_sway_window_id(id) else { return .None }
+            .Some(sway.encode_close_window(con_id))
+        }
+        .SetToplevelFullscreen { id, fullscreen } => {
+            let .Some(con_id) = parse_sway_window_id(id) else { return .None }
+            .Some(sway.encode_fullscreen_window(con_id, fullscreen))
+        }
+        .MoveToplevelToWorkspace { id, workspace } => {
+            let .Some(con_id) = parse_sway_window_id(id) else { return .None }
+            let i: u64 = 0
+            for w in sway_state.workspaces {
+                let ws_id: u64 = if w.num > 0 { w.num.to_u64() } else { 1_000_000 + i + 1 }
+                if ws_id == workspace {
+                    if w.num >= 0 {
+                        return .Some(sway.encode_move_window_to_workspace(con_id, w.num))
+                    }
+                    if !w.name.is_empty() && !has_sway_forbidden_chars(w.name) {
+                        return .Some(sway.encode_command("[con_id=$con_id] move container to workspace \"${w.name}\""))
+                    }
+                    return .None
+                }
+                i += 1
+            }
+            if workspace > std.i64.MAX.to_u64() { return .None }
+            .Some(sway.encode_move_window_to_workspace(con_id, workspace.to_i64()))
+        }
+        _ => .None
+    }
+}
+
+/// Builds validated Hyprland socket1 dispatch requests for a toplevel action.
+/// Returns `(handled, requests)`; `handled == false` signals fallback to Wayland `wlr` management.
+fn hypr_toplevel_requests(hypr_state: hyprland.State, action: bolts.Action) -> (bool, Vec<str>) {
+    match action {
+        .FocusToplevel { id } => {
+            let .Some(addr) = parse_hypr_window_address(id) else { return (false, []) }
+            if hyprland.encode_focus_window(addr) is .Some(cmd) { (true, [cmd]) } else { (false, []) }
+        }
+        .CloseToplevel { id } => {
+            let .Some(addr) = parse_hypr_window_address(id) else { return (false, []) }
+            if hyprland.encode_close_window(addr) is .Some(cmd) { (true, [cmd]) } else { (false, []) }
+        }
+        .MoveToplevelToWorkspace { id, workspace } => {
+            let .Some(addr) = parse_hypr_window_address(id) else { return (false, []) }
+            if workspace > std.i64.MAX.to_u64() { return (false, []) }
+            if hyprland.encode_move_window_to_workspace_silent(addr, workspace.to_i64()) is .Some(cmd) {
+                (true, [cmd])
+            } else { (false, []) }
+        }
+        .SetToplevelFullscreen { id, fullscreen } => {
+            hypr_fullscreen_mode_requests(hypr_state, id, 0, fullscreen)
+        }
+        .SetToplevelMaximized { id, maximized } => {
+            hypr_fullscreen_mode_requests(hypr_state, id, 1, maximized)
+        }
+        _ => (false, [])
+    }
+}
+
+priv fn hypr_fullscreen_mode_requests(hypr_state: hyprland.State, id: str, mode: i64, desired: bool) -> (bool, Vec<str>) {
+    let .Some(addr) = parse_hypr_window_address(id) else { return (false, []) }
+    for c in hypr_state.clients {
+        if same_hypr_address(c.address, addr) {
+            let active = if mode == 1 { c.fullscreen == 1 } else { c.fullscreen != 0 }
+            if active == desired { return (true, []) }
+            break
+        }
+    }
+    let .Some(fs_cmd) = hyprland.encode_fullscreen(mode) else { return (false, []) }
+    let already_focused = if hypr_state.active_window is .Some(aw) {
+        same_hypr_address(aw.address, addr)
+    } else { false }
+    if already_focused {
+        (true, [fs_cmd])
+    } else if hyprland.encode_focus_window(addr) is .Some(focus_cmd) {
+        (true, [focus_cmd, fs_cmd])
+    } else {
+        (false, [])
+    }
+}
+
+priv fn same_hypr_address(a: str, b: str) -> bool {
+    let sa = if a.starts_with("0x") { a[2..] } else { a }
+    let sb = if b.starts_with("0x") { b[2..] } else { b }
+    !sa.is_empty() && sa == sb
 }
 
 /// Builds the Sway `RUN_COMMAND` string for focusing workspace `id`.
@@ -424,7 +684,7 @@ fn sway_focus_command(sway_state: sway.State, id: u64) -> str {
     "workspace number $id"
 }
 
-/// Maps `hyprland.State` into `bolts.State.workspaces` and `bolts.State.window`.
+/// Maps `hyprland.State` into `bolts.State.workspaces`, `bolts.State.window`, and `bolts.State.toplevels`.
 fn map_hyprland_state(hypr_state: hyprland.State, mut s: bolts.State) -> bool {
     let workspaces: Vec<bolts.Workspace> = []
     let i: u64 = 0
@@ -448,10 +708,47 @@ fn map_hyprland_state(hypr_state: hyprland.State, mut s: bolts.State) -> bool {
             app: cut_wm_text(w.class)
         })
     } else { .None }
-    if s.workspaces == workspaces && s.window == window { return false }
+    let toplevels: Vec<bolts.Toplevel> = []
+    for c in hypr_state.clients {
+        if c.hidden || c.address.is_empty() { continue }
+        let focused = if hypr_state.active_window is .Some(aw) {
+            same_hypr_address(aw.address, c.address)
+        } else { false }
+        let (ws_id, output) = hypr_client_location(hypr_state, c)
+        toplevels.push(bolts.Toplevel {
+            id: "hypr:${c.address}"
+            title: cut_wm_text(c.title)
+            app: cut_wm_text(c.class)
+            focused
+            maximized: c.fullscreen == 1
+            fullscreen: c.fullscreen != 0
+            output
+            workspace: ws_id
+        })
+    }
+    if s.workspaces == workspaces && s.window == window && s.toplevels == toplevels { return false }
     s.workspaces = workspaces
     s.window = window
+    s.toplevels = toplevels
     true
+}
+
+priv fn hypr_client_location(hypr_state: hyprland.State, c: hyprland.Client) -> (Option<u64>, Option<str>) {
+    let ws_id: Option<u64> = if c.workspace.id > 0 { .Some(c.workspace.id.to_u64()) } else { .None }
+    let output: Option<str> = .None
+    let i: u64 = 0
+    for w in hypr_state.workspaces {
+        let id: u64 = if w.id > 0 { w.id.to_u64() } else { 1_000_000 + i + 1 }
+        let matches = (c.workspace.id > 0 && w.id == c.workspace.id)
+            || (!c.workspace.name.is_empty() && w.name == c.workspace.name)
+        if matches {
+            if ws_id is .None { ws_id = .Some(id) }
+            if !w.monitor.is_empty() { output = .Some(w.monitor.clone()) }
+            break
+        }
+        i += 1
+    }
+    (ws_id, output)
 }
 
 /// Maps generic Wayland `ext_workspace_v1` workspaces into `bolts.State.workspaces`.
@@ -476,23 +773,36 @@ fn map_wayland_workspaces(wms: Vec<bolts.windows.WmWorkspace>, mut s: bolts.Stat
     true
 }
 
-/// Maps `ext_foreign_toplevel_list_v1` toplevels into `bolts.State.toplevels`,
-/// marking a toplevel focused when it matches `s.window`.
+/// Maps `ext_foreign_toplevel_list_v1` / `zwlr_foreign_toplevel_management_v1` toplevels into
+/// `bolts.State.toplevels`. Preserves `wlr` state flags and output names, falling back to matching
+/// `s.window` for `focused` when only `ext_foreign_toplevel_list_v1` is available.
 fn map_wayland_toplevels(tls: Vec<bolts.windows.WmToplevel>, mut s: bolts.State) -> bool {
+    let any_wlr_focus = tls.any({ tl => tl.focused })
     let out: Vec<bolts.Toplevel> = []
     for tl in tls {
         let title = cut_wm_text(tl.title)
         let app = cut_wm_text(tl.app)
-        let focused = if s.window is .Some(w) {
+        let focused = if any_wlr_focus {
+            tl.focused
+        } else if s.window is .Some(w) {
             (!w.title.is_empty() || !w.app.is_empty()) && w.title == title && w.app == app
         } else { false }
-        out.push(bolts.Toplevel { id: tl.id.clone(), title, app, focused })
+        out.push(bolts.Toplevel {
+            id: tl.id.clone()
+            title
+            app
+            focused
+            maximized: tl.maximized
+            minimized: tl.minimized
+            fullscreen: tl.fullscreen
+            output: tl.output.clone()
+        })
     }
     if s.toplevels == out { return false }
     s.toplevels = out
     true
 }
 
-priv fn cut_wm_text(text: str) -> str {
+fn cut_wm_text(text: str) -> str {
     text[0..text.floor_char_boundary(WM_MAX_TEXT)].clone()
 }

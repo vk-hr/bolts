@@ -127,12 +127,12 @@ test "HyprlandLink connects, queries initial state, and receives socket2 events"
         let st = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
         let _ = link.connect(0, mut st)
         assert link.events.is_connected()
-        assert link.asked.len() == 3
+        assert link.asked.len() == 4
 
         let ev_peer = std.sys.Unix.accept(ev_listener)?
         defer std.sys.Net.close_quiet(move ev_peer)
 
-        // Reply to j/workspaces, j/monitors, j/activewindow and close each command socket.
+        // Reply to j/workspaces, j/monitors, j/activewindow, j/clients and close each command socket.
         {
             let p1 = std.sys.Unix.accept(cmd_listener)?
             defer std.sys.Net.close_quiet(move p1)
@@ -148,16 +148,229 @@ test "HyprlandLink connects, queries initial state, and receives socket2 events"
             defer std.sys.Net.close_quiet(move p3)
             std.sys.Net.send(p3, std.bytes.of_str(r#"{"address":"0xabc","title":"Editor","class":"foot"}"#))?
         }
-        // Drain bytes then EOF for all three queries.
-        let _ = link.hear_answers([true, true, true], mut st)
-        assert link.hear_answers([true, true, true], mut st)
+        {
+            let p4 = std.sys.Unix.accept(cmd_listener)?
+            defer std.sys.Net.close_quiet(move p4)
+            std.sys.Net.send(p4, std.bytes.of_str(r#"[{"address":"0xabc","mapped":true,"workspace":{"id":2,"name":"2"},"class":"foot","title":"Editor","fullscreen":0}]"#))?
+        }
+        // Drain bytes then EOF for all four queries.
+        let _ = link.hear_answers([true, true, true, true], mut st)
+        assert link.hear_answers([true, true, true, true], mut st)
         assert link.asked.is_empty()
         assert st.workspaces.len() == 2 && st.workspaces[1].focused
         assert st.window == .Some(bolts.Window { title: "Editor", app: "foot" })
+        assert st.toplevels == [
+            bolts.Toplevel {
+                id: "hypr:0xabc", title: "Editor", app: "foot"
+                focused: true, maximized: false, minimized: false, fullscreen: false
+                output: .Some("DP-1"), workspace: .Some(2)
+            }
+        ]
 
         // Stream a socket2 event switching to workspace 1.
         std.sys.Net.send(ev_peer, b"workspacev2>>1,1\n")?
         assert link.hear(0, mut st)
         assert st.workspaces[0].focused && !st.workspaces[1].focused
+    }
+}
+
+test "map_sway_state populates State.toplevels with sway:<id>, workspace, output, and fullscreen" {
+    let sw = sway.State {
+        workspaces: [
+            sway.Workspace { num: 1, name: "1:web", output: "eDP-1", focused: true, visible: true, urgent: false }
+            sway.Workspace { num: -1, name: "scratch", output: "DP-1", focused: false, visible: false, urgent: false }
+        ]
+        focused_window: .Some(sway.Window { id: 42, name: .Some("Terminal"), app_id: .Some("foot"), focused: true })
+        windows: [
+            sway.Window {
+                id: 42, name: .Some("Terminal"), app_id: .Some("foot")
+                focused: true, fullscreen: false, workspace: .Some("1:web"), output: .Some("eDP-1")
+            }
+            sway.Window {
+                id: 99, name: .Some("Video"), app_id: .Some("mpv")
+                focused: false, fullscreen: true, workspace: .Some("scratch"), output: .Some("DP-1")
+            }
+        ]
+    }
+    let st = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    assert map_sway_state(sw, mut st)
+    assert !map_sway_state(sw, mut st)
+    assert st.toplevels == [
+        bolts.Toplevel {
+            id: "sway:42", title: "Terminal", app: "foot"
+            focused: true, fullscreen: false, output: .Some("eDP-1"), workspace: .Some(1)
+        }
+        bolts.Toplevel {
+            id: "sway:99", title: "Video", app: "mpv"
+            focused: false, fullscreen: true, output: .Some("DP-1"), workspace: .Some(1_000_002)
+        }
+    ]
+}
+
+test "map_hyprland_state populates State.toplevels with hypr:<addr>, focus, fullscreen, workspace, and output" {
+    let hy = hyprland.State {
+        workspaces: [
+            hyprland.Workspace { id: 1, name: "1", monitor: "DP-1", focused: false, urgent: false }
+            hyprland.Workspace { id: 2, name: "code", monitor: "eDP-1", focused: true, urgent: false }
+        ]
+        // ActiveWindowV2 omits the 0x prefix; focus correlation must handle both forms.
+        active_window: .Some(hyprland.Window { address: "55a1bc", title: "main.blood", class: "foot" })
+        clients: [
+            hyprland.Client {
+                address: "0x55a1bc", mapped: true, title: "main.blood", class: "foot"
+                workspace: hyprland.MonitorWorkspace { id: 2, name: "code" }, fullscreen: 0
+            }
+            hyprland.Client {
+                address: "0xdeadbeef", mapped: true, title: "Browser", class: "firefox"
+                workspace: hyprland.MonitorWorkspace { id: 1, name: "1" }, fullscreen: 2
+            }
+            hyprland.Client {
+                address: "0x9999", mapped: true, hidden: true, title: "Hidden", class: "app"
+                workspace: hyprland.MonitorWorkspace { id: 1, name: "1" }
+            }
+        ]
+    }
+    let st = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    assert map_hyprland_state(hy, mut st)
+    assert !map_hyprland_state(hy, mut st)
+    assert st.toplevels == [
+        bolts.Toplevel {
+            id: "hypr:0x55a1bc", title: "main.blood", app: "foot"
+            focused: true, maximized: false, fullscreen: false, output: .Some("eDP-1"), workspace: .Some(2)
+        }
+        bolts.Toplevel {
+            id: "hypr:0xdeadbeef", title: "Browser", app: "firefox"
+            focused: false, maximized: false, fullscreen: true, output: .Some("DP-1"), workspace: .Some(1)
+        }
+    ]
+}
+
+test "map_wayland_toplevels preserves wlr state flags and output names" {
+    let st = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    let tls: Vec<bolts.windows.WmToplevel> = [
+        bolts.windows.WmToplevel {
+            id: "wlr:1", title: "Docs", app: "firefox"
+            focused: true, maximized: true, minimized: false, fullscreen: false
+            output: .Some("DP-1"), ext_id: .Some("ext-1")
+        }
+        bolts.windows.WmToplevel {
+            id: "wlr:2", title: "Chat", app: "element"
+            focused: false, maximized: false, minimized: true, fullscreen: true
+            output: .Some("eDP-1"), ext_id: .Some("ext-2")
+        }
+    ]
+    assert map_wayland_toplevels(tls, mut st)
+    assert st.toplevels == [
+        bolts.Toplevel {
+            id: "wlr:1", title: "Docs", app: "firefox"
+            focused: true, maximized: true, minimized: false, fullscreen: false, output: .Some("DP-1")
+        }
+        bolts.Toplevel {
+            id: "wlr:2", title: "Chat", app: "element"
+            focused: false, maximized: false, minimized: true, fullscreen: true, output: .Some("eDP-1")
+        }
+    ]
+}
+
+test "sway and hyprland toplevel command routing and strict injection rejection" {
+    let sw = sway.State {
+        workspaces: [
+            sway.Workspace { num: 3, name: "3:dev", output: "DP-1", focused: true, visible: true, urgent: false }
+            sway.Workspace { num: -1, name: "scratch", output: "DP-1", focused: false, visible: false, urgent: false }
+        ]
+    }
+    assert sway_toplevel_command(sw, .FocusToplevel { id: "sway:42" }) == .Some(sway.encode_focus_window(42))
+    assert sway_toplevel_command(sw, .CloseToplevel { id: "sway:42" }) == .Some(sway.encode_close_window(42))
+    assert sway_toplevel_command(sw, .SetToplevelFullscreen { id: "sway:42", fullscreen: true }) == .Some(sway.encode_fullscreen_window(42, true))
+    assert sway_toplevel_command(sw, .SetToplevelFullscreen { id: "sway:42", fullscreen: false }) == .Some(sway.encode_fullscreen_window(42, false))
+    assert sway_toplevel_command(sw, .MoveToplevelToWorkspace { id: "sway:42", workspace: 3 }) == .Some(sway.encode_move_window_to_workspace(42, 3))
+    assert sway_toplevel_command(sw, .MoveToplevelToWorkspace { id: "sway:42", workspace: 1_000_002 }) == .Some(sway.encode_command("[con_id=42] move container to workspace \"scratch\""))
+    // Minimize/maximize fall back to zwlr_foreign_toplevel_management_v1.
+    assert sway_toplevel_command(sw, .SetToplevelMinimized { id: "sway:42", minimized: true }) is .None
+    assert sway_toplevel_command(sw, .SetToplevelMaximized { id: "sway:42", maximized: true }) is .None
+
+    // Sway injection rejection.
+    for bad in ["sway:", "sway:-1", "sway:42; exec pwn", "sway:42] kill; exec x", "sway:42\nexec x", "niri:42", "42"] {
+        assert parse_sway_window_id(bad) is .None
+        assert sway_toplevel_command(sw, .FocusToplevel { id: bad.clone() }) is .None
+        assert sway_toplevel_command(sw, .CloseToplevel { id: bad.clone() }) is .None
+    }
+
+    let hy = hyprland.State {
+        active_window: .Some(hyprland.Window { address: "0x1111", title: "Term", class: "foot" })
+        clients: [
+            hyprland.Client { address: "0x1111", mapped: true, title: "Term", class: "foot", fullscreen: 0 }
+            hyprland.Client { address: "0x2222", mapped: true, title: "Web", class: "firefox", fullscreen: 1 }
+        ]
+    }
+    assert hypr_toplevel_requests(hy, .FocusToplevel { id: "hypr:0x2222" }) == (true, ["dispatch focuswindow address:0x2222"])
+    assert hypr_toplevel_requests(hy, .CloseToplevel { id: "hypr:0x2222" }) == (true, ["dispatch closewindow address:0x2222"])
+    assert hypr_toplevel_requests(hy, .MoveToplevelToWorkspace { id: "hypr:0x2222", workspace: 4 }) == (true, ["dispatch movetoworkspacesilent 4,address:0x2222"])
+    // Fullscreen on already-active non-fullscreen window emits only fullscreen 0.
+    assert hypr_toplevel_requests(hy, .SetToplevelFullscreen { id: "hypr:0x1111", fullscreen: true }) == (true, ["dispatch fullscreen 0"])
+    // Disabling fullscreen when already not fullscreen is a handled no-op.
+    assert hypr_toplevel_requests(hy, .SetToplevelFullscreen { id: "hypr:0x1111", fullscreen: false }) == (true, [])
+    // Maximizing an unfocused window focuses first then dispatches fullscreen 1; unmaximizing 0x2222 focuses then toggles.
+    assert hypr_toplevel_requests(hy, .SetToplevelMaximized { id: "hypr:0x2222", maximized: false }) == (true, ["dispatch focuswindow address:0x2222", "dispatch fullscreen 1"])
+    // Minimize is not supported in Hyprland IPC -> falls back to wlr.
+    assert hypr_toplevel_requests(hy, .SetToplevelMinimized { id: "hypr:0x1111", minimized: true }) == (false, [])
+
+    // Hyprland injection rejection.
+    for bad in ["hypr:", "hypr:0x", "hypr:1234", "hypr:0x123; exec pwn", "hypr:0x123\ndispatch exec x", "hypr:0xGGGG", "hypr:0x1234567890abcdef0", "sway:42"] {
+        assert parse_hypr_window_address(bad) is .None
+        assert hypr_toplevel_requests(hy, .FocusToplevel { id: bad.clone() }) == (false, [])
+        assert hypr_toplevel_requests(hy, .CloseToplevel { id: bad.clone() }) == (false, [])
+    }
+
+    // Malformed IPC ID detector blocks bad prefixed IDs while allowing valid IPC and Wayland IDs.
+    assert is_malformed_ipc_toplevel_id("niri:42; evil")
+    assert is_malformed_ipc_toplevel_id("sway:42] kill")
+    assert is_malformed_ipc_toplevel_id("hypr:0x123; evil")
+    assert !is_malformed_ipc_toplevel_id("niri:42")
+    assert !is_malformed_ipc_toplevel_id("sway:42")
+    assert !is_malformed_ipc_toplevel_id("hypr:0x55a1bc")
+    assert !is_malformed_ipc_toplevel_id("wlr:1")
+    assert !is_malformed_ipc_toplevel_id("ext-opaque-token")
+
+    // Action -> wlr ToplevelOp mapping and correlation from WM IPC IDs to wlr IDs.
+    assert action_to_toplevel_op(.SetToplevelMinimized { id: "sway:42", minimized: true }) == .Some(("sway:42", .SetMinimized(true)))
+    assert action_to_toplevel_op(.SetToplevelMaximized { id: "niri:7", maximized: false }) == .Some(("niri:7", .SetMaximized(false)))
+    assert action_to_toplevel_op(.MoveToplevelToWorkspace { id: "sway:42", workspace: 1 }) is .None
+    let state_tls: Vec<bolts.Toplevel> = [bolts.Toplevel { id: "sway:42", title: "Terminal", app: "foot" }]
+    let wm_tls: Vec<bolts.windows.WmToplevel> = [bolts.windows.WmToplevel { id: "wlr:5", title: "Terminal", app: "foot", ext_id: .Some("ext-5") }]
+    assert resolve_wlr_toplevel_id("sway:42", state_tls, wm_tls) == "wlr:5"
+    assert resolve_wlr_toplevel_id("wlr:5", state_tls, wm_tls) == "wlr:5"
+    assert resolve_wlr_toplevel_id("ext-5", state_tls, wm_tls) == "wlr:5"
+}
+
+test "SwayLink.act sends validated toplevel commands over IPC socket" {
+    provide { std.sys.Host, std.os.Libc, Native } {
+        let t = std.r#test.TempDir.with_prefix("sway-act")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/sway.sock"
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let link = SwayLink.new(path)
+        defer link.close()
+        let st = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+        let _ = link.connect(0, mut st)
+        let peer = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+
+        // Drain initial GET_WORKSPACES + GET_TREE + SUBSCRIBE frames.
+        let init_buf = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(peer, mut init_buf, 1024)?
+
+        assert link.act(.FocusToplevel { id: "sway:77" })
+        assert !link.act(.FocusToplevel { id: "sway:77; exec evil" })
+        assert !link.act(.SetToplevelMinimized { id: "sway:77", minimized: true })
+
+        let got = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(peer, mut got, 256)?
+        let reader = sway.Reader.new()
+        reader.feed(got.view_of())
+        assert reader.next() == .Some(.Frame { kind: sway.RUN_COMMAND, payload: "[con_id=77] focus" })
+        assert reader.next() is .None
     }
 }
