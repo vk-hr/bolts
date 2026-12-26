@@ -1,7 +1,15 @@
-/// Live preview capture via `ext_image_capture_source_v1` and `ext_image_copy_capture_v1`.
+/// Live preview capture via `ext_image_capture_source_v1` + `ext_image_copy_capture_v1`
+/// (outputs and toplevels) with `zwlr_screencopy_manager_v1` v1–v3 output fallback.
 namespace bolts.windows
 
-priv const MAX_CAPTURE_JOBS: u64 = 8
+/// Maximum concurrent capture jobs across `ext_image_copy_capture_v1` and `zwlr_screencopy_v1`.
+pub const MAX_CAPTURE_JOBS: u64 = 8
+/// Maximum total mapped `wl_shm` bytes across all active capture buffers (128 MiB).
+pub const MAX_TOTAL_SHM_BYTES: u64 = 134_217_728
+/// Maximum width or height (in pixels) of a downsampled preview thumbnail.
+pub const MAX_PREVIEW_SIDE: u32 = 512
+
+priv const MAX_CONSTRAINT_RETRIES: u32 = 3
 
 /// A captured preview frame in RGBA8888 byte order (`width * height * 4` bytes).
 @derive(Eq, Show)
@@ -13,9 +21,18 @@ pub struct PreviewFrame {
 }
 
 @derive(Copy)
+priv struct BufferSpec {
+    width: u32
+    height: u32
+    stride: u32
+    format: wayland.protocols.WlShm.Format
+}
+
+@derive(Copy)
 priv struct CaptureBuffer {
     width: u32
     height: u32
+    stride: u32
     len: u64
     ptr: u64
     format: wayland.protocols.WlShm.Format
@@ -27,16 +44,46 @@ priv struct CaptureJob {
     target_id: str
     source: wayland.protocols.ExtImageCaptureSourceV1
     session: wayland.protocols.ExtImageCopyCaptureSessionV1
+    max_w: u32 = MAX_PREVIEW_SIDE
+    max_h: u32 = MAX_PREVIEW_SIDE
+    persistent: bool = false
     width: u32 = 0
     height: u32 = 0
     format: Option<wayland.protocols.WlShm.Format> = .None
+    pending_width: u32 = 0
+    pending_height: u32 = 0
+    pending_format: Option<wayland.protocols.WlShm.Format> = .None
+    constraints_ready: bool = false
+    constraints_gen: u64 = 0
+    buf_gen: u64 = 0
+    capture_pending: bool = true
+    retry_count: u32 = 0
+    y_invert: bool = false
     buf: Option<CaptureBuffer> = .None
     frame: Option<wayland.protocols.ExtImageCopyCaptureFrameV1> = .None
 }
 
+priv struct ScreencopyJob {
+    target_id: str
+    sc_mgr: wayland.protocols.ZwlrScreencopyManagerV1
+    output: wayland.protocols.WlOutput
+    max_w: u32 = MAX_PREVIEW_SIDE
+    max_h: u32 = MAX_PREVIEW_SIDE
+    width: u32 = 0
+    height: u32 = 0
+    stride: u32 = 0
+    format: Option<wayland.protocols.WlShm.Format> = .None
+    y_invert: bool = false
+    copied: bool = false
+    buf: Option<CaptureBuffer> = .None
+    frame: Option<wayland.protocols.ZwlrScreencopyFrameV1> = .None
+}
+
 struct CaptureManager {
     jobs: Vec<CaptureJob> = []
+    screencopy_jobs: Vec<ScreencopyJob> = []
     ready: std.VecDeque<PreviewFrame> = std.VecDeque.new()
+    shm: Option<wayland.protocols.WlShm> = .None
 }
 
 fn CaptureManager.new() -> CaptureManager { CaptureManager {} }
@@ -46,8 +93,27 @@ fn CaptureManager.has_ready(cm: CaptureManager) -> bool { !cm.ready.is_empty() }
 /// Returns the next completed preview frame, if any.
 fn CaptureManager.next_preview(mut cm: CaptureManager) -> Option<PreviewFrame> { cm.ready.pop_front() }
 
-/// Starts an output preview capture for `output_name` on `output`.
-/// Returns false if a capture for `output_name` is already in flight or the job limit is reached.
+fn CaptureManager.active_count(cm: CaptureManager) -> u64 {
+    cm.jobs.len() + cm.screencopy_jobs.len()
+}
+
+fn CaptureManager.has_target(cm: CaptureManager, key: str) -> bool {
+    cm.jobs.any({ j => j.target_id == key }) || cm.screencopy_jobs.any({ j => j.target_id == key })
+}
+
+fn CaptureManager.total_shm_bytes(cm: CaptureManager) -> u64 {
+    let total: u64 = 0
+    for j in cm.jobs {
+        if j.buf is .Some(b) { total += b.len }
+    }
+    for j in cm.screencopy_jobs {
+        if j.buf is .Some(b) { total += b.len }
+    }
+    total
+}
+
+/// Starts a one-shot output preview capture for `output_name` on `output`.
+/// Returns false if a capture for `output_name` is already active or the job limit is reached.
 fn CaptureManager.request_output_preview<B: wayland.Backend>(
     mut cm: CaptureManager,
     output_name: str,
@@ -56,18 +122,176 @@ fn CaptureManager.request_output_preview<B: wayland.Backend>(
     copy_mgr: wayland.protocols.ExtImageCopyCaptureManagerV1,
     mut conn: B
 ) -> bool fails { wayland.Error } {
-    if cm.jobs.any({ j => j.target_id == output_name }) || cm.jobs.len() >= MAX_CAPTURE_JOBS {
+    cm.start_output_capture(output_name, output, MAX_PREVIEW_SIDE, MAX_PREVIEW_SIDE, false, source_mgr, copy_mgr, mut conn)?
+}
+
+/// Starts a persistent output preview capture for `key` on `output`, downsampled to fit within
+/// `min(max_w, MAX_PREVIEW_SIDE) x min(max_h, MAX_PREVIEW_SIDE)`.
+/// The session and `wl_shm` buffer are reused across subsequent [[CaptureManager.retrigger_capture]]
+/// calls until [[CaptureManager.cancel_preview]] is called or the session stops.
+fn CaptureManager.request_output_preview_sized<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    key: str,
+    output: wayland.protocols.WlOutput,
+    max_w: u32,
+    max_h: u32,
+    source_mgr: wayland.protocols.ExtOutputImageCaptureSourceManagerV1,
+    copy_mgr: wayland.protocols.ExtImageCopyCaptureManagerV1,
+    mut conn: B
+) -> bool fails { wayland.Error } {
+    cm.start_output_capture(key, output, max_w, max_h, true, source_mgr, copy_mgr, mut conn)?
+}
+
+priv fn CaptureManager.start_output_capture<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    key: str,
+    output: wayland.protocols.WlOutput,
+    max_w: u32,
+    max_h: u32,
+    persistent: bool,
+    source_mgr: wayland.protocols.ExtOutputImageCaptureSourceManagerV1,
+    copy_mgr: wayland.protocols.ExtImageCopyCaptureManagerV1,
+    mut conn: B
+) -> bool fails { wayland.Error } {
+    if cm.has_target(key) || cm.active_count() >= MAX_CAPTURE_JOBS {
         return false
     }
     let source = source_mgr.create_source(mut conn, output)?
+    cm.start_session_for_source(key, source, max_w, max_h, persistent, copy_mgr, mut conn)?
+}
+
+/// Starts a persistent foreign-toplevel preview capture for `key` on `toplevel_handle`, downsampled
+/// to fit within `min(max_w, MAX_PREVIEW_SIDE) x min(max_h, MAX_PREVIEW_SIDE)`.
+fn CaptureManager.request_toplevel_preview<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    key: str,
+    toplevel_handle: wayland.protocols.ExtForeignToplevelHandleV1,
+    max_w: u32,
+    max_h: u32,
+    src_mgr: wayland.protocols.ExtForeignToplevelImageCaptureSourceManagerV1,
+    copy_mgr: wayland.protocols.ExtImageCopyCaptureManagerV1,
+    mut conn: B
+) -> bool fails { wayland.Error } {
+    if cm.has_target(key) || cm.active_count() >= MAX_CAPTURE_JOBS {
+        return false
+    }
+    let source = src_mgr.create_source(mut conn, toplevel_handle)?
+    cm.start_session_for_source(key, source, max_w, max_h, true, copy_mgr, mut conn)?
+}
+
+priv fn CaptureManager.start_session_for_source<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    key: str,
+    source: wayland.protocols.ExtImageCaptureSourceV1,
+    max_w: u32,
+    max_h: u32,
+    persistent: bool,
+    copy_mgr: wayland.protocols.ExtImageCopyCaptureManagerV1,
+    mut conn: B
+) -> bool fails { wayland.Error } {
     let session = copy_mgr.create_session(mut conn, source, wayland.protocols.ExtImageCopyCaptureManagerV1.Options { bits: 0 }) catch {
         e => {
             destroy_capture_source_quiet(mut conn, source)
             fail e
         }
     }
-    cm.jobs.push(CaptureJob { target_id: output_name.clone(), source, session })
+    cm.jobs.push(CaptureJob {
+        target_id: key.clone()
+        source
+        session
+        max_w: clamp_preview_bound(max_w)
+        max_h: clamp_preview_bound(max_h)
+        persistent
+    })
     true
+}
+
+/// Starts a persistent output preview capture using the `zwlr_screencopy_manager_v1` fallback.
+/// Supports protocol versions 1, 2 (`copy_with_damage`), and 3 (`buffer_done`).
+fn CaptureManager.request_screencopy_preview<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    key: str,
+    output: wayland.protocols.WlOutput,
+    max_w: u32,
+    max_h: u32,
+    sc_mgr: wayland.protocols.ZwlrScreencopyManagerV1,
+    mut conn: B
+) -> bool fails { wayland.Error } {
+    if cm.has_target(key) || cm.active_count() >= MAX_CAPTURE_JOBS {
+        return false
+    }
+    let frame = sc_mgr.capture_output(mut conn, 0, output)?
+    cm.screencopy_jobs.push(ScreencopyJob {
+        target_id: key.clone()
+        sc_mgr
+        output
+        max_w: clamp_preview_bound(max_w)
+        max_h: clamp_preview_bound(max_h)
+        frame: .Some(frame)
+    })
+    true
+}
+
+/// Triggers a new frame capture on an existing persistent session (`ext_image_copy_capture_v1` or
+/// `zwlr_screencopy_v1`), reusing the existing `wl_shm` buffer when buffer constraints match.
+/// Returns false if `key` is unknown, a frame is already in flight, or reallocation fails.
+fn CaptureManager.retrigger_capture<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    key: str,
+    mut conn: B
+) -> bool needs { Native } fails { wayland.Error } {
+    for i in 0..cm.jobs.len() {
+        if cm.jobs[i].target_id != key { continue }
+        if cm.jobs[i].frame is .Some(_) { return false }
+        if !cm.jobs[i].constraints_ready {
+            cm.jobs[i].capture_pending = true
+            return true
+        }
+        if !cm.begin_frame(i, cm.shm, mut conn)? {
+            let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return false }
+            destroy_capture_job(job, mut conn)?
+            return false
+        }
+        return true
+    }
+    for i in 0..cm.screencopy_jobs.len() {
+        if cm.screencopy_jobs[i].target_id != key { continue }
+        if cm.screencopy_jobs[i].frame is .Some(_) { return false }
+        let frame = cm.screencopy_jobs[i].sc_mgr.capture_output(mut conn, 0, cm.screencopy_jobs[i].output)?
+        cm.screencopy_jobs[i].width = 0
+        cm.screencopy_jobs[i].height = 0
+        cm.screencopy_jobs[i].stride = 0
+        cm.screencopy_jobs[i].format = .None
+        cm.screencopy_jobs[i].y_invert = false
+        cm.screencopy_jobs[i].copied = false
+        cm.screencopy_jobs[i].frame = .Some(frame)
+        return true
+    }
+    false
+}
+
+/// Cancels and tears down the active preview capture (session, frame, source, and `wl_shm` buffer)
+/// for `key`. Returns whether a matching target was active.
+fn CaptureManager.cancel_preview<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    key: str,
+    mut conn: B
+) -> bool needs { Native } fails { wayland.Error } {
+    for i in 0..cm.jobs.len() {
+        if cm.jobs[i].target_id == key {
+            let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return false }
+            destroy_capture_job(job, mut conn)?
+            return true
+        }
+    }
+    for i in 0..cm.screencopy_jobs.len() {
+        if cm.screencopy_jobs[i].target_id == key {
+            let job = cm.screencopy_jobs.remove(i) catch { std.NotFound { .. } => return false }
+            destroy_screencopy_job(job, mut conn)?
+            return true
+        }
+    }
+    false
 }
 
 /// Processes a Wayland event if it belongs to an active capture session or frame.
@@ -77,93 +301,255 @@ fn CaptureManager.handle_event<B: wayland.Backend>(
     shm: Option<wayland.protocols.WlShm>,
     mut conn: B
 ) -> bool needs { Native } fails { wayland.Error } {
+    if shm is .Some(s) { cm.shm = .Some(s) }
+    if cm.handle_copy_capture_event(e, shm, mut conn)? { return true }
+    cm.handle_screencopy_event(e, shm, mut conn)?
+}
+
+priv fn CaptureManager.handle_copy_capture_event<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    e: wayland.Event,
+    shm: Option<wayland.protocols.WlShm>,
+    mut conn: B
+) -> bool needs { Native } fails { wayland.Error } {
     for i in 0..cm.jobs.len() {
         if cm.jobs[i].session.event(e) is .Some(event) {
-            match event {
-                .BufferSize { width, height } => {
-                    cm.jobs[i].width = width
-                    cm.jobs[i].height = height
-                }
-                .ShmFormat { format } => {
-                    if is_supported_shm_format(format) && should_prefer_format(cm.jobs[i].format, format) {
-                        cm.jobs[i].format = .Some(format)
-                    }
-                }
-                .DmabufDevice { .. } | .DmabufFormat { .. } => ()
-                .Done => {
-                    if cm.jobs[i].frame is .None {
-                        if !cm.begin_frame(i, shm, mut conn)? {
-                            let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return true }
-                            destroy_capture_job(job, mut conn)?
-                        }
-                    }
-                }
-                .Stopped => {
-                    let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return true }
-                    destroy_capture_job(job, mut conn)?
-                }
-            }
+            cm.on_session_event(i, event, shm, mut conn)?
             return true
         }
         if cm.jobs[i].frame is .Some(frame) && frame.event(e) is .Some(event) {
-            match event {
-                .Transform { .. } | .Damage { .. } | .PresentationTime { .. } => ()
-                .Ready => {
-                    let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return true }
-                    if job.buf is .Some(buf) {
-                        let raw: Vec<u8> = [0u8 for _ in 0..buf.len]
-                        let _ = Native.read_bytes(mut raw, buf.ptr, buf.len)
-                        let rgba = convert_to_rgba(move raw, buf.format)
-                        cm.ready.push_back(PreviewFrame {
-                            target_id: job.target_id.clone()
-                            width: buf.width
-                            height: buf.height
-                            rgba
-                        })
-                    }
-                    destroy_capture_job(job, mut conn)?
-                }
-                .Failed { .. } => {
-                    let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return true }
-                    destroy_capture_job(job, mut conn)?
-                }
-            }
+            cm.on_copy_frame_event(i, frame, event, shm, mut conn)?
             return true
         }
     }
     false
 }
 
-/// Allocates a `wl_shm` buffer for job `i`, creates the capture frame, attaches and damages the
-/// buffer, and submits `capture`. Returns false if constraints or `wl_shm` are unusable.
+priv fn CaptureManager.on_session_event<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    i: u64,
+    event: wayland.protocols.ExtImageCopyCaptureSessionV1.Event,
+    shm: Option<wayland.protocols.WlShm>,
+    mut conn: B
+) needs { Native } fails { wayland.Error } {
+    match event {
+        .BufferSize { width, height } => {
+            cm.jobs[i].pending_width = width
+            cm.jobs[i].pending_height = height
+        }
+        .ShmFormat { format } => {
+            if is_supported_shm_format(format) && should_prefer_format(cm.jobs[i].pending_format, format) {
+                cm.jobs[i].pending_format = .Some(format)
+            }
+        }
+        .DmabufDevice { .. } | .DmabufFormat { .. } => ()
+        .Done => {
+            cm.jobs[i].width = cm.jobs[i].pending_width
+            cm.jobs[i].height = cm.jobs[i].pending_height
+            if cm.jobs[i].pending_format is .Some(fmt) {
+                cm.jobs[i].format = .Some(fmt)
+                cm.jobs[i].pending_format = .None
+            }
+            cm.jobs[i].constraints_ready = true
+            cm.jobs[i].constraints_gen += 1
+            if cm.jobs[i].frame is .None && cm.jobs[i].capture_pending {
+                if !cm.begin_frame(i, shm, mut conn)? {
+                    let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return }
+                    destroy_capture_job(job, mut conn)?
+                }
+            }
+        }
+        .Stopped => {
+            let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return }
+            destroy_capture_job(job, mut conn)?
+        }
+    }
+}
+
+priv fn CaptureManager.on_copy_frame_event<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    i: u64,
+    frame: wayland.protocols.ExtImageCopyCaptureFrameV1,
+    event: wayland.protocols.ExtImageCopyCaptureFrameV1.Event,
+    shm: Option<wayland.protocols.WlShm>,
+    mut conn: B
+) needs { Native } fails { wayland.Error } {
+    match event {
+        .Transform { transform } => {
+            cm.jobs[i].y_invert = transform is .Flipped180
+        }
+        .Damage { .. } | .PresentationTime { .. } => ()
+        .Ready => {
+            cm.jobs[i].retry_count = 0
+            cm.jobs[i].capture_pending = false
+            if cm.jobs[i].buf is .Some(buf) {
+                let (w, h, rgba) = downsample_shm_to_rgba(buf, cm.jobs[i].max_w, cm.jobs[i].max_h, cm.jobs[i].y_invert)
+                if w > 0 && h > 0 {
+                    cm.ready.push_back(PreviewFrame {
+                        target_id: cm.jobs[i].target_id.clone()
+                        width: w
+                        height: h
+                        rgba
+                    })
+                }
+            }
+            if cm.jobs[i].persistent {
+                cm.jobs[i].frame = .None
+                frame.destroy(mut conn)?
+            } else {
+                let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return }
+                destroy_capture_job(job, mut conn)?
+            }
+        }
+        .Failed { reason } => {
+            cm.jobs[i].frame = .None
+            frame.destroy(mut conn)?
+            match reason {
+                .BufferConstraints => {
+                    if std.mem.replace(mut cm.jobs[i].buf, .None) is .Some(old_buf) {
+                        destroy_capture_buffer(old_buf, mut conn)?
+                    }
+                    if cm.jobs[i].retry_count >= MAX_CONSTRAINT_RETRIES {
+                        let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return }
+                        destroy_capture_job(job, mut conn)?
+                        return
+                    }
+                    cm.jobs[i].retry_count += 1
+                    cm.jobs[i].capture_pending = true
+                    if cm.jobs[i].constraints_gen != cm.jobs[i].buf_gen {
+                        if !cm.begin_frame(i, shm, mut conn)? {
+                            let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return }
+                            destroy_capture_job(job, mut conn)?
+                        }
+                    }
+                }
+                .Stopped => {
+                    let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return }
+                    destroy_capture_job(job, mut conn)?
+                }
+                .Unknown | .Unrecognized { .. } => {
+                    cm.jobs[i].capture_pending = false
+                    if !cm.jobs[i].persistent {
+                        let job = cm.jobs.remove(i) catch { std.NotFound { .. } => return }
+                        destroy_capture_job(job, mut conn)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn CaptureManager.handle_screencopy_event<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    e: wayland.Event,
+    shm: Option<wayland.protocols.WlShm>,
+    mut conn: B
+) -> bool needs { Native } fails { wayland.Error } {
+    for i in 0..cm.screencopy_jobs.len() {
+        let .Some(frame) = cm.screencopy_jobs[i].frame else { continue }
+        let .Some(event) = frame.event(e) else { continue }
+        match event {
+            .Buffer { format, width, height, stride } => {
+                if is_supported_shm_format(format) && should_prefer_format(cm.screencopy_jobs[i].format, format) {
+                    cm.screencopy_jobs[i].format = .Some(format)
+                    cm.screencopy_jobs[i].width = width
+                    cm.screencopy_jobs[i].height = height
+                    cm.screencopy_jobs[i].stride = stride
+                }
+                let ver = wayland.Backend.version(conn, frame.id)
+                    ?? wayland.Backend.version(conn, cm.screencopy_jobs[i].sc_mgr.id)
+                    ?? 1
+                if ver < 3 && !cm.screencopy_jobs[i].copied {
+                    if !cm.submit_screencopy(i, frame, shm, ver, mut conn)? {
+                        let job = cm.screencopy_jobs.remove(i) catch { std.NotFound { .. } => return true }
+                        destroy_screencopy_job(job, mut conn)?
+                    }
+                }
+            }
+            .LinuxDmabuf { .. } | .Damage { .. } => ()
+            .BufferDone => {
+                if !cm.screencopy_jobs[i].copied {
+                    let ver = wayland.Backend.version(conn, frame.id)
+                        ?? wayland.Backend.version(conn, cm.screencopy_jobs[i].sc_mgr.id)
+                        ?? 3
+                    if !cm.submit_screencopy(i, frame, shm, ver, mut conn)? {
+                        let job = cm.screencopy_jobs.remove(i) catch { std.NotFound { .. } => return true }
+                        destroy_screencopy_job(job, mut conn)?
+                    }
+                }
+            }
+            .Flags { flags } => {
+                cm.screencopy_jobs[i].y_invert = flags.has(wayland.protocols.ZwlrScreencopyFrameV1.Flags.Y_INVERT)
+            }
+            .Ready { .. } => {
+                if cm.screencopy_jobs[i].buf is .Some(buf) {
+                    let (w, h, rgba) = downsample_shm_to_rgba(
+                        buf
+                        cm.screencopy_jobs[i].max_w
+                        cm.screencopy_jobs[i].max_h
+                        cm.screencopy_jobs[i].y_invert
+                    )
+                    if w > 0 && h > 0 {
+                        cm.ready.push_back(PreviewFrame {
+                            target_id: cm.screencopy_jobs[i].target_id.clone()
+                            width: w
+                            height: h
+                            rgba
+                        })
+                    }
+                }
+                cm.screencopy_jobs[i].frame = .None
+                cm.screencopy_jobs[i].copied = false
+                frame.destroy(mut conn)?
+            }
+            .Failed => {
+                cm.screencopy_jobs[i].frame = .None
+                cm.screencopy_jobs[i].copied = false
+                frame.destroy(mut conn)?
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Allocates or reuses a `wl_shm` buffer for `ext_image_copy_capture_v1` job `i`, creates the
+/// capture frame, attaches and damages the buffer, and submits `capture`.
 priv fn CaptureManager.begin_frame<B: wayland.Backend>(
     mut cm: CaptureManager,
     i: u64,
     shm: Option<wayland.protocols.WlShm>,
     mut conn: B
 ) -> bool needs { Native } fails { wayland.Error } {
-    let .Some(wl_shm) = shm else { return false }
     let width = cm.jobs[i].width
     let height = cm.jobs[i].height
     let .Some(format) = cm.jobs[i].format else { return false }
-    let needed = width.to_u64() * height.to_u64() * 4
-    if width == 0 || height == 0 || needed > MAX_SHM_BYTES { return false }
-    let .Some((fd, ptr)) = alloc_shm(needed) else { return false }
-    let stride = (width * 4).to_i32()
-    let pool = wl_shm.create_pool(mut conn, std.os.from_raw(fd), needed.to_i32()) catch {
-        e => {
-            let _ = Native.munmap(ptr, needed)
-            fail e
+    if width == 0 || height == 0 { return false }
+    let stride_u64 = width.to_u64() * 4
+    if stride_u64 > MAX_SHM_BYTES { return false }
+    let spec = BufferSpec { width, height, stride: stride_u64.to_u32(), format }
+
+    let buffer = match cm.jobs[i].buf {
+        .Some(existing) if buffer_matches(existing, spec) => {
+            cm.jobs[i].buf_gen = cm.jobs[i].constraints_gen
+            existing.buffer
+        }
+        _ => {
+            if std.mem.replace(mut cm.jobs[i].buf, .None) is .Some(old_buf) {
+                destroy_capture_buffer(old_buf, mut conn)?
+            }
+            let .Some(wl_shm) = (if shm is .Some(_) { shm } else { cm.shm }) else { return false }
+            let .Some(fresh) = alloc_capture_buffer(wl_shm, spec, cm.total_shm_bytes(), mut conn)? else {
+                return false
+            }
+            cm.jobs[i].buf = .Some(fresh)
+            cm.jobs[i].buf_gen = cm.jobs[i].constraints_gen
+            fresh.buffer
         }
     }
-    let buffer = pool.create_buffer(mut conn, 0, width.to_i32(), height.to_i32(), stride, format) catch {
-        e => {
-            destroy_pool_quiet(mut conn, pool)
-            let _ = Native.munmap(ptr, needed)
-            fail e
-        }
-    }
-    cm.jobs[i].buf = .Some(CaptureBuffer { width, height, len: needed, ptr, format, pool, buffer })
+
+    cm.jobs[i].y_invert = false
+    cm.jobs[i].capture_pending = false
     let frame = cm.jobs[i].session.create_frame(mut conn)?
     cm.jobs[i].frame = .Some(frame)
     frame.attach_buffer(mut conn, buffer)?
@@ -172,29 +558,246 @@ priv fn CaptureManager.begin_frame<B: wayland.Backend>(
     true
 }
 
+/// Allocates or reuses a `wl_shm` buffer for `zwlr_screencopy_v1` job `i` and submits
+/// `copy_with_damage` (v2+) or `copy` (v1).
+priv fn CaptureManager.submit_screencopy<B: wayland.Backend>(
+    mut cm: CaptureManager,
+    i: u64,
+    frame: wayland.protocols.ZwlrScreencopyFrameV1,
+    shm: Option<wayland.protocols.WlShm>,
+    version: u32,
+    mut conn: B
+) -> bool needs { Native } fails { wayland.Error } {
+    let .Some(format) = cm.screencopy_jobs[i].format else { return false }
+    let spec = BufferSpec {
+        width: cm.screencopy_jobs[i].width
+        height: cm.screencopy_jobs[i].height
+        stride: cm.screencopy_jobs[i].stride
+        format
+    }
+    let buffer = match cm.screencopy_jobs[i].buf {
+        .Some(existing) if buffer_matches(existing, spec) => existing.buffer
+        _ => {
+            if std.mem.replace(mut cm.screencopy_jobs[i].buf, .None) is .Some(old_buf) {
+                destroy_capture_buffer(old_buf, mut conn)?
+            }
+            let .Some(wl_shm) = (if shm is .Some(_) { shm } else { cm.shm }) else { return false }
+            let .Some(fresh) = alloc_capture_buffer(wl_shm, spec, cm.total_shm_bytes(), mut conn)? else {
+                return false
+            }
+            cm.screencopy_jobs[i].buf = .Some(fresh)
+            fresh.buffer
+        }
+    }
+    cm.screencopy_jobs[i].copied = true
+    if version >= 2 {
+        frame.copy_with_damage(mut conn, buffer)?
+    } else {
+        frame.copy_(mut conn, buffer)?
+    }
+    true
+}
+
 /// Cleans up every active capture job on shutdown without failing on closed connections.
 fn CaptureManager.close_all<B: wayland.Backend>(mut cm: CaptureManager, mut conn: B) needs { Native } {
     for job in std.mem.take(mut cm.jobs) {
         if job.frame is .Some(frame) { destroy_capture_frame_quiet(mut conn, frame) }
-        if job.buf is .Some(buf) {
-            destroy_buffer_quiet(mut conn, buf.buffer)
-            destroy_pool_quiet(mut conn, buf.pool)
-            let _ = Native.munmap(buf.ptr, buf.len)
-        }
+        if job.buf is .Some(buf) { destroy_capture_buffer_quiet(buf, mut conn) }
         destroy_capture_session_quiet(mut conn, job.session)
         destroy_capture_source_quiet(mut conn, job.source)
     }
+    for job in std.mem.take(mut cm.screencopy_jobs) {
+        if job.frame is .Some(frame) { destroy_screencopy_frame_quiet(mut conn, frame) }
+        if job.buf is .Some(buf) { destroy_capture_buffer_quiet(buf, mut conn) }
+    }
+}
+
+priv fn buffer_matches(buf: CaptureBuffer, spec: BufferSpec) -> bool {
+    buf.width == spec.width && buf.height == spec.height && buf.stride == spec.stride && buf.format == spec.format
+}
+
+priv fn alloc_capture_buffer<B: wayland.Backend>(
+    wl_shm: wayland.protocols.WlShm,
+    spec: BufferSpec,
+    current_total_shm: u64,
+    mut conn: B
+) -> Option<CaptureBuffer> needs { Native } fails { wayland.Error } {
+    if spec.width == 0 || spec.height == 0 { return .None }
+    let min_stride = spec.width.to_u64() * 4
+    if spec.stride.to_u64() < min_stride { return .None }
+    let needed = spec.stride.to_u64() * spec.height.to_u64()
+    if needed == 0 || needed > MAX_SHM_BYTES { return .None }
+    if current_total_shm + needed > MAX_TOTAL_SHM_BYTES { return .None }
+    let .Some((fd, ptr)) = alloc_shm(needed) else { return .None }
+    let pool = wl_shm.create_pool(mut conn, std.os.from_raw(fd), needed.to_i32()) catch {
+        e => {
+            let _ = Native.munmap(ptr, needed)
+            fail e
+        }
+    }
+    let buffer = pool.create_buffer(
+        mut conn, 0, spec.width.to_i32(), spec.height.to_i32(), spec.stride.to_i32(), spec.format
+    ) catch {
+        e => {
+            destroy_pool_quiet(mut conn, pool)
+            let _ = Native.munmap(ptr, needed)
+            fail e
+        }
+    }
+    .Some(CaptureBuffer {
+        width: spec.width
+        height: spec.height
+        stride: spec.stride
+        len: needed
+        ptr
+        format: spec.format
+        pool
+        buffer
+    })
+}
+
+priv fn destroy_capture_buffer<B: wayland.Backend>(buf: CaptureBuffer, mut conn: B) needs { Native } fails { wayland.Error } {
+    defer { let _ = Native.munmap(buf.ptr, buf.len) }
+    buf.buffer.destroy(mut conn)?
+    buf.pool.destroy(mut conn)?
+}
+
+priv fn destroy_capture_buffer_quiet<B: wayland.Backend>(buf: CaptureBuffer, mut conn: B) needs { Native } {
+    destroy_buffer_quiet(mut conn, buf.buffer)
+    destroy_pool_quiet(mut conn, buf.pool)
+    let _ = Native.munmap(buf.ptr, buf.len)
 }
 
 priv fn destroy_capture_job<B: wayland.Backend>(job: CaptureJob, mut conn: B) needs { Native } fails { wayland.Error } {
     if job.frame is .Some(frame) { frame.destroy(mut conn)? }
-    if job.buf is .Some(buf) {
-        buf.buffer.destroy(mut conn)?
-        buf.pool.destroy(mut conn)?
-        let _ = Native.munmap(buf.ptr, buf.len)
-    }
+    if job.buf is .Some(buf) { destroy_capture_buffer(buf, mut conn)? }
     job.session.destroy(mut conn)?
     job.source.destroy(mut conn)?
+}
+
+priv fn destroy_screencopy_job<B: wayland.Backend>(job: ScreencopyJob, mut conn: B) needs { Native } fails { wayland.Error } {
+    if job.frame is .Some(frame) { frame.destroy(mut conn)? }
+    if job.buf is .Some(buf) { destroy_capture_buffer(buf, mut conn)? }
+}
+
+priv fn clamp_preview_bound(v: u32) -> u32 {
+    if v == 0 || v > MAX_PREVIEW_SIDE { MAX_PREVIEW_SIDE } else { v }
+}
+
+/// Computes target preview dimensions fitting within `min(max_w, MAX_PREVIEW_SIDE) x
+/// min(max_h, MAX_PREVIEW_SIDE)` while preserving aspect ratio (never upscaling).
+pub fn preview_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 { return (0, 0) }
+    let bound_w = clamp_preview_bound(max_w)
+    let bound_h = clamp_preview_bound(max_h)
+    if src_w <= bound_w && src_h <= bound_h {
+        return (src_w, src_h)
+    }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let bw = bound_w.to_u64()
+    let bh = bound_h.to_u64()
+    if sw * bh >= sh * bw {
+        let dh = ((sh * bw + sw / 2) / sw).to_u32()
+        let clamped_h = if dh == 0 { 1 } else if dh > bound_h { bound_h } else { dh }
+        (bound_w, clamped_h)
+    } else {
+        let dw = ((sw * bh + sh / 2) / sh).to_u32()
+        let clamped_w = if dw == 0 { 1 } else if dw > bound_w { bound_w } else { dw }
+        (clamped_w, bound_h)
+    }
+}
+
+/// Streams rows directly from mapped `wl_shm` memory, swizzling to RGBA8888, handling `y_invert`,
+/// and area-averaging into a preview thumbnail of size `<= min(max_w, 512) x min(max_h, 512)`.
+/// Never allocates a full-resolution intermediate RGBA buffer.
+priv fn downsample_shm_to_rgba(
+    buf: CaptureBuffer,
+    max_w: u32,
+    max_h: u32,
+    y_invert: bool
+) -> (u32, u32, Vec<u8>) needs { Native } {
+    let (dst_w, dst_h) = preview_dimensions(buf.width, buf.height, max_w, max_h)
+    if dst_w == 0 || dst_h == 0 { return (0, 0, []) }
+    let row_bytes = buf.width.to_u64() * 4
+    let row: Vec<u8> = [0u8 for _ in 0..row_bytes]
+    let out_len = dst_w.to_u64() * dst_h.to_u64() * 4
+    let out: Vec<u8> = [0u8 for _ in 0..out_len]
+    let stride = buf.stride.to_u64()
+    let src_h = buf.height.to_u64()
+
+    if dst_w == buf.width && dst_h == buf.height {
+        for dy in 0..dst_h.to_u64() {
+            let phys_y = if y_invert { src_h - 1 - dy } else { dy }
+            let _ = Native.read_bytes(mut row, buf.ptr + phys_y * stride, row_bytes)
+            swizzle_row_to_rgba(mut row, buf.format)
+            let dst_base = dy * row_bytes
+            for x in 0..row_bytes { out[dst_base + x] = row[x] }
+        }
+        return (dst_w, dst_h, out)
+    }
+
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let sw = buf.width.to_u64()
+    let sx_bounds: Vec<u64> = [dx * sw / dw for dx in 0..dw + 1]
+    let acc_len = dw * 4
+    let acc: Vec<u64> = [0u64 for _ in 0..acc_len]
+
+    for dy in 0..dh {
+        let sy_start = dy * src_h / dh
+        let sy_end = (dy + 1) * src_h / dh
+        if sy_end <= sy_start { sy_end = sy_start + 1 }
+        if sy_end > src_h { sy_end = src_h }
+        for k in 0..acc_len { acc[k] = 0 }
+
+        for sy in sy_start..sy_end {
+            let phys_y = if y_invert { src_h - 1 - sy } else { sy }
+            let _ = Native.read_bytes(mut row, buf.ptr + phys_y * stride, row_bytes)
+            swizzle_row_to_rgba(mut row, buf.format)
+            accumulate_row(row, sx_bounds, dw, mut acc)
+        }
+
+        write_averaged_row(acc, sx_bounds, dw, sy_end - sy_start, dy * dw * 4, mut out)
+    }
+    (dst_w, dst_h, out)
+}
+
+priv fn accumulate_row(row: [u8], sx_bounds: [u64], dw: u64, mut acc: [u64]) {
+    for dx in 0..dw {
+        let off = sx_bounds[dx] * 4
+        let off_end = sx_bounds[dx + 1] * 4
+        let r_sum: u64 = 0
+        let g_sum: u64 = 0
+        let b_sum: u64 = 0
+        let a_sum: u64 = 0
+        while off < off_end {
+            r_sum += row[off].to_u64()
+            g_sum += row[off + 1].to_u64()
+            b_sum += row[off + 2].to_u64()
+            a_sum += row[off + 3].to_u64()
+            off += 4
+        }
+        let a_idx = dx * 4
+        acc[a_idx] += r_sum
+        acc[a_idx + 1] += g_sum
+        acc[a_idx + 2] += b_sum
+        acc[a_idx + 3] += a_sum
+    }
+}
+
+priv fn write_averaged_row(acc: [u64], sx_bounds: [u64], dw: u64, rows: u64, dst_base: u64, mut out: [u8]) {
+    for dx in 0..dw {
+        let cols = sx_bounds[dx + 1] - sx_bounds[dx]
+        let count = rows * cols
+        let half = count / 2
+        let a_idx = dx * 4
+        let o_idx = dst_base + a_idx
+        out[o_idx] = ((acc[a_idx] + half) / count).to_u8()
+        out[o_idx + 1] = ((acc[a_idx + 1] + half) / count).to_u8()
+        out[o_idx + 2] = ((acc[a_idx + 2] + half) / count).to_u8()
+        out[o_idx + 3] = ((acc[a_idx + 3] + half) / count).to_u8()
+    }
 }
 
 priv fn is_supported_shm_format(format: wayland.protocols.WlShm.Format) -> bool {
@@ -213,29 +816,88 @@ priv fn should_prefer_format(current: Option<wayland.protocols.WlShm.Format>, ca
     }
 }
 
-/// Converts raw `wl_shm` 32-bit pixel bytes (little-endian) into RGBA8888 byte order.
-priv fn convert_to_rgba(move raw: Vec<u8>, format: wayland.protocols.WlShm.Format) -> Vec<u8> {
-    if format is .Abgr8888 { return raw }
-    let out: Vec<u8> = [0u8 for _ in 0..raw.len()]
-    let i: u64 = 0
-    while i + 3 < raw.len() {
-        let (r, g, b, a) = match format {
-            .Argb8888 => (raw[i + 2], raw[i + 1], raw[i], raw[i + 3])
-            .Xrgb8888 => (raw[i + 2], raw[i + 1], raw[i], 255u8)
-            .Xbgr8888 => (raw[i], raw[i + 1], raw[i + 2], 255u8)
-            .Rgba8888 => (raw[i + 3], raw[i + 2], raw[i + 1], raw[i])
-            .Rgbx8888 => (raw[i + 3], raw[i + 2], raw[i + 1], 255u8)
-            .Bgra8888 => (raw[i + 1], raw[i + 2], raw[i + 3], raw[i])
-            .Bgrx8888 => (raw[i + 1], raw[i + 2], raw[i + 3], 255u8)
-            _ => (raw[i], raw[i + 1], raw[i + 2], raw[i + 3])
+/// Swizzles a single row of 32-bit `wl_shm` pixels in-place into RGBA8888 byte order.
+priv fn swizzle_row_to_rgba(mut row: [u8], format: wayland.protocols.WlShm.Format) {
+    match format {
+        .Abgr8888 => ()
+        .Xbgr8888 => {
+            let i: u64 = 0
+            while i + 3 < row.len() {
+                row[i + 3] = 255u8
+                i += 4
+            }
         }
-        out[i] = r
-        out[i + 1] = g
-        out[i + 2] = b
-        out[i + 3] = a
-        i += 4
+        .Argb8888 => {
+            let i: u64 = 0
+            while i + 3 < row.len() {
+                let b = row[i]
+                row[i] = row[i + 2]
+                row[i + 2] = b
+                i += 4
+            }
+        }
+        .Xrgb8888 => {
+            let i: u64 = 0
+            while i + 3 < row.len() {
+                let b = row[i]
+                row[i] = row[i + 2]
+                row[i + 2] = b
+                row[i + 3] = 255u8
+                i += 4
+            }
+        }
+        .Rgba8888 => {
+            let i: u64 = 0
+            while i + 3 < row.len() {
+                let a = row[i]
+                let b = row[i + 1]
+                row[i] = row[i + 3]
+                row[i + 1] = row[i + 2]
+                row[i + 2] = b
+                row[i + 3] = a
+                i += 4
+            }
+        }
+        .Rgbx8888 => {
+            let i: u64 = 0
+            while i + 3 < row.len() {
+                let b = row[i + 1]
+                row[i] = row[i + 3]
+                row[i + 1] = row[i + 2]
+                row[i + 2] = b
+                row[i + 3] = 255u8
+                i += 4
+            }
+        }
+        .Bgra8888 => {
+            let i: u64 = 0
+            while i + 3 < row.len() {
+                let a = row[i]
+                let r = row[i + 1]
+                let g = row[i + 2]
+                let b = row[i + 3]
+                row[i] = r
+                row[i + 1] = g
+                row[i + 2] = b
+                row[i + 3] = a
+                i += 4
+            }
+        }
+        .Bgrx8888 => {
+            let i: u64 = 0
+            while i + 3 < row.len() {
+                let r = row[i + 1]
+                let g = row[i + 2]
+                let b = row[i + 3]
+                row[i] = r
+                row[i + 1] = g
+                row[i + 2] = b
+                row[i + 3] = 255u8
+                i += 4
+            }
+        }
+        _ => ()
     }
-    out
 }
 
 priv fn destroy_capture_frame_quiet<B: wayland.Backend>(mut conn: B, f: wayland.protocols.ExtImageCopyCaptureFrameV1) {
@@ -254,6 +916,13 @@ priv fn destroy_capture_session_quiet<B: wayland.Backend>(mut conn: B, s: waylan
 
 priv fn destroy_capture_source_quiet<B: wayland.Backend>(mut conn: B, s: wayland.protocols.ExtImageCaptureSourceV1) {
     let _ = try { s.destroy(mut conn)?; true } catch {
+        wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
+        | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
+    }
+}
+
+priv fn destroy_screencopy_frame_quiet<B: wayland.Backend>(mut conn: B, f: wayland.protocols.ZwlrScreencopyFrameV1) {
+    let _ = try { f.destroy(mut conn)?; true } catch {
         wayland.Error.Closed { .. } | wayland.Error.Destroyed { .. } | wayland.Error.Protocol { .. }
         | wayland.Error.TooOld { .. } | wayland.Error.BadArgument { .. } | wayland.Error.TooLong { .. } => false
     }

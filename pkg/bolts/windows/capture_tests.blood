@@ -1,0 +1,699 @@
+/// Comprehensive tests for Milestone 9 Wave 1B live preview capture:
+/// - `ext_image_copy_capture_v1` output + toplevel persistent sessions, buffer reuse, resize,
+///   and `BufferConstraints` retry
+/// - `zwlr_screencopy_manager_v1` v1/v2/v3 fallback, `copy` vs `copy_with_damage`, `Y_INVERT`,
+///   padded stride, `Failed`, and buffer reuse
+/// - Streaming row-by-row 4K -> 512 downsample pixel accuracy, aspect ratio, and SHM/job caps
+/// - `cancel_preview` and `close_all` teardown
+/// - Non-square `Windows.put_preview_picture` (up to 512x512 without 256x256 square-padding)
+namespace bolts.windows
+
+@derive(Eq, Show)
+priv struct RecordedReq {
+    on: wayland.ObjectId
+    opcode: u32
+    created: Option<wayland.ObjectId>
+    interface: str
+    args: Vec<wayland.Arg>
+}
+
+/// Lightweight in-memory `wayland.Backend` for deterministic protocol and version testing.
+priv struct FakeCaptureBackend {
+    next_id: u64 = 100
+    versions: std.Map<u64, u32> = std.Map.new()
+    reqs: Vec<RecordedReq> = []
+    received_fds: Vec<i32> = []
+}
+
+impl wayland.Backend for FakeCaptureBackend {
+    fn send(mut b: FakeCaptureBackend, on: wayland.ObjectId, opcode: u32, args: [wayland.Arg]) fails { wayland.Error } {
+        let copied: Vec<wayland.Arg> = []
+        for a in args {
+            if a is .Fd { raw } { b.received_fds.push(raw) }
+            copied.push(a.clone())
+        }
+        b.reqs.push(RecordedReq { on, opcode, created: .None, interface: "", args: copied })
+    }
+
+    fn create(
+        mut b: FakeCaptureBackend,
+        on: wayland.ObjectId,
+        opcode: u32,
+        args: [wayland.Arg],
+        interface: wayland.Interface,
+        version: Option<u32>
+    ) -> wayland.ObjectId fails { wayland.Error } {
+        let id = wayland.ObjectId { raw: b.next_id }
+        b.next_id += 1
+        let ver = version ?? (b.versions.lookup(on.raw) ?? interface.version)
+        b.versions.insert(id.raw, ver)
+        let copied: Vec<wayland.Arg> = []
+        for a in args {
+            if a is .Fd { raw } { b.received_fds.push(raw) }
+            copied.push(a.clone())
+        }
+        b.reqs.push(RecordedReq { on, opcode, created: .Some(id), interface: interface.name.clone(), args: copied })
+        id
+    }
+
+    fn next(mut _b: FakeCaptureBackend) -> Option<wayland.Event> fails { wayland.Error } { .None }
+
+    fn version(b: FakeCaptureBackend, id: wayland.ObjectId) -> Option<u32> {
+        b.versions.lookup(id.raw)
+    }
+}
+
+priv fn FakeCaptureBackend.register(mut b: FakeCaptureBackend, raw: u64, version: u32) -> wayland.ObjectId {
+    b.versions.insert(raw, version)
+    wayland.ObjectId { raw }
+}
+
+priv fn FakeCaptureBackend.close_fds(mut b: FakeCaptureBackend) needs { Native } {
+    for fd in std.mem.take(mut b.received_fds) {
+        if fd >= 0 { let _ = Native.close(fd) }
+    }
+}
+
+priv fn FakeCaptureBackend.count_created(b: FakeCaptureBackend, interface: str) -> u64 {
+    let n: u64 = 0
+    for r in b.reqs {
+        if r.interface == interface { n += 1 }
+    }
+    n
+}
+
+priv fn FakeCaptureBackend.has_send(b: FakeCaptureBackend, on: wayland.ObjectId, opcode: u32) -> bool {
+    b.reqs.any({ r => r.on == on && r.opcode == opcode && r.created is .None })
+}
+
+priv fn FakeCaptureBackend.has_create(b: FakeCaptureBackend, on: wayland.ObjectId, opcode: u32, created: wayland.ObjectId) -> bool {
+    b.reqs.any({ r => r.on == on && r.opcode == opcode && r.created == .Some(created) })
+}
+
+priv fn FakeCaptureBackend.count_send(b: FakeCaptureBackend, on: wayland.ObjectId, opcode: u32) -> u64 {
+    let n: u64 = 0
+    for r in b.reqs {
+        if r.on == on && r.opcode == opcode && r.created is .None { n += 1 }
+    }
+    n
+}
+
+priv fn pixel_at(rgba: [u8], width: u64, x: u64, y: u64) -> Vec<u8> {
+    let off = (y * width + x) * 4
+    [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+}
+
+priv fn ev_session_size(session: wayland.protocols.ExtImageCopyCaptureSessionV1, w: u32, h: u32) -> wayland.Event {
+    wayland.Event { target: session.id, opcode: 0, args: [.Uint { value: w }, .Uint { value: h }] }
+}
+
+priv fn ev_session_shm_format(session: wayland.protocols.ExtImageCopyCaptureSessionV1, fmt: wayland.protocols.WlShm.Format) -> wayland.Event {
+    wayland.Event { target: session.id, opcode: 1, args: [.Uint { value: fmt.to_u32() }] }
+}
+
+priv fn ev_session_done(session: wayland.protocols.ExtImageCopyCaptureSessionV1) -> wayland.Event {
+    wayland.Event { target: session.id, opcode: 4, args: [] }
+}
+
+priv fn ev_session_stopped(session: wayland.protocols.ExtImageCopyCaptureSessionV1) -> wayland.Event {
+    wayland.Event { target: session.id, opcode: 5, args: [] }
+}
+
+priv fn ev_frame_ready(frame: wayland.protocols.ExtImageCopyCaptureFrameV1) -> wayland.Event {
+    wayland.Event { target: frame.id, opcode: 3, args: [] }
+}
+
+priv fn ev_frame_failed(frame: wayland.protocols.ExtImageCopyCaptureFrameV1, reason: wayland.protocols.ExtImageCopyCaptureFrameV1.FailureReason) -> wayland.Event {
+    wayland.Event { target: frame.id, opcode: 4, args: [.Uint { value: reason.to_u32() }] }
+}
+
+priv fn ev_sc_buffer(frame: wayland.protocols.ZwlrScreencopyFrameV1, fmt: wayland.protocols.WlShm.Format, w: u32, h: u32, stride: u32) -> wayland.Event {
+    wayland.Event {
+        target: frame.id
+        opcode: 0
+        args: [.Uint { value: fmt.to_u32() }, .Uint { value: w }, .Uint { value: h }, .Uint { value: stride }]
+    }
+}
+
+priv fn ev_sc_flags(frame: wayland.protocols.ZwlrScreencopyFrameV1, flags: wayland.protocols.ZwlrScreencopyFrameV1.Flags) -> wayland.Event {
+    wayland.Event { target: frame.id, opcode: 1, args: [.Uint { value: flags.bits }] }
+}
+
+priv fn ev_sc_ready(frame: wayland.protocols.ZwlrScreencopyFrameV1) -> wayland.Event {
+    wayland.Event { target: frame.id, opcode: 2, args: [.Uint { value: 0 }, .Uint { value: 1 }, .Uint { value: 0 }] }
+}
+
+priv fn ev_sc_failed(frame: wayland.protocols.ZwlrScreencopyFrameV1) -> wayland.Event {
+    wayland.Event { target: frame.id, opcode: 3, args: [] }
+}
+
+priv fn ev_sc_buffer_done(frame: wayland.protocols.ZwlrScreencopyFrameV1) -> wayland.Event {
+    wayland.Event { target: frame.id, opcode: 6, args: [] }
+}
+
+test "ext_image_copy_capture_v1 output persistent session reuses wl_shm buffer and reallocates on resize" {
+    provide { Native } {
+        let conn = FakeCaptureBackend {}
+        defer conn.close_fds()
+        let shm = wayland.protocols.WlShm { id: conn.register(10, 1) }
+        let output = wayland.protocols.WlOutput { id: conn.register(11, 4) }
+        let src_mgr = wayland.protocols.ExtOutputImageCaptureSourceManagerV1 { id: conn.register(12, 1) }
+        let copy_mgr = wayland.protocols.ExtImageCopyCaptureManagerV1 { id: conn.register(13, 1) }
+
+        let cm = CaptureManager.new()
+        defer cm.close_all(mut conn)
+
+        assert cm.request_output_preview_sized("out:DP-1", output, 320, 180, src_mgr, copy_mgr, mut conn)?
+        // Duplicate key rejected while active.
+        assert !cm.request_output_preview_sized("out:DP-1", output, 320, 180, src_mgr, copy_mgr, mut conn)?
+        assert cm.jobs.len() == 1
+        let session = cm.jobs[0].session
+
+        // Initial constraints: 4x2 ARGB8888.
+        assert cm.handle_event(ev_session_size(session, 4, 2), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_shm_format(session, .Argb8888), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_done(session), .Some(shm), mut conn)?
+
+        let .Some(frame1) = cm.jobs[0].frame else { assert false; return }
+        let .Some(buf1) = cm.jobs[0].buf else { assert false; return }
+        assert conn.count_created("wl_shm_pool") == 1
+        assert conn.count_created("wl_buffer") == 1
+
+        // Retrigger while a frame is already in flight must return false and never duplicate create_frame.
+        assert !cm.retrigger_capture("out:DP-1", mut conn)?
+        assert conn.count_created("ext_image_copy_capture_frame_v1") == 1
+
+        // Write 4x2 BGRA (ARGB8888 LE) solid red [0, 0, 255, 255].
+        let px1: Vec<u8> = [0u8 for _ in 0..32u64]
+        for p in 0..8u64 {
+            px1[p * 4] = 0x10
+            px1[p * 4 + 1] = 0x20
+            px1[p * 4 + 2] = 0xf0
+            px1[p * 4 + 3] = 0xff
+        }
+        let _ = Native.write_bytes(buf1.ptr, px1, 32)
+        assert cm.handle_event(ev_frame_ready(frame1), .Some(shm), mut conn)?
+
+        // Persistent session stays alive; frame1 destroyed, buffer retained.
+        assert cm.jobs.len() == 1
+        assert cm.jobs[0].frame is .None
+        assert cm.jobs[0].buf is .Some(_)
+        assert conn.has_send(frame1.id, 0) // frame.destroy
+        let .Some(f1) = cm.next_preview() else { assert false; return }
+        assert f1.target_id == "out:DP-1" && f1.width == 4 && f1.height == 2
+        assert f1.rgba[0..4].to_vec() == [0xf0, 0x20, 0x10, 0xff]
+
+        // Retrigger without BufferSize change: REUSES the exact same wl_buffer and wl_shm_pool!
+        assert cm.retrigger_capture("out:DP-1", mut conn)?
+        assert conn.count_created("wl_shm_pool") == 1
+        assert conn.count_created("wl_buffer") == 1
+        let .Some(frame2) = cm.jobs[0].frame else { assert false; return }
+        let .Some(buf2) = cm.jobs[0].buf else { assert false; return }
+        assert frame2 != frame1
+        assert buf2.buffer == buf1.buffer && buf2.ptr == buf1.ptr
+
+        // Write green pixels into the reused buffer and finish frame2.
+        let px2: Vec<u8> = [0u8 for _ in 0..32u64]
+        for p in 0..8u64 {
+            px2[p * 4] = 0x05
+            px2[p * 4 + 1] = 0xee
+            px2[p * 4 + 2] = 0x01
+            px2[p * 4 + 3] = 0xff
+        }
+        let _ = Native.write_bytes(buf2.ptr, px2, 32)
+        assert cm.handle_event(ev_frame_ready(frame2), .Some(shm), mut conn)?
+        let .Some(f2) = cm.next_preview() else { assert false; return }
+        assert f2.rgba[0..4].to_vec() == [0x01, 0xee, 0x05, 0xff]
+
+        // Compositor updates BufferSize while idle -> does NOT capture yet (zero idle cost).
+        assert cm.handle_event(ev_session_size(session, 8, 4), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_shm_format(session, .Xrgb8888), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_done(session), .Some(shm), mut conn)?
+        assert cm.jobs[0].frame is .None
+        assert conn.count_created("wl_buffer") == 1
+
+        // Next retrigger reallocates buffer for 8x4 XRGB8888 and destroys old buf1/pool1!
+        assert cm.retrigger_capture("out:DP-1", mut conn)?
+        assert conn.count_created("wl_shm_pool") == 2
+        assert conn.count_created("wl_buffer") == 2
+        assert conn.has_send(buf1.buffer.id, 0) // old buffer destroyed
+        assert conn.has_send(buf1.pool.id, 1) // old pool destroyed
+        let .Some(buf3) = cm.jobs[0].buf else { assert false; return }
+        assert buf3.width == 8 && buf3.height == 4 && buf3.format == .Xrgb8888
+    }
+}
+
+test "ext_image_copy_capture_v1 toplevel session handles BufferConstraints retry in both event orderings" {
+    provide { Native } {
+        let conn = FakeCaptureBackend {}
+        defer conn.close_fds()
+        let shm = wayland.protocols.WlShm { id: conn.register(10, 1) }
+        let toplevel = wayland.protocols.ExtForeignToplevelHandleV1 { id: conn.register(20, 1) }
+        let tl_mgr = wayland.protocols.ExtForeignToplevelImageCaptureSourceManagerV1 { id: conn.register(21, 1) }
+        let copy_mgr = wayland.protocols.ExtImageCopyCaptureManagerV1 { id: conn.register(22, 1) }
+
+        let cm = CaptureManager.new()
+        defer cm.close_all(mut conn)
+
+        assert cm.request_toplevel_preview("tl:term", toplevel, 256, 256, tl_mgr, copy_mgr, mut conn)?
+        assert cm.jobs.len() == 1
+        let src = cm.jobs[0].source
+        let session = cm.jobs[0].session
+        assert conn.has_create(tl_mgr.id, 0, src.id)
+        assert conn.has_create(copy_mgr.id, 0, session.id)
+
+        // Initial constraints: 4x4 ABGR8888.
+        assert cm.handle_event(ev_session_size(session, 4, 4), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_shm_format(session, .Abgr8888), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_done(session), .Some(shm), mut conn)?
+        let .Some(frame1) = cm.jobs[0].frame else { assert false; return }
+        let .Some(buf1) = cm.jobs[0].buf else { assert false; return }
+
+        // Ordering 1: Compositor sends new constraints (6x4) BEFORE frame1.Failed(BufferConstraints).
+        assert cm.handle_event(ev_session_size(session, 6, 4), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_shm_format(session, .Abgr8888), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_done(session), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_frame_failed(frame1, .BufferConstraints), .Some(shm), mut conn)?
+
+        // Old frame and old 4x4 buffer destroyed; immediately retried with a fresh 6x4 buffer.
+        assert conn.has_send(frame1.id, 0)
+        assert conn.has_send(buf1.buffer.id, 0)
+        let .Some(frame2) = cm.jobs[0].frame else { assert false; return }
+        let .Some(buf2) = cm.jobs[0].buf else { assert false; return }
+        assert frame2 != frame1
+        assert buf2.width == 6 && buf2.height == 4
+
+        // Ordering 2: Compositor sends frame2.Failed(BufferConstraints) FIRST, then new constraints (8x4).
+        assert cm.handle_event(ev_frame_failed(frame2, .BufferConstraints), .Some(shm), mut conn)?
+        assert conn.has_send(frame2.id, 0)
+        assert conn.has_send(buf2.buffer.id, 0)
+        assert cm.jobs[0].frame is .None
+        assert cm.jobs[0].buf is .None
+
+        assert cm.handle_event(ev_session_size(session, 8, 4), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_shm_format(session, .Abgr8888), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_done(session), .Some(shm), mut conn)?
+        let .Some(frame3) = cm.jobs[0].frame else { assert false; return }
+        let .Some(buf3) = cm.jobs[0].buf else { assert false; return }
+        assert buf3.width == 8 && buf3.height == 4
+
+        // Fill 8x4 ABGR8888 (= RGBA) pixels and complete frame3.
+        let px: Vec<u8> = [0u8 for _ in 0..128u64]
+        for p in 0..32u64 {
+            px[p * 4] = 0x42
+            px[p * 4 + 1] = 0x84
+            px[p * 4 + 2] = 0xc6
+            px[p * 4 + 3] = 0xff
+        }
+        let _ = Native.write_bytes(buf3.ptr, px, 128)
+        assert cm.handle_event(ev_frame_ready(frame3), .Some(shm), mut conn)?
+        let .Some(out) = cm.next_preview() else { assert false; return }
+        assert out.target_id == "tl:term" && out.width == 8 && out.height == 4
+        assert out.rgba[0..4].to_vec() == [0x42, 0x84, 0xc6, 0xff]
+
+        // Session.Stopped cleans up the persistent toplevel job.
+        assert cm.handle_event(ev_session_stopped(session), .Some(shm), mut conn)?
+        assert cm.jobs.is_empty()
+        assert conn.has_send(buf3.buffer.id, 0)
+        assert conn.has_send(session.id, 1) // session.destroy
+        assert conn.has_send(src.id, 0) // source.destroy
+    }
+}
+
+test "zwlr_screencopy_manager_v1 v3 waits for BufferDone, uses copy_with_damage, flips Y_INVERT, handles stride and reuse" {
+    provide { Native } {
+        let conn = FakeCaptureBackend {}
+        defer conn.close_fds()
+        let shm = wayland.protocols.WlShm { id: conn.register(10, 1) }
+        let output = wayland.protocols.WlOutput { id: conn.register(11, 4) }
+        let sc_mgr = wayland.protocols.ZwlrScreencopyManagerV1 { id: conn.register(30, 3) }
+
+        let cm = CaptureManager.new()
+        defer cm.close_all(mut conn)
+
+        assert cm.request_screencopy_preview("sc:DP-1", output, 512, 512, sc_mgr, mut conn)?
+        assert cm.screencopy_jobs.len() == 1
+        let .Some(frame1) = cm.screencopy_jobs[0].frame else { assert false; return }
+        assert conn.has_create(sc_mgr.id, 0, frame1.id) // capture_output
+
+        // v3: Buffer with padded stride (width=2 -> 8 bytes, stride=16 bytes, height=2) must wait for BufferDone.
+        assert cm.handle_event(ev_sc_buffer(frame1, .Xrgb8888, 2, 2, 16), .Some(shm), mut conn)?
+        assert cm.screencopy_jobs[0].buf is .None
+        assert conn.count_send(frame1.id, 2) == 0 // copy_with_damage not sent yet
+        assert conn.count_send(frame1.id, 0) == 0 // copy not sent
+
+        // BufferDone triggers allocation and copy_with_damage (opcode 2).
+        assert cm.handle_event(ev_sc_buffer_done(frame1), .Some(shm), mut conn)?
+        let .Some(buf1) = cm.screencopy_jobs[0].buf else { assert false; return }
+        assert buf1.stride == 16 && buf1.len == 32
+        assert conn.has_send(frame1.id, 2) // copy_with_damage
+        assert !conn.has_send(frame1.id, 0) // NOT v1 copy
+
+        // Write 2 rows of XRGB8888 (LE [B, G, R, X=0]) with 8 bytes padding per row:
+        // Physical row 0 (bottom when Y_INVERT): Blue (B=200, G=10, R=20, X=0)
+        // Physical row 1 (top when Y_INVERT):    Red  (B=30, G=40, R=240, X=0)
+        let raw: Vec<u8> = [
+            200, 10, 20, 0,   200, 10, 20, 0,   0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef
+            30, 40, 240, 0,   30, 40, 240, 0,   0xca, 0xfe, 0xba, 0xbe, 0xca, 0xfe, 0xba, 0xbe
+        ]
+        let _ = Native.write_bytes(buf1.ptr, raw, 32)
+
+        assert cm.handle_event(ev_sc_flags(frame1, wayland.protocols.ZwlrScreencopyFrameV1.Flags.Y_INVERT), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_sc_ready(frame1), .Some(shm), mut conn)?
+
+        // Frame destroyed; job and wl_shm buffer stay alive for reuse.
+        assert conn.has_send(frame1.id, 1) // frame.destroy
+        assert cm.screencopy_jobs[0].frame is .None
+        assert cm.screencopy_jobs[0].buf is .Some(_)
+
+        // Verify Y_INVERT flipped row 1 to top and row 0 to bottom, and XRGB8888 set alpha to 255.
+        let .Some(pf) = cm.next_preview() else { assert false; return }
+        assert pf.target_id == "sc:DP-1" && pf.width == 2 && pf.height == 2
+        assert pf.rgba == [
+            240, 40, 30, 255,   240, 40, 30, 255
+            20, 10, 200, 255,   20, 10, 200, 255
+        ]
+
+        // Retrigger reuses the exact same wl_shm buffer on identical Buffer parameters.
+        assert cm.retrigger_capture("sc:DP-1", mut conn)?
+        let .Some(frame2) = cm.screencopy_jobs[0].frame else { assert false; return }
+        assert frame2 != frame1
+        assert cm.handle_event(ev_sc_buffer(frame2, .Xrgb8888, 2, 2, 16), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_sc_buffer_done(frame2), .Some(shm), mut conn)?
+        assert conn.count_created("wl_buffer") == 1
+        assert conn.has_send(frame2.id, 2)
+
+        // Failed destroys frame2 cleanly without leaking or crashing.
+        assert cm.handle_event(ev_sc_failed(frame2), .Some(shm), mut conn)?
+        assert conn.has_send(frame2.id, 1)
+        assert cm.screencopy_jobs[0].frame is .None
+    }
+}
+
+test "zwlr_screencopy_manager_v1 v1 uses copy and v2 uses copy_with_damage on Buffer without BufferDone" {
+    provide { Native } {
+        let conn = FakeCaptureBackend {}
+        defer conn.close_fds()
+        let shm = wayland.protocols.WlShm { id: conn.register(10, 1) }
+        let output = wayland.protocols.WlOutput { id: conn.register(11, 4) }
+        let sc_mgr_v1 = wayland.protocols.ZwlrScreencopyManagerV1 { id: conn.register(31, 1) }
+        let sc_mgr_v2 = wayland.protocols.ZwlrScreencopyManagerV1 { id: conn.register(32, 2) }
+
+        let cm = CaptureManager.new()
+        defer cm.close_all(mut conn)
+
+        assert cm.request_screencopy_preview("sc:v1", output, 512, 512, sc_mgr_v1, mut conn)?
+        let .Some(frame1) = cm.screencopy_jobs[0].frame else { assert false; return }
+        assert cm.handle_event(ev_sc_buffer(frame1, .Argb8888, 2, 1, 8), .Some(shm), mut conn)?
+        assert conn.has_send(frame1.id, 0) // copy (opcode 0 on v1)
+        assert !conn.has_send(frame1.id, 2) // NOT copy_with_damage on v1
+
+        assert cm.request_screencopy_preview("sc:v2", output, 512, 512, sc_mgr_v2, mut conn)?
+        let .Some(frame2) = cm.screencopy_jobs[1].frame else { assert false; return }
+        assert cm.handle_event(ev_sc_buffer(frame2, .Argb8888, 2, 1, 8), .Some(shm), mut conn)?
+        assert conn.has_send(frame2.id, 2) // copy_with_damage (opcode 2 on v2)
+        assert !conn.has_send(frame2.id, 0) // NOT v1 copy
+    }
+}
+
+test "BufferConstraints retry is bounded and tears down after MAX_CONSTRAINT_RETRIES" {
+    provide { Native } {
+        let conn = FakeCaptureBackend {}
+        defer conn.close_fds()
+        let shm = wayland.protocols.WlShm { id: conn.register(10, 1) }
+        let output = wayland.protocols.WlOutput { id: conn.register(11, 4) }
+        let src_mgr = wayland.protocols.ExtOutputImageCaptureSourceManagerV1 { id: conn.register(12, 1) }
+        let copy_mgr = wayland.protocols.ExtImageCopyCaptureManagerV1 { id: conn.register(13, 1) }
+
+        let cm = CaptureManager.new()
+        defer cm.close_all(mut conn)
+
+        assert cm.request_output_preview_sized("out:loop", output, 256, 256, src_mgr, copy_mgr, mut conn)?
+        let session = cm.jobs[0].session
+        assert cm.handle_event(ev_session_size(session, 4, 4), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_shm_format(session, .Argb8888), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_done(session), .Some(shm), mut conn)?
+
+        // Repeated BufferConstraints failures must tear down the session once the cap is exceeded.
+        for _ in 0..MAX_CONSTRAINT_RETRIES {
+            let .Some(f) = cm.jobs[0].frame else { assert false; return }
+            assert cm.handle_event(ev_frame_failed(f, .BufferConstraints), .Some(shm), mut conn)?
+            assert cm.jobs.len() == 1
+            assert cm.handle_event(ev_session_size(session, 4, 4), .Some(shm), mut conn)?
+            assert cm.handle_event(ev_session_done(session), .Some(shm), mut conn)?
+        }
+        let .Some(last_f) = cm.jobs[0].frame else { assert false; return }
+        assert cm.handle_event(ev_frame_failed(last_f, .BufferConstraints), .Some(shm), mut conn)?
+        assert cm.jobs.is_empty()
+        assert cm.total_shm_bytes() == 0
+    }
+}
+
+test "streaming 4K (3840x2160) -> 512x288 downsample pixel accuracy, aspect ratio, and box averaging" {
+    provide { Native } {
+        // Aspect ratio helper checks.
+        assert preview_dimensions(3840, 2160, 512, 512) == (512, 288)
+        assert preview_dimensions(1920, 1080, 512, 512) == (512, 288)
+        assert preview_dimensions(2160, 3840, 512, 512) == (288, 512)
+        assert preview_dimensions(3440, 1440, 512, 512) == (512, 214)
+        assert preview_dimensions(3840, 2160, 400, 100) == (178, 100)
+        assert preview_dimensions(3840, 2160, 1024, 1024) == (512, 288)
+        assert preview_dimensions(120, 80, 512, 512) == (120, 80)
+        assert preview_dimensions(4000, 1, 512, 512) == (512, 1)
+
+        // End-to-end 4K (3840x2160) streaming downsample through CaptureManager!
+        let conn = FakeCaptureBackend {}
+        defer conn.close_fds()
+        let shm = wayland.protocols.WlShm { id: conn.register(10, 1) }
+        let output = wayland.protocols.WlOutput { id: conn.register(11, 4) }
+        let src_mgr = wayland.protocols.ExtOutputImageCaptureSourceManagerV1 { id: conn.register(12, 1) }
+        let copy_mgr = wayland.protocols.ExtImageCopyCaptureManagerV1 { id: conn.register(13, 1) }
+
+        let cm = CaptureManager.new()
+        defer cm.close_all(mut conn)
+
+        assert cm.request_output_preview_sized("out:4K", output, 512, 512, src_mgr, copy_mgr, mut conn)?
+        let session = cm.jobs[0].session
+        assert cm.handle_event(ev_session_size(session, 3840, 2160), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_shm_format(session, .Xrgb8888), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_done(session), .Some(shm), mut conn)?
+
+        let .Some(frame) = cm.jobs[0].frame else { assert false; return }
+        let .Some(buf) = cm.jobs[0].buf else { assert false; return }
+        assert buf.len == 33_177_600
+
+        // Fill 4K XRGB8888 (LE [B, G, R, X=0]) row-by-row with 4 quadrants:
+        // Top-left:     R=220, G=40,  B=20  -> LE [20, 40, 220, 0]
+        // Top-right:    R=30,  G=200, B=50  -> LE [50, 200, 30, 0]
+        // Bottom-left:  R=10,  G=60,  B=240 -> LE [240, 60, 10, 0]
+        // Bottom-right: R=250, G=240, B=230 -> LE [230, 240, 250, 0]
+        let row_bytes: u64 = 3840 * 4
+        let top_row: Vec<u8> = [0u8 for _ in 0..row_bytes]
+        let bot_row: Vec<u8> = [0u8 for _ in 0..row_bytes]
+        for x in 0..1920u64 {
+            let o = x * 4
+            top_row[o] = 20; top_row[o + 1] = 40; top_row[o + 2] = 220; top_row[o + 3] = 0
+            bot_row[o] = 240; bot_row[o + 1] = 60; bot_row[o + 2] = 10; bot_row[o + 3] = 0
+        }
+        for x in 1920..3840u64 {
+            let o = x * 4
+            top_row[o] = 50; top_row[o + 1] = 200; top_row[o + 2] = 30; top_row[o + 3] = 0
+            bot_row[o] = 230; bot_row[o + 1] = 240; bot_row[o + 2] = 250; bot_row[o + 3] = 0
+        }
+        for y in 0..1080u64 {
+            let _ = Native.write_bytes(buf.ptr + y * row_bytes, top_row, row_bytes)
+        }
+        for y in 1080..2160u64 {
+            let _ = Native.write_bytes(buf.ptr + y * row_bytes, bot_row, row_bytes)
+        }
+
+        assert cm.handle_event(ev_frame_ready(frame), .Some(shm), mut conn)?
+        let .Some(pf) = cm.next_preview() else { assert false; return }
+        assert pf.target_id == "out:4K"
+        assert pf.width == 512 && pf.height == 288
+        assert pf.rgba.len() == 512 * 288 * 4
+
+        // Interior pixels of each quadrant must match exact RGBA (with alpha forced to 255).
+        assert pixel_at(pf.rgba, 512, 10, 10) == [220, 40, 20, 255]
+        assert pixel_at(pf.rgba, 512, 500, 10) == [30, 200, 50, 255]
+        assert pixel_at(pf.rgba, 512, 10, 270) == [10, 60, 240, 255]
+        assert pixel_at(pf.rgba, 512, 500, 270) == [250, 240, 230, 255]
+
+        // Verify exact 2x2 box-filter averaging on a 4x2 -> 2x1 reduction.
+        assert cm.request_output_preview_sized("out:avg", output, 2, 1, src_mgr, copy_mgr, mut conn)?
+        let s2 = cm.jobs[1].session
+        assert cm.handle_event(ev_session_size(s2, 4, 2), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_shm_format(s2, .Abgr8888), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_done(s2), .Some(shm), mut conn)?
+        let .Some(f2) = cm.jobs[1].frame else { assert false; return }
+        let .Some(b2) = cm.jobs[1].buf else { assert false; return }
+        // Left 2x2 block: R=(0,100,100,200)->avg 100, G=(40,40,40,40)->40, B=(0,0,0,0)->0, A=255
+        // Right 2x2 block: R=(10,20,30,40)->avg 25, G=(200,200,200,200)->200, B=(80,80,80,80)->80, A=255
+        let grid: Vec<u8> = [
+            0, 40, 0, 255,     100, 40, 0, 255,   10, 200, 80, 255,   20, 200, 80, 255
+            100, 40, 0, 255,   200, 40, 0, 255,   30, 200, 80, 255,   40, 200, 80, 255
+        ]
+        let _ = Native.write_bytes(b2.ptr, grid, 32)
+        assert cm.handle_event(ev_frame_ready(f2), .Some(shm), mut conn)?
+        let .Some(avg) = cm.next_preview() else { assert false; return }
+        assert avg.width == 2 && avg.height == 1
+        assert avg.rgba == [100, 40, 0, 255, 25, 200, 80, 255]
+    }
+}
+
+test "SHM single-buffer cap (64 MiB), total SHM cap (128 MiB), and MAX_CAPTURE_JOBS (8) are enforced" {
+    provide { Native } {
+        assert MAX_CAPTURE_JOBS == 8
+        assert MAX_SHM_BYTES == 67_108_864
+        assert MAX_TOTAL_SHM_BYTES == 134_217_728
+        assert MAX_PREVIEW_SIDE == 512
+
+        let conn = FakeCaptureBackend {}
+        defer conn.close_fds()
+        let shm = wayland.protocols.WlShm { id: conn.register(10, 1) }
+        let output = wayland.protocols.WlOutput { id: conn.register(11, 4) }
+        let src_mgr = wayland.protocols.ExtOutputImageCaptureSourceManagerV1 { id: conn.register(12, 1) }
+        let copy_mgr = wayland.protocols.ExtImageCopyCaptureManagerV1 { id: conn.register(13, 1) }
+
+        let cm = CaptureManager.new()
+        defer cm.close_all(mut conn)
+
+        // 1) Oversized single buffer (8K = 7680x4320x4 = ~126 MiB > 64 MiB MAX_SHM_BYTES) is rejected and cleaned up.
+        assert cm.request_output_preview_sized("out:8K", output, 512, 512, src_mgr, copy_mgr, mut conn)?
+        let s8k = cm.jobs[0].session
+        let src8k = cm.jobs[0].source
+        assert cm.handle_event(ev_session_size(s8k, 7680, 4320), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_shm_format(s8k, .Argb8888), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_done(s8k), .Some(shm), mut conn)?
+        assert cm.jobs.is_empty()
+        assert cm.total_shm_bytes() == 0
+        assert conn.count_created("wl_shm_pool") == 0
+        assert conn.has_send(s8k.id, 1) // session.destroy
+        assert conn.has_send(src8k.id, 0) // source.destroy
+
+        // 2) Aggregate MAX_TOTAL_SHM_BYTES (128 MiB): 4 x 4K (~126.6 MiB) fit, 5th 4K (~158 MiB) rejected!
+        for idx in 0..4u64 {
+            let key = "out:4k-$idx"
+            assert cm.request_output_preview_sized(key, output, 512, 512, src_mgr, copy_mgr, mut conn)?
+            let sess = cm.jobs[cm.jobs.len() - 1].session
+            assert cm.handle_event(ev_session_size(sess, 3840, 2160), .Some(shm), mut conn)?
+            assert cm.handle_event(ev_session_shm_format(sess, .Argb8888), .Some(shm), mut conn)?
+            assert cm.handle_event(ev_session_done(sess), .Some(shm), mut conn)?
+        }
+        assert cm.jobs.len() == 4
+        assert cm.total_shm_bytes() == 4 * 33_177_600
+
+        assert cm.request_output_preview_sized("out:4k-5th", output, 512, 512, src_mgr, copy_mgr, mut conn)?
+        let s5 = cm.jobs[4].session
+        assert cm.handle_event(ev_session_size(s5, 3840, 2160), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_shm_format(s5, .Argb8888), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_done(s5), .Some(shm), mut conn)?
+        // 5th job exceeded 128 MiB total cap and was torn down.
+        assert cm.jobs.len() == 4
+        assert cm.total_shm_bytes() == 4 * 33_177_600
+
+        // 3) MAX_CAPTURE_JOBS = 8 total across active jobs.
+        for idx in 4..8u64 {
+            assert cm.request_output_preview_sized("out:small-$idx", output, 256, 256, src_mgr, copy_mgr, mut conn)?
+        }
+        assert cm.active_count() == MAX_CAPTURE_JOBS
+        assert !cm.request_output_preview_sized("out:ninth", output, 256, 256, src_mgr, copy_mgr, mut conn)?
+    }
+}
+
+test "cancel_preview tears down ext_image_copy_capture_v1 and zwlr_screencopy_v1 sessions and shm cleanly" {
+    provide { Native } {
+        let conn = FakeCaptureBackend {}
+        defer conn.close_fds()
+        let shm = wayland.protocols.WlShm { id: conn.register(10, 1) }
+        let output = wayland.protocols.WlOutput { id: conn.register(11, 4) }
+        let src_mgr = wayland.protocols.ExtOutputImageCaptureSourceManagerV1 { id: conn.register(12, 1) }
+        let copy_mgr = wayland.protocols.ExtImageCopyCaptureManagerV1 { id: conn.register(13, 1) }
+        let sc_mgr = wayland.protocols.ZwlrScreencopyManagerV1 { id: conn.register(30, 3) }
+
+        let cm = CaptureManager.new()
+        defer cm.close_all(mut conn)
+
+        // Start one ext_image_copy_capture_v1 job and one zwlr_screencopy_v1 job.
+        assert cm.request_output_preview_sized("out:A", output, 512, 512, src_mgr, copy_mgr, mut conn)?
+        let src_a = cm.jobs[0].source
+        let sess_a = cm.jobs[0].session
+        assert cm.handle_event(ev_session_size(sess_a, 16, 8), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_shm_format(sess_a, .Argb8888), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_session_done(sess_a), .Some(shm), mut conn)?
+        let .Some(frame_a) = cm.jobs[0].frame else { assert false; return }
+        let .Some(buf_a) = cm.jobs[0].buf else { assert false; return }
+
+        assert cm.request_screencopy_preview("sc:B", output, 512, 512, sc_mgr, mut conn)?
+        let .Some(frame_b) = cm.screencopy_jobs[0].frame else { assert false; return }
+        assert cm.handle_event(ev_sc_buffer(frame_b, .Argb8888, 16, 8, 64), .Some(shm), mut conn)?
+        assert cm.handle_event(ev_sc_buffer_done(frame_b), .Some(shm), mut conn)?
+        let .Some(buf_b) = cm.screencopy_jobs[0].buf else { assert false; return }
+
+        assert cm.active_count() == 2
+        assert cm.total_shm_bytes() == 1024
+
+        // Cancel unknown key returns false.
+        assert !cm.cancel_preview("nonexistent", mut conn)?
+
+        // Cancel ext_image_copy_capture_v1 job -> destroys frame, buffer, pool, session, source.
+        assert cm.cancel_preview("out:A", mut conn)?
+        assert cm.jobs.is_empty()
+        assert cm.total_shm_bytes() == 512
+        assert conn.has_send(frame_a.id, 0)
+        assert conn.has_send(buf_a.buffer.id, 0)
+        assert conn.has_send(buf_a.pool.id, 1)
+        assert conn.has_send(sess_a.id, 1)
+        assert conn.has_send(src_a.id, 0)
+
+        // Cancel zwlr_screencopy_v1 job -> destroys frame, buffer, pool.
+        assert cm.cancel_preview("sc:B", mut conn)?
+        assert cm.screencopy_jobs.is_empty()
+        assert cm.active_count() == 0
+        assert cm.total_shm_bytes() == 0
+        assert conn.has_send(frame_b.id, 1)
+        assert conn.has_send(buf_b.buffer.id, 0)
+        assert conn.has_send(buf_b.pool.id, 1)
+    }
+}
+
+test "Windows.put_preview_picture stores exact non-square RGBA up to 512x512 without square-padding" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, ["wl_compositor", "zwlr_layer_shell_v1", "wl_seat", "xdg_wm_base"])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+
+        // Upload a 512x288 non-square preview (> 256px, non-square!).
+        let rgba: Vec<u8> = [0x77u8 for _ in 0..512u64 * 288 * 4]
+        rgba[0] = 0x11; rgba[1] = 0x22; rgba[2] = 0x33; rgba[3] = 0xff
+        w.put_preview_picture(7, 512, 288, rgba)?
+
+        assert w.pictures.len() == 1
+        assert w.pictures[0].id == 7
+        assert w.pictures[0].size == bolts.gfx.Size { width: 512, height: 288 }
+        assert w.pictures[0].rgba.len() == 512 * 288 * 4
+        assert w.pictures[0].rgba[0..4].to_vec() == [0x11, 0x22, 0x33, 0xff]
+
+        // Replacing the same id overwrites cleanly with new non-square dimensions.
+        let portrait: Vec<u8> = [0xaa, 0xbb, 0xcc, 0xff, 0x01, 0x02, 0x03, 0xff]
+        w.put_preview_picture(7, 1, 2, portrait)?
+        assert w.pictures.len() == 1
+        assert w.pictures[0].size == bolts.gfx.Size { width: 1, height: 2 }
+        assert w.pictures[0].rgba == portrait
+
+        // Reject invalid ids, oversized > 512, zero dimensions, and mismatched byte length.
+        assert (try { w.put_preview_picture(0, 1, 1, [0, 0, 0, 255])?; false } catch { bolts.gfx.Error.BadImage => true, _ => ? })
+        assert (try { w.put_preview_picture(257, 1, 1, [0, 0, 0, 255])?; false } catch { bolts.gfx.Error.BadImage => true, _ => ? })
+        assert (try { w.put_preview_picture(1, 0, 10, [])?; false } catch { bolts.gfx.Error.BadImage => true, _ => ? })
+        assert (try { w.put_preview_picture(1, 513, 1, [0u8 for _ in 0..513u64 * 4])?; false } catch { bolts.gfx.Error.BadImage => true, _ => ? })
+        assert (try { w.put_preview_picture(1, 1, 513, [0u8 for _ in 0..513u64 * 4])?; false } catch { bolts.gfx.Error.BadImage => true, _ => ? })
+        assert (try { w.put_preview_picture(1, 2, 2, [0, 0, 0, 255])?; false } catch { bolts.gfx.Error.BadImage => true, _ => ? })
+    }
+}
