@@ -1,0 +1,182 @@
+/// Wayland login session discovery (`wayland-sessions/*.desktop`) and `StartSession.env` builder.
+namespace bolts.greeter
+
+/// Maximum `.desktop` session file size read (256 KiB).
+pub const MAX_SESSION_FILE: u64 = 262_144
+
+/// Default system directories scanned for `wayland-sessions/*.desktop`, in priority order.
+pub const DEFAULT_SESSION_DIRS: [str; 3] = [
+    "/run/current-system/sw/share/wayland-sessions"
+    "/usr/local/share/wayland-sessions"
+    "/usr/share/wayland-sessions"
+]
+
+/// A discovered Wayland session entry.
+@derive(Eq, Show)
+pub struct Session {
+    /// Desktop entry ID without `.desktop` suffix (e.g. `"niri"`). Empty for custom `--cmd`.
+    pub id: str
+    /// Display name shown in the session picker.
+    pub name: str
+    /// Optional description from `Comment=`.
+    pub comment: str = ""
+    /// Expanded command argv from `Exec=` (via `xdg.apps.expand_exec`).
+    pub cmd: Vec<str>
+    /// Desktop names from `DesktopNames=` (used for `XDG_SESSION_DESKTOP` and `XDG_CURRENT_DESKTOP`).
+    pub desktop_names: Vec<str> = []
+}
+
+/// Builds the `StartSession.env` list (`XDG_SESSION_TYPE=wayland`, `XDG_SESSION_DESKTOP`,
+/// and `XDG_CURRENT_DESKTOP` from `desktop_names`).
+pub fn Session.env_vars(s: Session) -> Vec<str> {
+    let env: Vec<str> = ["XDG_SESSION_TYPE=wayland"]
+    let clean_names: Vec<str> = []
+    for name in s.desktop_names {
+        let trimmed = name.trim()
+        if is_safe_env_value(trimmed) {
+            clean_names.push(trimmed)
+        }
+    }
+    if !clean_names.is_empty() {
+        env.push("XDG_SESSION_DESKTOP=${clean_names[0]}")
+        env.push("XDG_CURRENT_DESKTOP=${std.text.join(clean_names, ":")}")
+    } else if is_safe_env_value(s.id) {
+        env.push("XDG_SESSION_DESKTOP=${s.id}")
+    }
+    env
+}
+
+/// Returns the directories to scan for `wayland-sessions/*.desktop`.
+///
+/// When `sessions_dir` is set and non-empty, only that directory is returned.
+/// Otherwise returns [[DEFAULT_SESSION_DIRS]] followed by each absolute `$XDG_DATA_DIRS` entry
+/// with `/wayland-sessions` appended (deduplicated, priority order preserved).
+pub fn session_dirs(sessions_dir: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    if sessions_dir is .Some(dir) && !dir.is_empty() {
+        return [dir.clone()]
+    }
+    let out: Vec<str> = []
+    for d in DEFAULT_SESSION_DIRS {
+        push_unique_dir(mut out, d)
+    }
+    if std.sys.Env.var_non_empty("XDG_DATA_DIRS") is .Some(raw) {
+        for part in raw.split(":") {
+            let trimmed = part.trim()
+            if trimmed.starts_with("/") {
+                push_unique_dir(mut out, std.path.join(trimmed, "wayland-sessions"))
+            }
+        }
+    }
+    out
+}
+
+/// Discovers Wayland sessions from `sessions_dir` override or default system + `$XDG_DATA_DIRS` paths.
+pub fn discover_sessions(sessions_dir: Option<str>) -> Vec<Session> needs { std.sys.Env, std.sys.Fs } {
+    discover_sessions_in(session_dirs(sessions_dir))
+}
+
+/// Discovers Wayland sessions from `dirs` in priority order (first `.desktop` filename wins).
+pub fn discover_sessions_in(dirs: [str]) -> Vec<Session> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let sessions: Vec<Session> = []
+    for dir in dirs {
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        entries.sort_by(|a, b| a.name.cmp(b.name))
+        for e in move entries {
+            let name = e.name
+            if !name.ends_with(".desktop") { continue }
+            if seen.contains(name) { continue }
+            let full = std.path.join(dir, name)
+            let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full)) catch {
+                std.sys.IoError { .. } => continue
+            }
+            if !(stat.kind is .File) { continue }
+            let bytes = std.sys.Fs.read_regular_bounded(full, MAX_SESSION_FILE) catch {
+                std.sys.IoError { .. } => continue
+            }
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            let .Some(app) = xdg.apps.parse(text, name, full) else { continue }
+            // Shadow lower-priority entries even if this one is Hidden or NoDisplay.
+            let _ = seen.insert(name.clone())
+            if app.hidden || app.no_display { continue }
+            if !app.kind.is_empty() && app.kind != "Application" { continue }
+            if app.name.is_empty() || app.exec.is_empty() { continue }
+            let cmd = xdg.apps.expand_exec(
+                app.exec
+                xdg.apps.ExecContext {
+                    name: app.name.clone()
+                    icon: app.icon.clone()
+                    file_path: app.file_path.clone()
+                }
+            )
+            if cmd.is_empty() { continue }
+            let id = name.strip_suffix(".desktop") catch { NotFound { .. } => name.clone() }
+            sessions.push(Session {
+                id
+                name: app.name.clone()
+                comment: app.comment.clone()
+                cmd
+                desktop_names: app.desktop_names.clone()
+            })
+        }
+    }
+    sessions.sort_by(|a, b| {
+        let cmp = ascii_lower(a.name).cmp(ascii_lower(b.name))
+        if cmp != .Equal { cmp } else { a.id.cmp(b.id) }
+    })
+    sessions
+}
+
+/// Builds a custom [[Session]] from an explicit command string (`--cmd`), or `.None` if empty.
+pub fn custom_session(cmd_line: str) -> Option<Session> {
+    let trimmed = cmd_line.trim()
+    if trimmed.is_empty() { return .None }
+    let cmd = xdg.apps.expand_exec(trimmed, xdg.apps.ExecContext {})
+    if cmd.is_empty() { return .None }
+    .Some(Session {
+        id: ""
+        name: trimmed
+        comment: "Custom command"
+        cmd
+        desktop_names: []
+    })
+}
+
+/// Finds the initial session index matching `default_session` (by id, id + `.desktop`, or name,
+/// case-insensitively), returning `0` if not found.
+pub fn find_default_session(sessions: [Session], default_session: Option<str>) -> u64 {
+    let .Some(raw) = default_session else { return 0 }
+    let want = ascii_lower(raw.trim())
+    if want.is_empty() { return 0 }
+    let want_no_ext = want.strip_suffix(".desktop") catch { NotFound { .. } => want.clone() }
+    for i in 0..sessions.len() {
+        let id_l = ascii_lower(sessions[i].id)
+        let name_l = ascii_lower(sessions[i].name)
+        if id_l == want || id_l == want_no_ext || name_l == want {
+            return i
+        }
+    }
+    0
+}
+
+priv fn push_unique_dir(mut dirs: Vec<str>, dir: str) {
+    if dirs.contains(dir) { return }
+    dirs.push(dir.clone())
+}
+
+priv fn is_safe_env_value(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 { return false }
+    let raw: [u8] = s
+    for b in raw {
+        if b < 0x20 || b == 0x7f || b == '=' { return false }
+    }
+    true
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.text.Builder.new()
+    for c in s.chars() {
+        b.push_char(std.text.lower_char(c))
+    }
+    b.finish()
+}

@@ -1,0 +1,845 @@
+/// Standalone Wayland login greeter backed by `greetd`.
+///
+/// Security and isolation invariants:
+/// - Never depends on `bolts`, `bolts.host`, `bolts.supervisor`, `bolts.services`, `bolts.library`,
+///   `bolts.glue`, `bolts.control`, `bolts.windows`, `bolts.lock`, `pam`, `dbus`, `pipewire`,
+///   `niri`, `sway`, or `hyprland`.
+/// - Fails closed on missing, invalid, or unreachable `$GREETD_SOCK` / `opts.socket` BEFORE
+///   contacting Wayland.
+/// - Immediately wipes BOTH `SecretBuf` AND encoded `PostAuthMessageResponse` wire buffers via
+///   `explicit_bzero` after `send()`, on backspace, Escape/Ctrl+U, error, and teardown.
+/// - Supports `zwlr_layer_shell_v1` fullscreen overlays per `wl_output` (hotplug-aware) with
+///   automatic `xdg_wm_base` fullscreen `xdg_toplevel` fallback (e.g. `cage -s -- bolts greeter`).
+namespace bolts.greeter
+
+priv const BTN_LEFT: u32 = 0x110
+priv const FALLBACK_WIDTH: u32 = 1280
+priv const FALLBACK_HEIGHT: u32 = 720
+priv const XDG_SURFACE_KEY: u32 = 0xffffffff
+
+/// Configuration options for [[run]].
+@derive(Eq, Show)
+pub struct Options {
+    pub socket: Option<str> = .None
+    pub sessions_dir: Option<str> = .None
+    pub cmd: Option<str> = .None
+    pub default_user: Option<str> = .None
+    pub default_session: Option<str> = .None
+    pub background: Option<str> = .None
+}
+
+/// Resolves the `greetd` socket path from `options.socket` or `$GREETD_SOCK`.
+pub fn resolve_socket_path(options: Options) -> Option<str> needs { std.sys.Env } {
+    if options.socket is .Some(path) && !path.is_empty() {
+        return .Some(path.clone())
+    }
+    std.sys.Env.var_non_empty("GREETD_SOCK")
+}
+
+/// Executes an [[Action]] over `sock`, wiping both `state.secret` and the encoded
+/// `PostAuthMessageResponse` wire buffer via `explicit_bzero` immediately after `send()`.
+///
+/// Returns `true` when the greeter should exit `0` (`ExitSuccess`).
+pub fn execute_action(
+    mut state: State
+    action: Action
+    mut sock: UnixSocket
+) -> bool needs { Native } {
+    match action {
+        .None | .Redraw => false
+        .SendCreateSession { username } => {
+            let frame = greetd.encode_request(.CreateSession { username: username.clone() })
+            let _ = sock.send_frame(mut frame)
+            false
+        }
+        .SendAuthResponse => {
+            let frame = state.take_auth_response_frame()
+            let _ = sock.send_frame(mut frame)
+            false
+        }
+        .SendAck => {
+            let frame = greetd.encode_request(.PostAuthMessageResponse { response: .None })
+            let _ = sock.send_frame(mut frame)
+            false
+        }
+        .SendStartSession { cmd, env } => {
+            let frame = greetd.encode_request(.StartSession { cmd: cmd.clone(), env: env.clone() })
+            let _ = sock.send_frame(mut frame)
+            false
+        }
+        .SendCancel => {
+            let frame = greetd.encode_request(.CancelSession)
+            let _ = sock.send_frame(mut frame)
+            false
+        }
+        .ExitSuccess => true
+    }
+}
+
+/// Runs the standalone Wayland login greeter.
+///
+/// Returns `0` only after `greetd` accepts `StartSession` with `Success`.
+/// Fails closed and returns `1` before touching Wayland if the `greetd` socket is missing,
+/// invalid, or cannot be connected.
+pub fn run(config_dir: str, options: Options) -> u8 needs {
+    Native, bolts.gfx.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio
+} {
+    // Fail-closed pre-check on $GREETD_SOCK / options.socket BEFORE touching Wayland.
+    let .Some(sock_path) = resolve_socket_path(options) else {
+        std.sys.Stdio.eprintln("bolts greeter: GREETD_SOCK is not set; refusing to start")
+        return 1
+    }
+    if !validate_socket_path(sock_path) {
+        std.sys.Stdio.eprintln("bolts greeter: invalid GREETD_SOCK path; refusing to start")
+        return 1
+    }
+    let sock = match UnixSocket.connect(sock_path) {
+        .Ok(s) => s
+        .Err(why) => {
+            std.sys.Stdio.eprintln("bolts greeter: cannot connect to greetd at $sock_path: $why")
+            return 1
+        }
+    }
+    defer sock.close()
+
+    let theme = load_theme(config_dir)
+    let background = load_background(config_dir, options.background)
+    let sessions = load_sessions(options)
+    let state = State.new(sessions, options.default_user, options.default_session)
+    defer state.wipe()
+
+    let conn = wayland.libwayland.Connection.open() catch {
+        e => {
+            std.sys.Stdio.eprintln("bolts greeter: Wayland connection failed: $e")
+            return 1
+        }
+    }
+    defer conn.close()
+
+    run_wayland(mut conn, mut sock, mut state, theme, background) catch {
+        e => {
+            std.sys.Stdio.eprintln("bolts greeter: Wayland error: $e")
+            1
+        }
+    }
+}
+
+// --- Settings, background, and session assembly ---
+
+priv fn load_theme(config_dir: str) -> bolts.settings.Theme needs { std.sys.Fs } {
+    let fallback = bolts.settings.Theme.default()
+    if config_dir.is_empty() { return fallback }
+    let text = std.sys.Fs.read(std.path.join(config_dir, "settings.toml")) catch {
+        std.sys.IoError { .. } => return fallback
+    }
+    let reading = bolts.settings.read(text, bolts.settings.Theme.default(), bolts.settings.Services {})
+    let theme = reading.theme
+    if reading.scheme is .Some(scheme_path) {
+        let full_path = resolve_config_path(config_dir, scheme_path)
+        let scheme_res = try { std.sys.Fs.read(full_path)? }
+        if scheme_res is .Ok(scheme_bytes) {
+            theme = bolts.settings.read_scheme(scheme_bytes, theme).theme
+        }
+    }
+    theme
+}
+
+priv fn resolve_config_path(config_dir: str, rel_or_abs: str) -> str {
+    if rel_or_abs.starts_with("/") || config_dir.is_empty() {
+        rel_or_abs.clone()
+    } else {
+        std.path.join(config_dir, rel_or_abs)
+    }
+}
+
+priv fn load_background(config_dir: str, background: Option<str>) -> Option<bolts.pictures.Pixels> needs { std.sys.Fs } {
+    let .Some(raw_path) = background else { return .None }
+    let path = resolve_config_path(config_dir, raw_path)
+    let bytes = std.sys.Fs.read_regular_bounded(path, bolts.pictures.MAX_BYTES) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let pixels = bolts.pictures.decode(bytes.view_of(), bolts.pictures.MAX_SIDE) catch {
+        bolts.pictures.Error.Unsupported | bolts.pictures.Error.Damaged | bolts.pictures.Error.TooLarge => return .None
+    }
+    .Some(move pixels)
+}
+
+priv fn load_sessions(opts: Options) -> Vec<Session> needs { std.sys.Env, std.sys.Fs } {
+    let discovered = discover_sessions(opts.sessions_dir)
+    if opts.cmd is .Some(cmd_line) {
+        if custom_session(cmd_line) is .Some(custom) {
+            let out: Vec<Session> = [custom]
+            for s in move discovered { out.push(move s) }
+            return out
+        }
+    }
+    discovered
+}
+
+// --- Dual Wayland shell (zwlr_layer_shell_v1 + xdg_wm_base fallback) ---
+
+@derive(Copy)
+priv enum ShellMode {
+    Layer { shell: wayland.protocols.ZwlrLayerShellV1 }
+    Xdg { wm_base: wayland.protocols.XdgWmBase }
+}
+
+@derive(Copy)
+priv struct Globals {
+    registry: wayland.protocols.WlRegistry
+    compositor: wayland.protocols.WlCompositor
+    seat: wayland.protocols.WlSeat
+    shell: ShellMode
+    fractional: Option<(wayland.protocols.WpFractionalScaleManagerV1, wayland.protocols.WpViewporter)>
+}
+
+@derive(Copy)
+priv enum SurfaceRole {
+    Layer {
+        output: wayland.protocols.WlOutput
+        layer_surface: wayland.protocols.ZwlrLayerSurfaceV1
+    }
+    Xdg {
+        xdg_surface: wayland.protocols.XdgSurface
+        xdg_toplevel: wayland.protocols.XdgToplevel
+        pending_width: u32
+        pending_height: u32
+    }
+}
+
+@derive(Copy)
+priv struct GreeterSurface {
+    key: u32
+    wl_surface: wayland.protocols.WlSurface
+    role: SurfaceRole
+    fractional: Option<(wayland.protocols.WpFractionalScaleV1, wayland.protocols.WpViewport)>
+    size: bolts.gfx.Size
+    scale: bolts.gfx.Scale
+    configured: bool
+    dirty: bool
+    hits: HitRects
+}
+
+priv linear struct SurfaceRenderer {
+    key: u32
+    renderer: bolts.gfx.Renderer
+}
+
+priv fn SurfaceRenderer.close(move sr: SurfaceRenderer) needs { bolts.gfx.Native } {
+    let SurfaceRenderer { renderer, .. } = move sr
+    renderer.close()
+}
+
+priv fn run_wayland(
+    mut conn: wayland.libwayland.Connection
+    mut sock: UnixSocket
+    mut state: State
+    theme: bolts.settings.Theme
+    background: Option<bolts.pictures.Pixels>
+) -> u8 needs {
+    Native, bolts.gfx.Native, wayland.libwayland.Native, xkb.Native
+    std.sys.Clock, std.sys.Stdio
+} fails { wayland.Error } {
+    let found: Vec<(str, u32, u32)> = []
+    let registry = conn.display().get_registry(mut conn)?
+    let .Some(globals) = discover_globals(mut conn, registry, mut found)? else {
+        return 1
+    }
+
+    let surfaces: Vec<GreeterSurface> = []
+    let renderers: Vec<SurfaceRenderer> = Vec.new_linear<SurfaceRenderer>()
+    let xkb_states: Vec<xkb.State> = Vec.new_linear<xkb.State>()
+    let keyboard: Option<wayland.protocols.WlKeyboard> = .None
+    let pointer: Option<wayland.protocols.WlPointer> = .None
+    let pointer_surface: Option<wayland.ObjectId> = .None
+    let pointer_x: f32 = 0.0
+    let pointer_y: f32 = 0.0
+    let reader = greetd.Reader.new()
+    let greetd_in = std.bytes.Bytes.new()
+
+    defer {
+        state.wipe()
+        xkb_states.drain_with { move s => s.close() }
+        renderers.drain_with { move sr => sr.close() }
+    }
+
+    match globals.shell {
+        .Layer { shell } => {
+            for (iface, global, version) in found {
+                if iface == "wl_output" {
+                    add_layer_surface(mut conn, globals, shell, global, version, mut surfaces)?
+                }
+            }
+        }
+        .Xdg { wm_base } => {
+            add_xdg_surface(mut conn, globals, wm_base, mut surfaces)?
+        }
+    }
+    conn.submit()?
+
+    let clock_text = current_clock_text()
+
+    loop {
+        // 1. Flush any queued greetd bytes.
+        let _ = sock.flush()
+
+        // 2. Refresh clock once per minute.
+        let now_text = current_clock_text()
+        if now_text != clock_text {
+            clock_text = now_text
+            mark_all_dirty(mut surfaces)
+        }
+
+        // 3. Draw configured dirty surfaces.
+        let view = build_view(state, clock_text, background is .Some(_))
+        for i in 0..surfaces.len() {
+            if surfaces[i].configured && surfaces[i].dirty {
+                if draw_surface(mut conn, mut surfaces[i], view, theme, background, mut renderers)? {
+                    surfaces[i].dirty = false
+                }
+            }
+        }
+
+        // 4. Poll Wayland fd + greetd socket fd + 1s clock tick.
+        let quiet = conn.prepare()?
+        let fds: [PollWait; 2] = [
+            PollWait { fd: conn.poll_fd(), write: conn.wants_write() }
+            PollWait { fd: sock.poll_fd(), write: sock.wants_write() }
+        ]
+        let any_dirty = false
+        for s in surfaces {
+            if s.configured && s.dirty { any_dirty = true }
+        }
+        let timeout = if !quiet || any_dirty { 0 } else { 1000 }
+        let ready = poll_fds(fds, timeout)
+        conn.finish(ready[0].read)?
+
+        // 5. Handle greetd socket I/O.
+        if ready[1].write {
+            let _ = sock.flush()
+        }
+        if ready[1].read {
+            greetd_in.clear()
+            match sock.recv_into(mut greetd_in, ready[1].hangup) {
+                .Data => {
+                    reader.feed(greetd_in.view_of())
+                    while reader.next() is .Some(packet) {
+                        let action = match packet {
+                            .Response { response } => state.on_response(response)
+                            .Invalid { reason } => state.on_protocol_error(reason)
+                        }
+                        if execute_action(mut state, action, mut sock) {
+                            close_all_renderers(mut renderers)
+                            destroy_all_surfaces(mut conn, mut surfaces)?
+                            roundtrip(mut conn)?
+                            return 0
+                        }
+                        mark_all_dirty(mut surfaces)
+                    }
+                }
+                .WouldBlock => ()
+                .Closed => {
+                    std.sys.Stdio.eprintln("bolts greeter: greetd closed the connection")
+                    close_all_renderers(mut renderers)
+                    destroy_all_surfaces(mut conn, mut surfaces)?
+                    return 1
+                }
+            }
+        }
+
+        // 6. Drain all Wayland events.
+        while conn.next()? is .Some(e) {
+            if globals.registry.event(e) is .Some(reg_ev) {
+                if globals.shell is .Layer { shell } {
+                    match reg_ev {
+                        .Global { name, interface, version } => {
+                            if interface == "wl_output" {
+                                add_layer_surface(mut conn, globals, shell, name, version, mut surfaces)?
+                            }
+                        }
+                        .GlobalRemove { name } => {
+                            remove_surface(mut conn, name, mut surfaces, mut renderers)?
+                        }
+                    }
+                }
+                continue
+            }
+
+            if globals.shell is .Xdg { wm_base } && wm_base.event(e) is .Some(.Ping { serial }) {
+                wm_base.pong(mut conn, serial)?
+                continue
+            }
+
+            if globals.seat.event(e) is .Some(.Capabilities { capabilities }) {
+                let has_kb = capabilities.has(wayland.protocols.WlSeat.Capability.KEYBOARD)
+                if has_kb && keyboard is .None {
+                    keyboard = .Some(globals.seat.get_keyboard(mut conn)?)
+                } else if !has_kb && keyboard is .Some(kb) {
+                    keyboard = .None
+                    if (wayland.Backend.version(conn, kb.id) ?? 0) >= 3 {
+                        kb.release(mut conn)?
+                    }
+                }
+                let has_ptr = capabilities.has(wayland.protocols.WlSeat.Capability.POINTER)
+                if has_ptr && pointer is .None {
+                    pointer = .Some(globals.seat.get_pointer(mut conn)?)
+                } else if !has_ptr && pointer is .Some(ptr) {
+                    pointer = .None
+                    pointer_surface = .None
+                    if (wayland.Backend.version(conn, ptr.id) ?? 0) >= 3 {
+                        ptr.release(mut conn)?
+                    }
+                }
+                continue
+            }
+
+            if keyboard is .Some(kb) && kb.event(e) is .Some(kb_ev) {
+                match kb_ev {
+                    .Keymap { format, fd, size } => {
+                        if conn.take_fd(fd) is .Some(owned) {
+                            let raw = std.os.into_raw(move owned)
+                            if format is .XkbV1 {
+                                if read_keymap_fd(raw, size) is .Some(bytes) {
+                                    replace_keymap(mut xkb_states, bytes)
+                                }
+                            } else {
+                                let _ = Native.close(raw)
+                            }
+                        }
+                    }
+                    .Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
+                        if xkb_states.len_linear() > 0 {
+                            xkb_states[0].update_mask(mods_depressed, mods_latched, mods_locked, group)
+                        }
+                    }
+                    .Key { key, state: key_state, .. } => {
+                        let is_press = key_state is .Pressed | .Repeated
+                        if is_press && xkb_states.len_linear() > 0 {
+                            let decoded = xkb_states[0].key(key, true)
+                            let action = state.on_key(decoded)
+                            if !(action is .None) {
+                                if execute_action(mut state, action, mut sock) {
+                                    close_all_renderers(mut renderers)
+                                    destroy_all_surfaces(mut conn, mut surfaces)?
+                                    roundtrip(mut conn)?
+                                    return 0
+                                }
+                                mark_all_dirty(mut surfaces)
+                            }
+                        }
+                    }
+                    .Enter { .. } | .Leave { .. } | .RepeatInfo { .. } => ()
+                }
+                continue
+            }
+
+            if pointer is .Some(ptr) && ptr.event(e) is .Some(ptr_ev) {
+                match ptr_ev {
+                    .Enter { surface, surface_x, surface_y, .. } => {
+                        pointer_surface = match surface {
+                            .Some(s) => .Some(s.id)
+                            .None => .None
+                        }
+                        pointer_x = surface_x.to_f64().to_f32()
+                        pointer_y = surface_y.to_f64().to_f32()
+                    }
+                    .Leave { .. } => {
+                        pointer_surface = .None
+                    }
+                    .Motion { surface_x, surface_y, .. } => {
+                        pointer_x = surface_x.to_f64().to_f32()
+                        pointer_y = surface_y.to_f64().to_f32()
+                    }
+                    .Button { button, state: btn_state, .. } => {
+                        if button == BTN_LEFT && btn_state is .Pressed {
+                            if pointer_surface is .Some(sid) {
+                                for s in surfaces {
+                                    if s.wl_surface.id == sid {
+                                        let target = s.hits.hit(pointer_x, pointer_y)
+                                        let action = state.on_click(target)
+                                        if !(action is .None) {
+                                            if execute_action(mut state, action, mut sock) {
+                                                close_all_renderers(mut renderers)
+                                                destroy_all_surfaces(mut conn, mut surfaces)?
+                                                roundtrip(mut conn)?
+                                                return 0
+                                            }
+                                            mark_all_dirty(mut surfaces)
+                                        }
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+                continue
+            }
+
+            // Per-surface shell and scale events.
+            let closed_key: Option<u32> = .None
+            let xdg_close_requested = false
+            for i in 0..surfaces.len() {
+                match surfaces[i].role {
+                    .Layer { output, layer_surface } => {
+                        if layer_surface.event(e) is .Some(ls_ev) {
+                            match ls_ev {
+                                .Configure { serial, width, height } => {
+                                    layer_surface.ack_configure(mut conn, serial)?
+                                    let w = if width > 0 { width } else { std.num.max(surfaces[i].size.width, FALLBACK_WIDTH) }
+                                    let h = if height > 0 { height } else { std.num.max(surfaces[i].size.height, FALLBACK_HEIGHT) }
+                                    surfaces[i].size = bolts.gfx.Size { width: w, height: h }
+                                    surfaces[i].configured = true
+                                    surfaces[i].dirty = true
+                                }
+                                .Closed => {
+                                    closed_key = .Some(surfaces[i].key)
+                                }
+                            }
+                            break
+                        }
+                        if output.event(e) is .Some(.Scale { factor }) {
+                            if surfaces[i].fractional is .None && factor > 0 {
+                                surfaces[i].scale = bolts.gfx.Scale { in_120ths: factor.to_u32() * 120 }
+                                surfaces[i].dirty = true
+                            }
+                            break
+                        }
+                    }
+                    .Xdg { xdg_surface, xdg_toplevel, pending_width, pending_height } => {
+                        if xdg_toplevel.event(e) is .Some(tl_ev) {
+                            match tl_ev {
+                                .Configure { width, height, .. } => {
+                                    let pw = if width > 0 { width.to_u32() } else { pending_width }
+                                    let ph = if height > 0 { height.to_u32() } else { pending_height }
+                                    surfaces[i].role = .Xdg {
+                                        xdg_surface
+                                        xdg_toplevel
+                                        pending_width: pw
+                                        pending_height: ph
+                                    }
+                                }
+                                .Close => {
+                                    xdg_close_requested = true
+                                }
+                                .ConfigureBounds { .. } | .WmCapabilities { .. } => ()
+                            }
+                            break
+                        }
+                        if xdg_surface.event(e) is .Some(.Configure { serial }) {
+                            xdg_surface.ack_configure(mut conn, serial)?
+                            let w = if pending_width > 0 { pending_width } else if surfaces[i].size.width > 0 { surfaces[i].size.width } else { FALLBACK_WIDTH }
+                            let h = if pending_height > 0 { pending_height } else if surfaces[i].size.height > 0 { surfaces[i].size.height } else { FALLBACK_HEIGHT }
+                            surfaces[i].size = bolts.gfx.Size { width: w, height: h }
+                            surfaces[i].configured = true
+                            surfaces[i].dirty = true
+                            break
+                        }
+                    }
+                }
+                if surfaces[i].fractional is .Some((scaler, _)) && scaler.event(e) is .Some(.PreferredScale { scale }) {
+                    surfaces[i].scale = bolts.gfx.Scale { in_120ths: std.num.max(scale, 60) }
+                    surfaces[i].dirty = true
+                    break
+                }
+            }
+            if closed_key is .Some(k) {
+                remove_surface(mut conn, k, mut surfaces, mut renderers)?
+            }
+            if xdg_close_requested {
+                if state.session_active {
+                    let frame = greetd.encode_request(.CancelSession)
+                    let _ = sock.send_frame(mut frame)
+                }
+                close_all_renderers(mut renderers)
+                destroy_all_surfaces(mut conn, mut surfaces)?
+                return 1
+            }
+        }
+    }
+}
+
+priv fn discover_globals(
+    mut conn: wayland.libwayland.Connection
+    registry: wayland.protocols.WlRegistry
+    mut found: Vec<(str, u32, u32)>
+) -> Option<Globals> needs { wayland.libwayland.Native, std.sys.Stdio } fails { wayland.Error } {
+    let listed = conn.display().sync(mut conn)?
+    let waiting = true
+    while waiting {
+        conn.wait(-1)?
+        while conn.next()? is .Some(e) {
+            if registry.event(e) is .Some(.Global { name, interface, version }) {
+                found.push((interface.clone(), name, version))
+            }
+            if listed.event(e) is .Some(_) { waiting = false }
+        }
+    }
+    let .Some(compositor): Option<wayland.protocols.WlCompositor> = bind_global(mut conn, registry, found)? else {
+        std.sys.Stdio.eprintln("bolts greeter: compositor is missing wl_compositor")
+        return .None
+    }
+    let .Some(seat): Option<wayland.protocols.WlSeat> = bind_global(mut conn, registry, found)? else {
+        std.sys.Stdio.eprintln("bolts greeter: compositor is missing wl_seat")
+        return .None
+    }
+
+    let layer_shell: Option<wayland.protocols.ZwlrLayerShellV1> = bind_global(mut conn, registry, found)?
+    let shell: ShellMode = if layer_shell is .Some(ls) {
+        .Layer { shell: ls }
+    } else {
+        let .Some(wm_base): Option<wayland.protocols.XdgWmBase> = bind_global(mut conn, registry, found)? else {
+            std.sys.Stdio.eprintln("bolts greeter: compositor supports neither zwlr_layer_shell_v1 nor xdg_wm_base")
+            return .None
+        }
+        .Xdg { wm_base }
+    }
+
+    let scales: Option<wayland.protocols.WpFractionalScaleManagerV1> = bind_global(mut conn, registry, found)?
+    let viewports: Option<wayland.protocols.WpViewporter> = bind_global(mut conn, registry, found)?
+    let fractional: Option<(wayland.protocols.WpFractionalScaleManagerV1, wayland.protocols.WpViewporter)> =
+        if scales is .Some(s) && viewports is .Some(v) { .Some((s, v)) } else { .None }
+    .Some(Globals { registry, compositor, seat, shell, fractional })
+}
+
+priv fn bind_global<T: wayland.Object>(
+    mut conn: wayland.libwayland.Connection
+    registry: wayland.protocols.WlRegistry
+    found: Vec<(str, u32, u32)>
+) -> Option<T> fails { wayland.Error } {
+    let ours = wayland.Object.interface<T>()
+    for (interface, global, version) in found {
+        if interface == ours.name {
+            return .Some(registry.bind(mut conn, global, std.num.min(version, ours.version))?)
+        }
+    }
+    .None
+}
+
+priv fn add_layer_surface(
+    mut conn: wayland.libwayland.Connection
+    globals: Globals
+    shell: wayland.protocols.ZwlrLayerShellV1
+    global: u32
+    version: u32
+    mut surfaces: Vec<GreeterSurface>
+) fails { wayland.Error } {
+    if surfaces.any({ s => s.key == global }) { return }
+    let output: wayland.protocols.WlOutput = globals.registry.bind(
+        mut conn
+        global
+        std.num.min(version, wayland.protocols.WL_OUTPUT.version)
+    )?
+    let wl_surface = globals.compositor.create_surface(mut conn)?
+    let layer_surface = shell.get_layer_surface(mut conn, wl_surface, .Some(output), .Overlay, "bolts-greeter")?
+    let all_edges = wayland.protocols.ZwlrLayerSurfaceV1.Anchor.TOP
+        .with(wayland.protocols.ZwlrLayerSurfaceV1.Anchor.BOTTOM)
+        .with(wayland.protocols.ZwlrLayerSurfaceV1.Anchor.LEFT)
+        .with(wayland.protocols.ZwlrLayerSurfaceV1.Anchor.RIGHT)
+    layer_surface.set_anchor(mut conn, all_edges)?
+    layer_surface.set_size(mut conn, 0, 0)?
+    layer_surface.set_exclusive_zone(mut conn, -1)?
+    layer_surface.set_keyboard_interactivity(mut conn, .Exclusive)?
+    let fractional = attach_fractional(mut conn, globals, wl_surface)?
+    wl_surface.commit(mut conn)?
+
+    surfaces.push(GreeterSurface {
+        key: global
+        wl_surface
+        role: .Layer { output, layer_surface }
+        fractional
+        size: bolts.gfx.Size { width: 0, height: 0 }
+        scale: bolts.gfx.Scale {}
+        configured: false
+        dirty: false
+        hits: HitRects.empty()
+    })
+}
+
+priv fn add_xdg_surface(
+    mut conn: wayland.libwayland.Connection
+    globals: Globals
+    wm_base: wayland.protocols.XdgWmBase
+    mut surfaces: Vec<GreeterSurface>
+) fails { wayland.Error } {
+    let wl_surface = globals.compositor.create_surface(mut conn)?
+    let xdg_surface = wm_base.get_xdg_surface(mut conn, wl_surface)?
+    let xdg_toplevel = xdg_surface.get_toplevel(mut conn)?
+    xdg_toplevel.set_title(mut conn, "Bolts Greeter")?
+    xdg_toplevel.set_app_id(mut conn, "bolts-greeter")?
+    xdg_toplevel.set_fullscreen(mut conn, .None)?
+    let fractional = attach_fractional(mut conn, globals, wl_surface)?
+    wl_surface.commit(mut conn)?
+
+    surfaces.push(GreeterSurface {
+        key: XDG_SURFACE_KEY
+        wl_surface
+        role: .Xdg { xdg_surface, xdg_toplevel, pending_width: 0, pending_height: 0 }
+        fractional
+        size: bolts.gfx.Size { width: 0, height: 0 }
+        scale: bolts.gfx.Scale {}
+        configured: false
+        dirty: false
+        hits: HitRects.empty()
+    })
+}
+
+priv fn attach_fractional(
+    mut conn: wayland.libwayland.Connection
+    globals: Globals
+    wl_surface: wayland.protocols.WlSurface
+) -> Option<(wayland.protocols.WpFractionalScaleV1, wayland.protocols.WpViewport)> fails { wayland.Error } {
+    if globals.fractional is .Some((scales, viewports)) {
+        .Some((scales.get_fractional_scale(mut conn, wl_surface)?, viewports.get_viewport(mut conn, wl_surface)?))
+    } else {
+        .None
+    }
+}
+
+priv fn remove_surface(
+    mut conn: wayland.libwayland.Connection
+    key: u32
+    mut surfaces: Vec<GreeterSurface>
+    mut renderers: Vec<SurfaceRenderer>
+) needs { bolts.gfx.Native } fails { wayland.Error } {
+    close_renderer(mut renderers, key)
+    let .Some(i) = surfaces.find_index({ s => s.key == key }) else { return }
+    let s = surfaces[i]
+    surfaces.retain { x => x.key != key }
+    destroy_surface_objects(mut conn, s)?
+}
+
+priv fn destroy_all_surfaces(mut conn: wayland.libwayland.Connection, mut surfaces: Vec<GreeterSurface>) fails { wayland.Error } {
+    for s in std.mem.take(mut surfaces) {
+        destroy_surface_objects(mut conn, s)?
+    }
+}
+
+priv fn destroy_surface_objects(mut conn: wayland.libwayland.Connection, s: GreeterSurface) fails { wayland.Error } {
+    if s.fractional is .Some((scaler, viewport)) {
+        scaler.destroy(mut conn)?
+        viewport.destroy(mut conn)?
+    }
+    match s.role {
+        .Layer { output, layer_surface } => {
+            layer_surface.destroy(mut conn)?
+            s.wl_surface.destroy(mut conn)?
+            if (wayland.Backend.version(conn, output.id) ?? 0) >= 3 {
+                output.release(mut conn)?
+            }
+        }
+        .Xdg { xdg_surface, xdg_toplevel, .. } => {
+            xdg_toplevel.destroy(mut conn)?
+            xdg_surface.destroy(mut conn)?
+            s.wl_surface.destroy(mut conn)?
+        }
+    }
+}
+
+priv fn draw_surface(
+    mut conn: wayland.libwayland.Connection
+    mut s: GreeterSurface
+    view: View
+    theme: bolts.settings.Theme
+    background: Option<bolts.pictures.Pixels>
+    mut renderers: Vec<SurfaceRenderer>
+) -> bool needs { wayland.libwayland.Native, bolts.gfx.Native, std.sys.Stdio } fails { wayland.Error } {
+    if find_renderer(renderers, s.key) is .None {
+        let target = bolts.gfx.Target.Window {
+            display: conn.raw_display()
+            surface: conn.raw_object(s.wl_surface.id)?
+        }
+        let renderer = bolts.gfx.Renderer.open(target, s.size, s.scale, false) catch {
+            e => {
+                std.sys.Stdio.eprintln("bolts greeter: renderer open failed: $e")
+                return false
+            }
+        }
+        if theme.font is .Some(font_name) {
+            let _ = renderer.use_font(THEME_FACE, font_name, ui.FACE_REGULAR)
+        }
+        if background is .Some(px) {
+            renderer.put_image(ui.ImageId { raw: BG_IMAGE_ID }, bolts.gfx.Size { width: px.width, height: px.height }, px.rgba) catch {
+                e => std.sys.Stdio.eprintln("bolts greeter: background upload failed: $e")
+            }
+        }
+        renderers.push_linear(SurfaceRenderer { key: s.key, renderer: move renderer })
+    }
+
+    if s.fractional is .Some((_, viewport)) {
+        viewport.set_destination(mut conn, s.size.width.to_i32(), s.size.height.to_i32())?
+    } else {
+        s.wl_surface.set_buffer_scale(mut conn, std.num.max((s.scale.in_120ths / 120).to_i32(), 1))?
+    }
+    conn.submit()?
+
+    let frame = render_frame(view, theme, s.size)
+    s.hits = frame.hits
+    if find_renderer(renderers, s.key) is .Some(idx) {
+        renderers[idx].renderer.resize(s.size, s.scale)
+        let ok = try { renderers[idx].renderer.draw(frame.buffers, frame.text)? }
+        if ok is .Err(_) {
+            close_renderer(mut renderers, s.key)
+            return false
+        }
+        return true
+    }
+    false
+}
+
+priv fn find_renderer(renderers: Vec<SurfaceRenderer>, key: u32) -> Option<u64> {
+    for i in 0..renderers.len_linear() {
+        if renderers[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn close_renderer(mut renderers: Vec<SurfaceRenderer>, key: u32) needs { bolts.gfx.Native } {
+    if find_renderer(renderers, key) is .Some(idx) {
+        let sr = renderers.remove(idx) catch { std.NotFound { .. } => return }
+        sr.close()
+    }
+}
+
+priv fn close_all_renderers(mut renderers: Vec<SurfaceRenderer>) needs { bolts.gfx.Native } {
+    while renderers.len_linear() > 0 {
+        let sr = renderers.pop_linear() catch { std.NotFound { .. } => break }
+        sr.close()
+    }
+}
+
+priv fn replace_keymap(mut xkb_states: Vec<xkb.State>, bytes: [u8]) needs { xkb.Native } {
+    let next = xkb.State.from_bytes(bytes) catch {
+        xkb.Error.ContextFailed | xkb.Error.KeymapFailed | xkb.Error.StateFailed => return
+    }
+    while xkb_states.len_linear() > 0 {
+        let old = xkb_states.pop_linear() catch { std.NotFound { .. } => break }
+        old.close()
+    }
+    xkb_states.push_linear(move next)
+}
+
+priv fn mark_all_dirty(mut surfaces: Vec<GreeterSurface>) {
+    for s in mut surfaces {
+        s.dirty = true
+    }
+}
+
+priv fn current_clock_text() -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(wall) ?? 0
+    format_clock(wall.ns / 1_000_000_000, offset)
+}
+
+priv fn roundtrip(mut conn: wayland.libwayland.Connection) needs { wayland.libwayland.Native } fails { wayland.Error } {
+    let done = conn.display().sync(mut conn)?
+    let waiting = true
+    while waiting {
+        conn.wait(-1)?
+        while conn.next()? is .Some(e) {
+            if done.event(e) is .Some(_) { waiting = false }
+        }
+    }
+}

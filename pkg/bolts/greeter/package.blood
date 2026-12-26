@@ -1,0 +1,21 @@
+/// `bolts.greeter`: standalone Wayland login greeter backed by `greetd`.
+Package {
+    name: "bolts.greeter"
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+    deps: [
+        Dep { name: "bolts.gfx", allow_ffi: true }
+        Dep { name: "bolts.pictures" }
+        Dep { name: "bolts.settings" }
+        Dep { name: "greetd" }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "wayland" }
+        Dep { name: "wayland.libwayland", allow_ffi: true }
+        Dep { name: "wayland.protocols" }
+        Dep { name: "xdg", caps: [.Env, .Fs] }
+        Dep { name: "xkb", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["mmap", "munmap", "lseek", "memcpy", "close", "poll", "recv", "send", "explicit_bzero", "setenv"]
+    }
+}

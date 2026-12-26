@@ -1,0 +1,580 @@
+/// Unit and integration tests for `bolts.greeter`: secret hygiene (`explicit_bzero`),
+/// Wayland session discovery + `XDG_CURRENT_DESKTOP`, state machine transitions,
+/// offscreen GPU rendering, fail-closed socket pre-check, and in-process mock-`greetd` Unix
+/// socket integration.
+namespace bolts.greeter
+
+extern service TestEnv {
+    priv fn setenv(@ptr name: [u8], @ptr value: [u8], replace: i32) -> i32 = "setenv"
+}
+
+priv fn key_ev(sym: u32, text: str, mods: xkb.Mods = xkb.Mods {}) -> xkb.KeyEvent {
+    xkb.KeyEvent { sym, text: text.clone(), mods }
+}
+
+priv fn write_mem(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(path.rsplit_once("/")?.before)?
+    let bytes: [u8] = text
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+// --- SecretBuf and explicit_bzero ---
+
+test "SecretBuf UTF-8 push, multi-byte backspace, cap, control-char rejection, and explicit_bzero wipe" {
+    provide { Native } {
+        let buf = SecretBuf.new()
+        assert buf.is_empty()
+        assert buf.len() == 0
+        assert buf.chars() == 0
+
+        // Rejects NUL and ASCII control bytes.
+        assert !buf.push_text("\0")
+        assert !buf.push_text("abc\0def")
+        assert !buf.push_text("\n")
+        assert !buf.push_text("\r")
+        assert !buf.push_text("\x1b")
+        assert !buf.push_text("\x7f")
+        assert buf.is_empty()
+
+        // ASCII + multi-byte UTF-8 ("é" = 2 bytes, "🔒" = 4 bytes).
+        assert buf.push_text("a")
+        assert buf.push_text("é")
+        assert buf.push_text("🔒")
+        assert buf.chars() == 3
+        assert buf.len() == 7
+        assert buf.view() == b"a\xc3\xa9\xf0\x9f\x94\x92"
+
+        // Backspace removes the 4-byte emoji cleanly.
+        assert buf.pop_char()
+        assert buf.chars() == 2
+        assert buf.len() == 3
+        assert buf.view() == b"a\xc3\xa9"
+
+        // Backspace removes the 2-byte 'é' cleanly.
+        assert buf.pop_char()
+        assert buf.chars() == 1
+        assert buf.len() == 1
+        assert buf.view() == b"a"
+
+        // Wipe clears the buffer completely.
+        buf.wipe()
+        assert buf.is_empty()
+        assert buf.len() == 0
+        assert buf.chars() == 0
+        assert !buf.pop_char()
+
+        // Direct wipe_bytes verification via explicit_bzero.
+        let raw: Vec<u8> = [0x68, 0x75, 0x6e, 0x74, 0x65, 0x72, 0x32]
+        wipe_bytes(mut raw)
+        assert raw == [0, 0, 0, 0, 0, 0, 0]
+
+        // Enforce exact 4096-byte cap.
+        let chunk = std.bytes.Bytes.new()
+        for _ in 0..64 { chunk.push_byte('x') }
+        let s64 = chunk.to_str() ?? ""
+        for _ in 0..63 { assert buf.push_text(s64) }
+        for _ in 0..63 { assert buf.push_text("y") }
+        assert buf.len() == 4095
+        assert !buf.push_text("é")
+        assert buf.len() == 4095
+        assert buf.push_text("z")
+        assert buf.len() == MAX_SECRET_BYTES
+        assert !buf.push_text("!")
+        buf.wipe()
+    }
+}
+
+// --- Socket validation & fail-closed pre-check ---
+
+test "validate_socket_path enforces absolute, < 108 bytes, and no control characters" {
+    assert validate_socket_path("/run/greetd.sock")
+    assert !validate_socket_path("")
+    assert !validate_socket_path("greetd.sock")
+    assert !validate_socket_path("relative/greetd.sock")
+    assert !validate_socket_path("/run/greetd\0.sock")
+    assert !validate_socket_path("/run/greetd\n.sock")
+    assert !validate_socket_path("/run/greetd\x7f.sock")
+
+    // Exactly 107 bytes is valid; 108 bytes is rejected.
+    let p107 = std.bytes.Bytes.new()
+    p107.push_byte('/')
+    for _ in 0..106 { p107.push_byte('a') }
+    let s107 = p107.to_str() ?? ""
+    assert s107.len() == 107
+    assert validate_socket_path(s107)
+
+    p107.push_byte('b')
+    let s108 = p107.to_str() ?? ""
+    assert s108.len() == 108
+    assert !validate_socket_path(s108)
+}
+
+test "run fails closed before Wayland when GREETD_SOCK is missing or unreachable" {
+    provide { Native, bolts.gfx.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-greeter-sock-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Invalid relative socket path fails closed.
+        assert run(tmp.path(), Options { socket: .Some("relative.sock") }) == 1
+
+        // Missing socket file fails closed without touching Wayland.
+        let missing = std.path.join(tmp.path(), "does-not-exist.sock")
+        assert run(tmp.path(), Options { socket: .Some(missing) }) == 1
+    }
+}
+
+// --- Wayland session discovery and XDG_CURRENT_DESKTOP ---
+
+test "session discovery reads DesktopNames, skips Hidden/NoDisplay, shadows priority dirs, and builds env" {
+    provide { std.sys.MemFs() } {
+        write_mem("/run/current-system/sw/share/wayland-sessions/niri.desktop", """
+            [Desktop Entry]
+            Type=Application
+            Name=Niri
+            Comment=Scrollable-tiling Wayland compositor
+            Exec=niri-session %u
+            DesktopNames=niri;wlroots;
+        """)?
+        write_mem("/usr/share/wayland-sessions/niri.desktop", """
+            [Desktop Entry]
+            Type=Application
+            Name=Niri Old
+            Exec=old-niri
+            DesktopNames=old;
+        """)?
+        write_mem("/usr/share/wayland-sessions/sway.desktop", """
+            [Desktop Entry]
+            Type=Application
+            Name=Sway
+            Exec=sway --unsupported-gpu
+            DesktopNames=sway;
+        """)?
+        write_mem("/usr/share/wayland-sessions/plain.desktop", """
+            [Desktop Entry]
+            Type=Application
+            Name=Plain Compositor
+            Exec=/usr/bin/plain-wm
+        """)?
+        write_mem("/usr/share/wayland-sessions/hidden.desktop", """
+            [Desktop Entry]
+            Type=Application
+            Name=Hidden Session
+            Exec=hidden-wm
+            Hidden=true
+        """)?
+        write_mem("/usr/share/wayland-sessions/nodisplay.desktop", """
+            [Desktop Entry]
+            Type=Application
+            Name=NoDisplay Session
+            Exec=nodisplay-wm
+            NoDisplay=true
+        """)?
+        // Shadow a lower-priority entry using Hidden=true in higher-priority dir.
+        write_mem("/run/current-system/sw/share/wayland-sessions/shadowed.desktop", """
+            [Desktop Entry]
+            Type=Application
+            Name=Shadowed
+            Exec=shadowed-wm
+            Hidden=true
+        """)?
+        write_mem("/usr/share/wayland-sessions/shadowed.desktop", """
+            [Desktop Entry]
+            Type=Application
+            Name=Shadowed
+            Exec=shadowed-wm
+        """)?
+
+        let sessions = discover_sessions_in([
+            "/run/current-system/sw/share/wayland-sessions"
+            "/usr/share/wayland-sessions"
+        ])
+        assert [s.id.clone() for s in sessions] == ["niri", "plain", "sway"]
+
+        assert sessions[0].name == "Niri"
+        assert sessions[0].cmd == ["niri-session"]
+        assert sessions[0].desktop_names == ["niri", "wlroots"]
+        assert sessions[0].env_vars() == [
+            "XDG_SESSION_TYPE=wayland"
+            "XDG_SESSION_DESKTOP=niri"
+            "XDG_CURRENT_DESKTOP=niri:wlroots"
+        ]
+
+        // Entry without DesktopNames still gets XDG_SESSION_DESKTOP from session ID.
+        assert sessions[1].cmd == ["/usr/bin/plain-wm"]
+        assert sessions[1].env_vars() == [
+            "XDG_SESSION_TYPE=wayland"
+            "XDG_SESSION_DESKTOP=plain"
+        ]
+
+        assert sessions[2].cmd == ["sway", "--unsupported-gpu"]
+        assert sessions[2].env_vars() == [
+            "XDG_SESSION_TYPE=wayland"
+            "XDG_SESSION_DESKTOP=sway"
+            "XDG_CURRENT_DESKTOP=sway"
+        ]
+
+        assert find_default_session(sessions, .Some("sway")) == 2
+        assert find_default_session(sessions, .Some("Sway")) == 2
+        assert find_default_session(sessions, .Some("niri.desktop")) == 0
+        assert find_default_session(sessions, .Some("unknown")) == 0
+    }
+}
+
+test "session_dirs respects sessions_dir override and XDG_DATA_DIRS" {
+    let custom = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_DATA_DIRS", "/opt/share")])?) } {
+        session_dirs(.Some("/custom/sessions"))
+    }
+    assert custom == ["/custom/sessions"]
+
+    let dirs = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([
+        ("XDG_DATA_DIRS", "/usr/share:relative:/opt/extra/share:/usr/local/share")
+    ])?) } {
+        session_dirs(.None)
+    }
+    assert dirs == [
+        "/run/current-system/sw/share/wayland-sessions"
+        "/usr/local/share/wayland-sessions"
+        "/usr/share/wayland-sessions"
+        "/opt/extra/share/wayland-sessions"
+    ]
+}
+
+// --- GreeterState transitions & keyboard/pointer navigation ---
+
+test "State keyboard navigation, session cycling, Escape/Ctrl+U, and greetd state transitions" {
+    provide { Native } {
+        let sessions: Vec<Session> = [
+            Session { id: "niri", name: "Niri", cmd: ["niri-session"], desktop_names: ["niri", "wlroots"] }
+            Session { id: "sway", name: "Sway", cmd: ["sway"], desktop_names: ["sway"] }
+        ]
+        let s = State.new(sessions, .None, .None)
+        assert s.phase == .Username
+        assert s.focus == .Input
+        assert s.selected_session == 0
+
+        // Tab -> SessionPicker, Right -> Sway, Left -> Niri, Left -> wraps to Sway, Shift+Tab -> Input.
+        assert s.on_key(key_ev(xkb.TAB, "")) == .Redraw
+        assert s.focus == .SessionPicker
+        assert s.on_key(key_ev(xkb.RIGHT, "")) == .Redraw
+        assert s.selected_session == 1
+        assert s.on_key(key_ev(xkb.LEFT, "")) == .Redraw
+        assert s.selected_session == 0
+        assert s.on_key(key_ev(xkb.LEFT, "")) == .Redraw
+        assert s.selected_session == 1
+        assert s.on_key(key_ev(xkb.ISO_LEFT_TAB, "", xkb.Mods { shift: true })) == .Redraw
+        assert s.focus == .Input
+
+        // Enter on empty username does nothing.
+        assert s.on_key(key_ev(xkb.RETURN, "")) == .None
+
+        // Type username, backspace, submit.
+        assert s.on_key(key_ev(0x0061, "a")) == .Redraw
+        assert s.on_key(key_ev(0x006c, "l")) == .Redraw
+        assert s.on_key(key_ev(0x0078, "x")) == .Redraw
+        assert s.on_key(key_ev(xkb.BACKSPACE, "")) == .Redraw
+        assert s.username == "al"
+        assert s.on_key(key_ev(xkb.RETURN, "")) == .SendCreateSession { username: "al" }
+        assert s.phase == .Waiting
+        assert s.session_active
+
+        // Keys ignored while Waiting.
+        assert s.on_key(key_ev(0x007a, "z")) == .None
+
+        // PAM Visible prompt -> type OTP -> Ctrl+U clears -> Escape cancels session.
+        assert s.on_response(.AuthMessage { auth_message_type: .Visible, auth_message: "OTP:" }) == .Redraw
+        assert s.phase == .Prompt { kind: .Visible, message: "OTP:" }
+        assert s.on_key(key_ev(0x0031, "1")) == .Redraw
+        assert s.on_key(key_ev(0x0032, "2")) == .Redraw
+        assert s.secret.len() == 2
+        assert s.on_key(key_ev(xkb.U, "", xkb.Mods { ctrl: true })) == .Redraw
+        assert s.secret.is_empty()
+        assert s.phase == .Prompt { kind: .Visible, message: "OTP:" }
+
+        assert s.on_key(key_ev(0x0033, "3")) == .Redraw
+        assert s.on_key(key_ev(xkb.ESCAPE, "")) == .SendCancel
+        assert s.secret.is_empty()
+        assert s.phase == .Username
+        assert s.pending_cancel
+
+        // CancelSession Success clears pending_cancel.
+        assert s.on_response(.Success) == .Redraw
+        assert !s.pending_cancel
+        assert !s.session_active
+
+        // Retry login via click on SubmitButton.
+        assert s.on_click(.SubmitButton) == .SendCreateSession { username: "al" }
+        assert s.on_response(.AuthMessage { auth_message_type: .Info, auth_message: "Hello" }) == .SendAck
+        assert s.status_message == "Hello"
+        assert s.status_kind == .Info
+        assert s.on_response(.AuthMessage { auth_message_type: .Secret, auth_message: "Password:" }) == .Redraw
+        assert s.on_key(key_ev(0x0070, "p")) == .Redraw
+        assert s.on_key(key_ev(0x0077, "w")) == .Redraw
+        assert s.on_key(key_ev(KP_ENTER, "")) == .SendAuthResponse
+        let frame = s.take_auth_response_frame()
+        assert s.secret.is_empty()
+        let decoded = greetd.decode_request(frame[greetd.HEADER_LEN..])?
+        assert decoded == .PostAuthMessageResponse { response: .Some("pw") }
+        wipe_bytes(mut frame)
+        assert frame.all({ b => b == 0 })
+
+        // Auth success -> StartSession for Sway -> Success -> ExitSuccess.
+        assert s.on_response(.Success) == .SendStartSession {
+            cmd: ["sway"]
+            env: ["XDG_SESSION_TYPE=wayland", "XDG_SESSION_DESKTOP=sway", "XDG_CURRENT_DESKTOP=sway"]
+        }
+        assert s.phase == .Starting
+        assert s.on_response(.Success) == .ExitSuccess
+        assert s.phase == .Authenticated
+    }
+}
+
+// --- Offscreen GPU frame rendering + hit-test rects + secret masking ---
+
+priv fn setup_test_fonts() needs { TestEnv, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(std.sys.Env.var("BOLTS_TEST_FONT") ?? "") ?? ""
+    let others = (std.sys.Env.var("BOLTS_TEST_FALLBACKS") ?? "").replace(":", "</dir><dir>")
+    std.sys.Fs.make_dir_all("out/greeter")?
+    let config: [u8] = "<fontconfig><dir>$folder</dir><dir>$others</dir><cachedir>out/greeter/fonts</cachedir>
+        <alias><family>sans-serif</family><prefer><family>DejaVu Sans</family></prefer></alias>
+        <alias><family>monospace</family><prefer><family>DejaVu Sans Mono</family></prefer></alias></fontconfig>"
+    std.sys.Fs.write_atomic("out/greeter/fonts.conf", config)?
+    let file: [u8] = "${std.path.resolve("out/greeter/fonts.conf")?}\0"
+    let _ = TestEnv.setenv(b"FONTCONFIG_FILE\0", file, 1)
+}
+
+test "offscreen greeter frame renders login card, hit rects, and masks secrets" {
+    provide { Native, bolts.gfx.Native, TestEnv, std.sys.Host } {
+        setup_test_fonts()?
+        if std.sys.Env.var("BOLTS_TEST_DRIVER") is .Some(path) {
+            let _ = TestEnv.setenv(b"VK_DRIVER_FILES\0", "$path\0", 1)
+        }
+        let size = bolts.gfx.Size { width: 800, height: 600 }
+        let scale = bolts.gfx.Scale {}
+        let r = bolts.gfx.Renderer.open(.Offscreen, size, scale, false)?
+        defer r.close()
+        let _ = r.use_font(THEME_FACE, std.sys.Env.var("BOLTS_TEST_FONT") ?? "", ui.FACE_REGULAR)
+
+        let sessions: Vec<Session> = [
+            Session { id: "niri", name: "Niri", cmd: ["niri-session"], desktop_names: ["niri"] }
+            Session { id: "sway", name: "Sway", cmd: ["sway"], desktop_names: ["sway"] }
+        ]
+        let state = State.new(sessions, .Some("alice"), .None)
+        defer state.wipe()
+        let _ = state.on_key(key_ev(xkb.RETURN, ""))
+        let _ = state.on_response(.AuthMessage { auth_message_type: .Secret, auth_message: "Password:" })
+        let _ = state.on_key(key_ev(0x0073, "s"))
+        let _ = state.on_key(key_ev(0x0065, "e"))
+        let _ = state.on_key(key_ev(0x0063, "c"))
+        let _ = state.on_key(key_ev(0x0072, "r"))
+        let _ = state.on_key(key_ev(0x0065, "e"))
+        let _ = state.on_key(key_ev(0x0074, "t"))
+        state.status_message = "Wrong password"
+        state.status_kind = .Error
+
+        let theme = bolts.settings.Theme.default()
+        let view = build_view(state, format_clock(1_700_000_000, 0), false)
+        let frame = render_frame(view, theme, size)
+
+        // Secret text must NEVER appear in the rendered UTF-8 text buffer.
+        let rendered_text = std.text.from_utf8_lossy(frame.text)
+        assert !rendered_text.contains("secret")
+        assert rendered_text.contains("••••••")
+        assert rendered_text.contains("Niri")
+        assert rendered_text.contains("Wrong password")
+
+        // Verify clickable hit rects respond accurately.
+        let h = frame.hits
+        assert h.hit(h.session_prev.x + 5.0, h.session_prev.y + 5.0) == .SessionPrev
+        assert h.hit(h.session_next.x + 5.0, h.session_next.y + 5.0) == .SessionNext
+        assert h.hit(h.input_field.x + 5.0, h.input_field.y + 5.0) == .InputField
+        assert h.hit(h.submit_button.x + 5.0, h.submit_button.y + 5.0) == .SubmitButton
+        assert h.hit(2.0, 2.0) == .None
+
+        assert frame.buffers.quads.len() >= 5
+        assert frame.buffers.runs.len() >= 7
+        r.draw(frame.buffers, frame.text)?
+
+        let px: Vec<u8> = [0 for _ in 0..size.width.to_u64() * size.height.to_u64() * 4]
+        r.read_pixels(mut px)?
+        let first_b = px[0]
+        let first_g = px[1]
+        let first_r = px[2]
+        let distinct: u64 = 0
+        for i in 0..px.len() / 4 {
+            if px[i * 4] != first_b || px[i * 4 + 1] != first_g || px[i * 4 + 2] != first_r {
+                distinct += 1
+            }
+        }
+        assert distinct > 2000
+    }
+}
+
+// --- In-process mock-greetd Unix socket integration test ---
+
+priv fn mock_read_request(server_fd: i32) -> greetd.Request needs { Native } fails { std.json.Bad } {
+    let buf = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = [0 for _ in 0..4096]
+    loop {
+        if buf.len() >= greetd.HEADER_LEN {
+            let need = greetd.HEADER_LEN + std.bytes.load_u32_le(buf.view_of(), 0).to_u64()
+            if buf.len() >= need {
+                return greetd.decode_request(buf.view_of()[greetd.HEADER_LEN..need])?
+            }
+        }
+        let _ = poll_fds([PollWait { fd: server_fd, write: false }], 2000)
+        let n = Native.recv(server_fd, mut chunk, 0x40)
+        assert n > 0
+        buf.push_bytes(chunk.view_of()[0..n.to_u64()])
+    }
+}
+
+priv fn mock_send_response(server_fd: i32, resp: greetd.Response) needs { Native } {
+    let frame = greetd.encode_response(resp)
+    let sent: u64 = 0
+    while sent < frame.len() {
+        let n = Native.send(server_fd, frame[sent..frame.len()], 0x4000)
+        assert n > 0
+        sent += n.to_u64()
+    }
+}
+
+priv fn client_pump_response(
+    mut sock: UnixSocket
+    mut reader: greetd.Reader
+    mut state: State
+) -> bool needs { Native } {
+    let incoming = std.bytes.Bytes.new()
+    loop {
+        let ready = poll_fds([PollWait { fd: sock.poll_fd(), write: sock.wants_write() }], 2000)
+        if ready[0].write { let _ = sock.flush() }
+        if ready[0].read {
+            incoming.clear()
+            let outcome = sock.recv_into(mut incoming, ready[0].hangup)
+            assert outcome == .Data
+            reader.feed(incoming.view_of())
+            if reader.next() is .Some(packet) {
+                let .Response { response } = packet else {
+                    assert false
+                    return false
+                }
+                let action = state.on_response(response)
+                return execute_action(mut state, action, mut sock)
+            }
+        }
+    }
+}
+
+test "in-process mock-greetd Unix socket integration: AuthError -> CancelSession -> retry -> Success -> StartSession" {
+    provide { Native, std.os.Libc, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("g")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock_path = std.path.join(tmp.path(), "greetd.sock")
+
+        // Start mock greetd Unix socket listener.
+        let listener = std.os.unix_listen(sock_path, 4)?
+        defer { std.os.close(move listener) ?? () }
+
+        // Client connects using the real UnixSocket.connect path.
+        let client_sock = match UnixSocket.connect(sock_path) {
+            .Ok(s) => s
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer client_sock.close()
+
+        let accepted = std.os.unix_accept(listener)?
+        let server_fd = std.os.into_raw(move accepted)
+        defer { let _ = Native.close(server_fd) }
+
+        let sessions: Vec<Session> = [
+            Session { id: "niri", name: "Niri", cmd: ["niri-session"], desktop_names: ["niri", "wlroots"] }
+            Session { id: "sway", name: "Sway", cmd: ["sway"], desktop_names: ["sway"] }
+        ]
+        let state = State.new(sessions, .Some("alice"), .Some("niri"))
+        defer state.wipe()
+        let reader = greetd.Reader.new()
+
+        // 1. User submits username "alice" -> CreateSession.
+        let a1 = state.on_key(key_ev(xkb.RETURN, ""))
+        assert !execute_action(mut state, a1, mut client_sock)
+        assert mock_read_request(server_fd)? == .CreateSession { username: "alice" }
+
+        // 2. Mock greetd asks for Secret password.
+        mock_send_response(server_fd, .AuthMessage { auth_message_type: .Secret, auth_message: "Password:" })
+        assert !client_pump_response(mut client_sock, mut reader, mut state)
+        assert state.phase == .Prompt { kind: .Secret, message: "Password:" }
+
+        // 3. User enters wrong password "bad" and submits.
+        let _ = state.on_key(key_ev(0x0062, "b"))
+        let _ = state.on_key(key_ev(0x0061, "a"))
+        let _ = state.on_key(key_ev(0x0064, "d"))
+        let a2 = state.on_key(key_ev(xkb.RETURN, ""))
+        assert a2 == .SendAuthResponse
+        // Verify BOTH SecretBuf AND encoded PostAuthMessageResponse wire buffer are wiped via explicit_bzero.
+        let bad_frame = state.take_auth_response_frame()
+        assert state.secret.is_empty()
+        assert !bad_frame.all({ b => b == 0 })
+        assert client_sock.send_frame(mut bad_frame)
+        assert bad_frame.all({ b => b == 0 })
+        assert mock_read_request(server_fd)? == .PostAuthMessageResponse { response: .Some("bad") }
+
+        // 4. Mock greetd returns AuthError -> client shows error, resets to Username, sends CancelSession.
+        mock_send_response(server_fd, .Error { error_type: .AuthError, description: "Invalid password" })
+        assert !client_pump_response(mut client_sock, mut reader, mut state)
+        assert state.phase == .Username
+        assert state.status_message == "Invalid password"
+        assert state.status_kind == .Error
+        assert state.pending_cancel
+        assert mock_read_request(server_fd)? == .CancelSession
+
+        // 5. Mock greetd acknowledges CancelSession with Success.
+        mock_send_response(server_fd, .Success)
+        assert !client_pump_response(mut client_sock, mut reader, mut state)
+        assert !state.pending_cancel
+        assert !state.session_active
+        assert state.phase == .Username
+        assert state.username == "alice"
+
+        // 6. Retry: user hits Enter -> CreateSession -> Info -> Ack -> Secret -> right password.
+        let a3 = state.on_key(key_ev(xkb.RETURN, ""))
+        assert !execute_action(mut state, a3, mut client_sock)
+        assert mock_read_request(server_fd)? == .CreateSession { username: "alice" }
+
+        mock_send_response(server_fd, .AuthMessage { auth_message_type: .Info, auth_message: "PAM info" })
+        assert !client_pump_response(mut client_sock, mut reader, mut state)
+        assert state.status_message == "PAM info"
+        assert mock_read_request(server_fd)? == .PostAuthMessageResponse { response: .None }
+
+        mock_send_response(server_fd, .AuthMessage { auth_message_type: .Secret, auth_message: "Password:" })
+        assert !client_pump_response(mut client_sock, mut reader, mut state)
+        assert state.phase == .Prompt { kind: .Secret, message: "Password:" }
+
+        for ch in ["o", "k"] {
+            let _ = state.on_key(key_ev(0x006f, ch))
+        }
+        let a4 = state.on_key(key_ev(xkb.RETURN, ""))
+        assert !execute_action(mut state, a4, mut client_sock)
+        assert state.secret.is_empty()
+        assert mock_read_request(server_fd)? == .PostAuthMessageResponse { response: .Some("ok") }
+
+        // 7. Mock greetd accepts auth with Success -> client sends StartSession with Niri cmd + env.
+        mock_send_response(server_fd, .Success)
+        assert !client_pump_response(mut client_sock, mut reader, mut state)
+        assert state.phase == .Starting
+        assert mock_read_request(server_fd)? == .StartSession {
+            cmd: ["niri-session"]
+            env: [
+                "XDG_SESSION_TYPE=wayland"
+                "XDG_SESSION_DESKTOP=niri"
+                "XDG_CURRENT_DESKTOP=niri:wlroots"
+            ]
+        }
+
+        // 8. Mock greetd accepts StartSession with Success -> client exits 0 (Authenticated).
+        mock_send_response(server_fd, .Success)
+        assert client_pump_response(mut client_sock, mut reader, mut state)
+        assert state.phase == .Authenticated
+    }
+}

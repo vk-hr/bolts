@@ -25,6 +25,7 @@ test "parse reads all Desktop Entry fields and ignores actions and localized key
         StartupNotify=true
         OnlyShowIn=niri;Sway;
         NotShowIn=KDE;
+        DesktopNames=niri;wlroots;
         Categories=Network;WebBrowser;
         Keywords=Internet;WWW;Browser;Web;
 
@@ -52,10 +53,27 @@ test "parse reads all Desktop Entry fields and ignores actions and localized key
     assert app.startup_notify
     assert app.only_show_in == ["niri", "Sway"]
     assert app.not_show_in == ["KDE"]
+    assert app.desktop_names == ["niri", "wlroots"]
     assert app.categories == ["Network", "WebBrowser"]
     assert app.keywords == ["Internet", "WWW", "Browser", "Web"]
 
     assert xdg.apps.parse("Name=NoHeader\nExec=foo\n", "bad.desktop", "") is .None
+}
+
+test "parse reads DesktopNames semicolon list and defaults to empty" {
+    let with_names = "[Desktop Entry]\nType=Application\nName=Niri\nExec=niri-session\nDesktopNames=niri;wlroots;\n"
+    let .Some(niri) = xdg.apps.parse(with_names, "niri.desktop", "/usr/share/wayland-sessions/niri.desktop") else {
+        assert false
+        return
+    }
+    assert niri.desktop_names == ["niri", "wlroots"]
+
+    let without_names = "[Desktop Entry]\nType=Application\nName=Sway\nExec=sway\n"
+    let .Some(sway) = xdg.apps.parse(without_names, "sway.desktop", "/usr/share/wayland-sessions/sway.desktop") else {
+        assert false
+        return
+    }
+    assert sway.desktop_names.is_empty()
 }
 
 test "parse unescapes desktop strings and semicolon lists" {

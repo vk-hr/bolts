@@ -1,0 +1,513 @@
+/// Pure greeter state machine, secret buffer, keyboard/pointer navigation, and `greetd` protocol flow.
+namespace bolts.greeter
+
+/// Maximum secret/response length accepted in UTF-8 bytes.
+pub const MAX_SECRET_BYTES: u64 = 4096
+/// Maximum username length accepted in UTF-8 bytes.
+pub const MAX_USERNAME_BYTES: u64 = 256
+/// XKB keysym for keypad Enter (`XKB_KEY_KP_Enter`).
+pub const KP_ENTER: u32 = 0xff8d
+/// XKB keysym for uppercase `'U'` (`XKB_KEY_U`), for `Ctrl+Shift+U` / `CapsLock+Ctrl+U`.
+priv const KEY_UPPER_U: u32 = 0x0055
+
+// --- Secret buffer ---
+
+/// Flat byte buffer for PAM prompt responses that wipes sensitive bytes with `explicit_bzero`
+/// on UTF-8 backspace, clear/cancel, submit, and teardown.
+pub struct SecretBuf {
+    priv bytes: Vec<u8> = []
+    priv char_count: u64 = 0
+}
+
+pub fn SecretBuf.new() -> SecretBuf {
+    SecretBuf { bytes: Vec.with_capacity(MAX_SECRET_BYTES), char_count: 0 }
+}
+
+pub fn SecretBuf.len(b: SecretBuf) -> u64 { b.bytes.len() }
+
+pub fn SecretBuf.chars(b: SecretBuf) -> u64 { b.char_count }
+
+pub fn SecretBuf.is_empty(b: SecretBuf) -> bool { b.bytes.is_empty() }
+
+pub fn SecretBuf.view(b: SecretBuf) -> [u8] { b.bytes }
+
+/// Appends printable UTF-8 text to the buffer, rejecting NUL bytes, ASCII control characters,
+/// and anything that would exceed [[MAX_SECRET_BYTES]].
+pub fn SecretBuf.push_text(mut b: SecretBuf, text: str) -> bool {
+    if text.is_empty() { return false }
+    let raw: [u8] = text
+    for byte in raw {
+        if byte == 0 || byte < 0x20 || byte == 0x7f { return false }
+    }
+    if b.bytes.len() + raw.len() > MAX_SECRET_BYTES { return false }
+    let added_chars: u64 = 0
+    for byte in raw {
+        if (byte & 0xc0) != 0x80 { added_chars += 1 }
+        b.bytes.push(byte)
+    }
+    b.char_count += added_chars
+    true
+}
+
+/// Removes the last UTF-8 character from the buffer and wipes its bytes with `explicit_bzero`.
+pub fn SecretBuf.pop_char(mut b: SecretBuf) -> bool needs { Native } {
+    let end = b.bytes.len()
+    if end == 0 { return false }
+    let start = end - 1
+    while start > 0 && (b.bytes[start] & 0xc0) == 0x80 {
+        start -= 1
+    }
+    wipe_bytes(mut b.bytes.items.slice_mut(start, end))
+    let count = end - start
+    for _ in 0..count {
+        let _ = b.bytes.pop() catch { std.NotFound { .. } => break }
+    }
+    if b.char_count > 0 { b.char_count -= 1 }
+    true
+}
+
+/// Wipes all bytes in the buffer with `explicit_bzero` and resets it to empty.
+pub fn SecretBuf.wipe(mut b: SecretBuf) needs { Native } {
+    wipe_bytes(mut b.bytes)
+    b.bytes.clear()
+    b.char_count = 0
+}
+
+// --- Greeter state machine ---
+
+/// Whether a PAM prompt displays typed characters or masks them.
+@derive(Eq, Show, Copy)
+pub enum PromptKind {
+    Visible
+    Secret
+}
+
+/// Current authentication phase of the greeter.
+@derive(Eq, Show)
+pub enum Phase {
+    Username
+    Prompt { kind: PromptKind, message: str }
+    Waiting
+    Starting
+    Authenticated
+}
+
+/// Which control currently owns keyboard focus.
+@derive(Eq, Show, Copy)
+pub enum FocusTarget {
+    Input
+    SessionPicker
+}
+
+/// Severity of the status banner shown below the login form.
+@derive(Eq, Show, Copy)
+pub enum StatusKind {
+    Info
+    Error
+}
+
+/// Effect requested by [[State]] after processing input or a `greetd` response.
+@derive(Eq, Show)
+pub enum Action {
+    None
+    Redraw
+    SendCreateSession { username: str }
+    SendAuthResponse
+    SendAck
+    SendStartSession { cmd: Vec<str>, env: Vec<str> }
+    SendCancel
+    ExitSuccess
+}
+
+/// Pure login state machine driving `greetd` sessions, keyboard navigation, and secret hygiene.
+pub struct State {
+    pub phase: Phase = .Username
+    pub focus: FocusTarget = .Input
+    pub username: str = ""
+    pub secret: SecretBuf = SecretBuf {}
+    pub sessions: Vec<Session> = []
+    pub selected_session: u64 = 0
+    pub status_message: str = ""
+    pub status_kind: StatusKind = .Info
+    pub session_active: bool = false
+    pub pending_cancel: bool = false
+    pub queued_create: bool = false
+}
+
+/// Creates a new greeter state with discovered `sessions`, optional `default_user`, and
+/// optional `default_session` selection.
+pub fn State.new(
+    sessions: Vec<Session> = []
+    default_user: Option<str> = .None
+    default_session: Option<str> = .None
+) -> State {
+    let selected = find_default_session(sessions, default_session)
+    let user = if default_user is .Some(u) && is_valid_username_text(u.trim()) {
+        u.trim()
+    } else {
+        ""
+    }
+    State {
+        phase: .Username
+        focus: .Input
+        username: user
+        secret: SecretBuf.new()
+        sessions: sessions.clone()
+        selected_session: selected
+        status_message: ""
+        status_kind: .Info
+        session_active: false
+        pending_cancel: false
+        queued_create: false
+    }
+}
+
+/// Wipes any secret material held in the state via `explicit_bzero`.
+pub fn State.wipe(mut s: State) needs { Native } {
+    s.secret.wipe()
+}
+
+/// Returns the currently selected [[Session]], if any.
+pub fn State.current_session(s: State) -> Option<Session> {
+    if s.sessions.is_empty() { return .None }
+    let idx = s.selected_session % s.sessions.len()
+    .Some(s.sessions[idx].clone())
+}
+
+/// Cycles the selected session forward (`delta > 0`) or backward (`delta < 0`).
+pub fn State.cycle_session(mut s: State, delta: i64) -> bool {
+    let n = s.sessions.len()
+    if n <= 1 { return false }
+    let cur = s.selected_session % n
+    if delta >= 0 {
+        s.selected_session = (cur + 1) % n
+    } else {
+        s.selected_session = (cur + n - 1) % n
+    }
+    true
+}
+
+/// Encodes `PostAuthMessageResponse { response: .Some(...) }` from `s.secret` into a `greetd`
+/// wire frame and immediately wipes `s.secret` via `explicit_bzero`.
+///
+/// Callers must wipe the returned `Vec<u8>` via [[wipe_bytes]] immediately after `send()`.
+pub fn State.take_auth_response_frame(mut s: State) -> Vec<u8> needs { Native } {
+    let text = std.text.from_utf8_lossy(s.secret.view())
+    let frame = greetd.encode_request(.PostAuthMessageResponse { response: .Some(move text) })
+    s.secret.wipe()
+    frame
+}
+
+/// Handles one pressed/repeated XKB key event.
+pub fn State.on_key(mut s: State, ev: xkb.KeyEvent) -> Action needs { Native } {
+    if s.phase is .Waiting | .Starting | .Authenticated {
+        return .None
+    }
+
+    // Tab / Shift+Tab switches focus between Input and SessionPicker.
+    if ev.sym == xkb.TAB || ev.sym == xkb.ISO_LEFT_TAB {
+        s.focus = match s.focus {
+            .Input => .SessionPicker
+            .SessionPicker => .Input
+        }
+        return .Redraw
+    }
+
+    if s.focus == .SessionPicker {
+        if ev.sym == xkb.LEFT || ev.sym == xkb.UP {
+            let _ = s.cycle_session(-1)
+            return .Redraw
+        }
+        if ev.sym == xkb.RIGHT || ev.sym == xkb.DOWN || ev.sym == xkb.SPACE {
+            let _ = s.cycle_session(1)
+            return .Redraw
+        }
+        if ev.sym == xkb.RETURN || ev.sym == KP_ENTER || ev.sym == xkb.ESCAPE {
+            s.focus = .Input
+            return .Redraw
+        }
+        return .None
+    }
+
+    // Input focused.
+    if ev.sym == xkb.RETURN || ev.sym == KP_ENTER {
+        return s.submit_input()
+    }
+
+    // Ctrl+U clears the current input buffer without cancelling an active PAM prompt.
+    if ev.mods.ctrl && (ev.sym == xkb.U || ev.sym == KEY_UPPER_U) {
+        return s.clear_current_input()
+    }
+
+    // Escape clears input in Username phase, or wipes secret + cancels active session in Prompt phase.
+    if ev.sym == xkb.ESCAPE {
+        return s.cancel_or_clear()
+    }
+
+    if ev.sym == xkb.BACKSPACE {
+        return s.backspace()
+    }
+
+    if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo && !ev.text.is_empty() {
+        return s.push_input_text(ev.text)
+    }
+
+    .None
+}
+
+/// Handles a pointer click on a rendered UI hit target.
+pub fn State.on_click(mut s: State, target: HitTarget) -> Action needs { Native } {
+    if s.phase is .Waiting | .Starting | .Authenticated {
+        return .None
+    }
+    match target {
+        .None => .None
+        .SessionPrev => {
+            s.focus = .SessionPicker
+            let _ = s.cycle_session(-1)
+            .Redraw
+        }
+        .SessionNext => {
+            s.focus = .SessionPicker
+            let _ = s.cycle_session(1)
+            .Redraw
+        }
+        .InputField => {
+            if s.focus == .Input { .None } else { s.focus = .Input; .Redraw }
+        }
+        .SubmitButton => {
+            s.focus = .Input
+            s.submit_input()
+        }
+    }
+}
+
+/// Applies one decoded `greetd.Response` to the state machine.
+pub fn State.on_response(mut s: State, resp: greetd.Response) -> Action needs { Native } {
+    if s.pending_cancel {
+        s.pending_cancel = false
+        s.session_active = false
+        if s.queued_create {
+            s.queued_create = false
+            s.phase = .Waiting
+            s.session_active = true
+            return .SendCreateSession { username: s.username.clone() }
+        }
+        return .Redraw
+    }
+
+    match resp {
+        .AuthMessage { auth_message_type, auth_message } => {
+            s.secret.wipe()
+            match auth_message_type {
+                .Visible => {
+                    s.phase = .Prompt { kind: .Visible, message: auth_message.clone() }
+                    s.focus = .Input
+                    .Redraw
+                }
+                .Secret => {
+                    s.phase = .Prompt { kind: .Secret, message: auth_message.clone() }
+                    s.focus = .Input
+                    .Redraw
+                }
+                .Info => {
+                    s.status_message = auth_message.clone()
+                    s.status_kind = .Info
+                    s.phase = .Waiting
+                    .SendAck
+                }
+                .Error => {
+                    s.status_message = auth_message.clone()
+                    s.status_kind = .Error
+                    s.phase = .Waiting
+                    .SendAck
+                }
+            }
+        }
+        .Success => {
+            if s.phase is .Waiting {
+                s.secret.wipe()
+                if s.current_session() is .Some(sess) && !sess.cmd.is_empty() {
+                    s.phase = .Starting
+                    s.status_message = "Starting ${sess.name}..."
+                    s.status_kind = .Info
+                    .SendStartSession { cmd: sess.cmd.clone(), env: sess.env_vars() }
+                } else {
+                    s.phase = .Username
+                    s.focus = .Input
+                    s.status_message = "No Wayland session available"
+                    s.status_kind = .Error
+                    if s.session_active {
+                        s.pending_cancel = true
+                        .SendCancel
+                    } else {
+                        .Redraw
+                    }
+                }
+            } else if s.phase is .Starting {
+                s.secret.wipe()
+                s.session_active = false
+                s.phase = .Authenticated
+                .ExitSuccess
+            } else {
+                .None
+            }
+        }
+        .Error { error_type, description } => {
+            s.secret.wipe()
+            s.status_message = if !description.is_empty() {
+                description.clone()
+            } else if error_type == .AuthError {
+                "Authentication failed"
+            } else {
+                "Session error"
+            }
+            s.status_kind = .Error
+            s.phase = .Username
+            s.focus = .Input
+            if s.session_active {
+                s.pending_cancel = true
+                .SendCancel
+            } else {
+                .Redraw
+            }
+        }
+    }
+}
+
+/// Applies a framing or protocol error from `greetd.Reader`.
+pub fn State.on_protocol_error(mut s: State, reason: str) -> Action needs { Native } {
+    s.secret.wipe()
+    s.status_message = if reason.is_empty() { "Protocol error" } else { reason.clone() }
+    s.status_kind = .Error
+    s.phase = .Username
+    s.focus = .Input
+    if s.session_active && !s.pending_cancel {
+        s.pending_cancel = true
+        return .SendCancel
+    }
+    .Redraw
+}
+
+priv fn State.submit_input(mut s: State) -> Action {
+    match s.phase {
+        .Username => {
+            let trimmed = s.username.trim()
+            if trimmed.is_empty() { return .None }
+            s.username = trimmed
+            if s.status_kind == .Error {
+                s.status_message = ""
+                s.status_kind = .Info
+            }
+            if s.pending_cancel {
+                s.queued_create = true
+                s.phase = .Waiting
+                return .Redraw
+            }
+            s.phase = .Waiting
+            s.session_active = true
+            .SendCreateSession { username: s.username.clone() }
+        }
+        .Prompt { .. } => {
+            if s.status_kind == .Error {
+                s.status_message = ""
+                s.status_kind = .Info
+            }
+            s.phase = .Waiting
+            .SendAuthResponse
+        }
+        _ => .None
+    }
+}
+
+priv fn State.clear_current_input(mut s: State) -> Action needs { Native } {
+    match s.phase {
+        .Username => {
+            if s.username.is_empty() && s.status_message.is_empty() { return .None }
+            s.username = ""
+            s.status_message = ""
+            s.status_kind = .Info
+            .Redraw
+        }
+        .Prompt { .. } => {
+            if s.secret.is_empty() { return .None }
+            s.secret.wipe()
+            .Redraw
+        }
+        _ => .None
+    }
+}
+
+priv fn State.cancel_or_clear(mut s: State) -> Action needs { Native } {
+    match s.phase {
+        .Username => s.clear_current_input()
+        .Prompt { .. } => {
+            s.secret.wipe()
+            s.phase = .Username
+            s.focus = .Input
+            s.status_message = ""
+            s.status_kind = .Info
+            if s.session_active {
+                s.pending_cancel = true
+                .SendCancel
+            } else {
+                .Redraw
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn State.backspace(mut s: State) -> Action needs { Native } {
+    match s.phase {
+        .Username => {
+            if s.username.is_empty() { return .None }
+            s.username = pop_utf8_char(s.username)
+            if s.status_kind == .Error { s.status_message = "" }
+            .Redraw
+        }
+        .Prompt { .. } => {
+            if !s.secret.pop_char() { return .None }
+            if s.status_kind == .Error { s.status_message = "" }
+            .Redraw
+        }
+        _ => .None
+    }
+}
+
+priv fn State.push_input_text(mut s: State, text: str) -> Action {
+    match s.phase {
+        .Username => {
+            if !is_valid_username_text(text) { return .None }
+            if s.username.len() + text.len() > MAX_USERNAME_BYTES { return .None }
+            s.username = "${s.username}$text"
+            if s.status_kind == .Error { s.status_message = "" }
+            .Redraw
+        }
+        .Prompt { .. } => {
+            if !s.secret.push_text(text) { return .None }
+            if s.status_kind == .Error { s.status_message = "" }
+            .Redraw
+        }
+        _ => .None
+    }
+}
+
+priv fn is_valid_username_text(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_USERNAME_BYTES { return false }
+    let raw: [u8] = text
+    for b in raw {
+        if b == 0 || b < 0x20 || b == 0x7f { return false }
+    }
+    true
+}
+
+priv fn pop_utf8_char(s: str) -> str {
+    let raw: [u8] = s
+    if raw.is_empty() { return "" }
+    let start = raw.len() - 1
+    while start > 0 && (raw[start] & 0xc0) == 0x80 {
+        start -= 1
+    }
+    s[0..start].clone()
+}
