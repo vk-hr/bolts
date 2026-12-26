@@ -88,3 +88,109 @@ test "Shell.osd, Shell.overlay, sliders, text fields, and navigable_targets" {
     assert Place.same_size(.Background, .Background)
     assert !Place.same_size(.Background, .Overlay { width: 100, height: 100 })
 }
+
+test "ABI v10 SurfaceOptions, Reply previews/animations, and Input.Tick JSON roundtrip" {
+    let opts = bolts.SurfaceOptions {
+        opacity: 0.8
+        pass_through: false
+        input_regions: .Some([bolts.Rect { x: 4, y: 8, width: 100, height: 24 }])
+        inhibit_shortcuts: true
+        layer: .Some(.Top)
+        margins: .Some(bolts.Margins.all(6))
+        exclusive_zone: .None
+        blur: true
+        blur_regions: .Some([bolts.Rect { x: 0, y: 0, width: 200, height: 40 }])
+        bg_alpha: .Some(0.65)
+    }
+    let surf = Surface {
+        id: "eDP-1:top"
+        output: "eDP-1"
+        place: .Bar { edge: .Top, size: 32 }
+        redraw: true
+        options: opts
+        animating: true
+    }
+    let req = bolts.PreviewRequest { target: .Toplevel { id: "w1" }, width: 240, height: 135, max_fps: 30 }
+    let rep = Reply {
+        surfaces: [surf]
+        actions: [
+            .CloseToplevel { id: "w1" }
+            .SetToplevelMinimized { id: "w1", minimized: true }
+            .SetToplevelMaximized { id: "w1", maximized: false }
+            .SetToplevelFullscreen { id: "w1", fullscreen: true }
+            .MoveToplevelToWorkspace { id: "w1", workspace: 4 }
+        ]
+        previews: [req]
+        has_animations: true
+    }
+    assert std.json.decode<Reply>(std.json.encode(rep))? == rep
+
+    let tick_in = SurfaceInput { surface: "eDP-1:top", input: .Tick { now_ns: 123_456_789 }, now_ns: 123_456_789 }
+    assert std.json.decode<SurfaceInput>(std.json.encode(tick_in))? == tick_in
+    assert abi() != 0
+}
+
+priv fn draw_preview_shell(move st: bolts.State, move _my: Nothing, mut v: bolts.Shell<()>, out_target: bolts.PreviewTarget, win_target: bolts.PreviewTarget, hidden_target: bolts.PreviewTarget) {
+    v.bar(st.primary(), .Top, 32) { mut b =>
+        b.popup("pop", "Windows") { mut p =>
+            p.card("c1", .Normal, .None) { mut c =>
+                c.live_preview_fps("win", win_target, 200, 120, 30)
+            }
+        }
+    }
+    v.panel("monitor", st.primary(), .TopRight, 340) { mut p =>
+        p.live_preview("out", out_target, 320, 180)
+    }
+    v.overlay("ov", st.primary(), 300) { mut p =>
+        p.live_preview("ov-prev", hidden_target, 160, 90)
+    }
+}
+
+test "Panel.live_preview looks up State.previews and filters requests by surface visibility" {
+    let out_target = bolts.PreviewTarget.Output { name: "eDP-1" }
+    let win_target = bolts.PreviewTarget.Toplevel { id: "win-42" }
+    let hidden_target = bolts.PreviewTarget.Toplevel { id: "win-hidden" }
+
+    let s = test_state()
+    s.previews = [
+        bolts.Preview { target: out_target.clone(), picture: bolts.Picture { id: 11 }, width: 320, height: 180 }
+        bolts.Preview { target: win_target.clone(), picture: bolts.Picture { id: 22 }, width: 200, height: 120 }
+    ]
+    assert s.preview_for(out_target) == bolts.Picture { id: 11 }
+    assert s.preview_for(win_target) == bolts.Picture { id: 22 }
+    assert s.preview_for(hidden_target) == bolts.Picture {}
+
+    // Closed popup and closed overlay: only the visible panel's preview is collected.
+    let cfg = Config<Nothing, ()> { state: s.clone(), my: Nothing {}, open: [], fields: Map.new(), drawn: [], canvases: [] }
+    let visible_closed = cfg.build_surfaces { move st, move my, mut v =>
+        draw_preview_shell(move st, move my, mut v, out_target, win_target, hidden_target)
+    }
+    let reqs_closed: Vec<bolts.PreviewRequest> = []
+    for d in visible_closed {
+        for req in d.previews { add_preview_request(mut reqs_closed, req) }
+    }
+    assert reqs_closed == [bolts.PreviewRequest { target: out_target.clone(), width: 320, height: 180, max_fps: 15 }]
+    // Resolved picture from State.previews is attached to the Preview item.
+    assert visible_closed[1].items[0].label.picture == bolts.Picture { id: 11 }
+
+    // Open the popup: both the panel's output preview and the popup's nested card toplevel preview appear.
+    cfg.open = ["eDP-1:top/=pop"]
+    let visible_open = cfg.build_surfaces { move st, move my, mut v =>
+        draw_preview_shell(move st, move my, mut v, out_target, win_target, hidden_target)
+    }
+    let reqs_open: Vec<bolts.PreviewRequest> = []
+    for d in visible_open {
+        for req in d.previews { add_preview_request(mut reqs_open, req) }
+    }
+    assert reqs_open == [
+        bolts.PreviewRequest { target: win_target.clone(), width: 200, height: 120, max_fps: 30 }
+        bolts.PreviewRequest { target: out_target.clone(), width: 320, height: 180, max_fps: 15 }
+    ]
+    // Popup's nested card item resolved picture id 22.
+    assert visible_open[1].items[0].items[0].label.picture == bolts.Picture { id: 22 }
+
+    // Deduplication merges duplicate targets by max width/height/fps.
+    add_preview_request(mut reqs_open, bolts.PreviewRequest { target: out_target.clone(), width: 400, height: 100, max_fps: 24 })
+    assert reqs_open.len() == 2
+    assert reqs_open[1] == bolts.PreviewRequest { target: out_target, width: 400, height: 180, max_fps: 24 }
+}

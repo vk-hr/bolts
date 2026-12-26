@@ -93,3 +93,110 @@ test "a menu keeps its name when others come and go" {
     }
     assert ids[0][2] == ids[1][1] && ids[1][1] == ids[2][1] && ids[2][1] != ids[2][2]
 }
+
+test "SurfaceOptions DSL methods propagate on Bar, Panel, and Popup" {
+    let s = state("eDP-1")
+    let r1 = Rect { x: 0, y: 0, width: 100, height: 32 }
+    let r2 = Rect { x: 200, y: 0, width: 80, height: 32 }
+    let v = Shell.new<()>(s, ["eDP-1:top/=pop"])
+    v.bar(s.primary(), .Top, 32) { mut b =>
+        b.opacity(0.85)
+        b.pass_through(true)
+        b.input_mask([r1, r2])
+        b.inhibit_shortcuts(true)
+        b.layer(.Overlay)
+        b.margins(Margins.xy(12, 6))
+        b.exclusive_zone(.Size { pixels: 40 })
+        b.blur(true)
+        b.blur_region([r1])
+        b.bg_alpha(0.6)
+        b.popup("pop", "Pop") { mut p =>
+            p.opacity(0.9)
+            p.blur(true)
+            p.margins(Margins.all(4))
+            p.text("Inside")
+        }
+    }
+    v.panel("full", s.primary(), .BottomRight, 240) { mut p =>
+        p.options(SurfaceOptions {
+            opacity: 1.5
+            pass_through: false
+            input_regions: .Some([r2])
+            inhibit_shortcuts: true
+            layer: .Some(.Bottom)
+            margins: .Some(Margins { top: 1, right: 2, bottom: 3, left: 4 })
+            exclusive_zone: .Ignore
+            blur: false
+            blur_regions: .None
+            bg_alpha: .Some(-0.2)
+        })
+        p.text("Panel")
+    }
+    v.panel("defaults", s.primary(), .TopLeft, 200) { mut p =>
+        p.text("Plain")
+    }
+
+    let all = v.into_surfaces()
+    assert all.len() == 4
+
+    // Bar options.
+    assert all[0].options == SurfaceOptions {
+        opacity: 0.85
+        pass_through: true
+        input_regions: .Some([r1, r2])
+        inhibit_shortcuts: true
+        layer: .Some(.Overlay)
+        margins: .Some(Margins { top: 6, right: 12, bottom: 6, left: 12 })
+        exclusive_zone: .Size { pixels: 40 }
+        blur: true
+        blur_regions: .Some([r1])
+        bg_alpha: .Some(0.6)
+    }
+
+    // Popup has its own independent options.
+    assert all[1].id == "eDP-1:top/=pop"
+    assert all[1].options == SurfaceOptions {
+        opacity: 0.9
+        margins: .Some(Margins { top: 4, right: 4, bottom: 4, left: 4 })
+        blur: true
+    }
+
+    // Panel.options clamps opacity/bg_alpha to 0.0..=1.0.
+    assert all[2].options.opacity == 1.0
+    assert all[2].options.bg_alpha == .Some(0.0)
+    assert all[2].options.layer == .Some(.Bottom)
+    assert all[2].options.exclusive_zone == .Ignore
+    assert all[2].options.inhibit_shortcuts
+    assert all[2].options.input_regions == .Some([r2])
+
+    // Default options stay untouched for backwards compatibility.
+    assert all[3].options == SurfaceOptions {}
+}
+
+test "Toplevel extended state and management actions popup-close behavior" {
+    let tl = Toplevel {
+        id: "win-1"
+        title: "Editor"
+        app: "hx"
+        focused: true
+        maximized: true
+        minimized: false
+        fullscreen: false
+        output: .Some("eDP-1")
+        workspace: .Some(2)
+    }
+    assert std.json.decode<Toplevel>(std.json.encode(tl))? == tl
+
+    // Backwards-compatible default fields.
+    let minimal = Toplevel { id: "win-2", title: "Term" }
+    assert !minimal.maximized && !minimal.minimized && !minimal.fullscreen
+    assert minimal.output is .None && minimal.workspace is .None
+
+    // FocusToplevel closes popup; the 5 management actions leave popup open.
+    assert Action.FocusToplevel { id: "win-1" }.closes_popup()
+    assert !Action.CloseToplevel { id: "win-1" }.closes_popup()
+    assert !Action.SetToplevelMinimized { id: "win-1", minimized: true }.closes_popup()
+    assert !Action.SetToplevelMaximized { id: "win-1", maximized: true }.closes_popup()
+    assert !Action.SetToplevelFullscreen { id: "win-1", fullscreen: true }.closes_popup()
+    assert !Action.MoveToplevelToWorkspace { id: "win-1", workspace: 3 }.closes_popup()
+}

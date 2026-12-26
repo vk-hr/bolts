@@ -95,9 +95,21 @@ pub fn Library.set_state(mut l: Library, state: bolts.State) -> bolts.boundary.R
 
 /// Sends what the user did on a surface, or its new size.
 pub fn Library.input(mut l: Library, surface: str, input: bolts.boundary.Input) -> bolts.boundary.Reply needs { Native } fails { Error } {
+    l.input_at(surface, input, 0)?
+}
+
+/// Sends an input event tagged with monotonic timestamp `now_ns` (nanoseconds) so opt-in
+/// animations start on the host's clock.
+pub fn Library.input_at(mut l: Library, surface: str, input: bolts.boundary.Input, now_ns: u64) -> bolts.boundary.Reply needs { Native } fails { Error } {
     if input is .Resize { .. } { l.remember(surface, input) }
-    let in = l.send(bolts.boundary.INPUT, std.json.encode(bolts.boundary.SurfaceInput { surface: surface.clone(), input: input.clone() }))?
+    let in = l.send(bolts.boundary.INPUT, std.json.encode(bolts.boundary.SurfaceInput { surface: surface.clone(), input: input.clone(), now_ns }))?
     l.reply(in.reply)?
+}
+
+/// Advances opt-in UI animations on `surface` (or all surfaces when `surface` is `""`) to `now_ns`
+/// without re-running `shell()`.
+pub fn Library.tick(mut l: Library, surface: str, now_ns: u64) -> bolts.boundary.Reply needs { Native } fails { Error } {
+    l.input_at(surface, .Tick { now_ns }, now_ns)?
 }
 
 /// Draws a surface. Without a surface of that name the frame is empty.

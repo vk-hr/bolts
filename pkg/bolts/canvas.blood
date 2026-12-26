@@ -9,6 +9,8 @@ priv const INSIDE: f32 = 8.0
 priv const FRAME: f32 = 6.0
 /// The key of what holds everything on a surface.
 priv const ROOT: str = "bar"
+/// Upper bound on opt-in transition duration (`Style.animate_ms`), in milliseconds.
+const MAX_ANIMATE_MS: u32 = 5_000
 
 /// How the widgets are arranged: in a bar along the top or bottom, in one along a side, or below each
 /// other in a popup or panel.
@@ -30,6 +32,8 @@ priv struct Look {
     scrolls: bool = false
     /// Inherited foreground color override from an enclosing styled container.
     fg_override: Option<bolts.settings.Color> = .None
+    /// Root background alpha (`0.0..=1.0`; defaults to `0.75` when `blur` is enabled, else `1.0`).
+    bg_alpha: f32 = 1.0
     hits: Vec<u32> = []
 }
 
@@ -79,6 +83,10 @@ struct Canvas {
     priv highlighted: Option<u32> = .None
     /// Active motion preference (`.Instant` unless an item opts in via `style.animate_ms > 0`).
     priv motion: ui.MotionPref = .Instant
+    /// Root background alpha derived from `SurfaceOptions`.
+    priv bg_alpha: f32 = 1.0
+    /// Last monotonic clock timestamp (ns) synchronized with `scene`.
+    priv clock_ns: u64 = 0
 }
 
 priv fn has_animation(items: Vec<Item>) -> bool {
@@ -105,9 +113,75 @@ fn Canvas.rect_of_key(c: Canvas, key: str) -> Option<ui.Rect> { c.scene.rect_of(
 fn Canvas.update_headless(mut c: Canvas) {
     if !c.scene.wants_frame_now() { return }
     c.changed = true
-    let look = Look { items: c.look.items.clone(), theme: c.look.theme.clone(), way: c.look.way, width: c.width, highlighted: c.highlighted, scrolls: c.look.scrolls }
+    let look = Look { items: c.look.items.clone(), theme: c.look.theme.clone(), way: c.look.way, width: c.width, highlighted: c.highlighted, scrolls: c.look.scrolls, bg_alpha: c.bg_alpha }
     let _ = c.scene.step_with(look, mut c.encoder, ui.TestText.default_fractional(), lay_out)
 }
+
+fn Canvas.tick_headless(mut c: Canvas, now_ns: u64) -> bool {
+    if now_ns == 0 { return false }
+    if c.clock_ns == 0 {
+        c.scene.rebase_clock(now_ns)
+        c.clock_ns = now_ns
+    } else if now_ns > c.clock_ns {
+        c.clock_ns = now_ns
+    }
+    let _ = c.send(.Tick { now_ns: c.clock_ns })
+    if !c.scene.wants_frame_now() { return false }
+    c.update_headless()
+    true
+}
+
+priv fn root_bg_alpha(options: bolts.SurfaceOptions) -> f32 {
+    let raw = match options.bg_alpha {
+        .Some(a) => a
+        .None => if options.blur { 0.75 } else { 1.0 }
+    }
+    if !std.f32.is_finite(raw) { 1.0 }
+    else if raw < 0.0 { 0.0 }
+    else if raw > 1.0 { 1.0 }
+    else { raw }
+}
+
+fn Canvas.set_options(mut c: Canvas, options: bolts.SurfaceOptions) {
+    let alpha = root_bg_alpha(options)
+    if c.bg_alpha == alpha { return }
+    c.bg_alpha = alpha
+    c.look.bg_alpha = alpha
+    c.lay_out_again()
+}
+
+/// Synchronizes the scene's monotonic clock to `now_ns` (nanoseconds).
+/// Anchors springs created at `t = 0` onto the first non-zero timestamp and advances the clock
+/// without triggering a redraw when idle.
+fn Canvas.sync_clock(mut c: Canvas, now_ns: u64) {
+    if now_ns == 0 || now_ns <= c.clock_ns { return }
+    if c.clock_ns == 0 {
+        c.scene.rebase_clock(now_ns)
+        c.clock_ns = now_ns
+    } else {
+        c.clock_ns = now_ns
+        let _ = c.send(.Tick { now_ns })
+    }
+}
+
+/// Advances opt-in animations to `now_ns` (nanoseconds) and re-encodes if a frame is needed,
+/// without re-running the user's `shell()`. Returns whether a new frame was rendered.
+fn Canvas.tick(mut c: Canvas, host: u64, now_ns: u64) -> bool needs { ui.WindowHost } {
+    if now_ns == 0 { return false }
+    if c.clock_ns == 0 {
+        c.scene.rebase_clock(now_ns)
+        c.clock_ns = now_ns
+    } else if now_ns > c.clock_ns {
+        c.clock_ns = now_ns
+    }
+    let _ = c.send(.Tick { now_ns: c.clock_ns })
+    if !c.scene.wants_frame_now() { return false }
+    c.update(host)
+    true
+}
+
+/// Whether this surface currently has active opt-in animations or pending frames needing a tick.
+fn Canvas.is_animating(c: Canvas) -> bool { c.scene.wants_frame_now() }
 
 fn Canvas.input_headless(mut c: Canvas, input: Input) -> Vec<Click> {
     c.update_headless()
@@ -175,7 +249,7 @@ fn Canvas.fit(mut c: Canvas, host: u64, width: Option<u32>, most: Extent) needs 
     if c.found_for == .Some((width, most)) { return }
     let scene = ui.Scene.open<u32>(64, most.width.to_f32(), ENDLESS)
     scene.prefer(.Instant)
-    let look = Look { items: c.look.items.clone(), theme: c.look.theme.clone(), way: c.look.way, width: (width ?? most.width).to_f32(), highlighted: c.highlighted, measuring: .Some(width) }
+    let look = Look { items: c.look.items.clone(), theme: c.look.theme.clone(), way: c.look.way, width: (width ?? most.width).to_f32(), highlighted: c.highlighted, measuring: .Some(width), bg_alpha: c.bg_alpha }
     let nowhere = Encoder { frame: ui.engine.FrameBuffers.empty() }
     let _ = scene.step_host_text_with(look, mut nowhere, c.text(host), lay_out)
     let size = scene.rect_of(ui.key("room").child(ROOT)) ?? ui.Rect.zero()
@@ -220,7 +294,7 @@ fn Canvas.update(mut c: Canvas, host: u64) needs { ui.WindowHost } {
     if !c.scene.wants_frame_now() { return }
     c.changed = true
     let text = c.text(host)
-    let cut = Look { items: if c.look.way is .Sheet { c.look.items.clone() } else { cut_titles(c.look, host, c.width) }, theme: c.look.theme.clone(), way: c.look.way, width: c.width, highlighted: c.highlighted, scrolls: c.look.scrolls }
+    let cut = Look { items: if c.look.way is .Sheet { c.look.items.clone() } else { cut_titles(c.look, host, c.width) }, theme: c.look.theme.clone(), way: c.look.way, width: c.width, highlighted: c.highlighted, scrolls: c.look.scrolls, bg_alpha: c.bg_alpha }
     let _ = c.scene.step_host_text_with(cut, mut c.encoder, text, lay_out)
 }
 
@@ -267,7 +341,7 @@ fn Canvas.input(mut c: Canvas, host: u64, input: Input) -> Vec<Click> needs { ui
             c.set_size(width.to_f32(), height.to_f32())
             []
         }
-        .Io { .. } => []
+        .Io { .. } | .Tick { .. } => []
     }
 }
 
@@ -306,6 +380,7 @@ priv fn on_hit(mut l: Look, move target: u32, move cmds: ui.Cmds<u32>) -> ui.Cmd
 }
 
 priv fn color(c: bolts.settings.Color) -> ui.Color { ui.Color.srgb(c.red, c.green, c.blue, 1.0) }
+priv fn color_alpha(c: bolts.settings.Color, alpha: f32) -> ui.Color { ui.Color.srgb(c.red, c.green, c.blue, alpha) }
 
 priv fn tone_color(tone: bolts.Tone, theme: bolts.settings.Theme) -> ui.Color {
     color(match tone { .Normal => theme.fg(), .Muted => theme.muted(), .Accent => theme.accent(), .Urgent => theme.urgent() })
@@ -336,7 +411,7 @@ priv fn style(kind: Kind, theme: bolts.settings.Theme) -> ui.Style {
 priv fn lay_out(l: Look, mut v: ui.View<u32>) {
     if l.way is .Sheet { return lay_out_sheet(l, mut v) }
     let pad = if l.way is .Upright { ui.Insets.xy(0.0, SIDE) } else { ui.Insets.xy(SIDE, 0.0) }
-    let bar = v.style(ui.Style { bg: .Some(color(l.theme.bg())), pad })
+    let bar = v.style(ui.Style { bg: .Some(color_alpha(l.theme.bg(), l.bg_alpha)), pad })
     let box = ui.Box { style: bar, w: .Fill, h: .Fill, align: .Center, gap: GAP }
     if l.way is .Upright { v.col(ROOT, box) { mut v => put(l.items, l, mut v) } } else { v.row(ROOT, box) { mut v => put(l.items, l, mut v) } }
 }
@@ -344,7 +419,7 @@ priv fn lay_out(l: Look, mut v: ui.View<u32>) {
 /// A popup or panel: a frame with round corners.
 priv fn lay_out_sheet(l: Look, mut v: ui.View<u32>) {
     let frame = v.style(ui.Style {
-        bg: .Some(color(l.theme.bg())), pad: ui.Insets.all(FRAME), radius: 10.0
+        bg: .Some(color_alpha(l.theme.bg(), l.bg_alpha)), pad: ui.Insets.all(FRAME), radius: 10.0
         border: .Some(color(l.theme.colors[2])), border_w: 1.0
     })
     let box = ui.Box { style: frame, w: .Fill, h: .Fill, gap: 2.0 }
@@ -369,7 +444,8 @@ priv fn apply_style(base: ui.Style, over: Option<bolts.Style>) -> ui.Style {
     let bg: Option<ui.Color> = if st.bg is .Some(c) { .Some(color(c)) } else { base.bg }
     let fg: Option<ui.Color> = if st.fg is .Some(c) { .Some(color(c)) } else { base.color }
     let (animate, transition) = if st.animate_ms > 0 {
-        (true, ui.Transition.Curve(ui.motion.Spring { duration: st.animate_ms.to_f32() / 1000.0, bounce: 0.0 }))
+        let ms = std.num.min(st.animate_ms, MAX_ANIMATE_MS)
+        (true, ui.Transition.Curve(ui.motion.Spring { duration: ms.to_f32() / 1000.0, bounce: 0.0 }))
     } else {
         (base.animate, base.transition)
     }

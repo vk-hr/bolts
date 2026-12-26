@@ -7,7 +7,7 @@ namespace bolts.boundary
 @derive(Copy)
 priv struct Handles { host: u64, config: u64, kept: u64 }
 
-priv struct Config<My, Msg> {
+struct Config<My, Msg> {
     state: bolts.State
     my: My
     /// The open popups, each after the one it belongs to.
@@ -30,6 +30,8 @@ priv struct Config<My, Msg> {
     drawn: Vec<Drawn<Msg>>
     /// One for each of `drawn`.
     canvases: Vec<Canvas>
+    /// Latest monotonic timestamp (ns) received from the host, to seed newly opened canvases.
+    last_now_ns: u64 = 0
 }
 
 /// The `State` of a config that has none.
@@ -74,6 +76,22 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
     let at = handles(handle)
     let e = std.json.decode_bytes<SurfaceInput>(bytes) catch { std.json.Bad { .. } => broken() }
     let c = std.hot.box_take<Config<My, Msg>>(at.config)
+    if e.now_ns > c.last_now_ns { c.last_now_ns = e.now_ns }
+    if e.input is .Tick { now_ns } {
+        let t = if now_ns > 0 { now_ns } else { e.now_ns }
+        if t > c.last_now_ns { c.last_now_ns = t }
+        if e.surface.is_empty() {
+            for canvas in mut c.canvases { let _ = canvas.tick(at.host, t) }
+        } else if c.drawn.find_index({ d => d.id == e.surface }) is .Some(i) {
+            let _ = c.canvases[i].tick(at.host, t)
+        }
+        c.answer(host_of(at), ctx, [], [], [])
+        std.hot.box_put<Config<My, Msg>>(at.config, move c)
+        return
+    }
+    if e.now_ns > 0 {
+        for canvas in mut c.canvases { canvas.sync_clock(e.now_ns) }
+    }
     let cmds = bolts.Cmds.new<Msg>()
     let sent = false
     let dirty = false
@@ -333,10 +351,16 @@ priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, dr
                 let _ = ids.remove(i) catch { NotFound => broken<str>() }
                 let canvas = old.remove(i) catch { NotFound => broken<Canvas>() }
                 canvas.show(d.items, c.state.theme)
+                canvas.set_options(d.options)
                 if way != .Sheet || d.shape is .Background { .. } { canvas.suggest(width, height) }
                 c.canvases.push(move canvas)
             }
-            .None => c.canvases.push(Canvas.open(d.items, c.state.theme, way, width, height))
+            .None => {
+                let canvas = Canvas.open(d.items, c.state.theme, way, width, height)
+                canvas.set_options(d.options)
+                if c.last_now_ns > 0 { canvas.sync_clock(c.last_now_ns) }
+                c.canvases.push(move canvas)
+            }
         }
     }
     c.drawn = move all
@@ -349,7 +373,7 @@ priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, dr
     c.settle(host)
 }
 
-priv fn Config.build_surfaces<My: std.Clone, Msg>(mut c: Config<My, Msg>, draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) -> Vec<Drawn<Msg>> {
+fn Config.build_surfaces<My: std.Clone, Msg>(mut c: Config<My, Msg>, draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) -> Vec<Drawn<Msg>> {
     let shell = bolts.Shell.new_with<Msg>(c.state, c.open, c.overlays, c.fields, c.focused_field)
     // Copies, because Blood would take what comes back for a view of what it was given.
     draw(c.state.clone(), c.my.clone(), mut shell)
@@ -601,6 +625,8 @@ priv fn Config.button<My, Msg>(c: Config<My, Msg>, p: u64, id: str, side: bolts.
 
 priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move actions: Vec<bolts.Action>, move io: Vec<bolts.IoCmd>, move reset: Vec<str>) needs { Calls } {
     let surfaces: Vec<Surface> = []
+    let previews: Vec<bolts.PreviewRequest> = []
+    let has_animations = false
     for i in 0..c.drawn.len() {
         let Extent { width, height } = c.canvases[i].wanted()
         let place: Place = match c.drawn[i].shape {
@@ -621,10 +647,31 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
             .Window { .. } => .OnDemand
             .Panel { .. } | .Popup { .. } => if has_text_field(c.drawn[i].targets) { .OnDemand } else { .None }
         }
-        surfaces.push(Surface { id: c.drawn[i].id.clone(), output: c.drawn[i].output.clone(), place, redraw: c.canvases[i].needs_drawing(), keyboard })
+        let animating = c.canvases[i].is_animating()
+        if animating { has_animations = true }
+        for req in c.drawn[i].previews { add_preview_request(mut previews, req) }
+        surfaces.push(Surface {
+            id: c.drawn[i].id.clone(), output: c.drawn[i].output.clone(), place
+            redraw: c.canvases[i].needs_drawing(), keyboard
+            options: c.drawn[i].options.clone(), animating
+        })
     }
     let text_input = if c.focused_field is .Some(fid) { any_has_field(c.drawn, fid) } else { false }
-    Calls.reply(host.reply, ctx, std.json.encode(Reply { surfaces, actions: move actions, menus: c.menus(), reset: move reset, text_input, io: move io }))
+    Calls.reply(host.reply, ctx, std.json.encode(Reply {
+        surfaces, actions: move actions, menus: c.menus(), reset: move reset, text_input, io: move io, previews, has_animations
+    }))
+}
+
+fn add_preview_request(mut out: Vec<bolts.PreviewRequest>, req: bolts.PreviewRequest) {
+    for existing in mut out {
+        if existing.target == req.target {
+            existing.width = std.num.max(existing.width, req.width)
+            existing.height = std.num.max(existing.height, req.height)
+            existing.max_fps = std.num.max(existing.max_fps, req.max_fps)
+            return
+        }
+    }
+    out.push(req.clone())
 }
 
 priv fn Config.has_open_popup_child<My, Msg>(c: Config<My, Msg>, bar_id: str) -> bool {

@@ -255,8 +255,8 @@ fn wanted(surfaces: Vec<bolts.boundary.Surface>, problems: u64, s: bolts.State) 
     for x in surfaces {
         out.push(bolts.windows.Surface {
             id: x.id.clone(), output: x.output.clone(), place: same_place(x.place, surfaces)
-            transparent: !(x.place is .Bar { .. }), keyboard: same_keyboard(x.keyboard)
-            opacity: x.opacity, pass_through: x.pass_through, inhibit_shortcuts: x.inhibit_shortcuts
+            transparent: !(x.place is .Bar { .. }) || x.options.blur || x.options.bg_alpha is .Some(_), keyboard: same_keyboard(x.keyboard)
+            opacity: x.options.opacity, pass_through: x.options.pass_through, inhibit_shortcuts: x.options.inhibit_shortcuts
         })
     }
     if problems == 0 { return out }

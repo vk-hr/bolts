@@ -42,6 +42,42 @@ pub fn short(text: str, most: u64) -> str {
 
 // --- Bars ---
 
+/// Replaces all surface options on this bar at once.
+pub fn Bar.options<Msg>(mut b: Bar<Msg>, options: SurfaceOptions) { b.sheet.set_options(options) }
+
+/// Sets whole-surface opacity (`0.0..=1.0`, `wp_alpha_modifier_v1`).
+pub fn Bar.opacity<Msg>(mut b: Bar<Msg>, opacity: f32) { b.sheet.set_opacity(opacity) }
+
+/// Makes the whole bar click-through when `enabled` is true.
+pub fn Bar.pass_through<Msg>(mut b: Bar<Msg>, enabled: bool) { b.sheet.options.pass_through = enabled }
+
+/// Restricts pointer input to `regions` in surface-local logical pixels.
+pub fn Bar.input_mask<Msg>(mut b: Bar<Msg>, regions: Vec<Rect>) { b.sheet.options.input_regions = .Some(regions.clone()) }
+
+/// Inhibits compositor keyboard shortcuts while this surface is focused.
+pub fn Bar.inhibit_shortcuts<Msg>(mut b: Bar<Msg>, enabled: bool) { b.sheet.options.inhibit_shortcuts = enabled }
+
+/// Overrides the layer-shell layer for this bar.
+pub fn Bar.layer<Msg>(mut b: Bar<Msg>, layer: Layer) { b.sheet.options.layer = .Some(layer) }
+
+/// Sets layer-shell margins around this bar.
+pub fn Bar.margins<Msg>(mut b: Bar<Msg>, margins: Margins) { b.sheet.options.margins = .Some(margins) }
+
+/// Controls how this bar reserves exclusive screen space.
+pub fn Bar.exclusive_zone<Msg>(mut b: Bar<Msg>, zone: ExclusiveZone) { b.sheet.options.exclusive_zone = zone }
+
+/// Requests compositor background blur behind this bar where advertised.
+pub fn Bar.blur<Msg>(mut b: Bar<Msg>, enabled: bool) { b.sheet.options.blur = enabled }
+
+/// Requests compositor background blur limited to `regions` in surface-local logical pixels.
+pub fn Bar.blur_region<Msg>(mut b: Bar<Msg>, regions: Vec<Rect>) {
+    b.sheet.options.blur = true
+    b.sheet.options.blur_regions = .Some(regions.clone())
+}
+
+/// Overrides root background alpha (`0.0..=1.0`; defaults to `0.75` with `blur`, else `1.0`).
+pub fn Bar.bg_alpha<Msg>(mut b: Bar<Msg>, alpha: f32) { b.sheet.set_bg_alpha(alpha) }
+
 /// Text on one line.
 pub fn Bar.text<Msg, L: Labelled>(mut b: Bar<Msg>, text: L) {
     let l = Labelled.label(text)
@@ -137,6 +173,42 @@ pub fn Bar.title<Msg>(mut b: Bar<Msg>) {
 
 // --- Popups and panels ---
 
+/// Replaces all surface options on this panel, popup, overlay, background, or window at once.
+pub fn Panel.options<Msg>(mut p: Panel<Msg>, options: SurfaceOptions) { p.sheet.set_options(options) }
+
+/// Sets whole-surface opacity (`0.0..=1.0`, `wp_alpha_modifier_v1`).
+pub fn Panel.opacity<Msg>(mut p: Panel<Msg>, opacity: f32) { p.sheet.set_opacity(opacity) }
+
+/// Makes the whole surface click-through when `enabled` is true.
+pub fn Panel.pass_through<Msg>(mut p: Panel<Msg>, enabled: bool) { p.sheet.options.pass_through = enabled }
+
+/// Restricts pointer input to `regions` in surface-local logical pixels.
+pub fn Panel.input_mask<Msg>(mut p: Panel<Msg>, regions: Vec<Rect>) { p.sheet.options.input_regions = .Some(regions.clone()) }
+
+/// Inhibits compositor keyboard shortcuts while this surface is focused.
+pub fn Panel.inhibit_shortcuts<Msg>(mut p: Panel<Msg>, enabled: bool) { p.sheet.options.inhibit_shortcuts = enabled }
+
+/// Overrides the layer-shell layer for this surface.
+pub fn Panel.layer<Msg>(mut p: Panel<Msg>, layer: Layer) { p.sheet.options.layer = .Some(layer) }
+
+/// Sets layer-shell margins around this surface.
+pub fn Panel.margins<Msg>(mut p: Panel<Msg>, margins: Margins) { p.sheet.options.margins = .Some(margins) }
+
+/// Controls how this surface reserves exclusive screen space.
+pub fn Panel.exclusive_zone<Msg>(mut p: Panel<Msg>, zone: ExclusiveZone) { p.sheet.options.exclusive_zone = zone }
+
+/// Requests compositor background blur behind this surface where advertised.
+pub fn Panel.blur<Msg>(mut p: Panel<Msg>, enabled: bool) { p.sheet.options.blur = enabled }
+
+/// Requests compositor background blur limited to `regions` in surface-local logical pixels.
+pub fn Panel.blur_region<Msg>(mut p: Panel<Msg>, regions: Vec<Rect>) {
+    p.sheet.options.blur = true
+    p.sheet.options.blur_regions = .Some(regions.clone())
+}
+
+/// Overrides root background alpha (`0.0..=1.0`; defaults to `0.75` with `blur`, else `1.0`).
+pub fn Panel.bg_alpha<Msg>(mut p: Panel<Msg>, alpha: f32) { p.sheet.set_bg_alpha(alpha) }
+
 /// Text that continues on the next line where it doesn't fit.
 pub fn Panel.text<Msg, L: Labelled>(mut p: Panel<Msg>, text: L) {
     let l = Labelled.label(text)
@@ -204,6 +276,21 @@ pub fn Panel.styled<Msg>(mut p: Panel<Msg>, id: str, style: Style, body: |mut Pa
 pub fn Panel.preview<Msg>(mut p: Panel<Msg>, id: str, width: u32, height: u32, picture: Picture) {
     let key = p.sheet.named_key(id)
     p.sheet.put(key, Label { picture }, .Preview { width, height }, .None)
+}
+
+/// A live compositor preview (`width` × `height` logical pixels) for `target` at up to 15 FPS.
+/// Looks up the latest captured frame from [[State.previews]] and registers a [[PreviewRequest]]
+/// while this surface is visible.
+pub fn Panel.live_preview<Msg>(mut p: Panel<Msg>, id: str, target: PreviewTarget, width: u32, height: u32) {
+    p.live_preview_fps(id, target, width, height, 15)
+}
+
+/// Like [[Panel.live_preview]], with an explicit maximum capture frame rate (`max_fps`).
+pub fn Panel.live_preview_fps<Msg>(mut p: Panel<Msg>, id: str, target: PreviewTarget, width: u32, height: u32, max_fps: u32) {
+    let pic = p.sheet.known.preview_for(target)
+    p.sheet.previews.push(PreviewRequest { target: target.clone(), width, height, max_fps })
+    let key = p.sheet.named_key(id)
+    p.sheet.put(key, Label { picture: pic }, .Preview { width, height }, .None)
 }
 
 /// A notification with its picture and buttons. Its edge says how urgent it is. A click on it does
@@ -378,6 +465,8 @@ pub fn Action.closes_popup(a: Action) -> bool {
         | .PairBluetooth { .. } | .RemoveBluetooth { .. } | .RespondBluetooth { .. }
         | .SetBrightness { .. } | .StepBrightness { .. } | .ClearClipboard | .RespondPolkit { .. }
         | .SetIdleInhibit { .. } | .ToggleIdleInhibit | .SetPowerProfile { .. }
+        | .CloseToplevel { .. } | .SetToplevelMinimized { .. } | .SetToplevelMaximized { .. }
+        | .SetToplevelFullscreen { .. } | .MoveToplevelToWorkspace { .. }
         | .CreateAudioLink { .. } | .RemoveAudioLink { .. } | .Emit { .. } => false
         .FocusWorkspace { .. } | .Spawn { .. } | .OpenNotification { .. } | .ChooseNotification { .. }
         | .ActivateTray { .. } | .ChooseMenu { .. } | .LaunchApp { .. } | .CopyClipboard { .. } | .ToggleOverlay { .. } | .Lock
@@ -395,6 +484,7 @@ struct Known {
     tray: Vec<TrayItem> = []
     toasts: Vec<Notification> = []
     osd: Option<Osd> = .None
+    previews: Vec<Preview> = []
     open: Vec<str> = []
     overlays: Vec<str> = []
     fields: Map<str, bolts.boundary.FieldState>
@@ -403,6 +493,13 @@ struct Known {
 
 priv fn Known.empty() -> Known { Known { fields: Map.new() } }
 impl std.Default for Known { fn default() -> Known { Known.empty() } }
+
+priv fn Known.preview_for(k: Known, target: PreviewTarget) -> Picture {
+    for p in k.previews {
+        if p.target == target { return p.picture }
+    }
+    Picture {}
+}
 
 /// A surface while the config describes it.
 struct Sheet<Msg> {
@@ -413,6 +510,10 @@ struct Sheet<Msg> {
     side: Edge
     /// From [[Panel.width]].
     width: Option<u32> = .None
+    /// Surface-level compositor and rendering options.
+    options: SurfaceOptions = SurfaceOptions {}
+    /// Live preview targets requested by widgets on this surface.
+    previews: Vec<PreviewRequest> = []
     /// Before the keys of its widgets.
     prefix: str = ""
     /// How many widgets have such a key. Not the number of items, because workspaces come and go.
@@ -426,6 +527,26 @@ struct Sheet<Msg> {
 
 fn Sheet.new<Msg>(move known: Known, id: str, output: str, side: Edge) -> Sheet<Msg> {
     Sheet<Msg> { known: move known, id: id.clone(), output: output.clone(), side, targets: [], popups: [] }
+}
+
+priv fn clamp01(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { 1.0 }
+    else if v < 0.0 { 0.0 }
+    else if v > 1.0 { 1.0 }
+    else { v }
+}
+
+priv fn Sheet.set_options<Msg>(mut s: Sheet<Msg>, options: SurfaceOptions) {
+    let bg_alpha: Option<f32> = if options.bg_alpha is .Some(a) { .Some(clamp01(a)) } else { .None }
+    s.options = SurfaceOptions { opacity: clamp01(options.opacity), bg_alpha, ..options.clone() }
+}
+
+priv fn Sheet.set_opacity<Msg>(mut s: Sheet<Msg>, opacity: f32) {
+    s.options.opacity = clamp01(opacity)
+}
+
+priv fn Sheet.set_bg_alpha<Msg>(mut s: Sheet<Msg>, alpha: f32) {
+    s.options.bg_alpha = .Some(clamp01(alpha))
 }
 
 /// For a widget that is known by its place among the others.
@@ -457,10 +578,11 @@ fn Sheet.join<Msg>(mut s: Sheet<Msg>, key: str, kind: bolts.boundary.Kind, targe
 }
 
 priv fn Sheet.join_styled<Msg>(mut s: Sheet<Msg>, key: str, kind: bolts.boundary.Kind, target: Option<u32>, style: Option<Style>, move part: Sheet<Msg>) {
-    let Sheet { known, items, targets, popups, .. } = move part
+    let Sheet { known, items, targets, popups, previews, .. } = move part
     s.known = move known
     s.targets.append_move(move targets)
     s.popups.append_move(move popups)
+    s.previews.append_move(move previews)
     s.items.push(bolts.boundary.Item { key: key.clone(), label: Label {}, kind, target, items: move items, style })
 }
 
@@ -517,13 +639,13 @@ priv fn Sheet.text_field<Msg>(mut s: Sheet<Msg>, id: str, placeholder: str, pass
 priv fn Sheet.popup_part<Msg>(mut s: Sheet<Msg>, key: str) -> Sheet<Msg> { Sheet.new<Msg>(std.mem.take(mut s.known), "${s.id}/$key", s.output, .Right) }
 
 priv fn Sheet.join_popup<Msg>(mut s: Sheet<Msg>, key: str, label: Label, move click: Option<Action>, move opened: Option<Action>, move inside: Sheet<Msg>) {
-    let Sheet { known, id, items, targets, popups, width, .. } = move inside
+    let Sheet { known, id, items, targets, popups, width, options, previews, .. } = move inside
     s.known = move known
     let shown = Label { text: one_line(label.text), ..label.clone() }
     let open = s.known.open.any({ o => o == id })
     s.put(key, shown, .Popup { open }, if label.enabled { .Some(.Popup { id: id.clone(), click: move click, opened: move opened }) } else { .None })
     if !label.enabled { return }
-    s.popups.push(bolts.boundary.Drawn<Msg> { id: move id, output: s.output.clone(), shape: .Popup { parent: s.id.clone(), side: s.side, width }, items: move items, targets: move targets })
+    s.popups.push(bolts.boundary.Drawn<Msg> { id: move id, output: s.output.clone(), shape: .Popup { parent: s.id.clone(), side: s.side, width }, items: move items, targets: move targets, options: move options, previews: move previews })
     s.popups.append_move(move popups)
 }
 

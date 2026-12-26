@@ -201,3 +201,107 @@ test "Canvas enables transitions only when an item opts in via style.animate_ms 
     c.show(static_items, s.theme)
     assert c.motion_pref() == .Instant
 }
+
+priv fn root_quad_alpha(c: Canvas) -> f32 {
+    c.with_frame { frame =>
+        assert !frame.quads.is_empty()
+        std.simd.f16x4.to_array(frame.quads[0].fill)[3].to_f32()
+    }
+}
+
+priv fn anim_card_items(s: bolts.State, bg: bolts.settings.Color, radius: f32, ms: u32) -> Vec<Item> {
+    let v = bolts.Shell.new<()>(s, [])
+    v.panel("anim", s.primary(), .TopRight, 240) { mut p =>
+        p.styled("card", bolts.Style { pad: .Some(8.0), radius: .Some(radius), bg: .Some(bg), animate_ms: ms }) { mut inner =>
+            inner.text("Box")
+        }
+    }
+    v.into_surfaces()[0].items.clone()
+}
+
+test "Canvas applies bg_alpha (default 1.0, blur default 0.75, explicit override) to root background" {
+    let s = rich_test_state()
+    let v = bolts.Shell.new<()>(s, [])
+    v.panel("p", s.primary(), .TopRight, 240) { mut p => p.text("Hello") }
+    let items = v.into_surfaces()[0].items
+
+    let c = Canvas.open(items, s.theme, .Sheet, 240, 120)
+    c.update_headless()
+    assert std.f32.abs(root_quad_alpha(c) - 1.0) < 0.02
+
+    // Enabling blur without explicit bg_alpha uses 0.75.
+    c.set_options(bolts.SurfaceOptions { blur: true })
+    c.update_headless()
+    assert std.f32.abs(root_quad_alpha(c) - 0.75) < 0.02
+
+    // Explicit bg_alpha overrides blur default.
+    c.set_options(bolts.SurfaceOptions { blur: true, bg_alpha: .Some(0.4) })
+    c.update_headless()
+    assert std.f32.abs(root_quad_alpha(c) - 0.4) < 0.02
+
+    // Works on bars (`.Along`) too.
+    let vb = bolts.Shell.new<()>(s, [])
+    vb.bar(s.primary(), .Top, 32) { mut b => b.text("Bar") }
+    let cb = Canvas.open(vb.into_surfaces()[0].items, s.theme, .Along, 400, 32)
+    cb.set_options(bolts.SurfaceOptions { blur: true })
+    cb.update_headless()
+    assert std.f32.abs(root_quad_alpha(cb) - 0.75) < 0.02
+}
+
+test "Canvas tick drives opt-in animation to completion and settles is_animating to false" {
+    let s = rich_test_state()
+    let red = bolts.settings.Color { red: 220, green: 40, blue: 40 }
+    let blue = bolts.settings.Color { red: 40, green: 100, blue: 220 }
+
+    let c = Canvas.open(anim_card_items(s, red, 4.0, 150), s.theme, .Sheet, 240, 120)
+    let t: u64 = 10_000_000_000
+    c.sync_clock(t)
+    c.update_headless()
+    // Initial settled frame should not keep animating.
+    assert !c.is_animating()
+    assert !c.tick_headless(t + 16_000_000)
+
+    // Change bg and radius with animate_ms > 0 -> spring starts animating.
+    t += 50_000_000
+    c.sync_clock(t)
+    c.show(anim_card_items(s, blue, 16.0, 150), s.theme)
+    c.update_headless()
+    assert c.is_animating()
+
+    // Early tick advances the animation and stays active.
+    t += 30_000_000
+    assert c.tick_headless(t)
+    assert c.is_animating()
+
+    // Stepping forward settles the animation cleanly back to idle (0% CPU).
+    let settled = false
+    for _ in 0..80 {
+        t += 50_000_000
+        let _ = c.tick_headless(t)
+        if !c.is_animating() {
+            settled = true
+            break
+        }
+    }
+    assert settled
+    // Once settled, subsequent ticks do no work.
+    assert !c.tick_headless(t + 16_000_000)
+    assert !c.is_animating()
+
+    // Huge animate_ms values are capped at MAX_ANIMATE_MS (5_000 ms) and still settle cleanly.
+    t += 100_000_000
+    c.sync_clock(t)
+    c.show(anim_card_items(s, red, 4.0, 999_999), s.theme)
+    c.update_headless()
+    assert c.is_animating()
+    let capped_settled = false
+    for _ in 0..60 {
+        t += 500_000_000
+        let _ = c.tick_headless(t)
+        if !c.is_animating() {
+            capped_settled = true
+            break
+        }
+    }
+    assert capped_settled
+}
