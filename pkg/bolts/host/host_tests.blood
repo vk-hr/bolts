@@ -180,3 +180,309 @@ test "niri may be missing, leave, come back and answer" {
         assert l.asked.len() == 1
     }
 }
+
+test "wanted translates all SurfaceOptions fields, animating, and bar transparency" {
+    let s = bolts.State {
+        outputs: [bolts.Output { name: "DP-1", width: 1920, height: 1080 }]
+        clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default()
+    }
+    let r1 = bolts.Rect { x: 4, y: 8, width: 100, height: 24 }
+    let r2 = bolts.Rect { x: 10, y: 12, width: 50, height: 20 }
+    let w1 = bolts.windows.Rect { x: 4, y: 8, width: 100, height: 24 }
+    let w2 = bolts.windows.Rect { x: 10, y: 12, width: 50, height: 20 }
+
+    // Default bar: opaque, Full input mask, Off blur, Auto exclusive zone, not animating.
+    let plain_bar = bolts.boundary.Surface {
+        id: "bar-plain", output: "DP-1", place: .Bar { edge: .Top, size: 32 }, redraw: false
+    }
+    // Bar with bg_alpha = 1.0 stays opaque.
+    let opaque_bar = bolts.boundary.Surface {
+        id: "bar-opaque", output: "DP-1", place: .Bar { edge: .Top, size: 32 }, redraw: false
+        options: bolts.SurfaceOptions { bg_alpha: .Some(1.0) }
+    }
+    // Bar with bg_alpha < 1.0 becomes transparent, plus full layer/margins/exclusive_zone/input_regions/blur_regions/animating.
+    let rich_bar = bolts.boundary.Surface {
+        id: "bar-rich", output: "DP-1", place: .Bar { edge: .Bottom, size: 40 }, redraw: false
+        options: bolts.SurfaceOptions {
+            opacity: 0.85
+            pass_through: false
+            input_regions: .Some([r1])
+            inhibit_shortcuts: true
+            layer: .Some(.Overlay)
+            margins: .Some(bolts.Margins { top: 2, right: 6, bottom: 4, left: 8 })
+            exclusive_zone: .Size { pixels: 48 }
+            blur: true
+            blur_regions: .Some([r2])
+            bg_alpha: .Some(0.7)
+        }
+        animating: true
+    }
+    // Bar with blur=true (no regions) and pass_through=true (overrides input_regions -> Empty).
+    let blur_pass_bar = bolts.boundary.Surface {
+        id: "bar-blur", output: "DP-1", place: .Bar { edge: .Top, size: 28 }, redraw: false
+        options: bolts.SurfaceOptions {
+            pass_through: true
+            input_regions: .Some([r1])
+            layer: .Some(.Bottom)
+            exclusive_zone: .Ignore
+            blur: true
+        }
+    }
+    // Panel: always transparent, ExclusiveZone.None, blur_regions ignored when blur=false.
+    let panel_surf = bolts.boundary.Surface {
+        id: "panel-1", output: "DP-1", place: .Panel { corner: .TopRight, width: 300, height: 200 }, redraw: false
+        options: bolts.SurfaceOptions {
+            layer: .Some(.Background)
+            exclusive_zone: .None
+            blur: false
+            blur_regions: .Some([r2])
+            bg_alpha: .Some(1.0)
+        }
+    }
+
+    let got = wanted([plain_bar, opaque_bar, rich_bar, blur_pass_bar, panel_surf], 0, s)
+    assert got.len() == 5
+
+    assert !got[0].transparent
+    assert got[0].layer == .None
+    assert got[0].margins == .None
+    assert got[0].exclusive_zone == .Auto
+    assert got[0].input_mask == .Some(.Full)
+    assert got[0].blur == .Off
+    assert !got[0].animating
+
+    assert !got[1].transparent
+
+    assert got[2].transparent
+    assert got[2].opacity == 0.85
+    assert !got[2].pass_through
+    assert got[2].input_mask == .Some(.Regions([w1]))
+    assert got[2].inhibit_shortcuts
+    assert got[2].layer == .Some(.Overlay)
+    assert got[2].margins == .Some(bolts.windows.Margins { top: 2, right: 6, bottom: 4, left: 8 })
+    assert got[2].exclusive_zone == .Size { pixels: 48 }
+    assert got[2].blur == .Regions([w2])
+    assert got[2].animating
+
+    assert got[3].transparent
+    assert got[3].pass_through
+    assert got[3].input_mask == .Some(.Empty)
+    assert got[3].layer == .Some(.Bottom)
+    assert got[3].exclusive_zone == .Ignore
+    assert got[3].blur == .Full
+
+    assert got[4].transparent
+    assert got[4].layer == .Some(.Background)
+    assert got[4].exclusive_zone == .None
+    assert got[4].blur == .Off
+}
+
+test "PreviewScheduler idle wake_at is None, diffs targets, caps at 8, and correlates WM IPC toplevels" {
+    let ps = PreviewScheduler.new()
+    let pics = bolts.services.Pictures.new()
+    let st = bolts.State {
+        toplevels: [
+            bolts.Toplevel { id: "niri:10", title: "Shell", app: "foot" }
+            bolts.Toplevel { id: "sway:20", title: "Shell", app: "foot" }
+            bolts.Toplevel { id: "hypr:0xabc", title: "Docs", app: "firefox" }
+        ]
+        clock: bolts.Clock { unix: 0, offset: 0 }
+        theme: bolts.settings.Theme.default()
+    }
+    let wm_tls: Vec<bolts.windows.WmToplevel> = [
+        bolts.windows.WmToplevel { id: "wlr:1", title: "Shell", app: "foot", ext_id: .Some("ext-foot-1") }
+        bolts.windows.WmToplevel { id: "wlr:2", title: "Shell", app: "foot", ext_id: .Some("ext-foot-2") }
+        bolts.windows.WmToplevel { id: "ext-ff", title: "Docs", app: "firefox" }
+    ]
+
+    // Idle scheduler never requests a timer wakeup.
+    assert ps.wake_at() == .None
+    assert ps.active_count() == 0
+
+    let ops: Vec<PreviewOp> = []
+    let reqs: Vec<bolts.PreviewRequest> = [
+        bolts.PreviewRequest { target: .Output { name: "DP-1" }, width: 320, height: 180, max_fps: 15 }
+        bolts.PreviewRequest { target: .Toplevel { id: "niri:10" }, width: 200, height: 150, max_fps: 10 }
+        bolts.PreviewRequest { target: .Toplevel { id: "sway:20" }, width: 200, height: 150, max_fps: 10 }
+        bolts.PreviewRequest { target: .Toplevel { id: "hypr:0xabc" }, width: 240, height: 160, max_fps: 20 }
+    ]
+    assert !ps.sync_with(reqs, 1_000_000_000, mut pics, mut st) { op => ops.push(op.clone()) }
+    assert ps.active_count() == 4
+    assert ps.wake_at() == .Some(1_000_000_000)
+    assert ops.is_empty()
+
+    // Tick starts output + correlated toplevels, disambiguating duplicate (app, title) windows.
+    let started: Vec<PreviewOp> = []
+    ps.tick_with(1_000_000_000, st.toplevels, wm_tls) { op => started.push(op.clone()); true }
+    assert started == [
+        PreviewOp.StartOutput { key: "DP-1", width: 320, height: 180 }
+        PreviewOp.StartToplevel { ext_id: "ext-foot-1", width: 200, height: 150 }
+        PreviewOp.StartToplevel { ext_id: "ext-foot-2", width: 200, height: 150 }
+        PreviewOp.StartToplevel { ext_id: "ext-ff", width: 240, height: 160 }
+    ]
+    // All active captures are in-flight -> no polling timer needed until compositor replies.
+    assert ps.wake_at() == .None
+
+    // Resizing an existing target cancels its capture session without unpinning its GPU slot.
+    let resize_ops: Vec<PreviewOp> = []
+    let resized: Vec<bolts.PreviewRequest> = [
+        bolts.PreviewRequest { target: .Output { name: "DP-1" }, width: 400, height: 225, max_fps: 15 }
+    ]
+    assert !ps.sync_with(resized, 2_000_000_000, mut pics, mut st) { op => resize_ops.push(op.clone()) }
+    assert ps.active_count() == 1
+    assert resize_ops.contains(.Cancel { key: "DP-1" })
+    assert resize_ops.contains(.Cancel { key: "ext-foot-1" })
+    assert resize_ops.contains(.Cancel { key: "ext-foot-2" })
+    assert resize_ops.contains(.Cancel { key: "ext-ff" })
+    // Only the 3 removed targets have their GPU picture removed (DP-1 keeps its pinned slot).
+    let removed_pics: u64 = 0
+    for op in resize_ops { if op is .RemovePicture { .. } { removed_pics += 1 } }
+    assert removed_pics == 3
+
+    // Capping at MAX_CAPTURE_JOBS (8): requesting 12 targets only activates 8.
+    let many: Vec<bolts.PreviewRequest> = [
+        bolts.PreviewRequest { target: .Output { name: "OUT-$i" }, width: 160, height: 90, max_fps: 15 }
+        for i in 0..12u64
+    ]
+    let _ = ps.sync_with(many, 3_000_000_000, mut pics, mut st) { _ => () }
+    assert ps.active_count() == MAX_PREVIEW_TARGETS
+    let _ = ps.clear_with(mut pics, mut st) { _ => () }
+    assert ps.active_count() == 0 && ps.wake_at() == .None
+}
+
+test "PreviewScheduler throttles retriggers to max_fps and uploads non-square RGBA in place" {
+    let ps = PreviewScheduler.new()
+    let pics = bolts.services.Pictures.new()
+    let st = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+
+    // Clamping checks: 0 -> 15, >30 -> 30, 1..=30 unchanged.
+    assert clamp_preview_fps(0) == 15
+    assert clamp_preview_fps(1) == 1
+    assert clamp_preview_fps(10) == 10
+    assert clamp_preview_fps(30) == 30
+    assert clamp_preview_fps(120) == 30
+
+    let reqs: Vec<bolts.PreviewRequest> = [bolts.PreviewRequest { target: .Output { name: "eDP-1" }, width: 320, height: 180, max_fps: 10 }]
+    let t0: u64 = 10_000_000_000
+    let _ = ps.sync_with(reqs, t0, mut pics, mut st) { _ => () }
+    let tick_ops: Vec<PreviewOp> = []
+    ps.tick_with(t0, [], []) { op => tick_ops.push(op.clone()); true }
+    assert tick_ops == [PreviewOp.StartOutput { key: "eDP-1", width: 320, height: 180 }]
+
+    // Frame 1 (non-square 4x2): uploads RGBA and changes State.previews -> state_changed = true.
+    let uploaded: Vec<(u32, u32, u32, u64)> = []
+    let f1 = bolts.windows.PreviewFrame { target_id: "eDP-1", width: 4, height: 2, rgba: [255u8 for _ in 0..32u64] }
+    let u1 = ps.on_frame_with(f1, t0 + 10_000_000, mut st) { slot, w, h, rgba =>
+        uploaded.push((slot, w, h, rgba.len()))
+        true
+    }
+    assert u1.frame_uploaded && u1.state_changed
+    assert st.previews.len() == 1
+    assert st.previews[0].width == 4 && st.previews[0].height == 2
+    let slot_id = st.previews[0].picture.id
+    assert slot_id > 0 && uploaded == [(slot_id, 4, 2, 32)]
+
+    // At 10 FPS (100ms interval), wake_at is t0 + 100ms; ticking at t0 + 50ms must NOT retrigger.
+    assert ps.wake_at() == .Some(t0 + 100_000_000)
+    tick_ops.clear()
+    ps.tick_with(t0 + 50_000_000, [], []) { op => tick_ops.push(op.clone()); true }
+    assert tick_ops.is_empty()
+
+    // Ticking at t0 + 100ms retriggers the existing persistent session.
+    ps.tick_with(t0 + 100_000_000, [], []) { op => tick_ops.push(op.clone()); true }
+    assert tick_ops == [PreviewOp.Retrigger { key: "eDP-1" }]
+
+    // Frame 2 (same slot ID and same 4x2 dimensions): in-place upload, state_changed == false (no h.news churn!).
+    let f2 = bolts.windows.PreviewFrame { target_id: "eDP-1", width: 4, height: 2, rgba: [128u8 for _ in 0..32u64] }
+    let u2 = ps.on_frame_with(f2, t0 + 110_000_000, mut st) { slot, w, h, rgba =>
+        uploaded.push((slot, w, h, rgba.len()))
+        true
+    }
+    assert u2.frame_uploaded && !u2.state_changed
+    assert uploaded.len() == 2 && uploaded[1] == (slot_id, 4, 2, 32)
+
+    // Frame 3 (changed dimensions 3x2): state_changed == true so State.previews updates.
+    ps.tick_with(t0 + 200_000_000, [], []) { _ => true }
+    let f3 = bolts.windows.PreviewFrame { target_id: "eDP-1", width: 3, height: 2, rgba: [64u8 for _ in 0..24u64] }
+    let u3 = ps.on_frame_with(f3, t0 + 210_000_000, mut st) { slot, w, h, rgba =>
+        uploaded.push((slot, w, h, rgba.len()))
+        true
+    }
+    assert u3.frame_uploaded && u3.state_changed
+    assert st.previews[0].width == 3 && st.previews[0].height == 2
+}
+
+test "PreviewScheduler has zero slot or session leaks across 10 reloads and crashes" {
+    let ps = PreviewScheduler.new()
+    let pics = bolts.services.Pictures.new()
+    let st = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+
+    let total_started: u64 = 0
+    let total_cancelled: u64 = 0
+    let total_removed_pics: u64 = 0
+
+    for round in 0..10u64 {
+        let now = (round + 1) * 1_000_000_000
+        let reqs: Vec<bolts.PreviewRequest> = [
+            bolts.PreviewRequest { target: .Output { name: "MON-${round}-$j" }, width: 200, height: 120, max_fps: 15 }
+            for j in 0..MAX_PREVIEW_TARGETS
+        ]
+        let _ = ps.sync_with(reqs, now, mut pics, mut st) { _ => () }
+        assert ps.active_count() == MAX_PREVIEW_TARGETS
+
+        ps.tick_with(now, [], []) { op =>
+            if op is .StartOutput { .. } { total_started += 1 }
+            true
+        }
+
+        // Deliver one frame on half the rounds to exercise State.previews cleanup too.
+        if round % 2 == 0 {
+            let f = bolts.windows.PreviewFrame { target_id: "MON-${round}-0", width: 2, height: 2, rgba: [1u8 for _ in 0..16u64] }
+            let upd = ps.on_frame_with(f, now + 5_000_000, mut st) { _, _, _, _ => true }
+            assert upd.state_changed && st.previews.len() == 1
+        }
+
+        // Simulate reload / crash teardown.
+        let cleared = ps.clear_with(mut pics, mut st) { op =>
+            match op {
+                .Cancel { .. } => total_cancelled += 1
+                .RemovePicture { .. } => total_removed_pics += 1
+                _ => ()
+            }
+        }
+        assert cleared == (round % 2 == 0)
+        assert ps.active_count() == 0
+        assert ps.wake_at() == .None
+        assert st.previews.is_empty()
+    }
+
+    assert total_started == 10 * MAX_PREVIEW_TARGETS
+    assert total_cancelled == total_started
+    assert total_removed_pics == 10 * MAX_PREVIEW_TARGETS
+
+    // Verify all 8 pinned preview slots in bolts.services.Pictures are free again.
+    let pinned_keys: Vec<str> = []
+    for k in 0..MAX_PREVIEW_TARGETS {
+        let key = "verify-$k"
+        assert pics.pin_preview(key) is .Some(_)
+        pinned_keys.push(key)
+    }
+    assert pics.pin_preview("overflow") is .None
+    for key in pinned_keys { pics.unpin_preview(key) }
+}
+
+test "Host.take tracks has_animations and wanted_previews from Reply" {
+    provide { std.sys.Host } {
+        let h = Host {
+            config: "", library: bolts.library.Library.none(), actions: std.VecDeque.new(), io_cmds: std.VecDeque.new()
+            wm: WmLink.from_backend(.Wayland), services: Services.new(), io: IoRuntime.new(), inbox: bolts.control.Reader.new()
+            state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+        }
+        assert !h.has_animations && h.wanted_previews.is_empty()
+        let req = bolts.PreviewRequest { target: .Output { name: "DP-1" }, width: 320, height: 180, max_fps: 15 }
+        h.take(bolts.boundary.Reply { surfaces: [], previews: [req.clone()], has_animations: true })
+        assert h.has_animations && h.wanted_previews == [req]
+        h.take(bolts.boundary.Reply { surfaces: [], previews: [], has_animations: false })
+        assert !h.has_animations && h.wanted_previews.is_empty()
+    }
+}

@@ -1,0 +1,419 @@
+/// Live preview capture scheduler: diffs `Reply.previews` / `Switched.previews`, pins GPU slots
+/// from [[bolts.services.Pictures]], resolves output and WM-IPC-to-Wayland toplevel targets,
+/// throttles retriggers to `max_fps` (`1..=30`, default `15`), and uploads non-square RGBA frames
+/// in place without re-running `shell()` when slot ID and dimensions are unchanged.
+namespace bolts.host
+
+/// Maximum number of simultaneously active live preview targets.
+const MAX_PREVIEW_TARGETS: u64 = bolts.windows.MAX_CAPTURE_JOBS
+/// Default capture frame rate when `max_fps == 0`.
+const DEFAULT_PREVIEW_FPS: u32 = 15
+/// Minimum allowed capture frame rate.
+const MIN_PREVIEW_FPS: u32 = 1
+/// Maximum allowed capture frame rate.
+const MAX_PREVIEW_FPS: u32 = 30
+/// Nanoseconds in one second.
+priv const PREVIEW_NS_PER_SEC: u64 = 1_000_000_000
+/// Backoff before retrying a capture whose target or protocol was temporarily unavailable.
+const PREVIEW_RETRY_NS: u64 = 1_000_000_000
+
+/// Side-effect operation issued by [[PreviewScheduler]] to the windowing layer.
+@derive(Eq, Show)
+enum PreviewOp {
+    StartOutput { key: str, width: u32, height: u32 }
+    StartToplevel { ext_id: str, width: u32, height: u32 }
+    Retrigger { key: str }
+    Cancel { key: str }
+    RemovePicture { slot_id: u32 }
+}
+
+/// Outcome of draining one or more completed preview frames.
+@derive(Copy, Eq, Show)
+struct PreviewUpdate {
+    /// True when `State.previews` changed (slot ID or frame dimensions), requiring `h.news = true`.
+    state_changed: bool = false
+    /// True when at least one preview frame's RGBA pixels were uploaded to the GPU.
+    frame_uploaded: bool = false
+}
+
+priv struct ActivePreview {
+    target: bolts.PreviewTarget
+    pin_key: str
+    capture_key: Option<str> = .None
+    slot_id: u32
+    req_width: u32
+    req_height: u32
+    max_fps: u32
+    frame_width: u32 = 0
+    frame_height: u32 = 0
+    in_flight: bool = false
+    last_trigger_at: u64 = 0
+    next_capture_at: u64 = 0
+}
+
+/// Owns active live preview capture sessions and their pinned picture slots.
+struct PreviewScheduler {
+    priv entries: Vec<ActivePreview> = []
+}
+
+fn PreviewScheduler.new() -> PreviewScheduler { PreviewScheduler {} }
+
+/// Number of currently active preview targets.
+fn PreviewScheduler.active_count(ps: PreviewScheduler) -> u64 { ps.entries.len() }
+
+/// Clamps `fps` into `1..=30`, defaulting `0` to `15`.
+fn clamp_preview_fps(fps: u32) -> u32 {
+    if fps == 0 { DEFAULT_PREVIEW_FPS }
+    else if fps < MIN_PREVIEW_FPS { MIN_PREVIEW_FPS }
+    else if fps > MAX_PREVIEW_FPS { MAX_PREVIEW_FPS }
+    else { fps }
+}
+
+/// Clamps a requested preview side length into `1..=MAX_PREVIEW_SIDE`.
+fn clamp_preview_dim(v: u32) -> u32 {
+    if v == 0 || v > bolts.windows.MAX_PREVIEW_SIDE { bolts.windows.MAX_PREVIEW_SIDE } else { v }
+}
+
+/// Frame interval in nanoseconds for `fps`.
+fn preview_interval_ns(fps: u32) -> u64 {
+    PREVIEW_NS_PER_SEC / clamp_preview_fps(fps).to_u64()
+}
+
+/// Unique key used to pin a GPU picture slot in [[bolts.services.Pictures]].
+fn preview_pin_key(target: bolts.PreviewTarget) -> str {
+    match target {
+        .Output { name } => "output:$name"
+        .Toplevel { id } => "toplevel:$id"
+    }
+}
+
+/// Resolves a `PreviewTarget.Toplevel` ID (either a direct Wayland `ext`/`wlr` ID or a WM IPC ID
+/// such as `niri:`, `sway:`, `hypr:`) to the `ext_foreign_toplevel_list_v1` / `wlr` capture ID
+/// accepted by [[bolts.windows.Windows.request_toplevel_preview]], avoiding keys already in `used`.
+fn resolve_toplevel_capture_id(
+    id: str,
+    state_toplevels: Vec<bolts.Toplevel>,
+    wm_toplevels: Vec<bolts.windows.WmToplevel>,
+    used: Vec<str>
+) -> Option<str> {
+    if id.is_empty() { return .None }
+    for w in wm_toplevels {
+        if w.ext_id == .Some(id.clone()) && !used.contains(id) {
+            return .Some(id.clone())
+        }
+        if w.id == id {
+            let ck = if w.ext_id is .Some(eid) && !eid.is_empty() { eid.clone() } else { w.id.clone() }
+            if !ck.is_empty() && !used.contains(ck) { return .Some(ck) }
+        }
+    }
+    for tl in state_toplevels {
+        if tl.id != id { continue }
+        if tl.app.is_empty() && tl.title.is_empty() { return .None }
+        for w in wm_toplevels {
+            if cut_wm_text(w.app) == tl.app && cut_wm_text(w.title) == tl.title {
+                let ck = if w.ext_id is .Some(eid) && !eid.is_empty() { eid.clone() } else { w.id.clone() }
+                if !ck.is_empty() && !used.contains(ck) { return .Some(ck) }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Next monotonic timestamp (ns) when [[PreviewScheduler.tick]] should run, or `.None` when no
+/// previews are active or all active captures are currently awaiting compositor frames.
+fn PreviewScheduler.wake_at(ps: PreviewScheduler) -> Option<u64> {
+    let first: Option<u64> = .None
+    for e in ps.entries {
+        if e.in_flight { continue }
+        first = .Some(std.num.min(first ?? e.next_capture_at, e.next_capture_at))
+    }
+    first
+}
+
+/// Deduplicates and caps requested previews at [[MAX_PREVIEW_TARGETS]].
+priv fn normalize_requests(requests: Vec<bolts.PreviewRequest>) -> Vec<bolts.PreviewRequest> {
+    let out: Vec<bolts.PreviewRequest> = []
+    for req in requests {
+        let w = clamp_preview_dim(req.width)
+        let h = clamp_preview_dim(req.height)
+        let fps = clamp_preview_fps(req.max_fps)
+        let merged = for existing in mut out {
+            if existing.target == req.target {
+                existing.width = std.num.max(existing.width, w)
+                existing.height = std.num.max(existing.height, h)
+                existing.max_fps = std.num.max(existing.max_fps, fps)
+                break true
+            }
+        } else { false }
+        if !merged && out.len() < MAX_PREVIEW_TARGETS {
+            out.push(bolts.PreviewRequest { target: req.target.clone(), width: w, height: h, max_fps: fps })
+        }
+    }
+    out
+}
+
+/// Reconciles active preview entries against `requests`, cancelling and unpinning disappeared
+/// targets and allocating pinned picture slots for newly requested targets. Returns whether
+/// `state.previews` changed.
+fn PreviewScheduler.sync_with(
+    mut ps: PreviewScheduler,
+    requests: Vec<bolts.PreviewRequest>,
+    now: u64,
+    mut pictures: bolts.services.Pictures,
+    mut state: bolts.State,
+    exec: (PreviewOp) -> () from { exec }
+) -> bool {
+    let desired = normalize_requests(requests)
+
+    let kept: Vec<ActivePreview> = []
+    for entry in std.mem.take(mut ps.entries) {
+        if desired.any({ r => r.target == entry.target }) {
+            kept.push(entry.clone())
+        } else {
+            if entry.capture_key is .Some(ck) {
+                exec(.Cancel { key: ck.clone() })
+            }
+            pictures.unpin_preview(entry.pin_key)
+            exec(.RemovePicture { slot_id: entry.slot_id })
+        }
+    }
+    ps.entries = move kept
+
+    for req in desired {
+        if ps.entries.find_index({ e => e.target == req.target }) is .Some(i) {
+            ps.entries[i].max_fps = req.max_fps
+            if ps.entries[i].req_width != req.width || ps.entries[i].req_height != req.height {
+                ps.entries[i].req_width = req.width
+                ps.entries[i].req_height = req.height
+                if ps.entries[i].capture_key.take() is .Some(ck) {
+                    exec(.Cancel { key: ck })
+                }
+                ps.entries[i].in_flight = false
+                ps.entries[i].next_capture_at = now
+            }
+        } else if ps.entries.len() < MAX_PREVIEW_TARGETS {
+            let pin_key = preview_pin_key(req.target)
+            if pictures.pin_preview(pin_key) is .Some(slot_id) {
+                ps.entries.push(ActivePreview {
+                    target: req.target.clone()
+                    pin_key
+                    slot_id
+                    req_width: req.width
+                    req_height: req.height
+                    max_fps: req.max_fps
+                    next_capture_at: now
+                })
+            }
+        }
+    }
+
+    ps.sync_state(mut state)
+}
+
+/// Cancels every active capture, unpins all preview slots, removes their GPU pictures, and clears
+/// `state.previews`. Returns whether `state.previews` changed.
+fn PreviewScheduler.clear_with(
+    mut ps: PreviewScheduler,
+    mut pictures: bolts.services.Pictures,
+    mut state: bolts.State,
+    exec: (PreviewOp) -> () from { exec }
+) -> bool {
+    ps.sync_with([], 0, mut pictures, mut state, exec)
+}
+
+/// Starts newly added captures and retriggers persistent sessions whose `max_fps` interval elapsed.
+fn PreviewScheduler.tick_with(
+    mut ps: PreviewScheduler,
+    now: u64,
+    state_toplevels: Vec<bolts.Toplevel>,
+    wm_toplevels: Vec<bolts.windows.WmToplevel>,
+    exec: (PreviewOp) -> bool from { exec }
+) {
+    for i in 0..ps.entries.len() {
+        if ps.entries[i].in_flight || now < ps.entries[i].next_capture_at { continue }
+        if ps.entries[i].capture_key is .Some(ck) {
+            if exec(.Retrigger { key: ck.clone() }) {
+                ps.entries[i].in_flight = true
+                ps.entries[i].last_trigger_at = now
+            } else {
+                // Compositor stopped the session; tear down key and retry after backoff.
+                ps.entries[i].capture_key = .None
+                ps.entries[i].in_flight = false
+                ps.entries[i].next_capture_at = now + PREVIEW_RETRY_NS
+            }
+            continue
+        }
+
+        let target = ps.entries[i].target.clone()
+        let w = ps.entries[i].req_width
+        let h = ps.entries[i].req_height
+        match target {
+            .Output { name } => {
+                if !name.is_empty() && exec(.StartOutput { key: name.clone(), width: w, height: h }) {
+                    ps.entries[i].capture_key = .Some(name)
+                    ps.entries[i].in_flight = true
+                    ps.entries[i].last_trigger_at = now
+                } else {
+                    ps.entries[i].next_capture_at = now + PREVIEW_RETRY_NS
+                }
+            }
+            .Toplevel { id } => {
+                let used: Vec<str> = []
+                for j in 0..ps.entries.len() {
+                    if j != i && ps.entries[j].capture_key is .Some(ck) {
+                        used.push(ck.clone())
+                    }
+                }
+                if resolve_toplevel_capture_id(id, state_toplevels, wm_toplevels, used) is .Some(ext_id) {
+                    if exec(.StartToplevel { ext_id: ext_id.clone(), width: w, height: h }) {
+                        ps.entries[i].capture_key = .Some(ext_id)
+                        ps.entries[i].in_flight = true
+                        ps.entries[i].last_trigger_at = now
+                    } else {
+                        ps.entries[i].next_capture_at = now + PREVIEW_RETRY_NS
+                    }
+                } else {
+                    ps.entries[i].next_capture_at = now + PREVIEW_RETRY_NS
+                }
+            }
+        }
+    }
+}
+
+/// Processes a single completed [[bolts.windows.PreviewFrame]], uploading its non-square RGBA
+/// pixels in place and updating `state.previews` only when slot ID or dimensions change.
+fn PreviewScheduler.on_frame_with(
+    mut ps: PreviewScheduler,
+    frame: bolts.windows.PreviewFrame,
+    now: u64,
+    mut state: bolts.State,
+    put: (u32, u32, u32, [u8]) -> bool from { put }
+) -> PreviewUpdate {
+    let idx: Option<u64> = .None
+    for i in 0..ps.entries.len() {
+        if ps.entries[i].capture_key == .Some(frame.target_id.clone()) {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = idx else { return PreviewUpdate {} }
+
+    ps.entries[i].in_flight = false
+    let interval = preview_interval_ns(ps.entries[i].max_fps)
+    ps.entries[i].next_capture_at = std.num.max(now, ps.entries[i].last_trigger_at + interval)
+
+    if frame.width == 0 || frame.height == 0 { return PreviewUpdate {} }
+    let slot_id = ps.entries[i].slot_id
+    if !put(slot_id, frame.width, frame.height, frame.rgba) {
+        return PreviewUpdate {}
+    }
+
+    ps.entries[i].frame_width = frame.width
+    ps.entries[i].frame_height = frame.height
+    let state_changed = ps.sync_state(mut state)
+    PreviewUpdate { state_changed, frame_uploaded: true }
+}
+
+priv fn PreviewScheduler.sync_state(ps: PreviewScheduler, mut state: bolts.State) -> bool {
+    let previews: Vec<bolts.Preview> = []
+    for e in ps.entries {
+        if e.frame_width == 0 || e.frame_height == 0 { continue }
+        previews.push(bolts.Preview {
+            target: e.target.clone()
+            picture: bolts.Picture { id: e.slot_id }
+            width: e.frame_width
+            height: e.frame_height
+        })
+    }
+    if state.previews == previews { return false }
+    state.previews = previews
+    true
+}
+
+// --- Windows-wired wrappers ---
+
+/// Reconciles active preview captures against `requests` on `windows`.
+fn PreviewScheduler.sync(
+    mut ps: PreviewScheduler,
+    requests: Vec<bolts.PreviewRequest>,
+    now: u64,
+    mut pictures: bolts.services.Pictures,
+    mut state: bolts.State,
+    mut windows: bolts.windows.Windows
+) -> bool needs { bolts.windows.Native, bolts.gfx.Native, std.sys.Stdio } {
+    ps.sync_with(requests, now, mut pictures, mut state) { op =>
+        match op {
+            .Cancel { key } => {
+                windows.cancel_preview(key) catch { e => std.sys.Stdio.eprintln("preview cancel failed: $e") }
+            }
+            .RemovePicture { slot_id } => windows.remove_picture(slot_id)
+            _ => ()
+        }
+    }
+}
+
+/// Tears down all active preview captures and pinned slots on reload, crash, or shutdown.
+fn PreviewScheduler.clear(
+    mut ps: PreviewScheduler,
+    mut pictures: bolts.services.Pictures,
+    mut state: bolts.State,
+    mut windows: bolts.windows.Windows
+) -> bool needs { bolts.windows.Native, bolts.gfx.Native, std.sys.Stdio } {
+    ps.sync([], 0, mut pictures, mut state, mut windows)
+}
+
+/// Starts or retriggers due preview captures on `windows`.
+fn PreviewScheduler.tick(
+    mut ps: PreviewScheduler,
+    now: u64,
+    state_toplevels: Vec<bolts.Toplevel>,
+    mut windows: bolts.windows.Windows
+) needs { bolts.windows.Native, std.sys.Stdio } {
+    if ps.entries.is_empty() { return }
+    let needs_wm = ps.entries.any({ e => !e.in_flight && e.capture_key is .None && e.target is .Toplevel { .. } && now >= e.next_capture_at })
+    let wm_tls = if needs_wm { windows.wm_toplevels() } else { [] }
+    ps.tick_with(now, state_toplevels, wm_tls) { op =>
+        match op {
+            .StartOutput { key, width, height } => {
+                windows.request_output_preview_sized(key, width, height) catch {
+                    e => { std.sys.Stdio.eprintln("output preview request failed: $e"); false }
+                }
+            }
+            .StartToplevel { ext_id, width, height } => {
+                windows.request_toplevel_preview(ext_id, width, height) catch {
+                    e => { std.sys.Stdio.eprintln("toplevel preview request failed: $e"); false }
+                }
+            }
+            .Retrigger { key } => {
+                windows.retrigger_preview(key) catch {
+                    e => { std.sys.Stdio.eprintln("preview retrigger failed: $e"); false }
+                }
+            }
+            .Cancel { key } => {
+                windows.cancel_preview(key) catch { e => std.sys.Stdio.eprintln("preview cancel failed: $e") }
+                true
+            }
+            .RemovePicture { .. } => true
+        }
+    }
+}
+
+/// Drains all completed preview frames from `windows`, uploading exact non-square RGBA in place.
+fn PreviewScheduler.drain(
+    mut ps: PreviewScheduler,
+    now: u64,
+    mut state: bolts.State,
+    mut windows: bolts.windows.Windows
+) -> PreviewUpdate needs { bolts.gfx.Native, std.sys.Stdio } {
+    let out = PreviewUpdate {}
+    while windows.next_preview() is .Some(frame) {
+        let upd = ps.on_frame_with(frame, now, mut state) { slot_id, w, h, rgba =>
+            try { windows.put_preview_picture(slot_id, w, h, rgba)?; true }
+            catch { e => { std.sys.Stdio.eprintln("preview upload failed: $e"); false } }
+        }
+        if upd.state_changed { out.state_changed = true }
+        if upd.frame_uploaded { out.frame_uploaded = true }
+    }
+    out
+}

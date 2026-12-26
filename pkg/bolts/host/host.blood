@@ -34,6 +34,12 @@ struct Host {
     want_text_input: bool = false
     /// Whether we last enabled IME text input on `windows`.
     text_input_enabled: bool = false
+    /// Whether any visible surface currently has active opt-in animations.
+    has_animations: bool = false
+    /// Live preview targets requested by the latest config reply.
+    wanted_previews: Vec<bolts.PreviewRequest> = []
+    /// Live preview capture scheduler owning pinned slots and Wayland sessions.
+    previews: PreviewScheduler = PreviewScheduler {}
     problems: Problems = Problems {}
     wm: WmLink
     services: Services
@@ -68,13 +74,14 @@ pub fn run(config: str) needs {
         services: Services.new(), ctl, clip_io: ClipboardIo.new(), io: IoRuntime.new(), inbox: bolts.control.Reader.new()
         state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
     }
-    defer h.close()
+    defer h.close(mut windows)
     h.state.outputs = outputs(windows)
     h.read_settings(mut fonts, mut windows)
     while h.step(mut fonts, mut windows, mut keyboard)? {}
 }
 
-priv fn Host.close(mut h: Host) needs { Native, std.sys.Fs, std.sys.ProcSys } {
+priv fn Host.close(mut h: Host, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, bolts.windows.Native, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } {
+    let _ = h.previews.clear(mut h.services.pictures, mut h.state, mut windows)
     h.io.close()
     h.sleep.close()
     h.polkit_helper.cancel()
@@ -94,13 +101,17 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     while windows.next() is .Some(event) {
         match event {
             .OutputsChanged => { h.state.outputs = outputs(windows); h.changed() }
-            .Pointer { inputs } => for i in inputs { h.point(i, fonts) }
+            .Pointer { inputs } => for i in inputs { h.point(i, fonts, mut windows) }
             .Dismissed { id } => {
-                if h.alive { h.heard(try { h.library.input(id, .Dismissed)? }, fonts) }
+                if h.alive { h.heard(try { h.library.input_at(id, .Dismissed, std.sys.Clock.now())? }, fonts, mut windows) }
                 // Now, because the next event may open it again.
                 windows.want(wanted(h.surfaces, h.problems.lines().len(), h.state))
             }
-            .Frame { .. } => ()
+            .Frame { id, .. } => {
+                if h.alive && h.has_animations {
+                    h.heard(try { h.library.tick(id, std.sys.Clock.now())? }, fonts, mut windows)
+                }
+            }
         }
     }
     let now = std.sys.Clock.now()
@@ -128,7 +139,7 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     h.io.tick(now)
     h.sleep.expire(now)
     while h.io.next_event() is .Some(io_ev) {
-        if h.alive { h.heard(try { h.library.input("", .Io { event: io_ev })? }, fonts) }
+        if h.alive { h.heard(try { h.library.input_at("", .Io { event: io_ev }, now)? }, fonts, mut windows) }
     }
     if h.polkit_helper.expire(now) is .Some(done) { h.services.finish_polkit_helper(done.cookie, done.ok) }
     h.services.look(windows.scale(), h.state.theme, h.state.theme)
@@ -143,14 +154,20 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
         h.problems.services = if problem is .Some(text) { [text] } else { [] }
         h.redraw_panels()
     }
+    let preview_upd = h.previews.drain(now, mut h.state, mut windows)
+    if preview_upd.state_changed { h.news = true }
+    if preview_upd.frame_uploaded { h.redraw_preview_surfaces() }
     if h.news {
         h.news = false
-        if h.alive { h.heard(try { h.library.set_state(h.state)? }, fonts) }
+        if h.alive { h.heard(try { h.library.set_state(h.state)? }, fonts, mut windows) }
         // If it isn't time yet, the clock brings the next news within a second.
-        else if h.path != "" && h.retry.due(std.sys.Clock.now()) { h.start_again(fonts) }
+        else if h.path != "" && h.retry.due(std.sys.Clock.now()) { h.start_again(fonts, mut windows) }
     }
     while h.actions.pop_front() is .Some(action) { h.act(action, fonts, mut windows) }
     while h.io_cmds.pop_front() is .Some(cmd) { h.io.run(cmd, now) }
+
+    if h.previews.sync(h.wanted_previews, now, mut h.services.pictures, mut h.state, mut windows) { h.news = true }
+    h.previews.tick(now, h.state.toplevels, mut windows)
 
     if h.want_text_input != h.text_input_enabled {
         h.text_input_enabled = h.want_text_input
@@ -160,6 +177,9 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     windows.want(wanted(h.surfaces, h.problems.lines().len(), h.state))
     for id in std.mem.take(mut h.redraw) { windows.redraw(id) }
     for r in windows.ready() { h.draw(r, fonts, mut windows)? }
+
+    if h.previews.sync(h.wanted_previews, now, mut h.services.pictures, mut h.state, mut windows) { h.news = true }
+    h.previews.tick(now, h.state.toplevels, mut windows)
 
     // Drawing can change where popups go. It can also crash the config, which may want others then.
     windows.want(wanted(h.surfaces, h.problems.lines().len(), h.state))
@@ -212,20 +232,20 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
 }
 
 priv fn Host.key_event(mut h: Host, kev: bolts.windows.KeyEvent, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs {
-    Native, bolts.library.Native, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio
+    Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio
 } fails { wayland.Error } {
     match kev {
         .Key { surface, sym, text, mods, pressed, .. } => {
             if pressed && h.alive {
                 let input = bolts.boundary.Input.Key { sym, text: text.clone(), shift: mods.shift, ctrl: mods.ctrl, alt: mods.alt }
-                h.heard(try { h.library.input(surface, input)? }, fonts)
+                h.heard(try { h.library.input_at(surface, input, std.sys.Clock.now())? }, fonts, mut windows)
             }
         }
         .TextCommit { surface, text } => {
-            if h.alive { h.heard(try { h.library.input(surface, .TextCommit { text: text.clone() })? }, fonts) }
+            if h.alive { h.heard(try { h.library.input_at(surface, .TextCommit { text: text.clone() }, std.sys.Clock.now())? }, fonts, mut windows) }
         }
         .TextPreedit { surface, text, .. } => {
-            if h.alive { h.heard(try { h.library.input(surface, .TextPreedit { text: text.clone() })? }, fonts) }
+            if h.alive { h.heard(try { h.library.input_at(surface, .TextPreedit { text: text.clone() }, std.sys.Clock.now())? }, fonts, mut windows) }
         }
         .FocusEnter { .. } => {
             if h.want_text_input { windows.set_text_input(true, .None, .None)? }
@@ -243,7 +263,11 @@ priv fn Host.changed(mut h: Host) {
 /// How long to wait, in milliseconds: until the next second, or until something is due before that.
 priv fn Host.patience(h: Host, keyboard: bolts.windows.Keyboard) -> i32 needs { std.sys.Clock } {
     let left = bolts.services.until_tick(std.sys.Clock.wall()).ns.to_u64()
-    for due in [h.wm.wake_at(), h.services.wake_at(), h.ctl.wake_at(), h.clip_io.wake_at(), h.io.wake_at(), h.polkit_helper.wake_at(), h.sleep.wake_at(), keyboard.next_repeat_at()] {
+    for due in [
+        h.wm.wake_at(), h.services.wake_at(), h.ctl.wake_at(), h.clip_io.wake_at()
+        h.io.wake_at(), h.polkit_helper.wake_at(), h.sleep.wake_at(), h.previews.wake_at()
+        keyboard.next_repeat_at()
+    ] {
         if due is .Some(at) { left = std.num.min(left, at.saturating_sub(std.sys.Clock.now())) }
     }
     // Rounded up, so that it is time when we wake.
@@ -255,9 +279,20 @@ fn wanted(surfaces: Vec<bolts.boundary.Surface>, problems: u64, s: bolts.State) 
     let out: Vec<bolts.windows.Surface> = []
     for x in surfaces {
         out.push(bolts.windows.Surface {
-            id: x.id.clone(), output: x.output.clone(), place: same_place(x.place, surfaces)
-            transparent: !(x.place is .Bar { .. }) || x.options.blur || x.options.bg_alpha is .Some(_), keyboard: same_keyboard(x.keyboard)
-            opacity: x.options.opacity, pass_through: x.options.pass_through, inhibit_shortcuts: x.options.inhibit_shortcuts
+            id: x.id.clone()
+            output: x.output.clone()
+            place: same_place(x.place, surfaces)
+            layer: same_opt_layer(x.options.layer)
+            margins: same_opt_margins(x.options.margins)
+            exclusive_zone: same_exclusive_zone(x.options.exclusive_zone)
+            transparent: !(x.place is .Bar { .. }) || x.options.blur || (x.options.bg_alpha ?? 1.0) < 1.0
+            keyboard: same_keyboard(x.keyboard)
+            opacity: x.options.opacity
+            pass_through: x.options.pass_through
+            input_mask: .Some(same_input_mask(x.options))
+            blur: same_blur(x.options)
+            inhibit_shortcuts: x.options.inhibit_shortcuts
+            animating: x.animating
         })
     }
     if problems == 0 { return out }
@@ -266,6 +301,43 @@ fn wanted(surfaces: Vec<bolts.boundary.Surface>, problems: u64, s: bolts.State) 
         out.push(bolts.windows.Surface { id: "$PANEL${o.name}", output: o.name.clone(), place: .Bar { edge: .Top, size: panel_size(problems, s.theme), reserve: false }, above: true })
     }
     out
+}
+
+priv fn same_opt_layer(l: Option<bolts.Layer>) -> Option<bolts.windows.Layer> {
+    if l is .Some(v) {
+        .Some(match v { .Background => .Background, .Bottom => .Bottom, .Top => .Top, .Overlay => .Overlay })
+    } else { .None }
+}
+
+priv fn same_opt_margins(m: Option<bolts.Margins>) -> Option<bolts.windows.Margins> {
+    if m is .Some(v) {
+        .Some(bolts.windows.Margins { top: v.top, right: v.right, bottom: v.bottom, left: v.left })
+    } else { .None }
+}
+
+priv fn same_exclusive_zone(z: bolts.ExclusiveZone) -> bolts.windows.ExclusiveZone {
+    match z {
+        .Auto => .Auto
+        .None => .None
+        .Ignore => .Ignore
+        .Size { pixels } => .Size { pixels }
+    }
+}
+
+priv fn same_rects(rects: Vec<bolts.Rect>) -> Vec<bolts.windows.Rect> {
+    [bolts.windows.Rect { x: r.x, y: r.y, width: r.width, height: r.height } for r in rects]
+}
+
+priv fn same_input_mask(o: bolts.SurfaceOptions) -> bolts.windows.InputMask {
+    if o.pass_through { .Empty }
+    else if o.input_regions is .Some(rects) { .Regions(same_rects(rects)) }
+    else { .Full }
+}
+
+priv fn same_blur(o: bolts.SurfaceOptions) -> bolts.windows.BlurMode {
+    if !o.blur { .Off }
+    else if o.blur_regions is .Some(rects) { .Regions(same_rects(rects)) }
+    else { .Full }
 }
 
 priv fn same_keyboard(k: bolts.boundary.KeyboardFocus) -> bolts.windows.KeyboardInteractivity {
@@ -299,13 +371,13 @@ priv fn same_edge(e: bolts.Edge) -> bolts.windows.Edge { match e { .Top => .Top,
 // --- The config ---
 
 /// Takes in an answer of the library, or its crash.
-priv fn Host.heard(mut h: Host, answer: Result<bolts.boundary.Reply, bolts.library.Error>, fonts: bolts.gfx.Fonts) needs { Native, bolts.library.Native, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
+priv fn Host.heard(mut h: Host, answer: Result<bolts.boundary.Reply, bolts.library.Error>, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
     match answer {
         .Ok(reply) => {
             for s in reply.surfaces { if s.redraw { h.redraw.push(s.id.clone()) } }
             h.take(reply)
         }
-        .Err(e) => h.crashed(e, fonts)
+        .Err(e) => h.crashed(e, fonts, mut windows)
     }
 }
 
@@ -315,6 +387,8 @@ fn Host.take(mut h: Host, reply: bolts.boundary.Reply) {
     for cmd in reply.io { h.io_cmds.push_back(cmd.clone()) }
     h.surfaces = reply.surfaces.clone()
     h.want_text_input = reply.text_input
+    h.has_animations = reply.has_animations
+    h.wanted_previews = reply.previews.clone()
     h.show_menus(reply.menus)
 }
 
@@ -325,9 +399,12 @@ priv fn Host.show_menus(mut h: Host, menus: Vec<str>) {
 }
 
 /// Starts the config again, unless it crashed too often lately. Then it has to wait for its next try.
-priv fn Host.crashed(mut h: Host, e: bolts.library.Error, fonts: bolts.gfx.Fonts) needs { Native, bolts.library.Native, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
+priv fn Host.crashed(mut h: Host, e: bolts.library.Error, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
     h.alive = false
     h.want_text_input = false
+    h.has_animations = false
+    h.wanted_previews = []
+    if h.previews.clear(mut h.services.pictures, mut h.state, mut windows) { h.news = true }
     h.io.reset()
     h.io_cmds.clear()
     // Nothing could close them. If the crash was in one, the next try would crash in it again.
@@ -337,13 +414,13 @@ priv fn Host.crashed(mut h: Host, e: bolts.library.Error, fonts: bolts.gfx.Fonts
     std.sys.Stdio.eprintln(h.crash)
     let now = std.sys.Clock.now()
     h.retry.failed(now)
-    if may_restart(mut h.crashes, now) { h.start_again(fonts) } else { h.report_crash() }
+    if may_restart(mut h.crashes, now) { h.start_again(fonts, mut windows) } else { h.report_crash() }
 }
 
 /// Starts the crashed config, with its state from before the crash and what is on the desktop now.
-priv fn Host.start_again(mut h: Host, fonts: bolts.gfx.Fonts) needs { Native, bolts.library.Native, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
+priv fn Host.start_again(mut h: Host, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
     let path = h.path.clone()
-    try { h.replace(path, fonts)? } catch {
+    try { h.replace(path, fonts, mut windows)? } catch {
         again => {
             h.retry.failed(std.sys.Clock.now())
             // Not the same words with every try.
@@ -359,12 +436,18 @@ priv fn Host.report_crash(mut h: Host) {
 }
 
 /// Puts the library at `path` in the place of the one that runs. If that fails, nothing changes.
-priv fn Host.replace(mut h: Host, path: str, fonts: bolts.gfx.Fonts) needs { Native, bolts.library.Native, std.sys.ProcSys } fails { bolts.library.Error } {
+priv fn Host.replace(mut h: Host, path: str, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } fails { bolts.library.Error } {
     let s = bolts.library.switch(mut h.library, path, fonts.handle(bolts.gfx.Scale {}), h.state)?
+    let cleared = h.previews.clear(mut h.services.pictures, mut h.state, mut windows)
     h.io.reset()
     h.io_cmds.clear()
     h.path = path.clone()
     h.alive = true
+    h.has_animations = s.has_animations
+    h.wanted_previews = s.previews.clone()
+    if h.previews.sync(h.wanted_previews, std.sys.Clock.now(), mut h.services.pictures, mut h.state, mut windows) || cleared {
+        h.news = true
+    }
     h.surfaces = [d.surface.clone() for d in s.surfaces]
     for d in s.surfaces { h.redraw.push(d.surface.id.clone()) }
     for a in s.actions { h.actions.push_back(a.clone()) }
@@ -382,12 +465,18 @@ priv fn Host.report(mut h: Host, lines: Vec<str>) {
 
 priv fn Host.redraw_panels(mut h: Host) { for o in h.state.outputs { h.redraw.push("$PANEL${o.name}") } }
 
-priv fn Host.point(mut h: Host, i: bolts.windows.Input, fonts: bolts.gfx.Fonts) needs { Native, bolts.library.Native, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
+priv fn Host.redraw_preview_surfaces(mut h: Host) {
+    for s in h.surfaces {
+        if !h.redraw.contains(s.id) { h.redraw.push(s.id.clone()) }
+    }
+}
+
+priv fn Host.point(mut h: Host, i: bolts.windows.Input, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
     if i.surface.starts_with(PANEL) {
         if i.action is .Press { .. } { h.problems = Problems {} }
         return
     }
-    if h.alive { h.heard(try { h.library.input(i.surface, translate(i))? }, fonts) }
+    if h.alive { h.heard(try { h.library.input_at(i.surface, translate(i), std.sys.Clock.now())? }, fonts, mut windows) }
 }
 
 fn translate(i: bolts.windows.Input) -> bolts.boundary.Input {
@@ -405,10 +494,10 @@ fn translate(i: bolts.windows.Input) -> bolts.boundary.Input {
 priv fn same_button(b: bolts.windows.Button) -> bolts.boundary.MouseButton { match b { .Left => .Left, .Middle => .Middle, .Right => .Right } }
 
 priv fn Host.act(mut h: Host, action: bolts.Action, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs {
-    Native, bolts.library.Native, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
+    Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
 } {
     let now = std.sys.Clock.now()
-    h.wm.act(action, mut windows)
+    h.wm.act(action, h.state.toplevels, mut windows)
     let polkit_effect = h.services.act(action, now, h.state.brightness)
     if polkit_effect is .RunHelper { cookie, user, password } {
         if h.polkit_helper.start(HelperRequest { cookie, user, password }, now) is .Some(done) {
@@ -428,10 +517,10 @@ priv fn Host.act(mut h: Host, action: bolts.Action, fonts: bolts.gfx.Fonts, mut 
             if h.services.app_command(id) is .Some(cmd) { h.spawn_detached(cmd) }
         }
         .ToggleOverlay { id } => {
-            if h.alive { h.heard(try { h.library.input("", .ToggleOverlay { id: id.clone() })? }, fonts) }
+            if h.alive { h.heard(try { h.library.input_at("", .ToggleOverlay { id: id.clone() }, now)? }, fonts, mut windows) }
         }
         .Emit { target, payload } => {
-            if h.alive { h.heard(try { h.library.input("", .Io { event: .Ipc { target: target.clone(), payload: payload.clone() } })? }, fonts) }
+            if h.alive { h.heard(try { h.library.input_at("", .Io { event: .Ipc { target: target.clone(), payload: payload.clone() } }, now)? }, fonts, mut windows) }
         }
         .Lock => h.spawn_lock()
         .SetIdleInhibit { active } => h.set_idle_inhibited(active, mut windows)
@@ -522,12 +611,12 @@ priv fn Host.draw(mut h: Host, r: bolts.windows.Ready, fonts: bolts.gfx.Fonts, m
     if !h.alive { return }
     let frame = try {
         let size = bolts.boundary.Input.Resize { width: r.size.width, height: r.size.height, fonts: fonts.handle(r.scale) }
-        let reply = h.library.input(r.id, size)?
+        let reply = h.library.input_at(r.id, size, std.sys.Clock.now())?
         // With another size its buttons moved, and popups with them.
         for s in reply.surfaces { if s.redraw && s.id != r.id { h.redraw.push(s.id.clone()) } }
         h.take(reply)
         h.library.draw(r.id)?
-    } catch { e => return h.crashed(e, fonts) }
+    } catch { e => return h.crashed(e, fonts, mut windows) }
     windows.draw(r.id, frame.buffers, frame.text)?
     if windows.take_copy_fallback_reason() is .Some(reason) { std.sys.Stdio.eprintln("bolts: $reason") }
 }
@@ -535,13 +624,13 @@ priv fn Host.draw(mut h: Host, r: bolts.windows.Ready, fonts: bolts.gfx.Fonts, m
 // --- The supervisor and the settings ---
 
 /// Reads what the supervisor says. Returns whether it is still there.
-priv fn Host.listen(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) -> bool needs { Native, bolts.gfx.Native, bolts.library.Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } {
+priv fn Host.listen(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) -> bool needs { Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } {
     let bytes = std.bytes.Bytes.new()
     if !receive(SUPERVISOR, mut bytes) { return false }
     h.inbox.feed(bytes.view_of())
     while h.inbox.next<bolts.control.ToShell>() is .Some(m) {
         match m {
-            .Ok(.Load { build, library }) => h.load(build, library, fonts)
+            .Ok(.Load { build, library }) => h.load(build, library, fonts, mut windows)
             .Ok(.BuildFailed { output }) => h.report(first_lines("The config can't be built. The last one that worked stays.", output))
             .Ok(.Crashed { reason }) => h.report(last_lines(reason))
             .Ok(.SettingsChanged) => h.read_settings(mut fonts, mut windows)
@@ -551,8 +640,8 @@ priv fn Host.listen(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.
     true
 }
 
-priv fn Host.load(mut h: Host, build: u64, library: str, fonts: bolts.gfx.Fonts) needs { Native, bolts.library.Native, std.sys.ProcSys, std.sys.Stdio } {
-    try { h.replace(library, fonts)? } catch {
+priv fn Host.load(mut h: Host, build: u64, library: str, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio } {
+    try { h.replace(library, fonts, mut windows)? } catch {
         e => {
             let message = e.text()
             std.sys.Stdio.eprintln(message)
