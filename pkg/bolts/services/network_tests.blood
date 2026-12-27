@@ -392,10 +392,13 @@ test "cables, addresses, frequencies and what a VPN says" {
     let f = FakeNm.new()?
     populate_typical(mut f)
     f.set_object(NM_PATH, NM, [
-        ("NetworkingEnabled", .Bool(true)), ("Devices", paths_val(["/dev/eth0", "/dev/eth1", "/dev/wlan0"]))
+        ("NetworkingEnabled", .Bool(true)), ("Devices", paths_val(["/dev/other", "/dev/eth0", "/dev/eth1", "/dev/wlan0"]))
         ("ActiveConnections", paths_val(["/ac/lo", "/ac/1", "/ac/2", "/ac/vpn"]))
     ])
     f.set_object("/ac/lo", NM_ACTIVE, [("Id", .Str("lo")), ("Type", .Str("loopback")), ("State", .Uint32(2))])
+    // Somebody else manages this one, and NetworkManager doesn't know its cable.
+    f.set_object("/dev/other", NM_DEVICE, [("DeviceType", .Uint32(1)), ("State", .Uint32(10)), ("Interface", .Str("eth9"))])
+    f.set_object("/dev/other", NM_WIRED, [("Carrier", .Bool(false))])
     f.set_object("/dev/eth0", NM_DEVICE, [("DeviceType", .Uint32(1)), ("Interface", .Str("enp3s0"))])
     f.set_object("/dev/eth0", NM_WIRED, [("Carrier", .Bool(true)), ("Speed", .Uint32(2500))])
     f.set_object("/dev/eth1", NM_DEVICE, [("DeviceType", .Uint32(1)), ("Interface", .Str("enp4s0"))])
@@ -480,9 +483,14 @@ test "saved connections are listed, started and forgotten" {
 test "a hotspot always has a password" {
     let f = FakeNm.new()?
     populate_typical(mut f)
-    // Two radios: the first one is in use.
+    // Two good radios, of which the first is in use, after two that NetworkManager won't or can't use.
     let can: u32 = 0x20 | 0x40 | 0x100 | 0x200
-    f.set_object(NM_PATH, NM, [("Devices", paths_val(["/dev/wlan0", "/dev/wlan1", "/dev/wlan2"])), ("ActiveConnections", paths_val(["/ac/1"]))])
+    f.set_object(NM_PATH, NM, [("Devices", paths_val(["/dev/other", "/dev/off", "/dev/wlan0", "/dev/wlan1", "/dev/wlan2"])), ("ActiveConnections", paths_val(["/ac/1"]))])
+    let odd: Vec<(str, u32)> = [("/dev/other", 10), ("/dev/off", 20)]
+    for (path, state) in odd {
+        f.set_object(path, NM_DEVICE, [("DeviceType", .Uint32(2)), ("State", .Uint32(state)), ("ActiveConnection", .Path("/"))])
+        f.set_object(path, NM_WIRELESS, [("WirelessCapabilities", .Uint32(can | 0x400))])
+    }
     f.set_object("/dev/wlan0", NM_DEVICE, [("DeviceType", .Uint32(2)), ("ActiveConnection", .Path("/ac/1"))])
     f.set_object("/dev/wlan0", NM_WIRELESS, [("WirelessCapabilities", .Uint32(can | 0x400))])
     f.set_object("/dev/wlan1", NM_DEVICE, [("DeviceType", .Uint32(2)), ("ActiveConnection", .Path("/"))])

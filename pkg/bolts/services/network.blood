@@ -20,6 +20,8 @@ const DBUS_PROPERTIES: str = "org.freedesktop.DBus.Properties"
 const NM_DEVICE_ETHERNET: u32 = 1
 const NM_DEVICE_WIFI: u32 = 2
 const NM_MODE_AP: u32 = 3
+const NM_DEVICE_UNMANAGED: u32 = 10
+const NM_DEVICE_UNAVAILABLE: u32 = 20
 const NM_AP_PRIVACY: u32 = 1
 const NM_DEACTIVATING: u32 = 3
 const NM_CAN_RSN: u32 = 0x20
@@ -148,7 +150,7 @@ pub fn Network.act(mut n: Network, mut bus: dbus.Connection, action: bolts.Actio
         }
         .ScanWifi => {
             let started = false
-            for d in n.wifi_devices() {
+            for d in n.usable_radios() {
                 if n.call(mut bus, d, NM_WIRELESS, "RequestScan", [dbus.dict([])], .Scan, now) { started = true }
             }
             if !started { return false }
@@ -249,7 +251,7 @@ priv fn Network.deactivate(mut n: Network, mut bus: dbus.Connection, path: str, 
 priv fn Network.connect_wifi(mut n: Network, mut bus: dbus.Connection, ssid: str, password: Option<str>, now: u64) -> bool {
     if ssid == "" { return false }
     let best = n.best_ap_for(ssid)
-    let device = if best.device is .Some(d) { Option.Some(d.clone()) } else { n.wifi_devices().get_cloned(0) }
+    let device = if best.device is .Some(d) { Option.Some(d.clone()) } else { n.usable_radios().get_cloned(0) }
     let access_point = best.path ?? "/"
 
     // Saved profile and no new password supplied: activate directly.
@@ -306,7 +308,7 @@ priv fn Network.start_hotspot(mut n: Network, mut bus: dbus.Connection, ssid: st
 /// A radio that can be an access point with WPA2, if possible one that isn't in use.
 priv fn Network.hotspot_device(n: Network, band: Option<bolts.WifiBand>) -> Option<str> {
     let busy: Option<str> = .None
-    for d in n.wifi_devices() {
+    for d in n.usable_radios() {
         let can = n.objects.number(d, NM_WIRELESS, "WirelessCapabilities")
         if can & NM_CAN_AP == 0 || can & NM_CAN_RSN == 0 { continue }
         if can & NM_CAN_TELL_BANDS != 0 {
@@ -381,6 +383,12 @@ priv fn Network.active_paths(n: Network) -> Vec<str> { valid_paths(n.manager.get
 priv fn Network.device_paths(n: Network) -> Vec<str> { valid_paths(n.manager.get("Devices"), MAX_NET_DEVICES) }
 priv fn Network.wifi_devices(n: Network) -> Vec<str> { [d.clone() for d in n.device_paths() if n.objects.has(d, NM_WIRELESS)] }
 
+/// Those that NetworkManager would use.
+priv fn Network.usable_radios(n: Network) -> Vec<str> {
+    [d.clone() for d in n.wifi_devices() if n.device_state(d) != NM_DEVICE_UNMANAGED && n.device_state(d) != NM_DEVICE_UNAVAILABLE]
+}
+priv fn Network.device_state(n: Network, device: str) -> u32 { n.objects.number(device, NM_DEVICE, "State") }
+
 /// Each with its device.
 priv fn Network.access_points(n: Network) -> Vec<(str, str)> {
     let seen: Map<str, str> = Map.new()
@@ -409,7 +417,8 @@ priv fn Network.read_state(n: Network) -> bolts.Network {
     for path in n.active_paths() { if n.read_active(path, mut used) is .Some(a) { active.push(a) } }
     let wired: Vec<bolts.WiredDevice> = []
     for d in n.device_paths() {
-        if !n.objects.has(d, NM_WIRED) { continue }
+        // What NetworkManager says about one that it doesn't manage isn't true.
+        if !n.objects.has(d, NM_WIRED) || n.device_state(d) == NM_DEVICE_UNMANAGED { continue }
         let carrier = n.objects.get(d, NM_WIRED, "Carrier") is .Some(v) && v.bool() == .Some(true)
         wired.push(bolts.WiredDevice { device: n.interface(d), carrier, speed_mbps: if carrier { n.speed(d) } else { .None } })
     }
