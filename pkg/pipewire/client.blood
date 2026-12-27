@@ -168,6 +168,15 @@ pub fn socket_path(runtime_dir: Option<str>, pw_runtime_dir: Option<str>, remote
     .Some(std.path.join(dir, name))
 }
 
+priv struct Renewal {
+    device: u32
+    param: u32
+    /// Of the question.
+    seq: i32
+    /// Of the sync after it. When that is done and nothing came, the list is empty.
+    end: u32
+}
+
 /// Pure-state PipeWire native protocol connection.
 pub struct Connection {
     reader: FrameReader
@@ -181,6 +190,8 @@ pub struct Connection {
     devices: Map<u32, Device>
     /// What each device last said about its parameters: `(device, parameter)` to flags.
     param_flags: Map<(u32, u32), i32>
+    /// The lists that were asked for again. The old ones stay until the first answer.
+    renewals: Vec<Renewal> = []
     links: Map<u32, LinkInfo>
     proxy_to_global: Map<u32, u32>
     global_to_proxy: Map<u32, u32>
@@ -607,6 +618,7 @@ priv fn Connection.handle_core(mut c: Connection, frame: Frame) -> Option<Event>
             if seq == c.initial_sync_seq {
                 c.synced = true
             }
+            c.end_renewals(seq)
             .Some(.Synced { seq })
         }
         CORE_EVENT_PING => {
@@ -783,6 +795,7 @@ priv fn Connection.handle_registry(mut c: Connection, frame: Frame) -> Option<Ev
                 for param in [SPA_PARAM_ENUM_PROFILE, SPA_PARAM_PROFILE, SPA_PARAM_ENUM_ROUTE, SPA_PARAM_ROUTE] {
                     let _ = c.param_flags.remove((global_id, param))
                 }
+                c.renewals.retain { x => x.device != global_id }
                 return .Some(.DeviceRemoved { id: global_id })
             }
             if c.links.remove(global_id).is_some() {
@@ -864,8 +877,7 @@ priv fn Connection.handle_device(mut c: Connection, global_id: u32, frame: Frame
             let .Some(dev) = c.devices.lookup(global_id) else { return .None }
             let change_mask = items[1].as_i64() ?? 0
             // Bit 1 = PW_DEVICE_CHANGE_MASK_PARAMS
-            let outdated = (change_mask & 2) != 0 && items.len() > 3 && c.drop_outdated(global_id, mut dev, items[3])
-            if outdated { c.devices.insert(global_id, dev.clone()) }
+            if (change_mask & 2) != 0 && items.len() > 3 { c.renew(global_id, items[3]) }
             // Bit 0 = PW_DEVICE_CHANGE_MASK_PROPS
             if (change_mask & 1) != 0 {
                 let props = decode_dict(items[2].clone())?
@@ -890,13 +902,16 @@ priv fn Connection.handle_device(mut c: Connection, global_id: u32, frame: Frame
                     return .Some(.DeviceChanged { id: global_id })
                 }
             }
-            if outdated { .Some(.DeviceChanged { id: global_id }) } else { .None }
+            .None
         }
         DEVICE_EVENT_PARAM => {
             if items.len() < 5 { return .None }
             let param_id = items[1].as_u32() ?? 0
             let .Some(dev) = c.devices.lookup(global_id) else { return .None }
             let .Object { object_type, props, .. } = items[4].clone() else { return .None }
+            let seq = items[0].as_i32() ?? 0
+            let renewed = c.renewals.find_index({ x => x.device == global_id && x.param == param_id && x.seq == seq })
+            if renewed is .Some(_) { c.renewals.retain { x => !(x.device == global_id && x.param == param_id) }; let _ = dev.forget(param_id) }
             let changed = match param_id {
                 SPA_PARAM_ENUM_PROFILE if object_type == SPA_TYPE_OBJECT_PARAM_PROFILE => {
                     if parse_device_profile(props) is .Some(profile) {
@@ -924,7 +939,7 @@ priv fn Connection.handle_device(mut c: Connection, global_id: u32, frame: Frame
                 }
                 _ => false
             }
-            if changed {
+            if changed || renewed is .Some(_) {
                 c.devices.insert(global_id, move dev)
                 return .Some(.DeviceChanged { id: global_id })
             }
@@ -934,29 +949,50 @@ priv fn Connection.handle_device(mut c: Connection, global_id: u32, frame: Frame
     }
 }
 
-/// Empties the lists that the device is about to send again, or profiles and routes that it doesn't have
-/// any more would stay. `params` are the ids of its parameters with flags, which change with the contents.
-/// Returns whether anything was dropped.
-priv fn Connection.drop_outdated(mut c: Connection, id: u32, mut dev: Device, params: Pod) -> bool {
-    let .Struct(fields) = params else { return false }
-    let dropped = false
+/// Asks again for the lists that changed. `params` are the ids of the device's parameters with flags, which
+/// change with the contents. A subscription isn't enough: PipeWire never passes on the answers of a device
+/// that another program provides, and the session manager provides all sound cards.
+priv fn Connection.renew(mut c: Connection, device: u32, params: Pod) {
+    let .Struct(fields) = params else { return }
+    let proxy_id = c.device_global_to_proxy.lookup(device) ?? { return }
+    let asked: Vec<(u32, i32)> = []
     loop (i: u64 = 1) {
         if i + 1 >= fields.len() || i > MAX_DEVICE_PARAMS * 2 { break }
-        if fields[i].as_u32() is .Some(param) && fields[i + 1].as_i32() is .Some(flags) {
-            let before = c.param_flags.lookup((id, param))
-            c.param_flags.insert((id, param), flags)
-            if before is .Some(old) && old != flags {
-                match param {
-                    SPA_PARAM_ENUM_PROFILE => { dropped = dropped || !dev.profiles.is_empty(); dev.profiles = [] }
-                    SPA_PARAM_ENUM_ROUTE => { dropped = dropped || !dev.routes.is_empty(); dev.routes = [] }
-                    SPA_PARAM_ROUTE => { dropped = dropped || !dev.active_routes.is_empty(); dev.active_routes = [] }
-                    _ => ()
-                }
+        if fields[i].as_u32() is .Some(param) && fields[i + 1].as_i32() is .Some(flags) && (param == SPA_PARAM_ENUM_PROFILE || param == SPA_PARAM_PROFILE || param == SPA_PARAM_ENUM_ROUTE || param == SPA_PARAM_ROUTE) {
+            let before = c.param_flags.lookup((device, param))
+            c.param_flags.insert((device, param), flags)
+            // The first ones were asked for when the device appeared.
+            if before is .Some(old) && old != flags && !asked.any({ x => x.0 == param }) {
+                let seq = c.next_seq.to_i32()
+                c.send_frame(proxy_id, DEVICE_METHOD_ENUM_PARAMS, .Struct([.Int(seq), .Id(param), .Int(0), .Int(MAX_LISTED.to_i32()), .None]))
+                asked.push((param, seq))
             }
         }
         continue(i + 2)
     }
-    dropped
+    if asked.is_empty() { return }
+    let end = c.sync()
+    c.renewals.retain { x => x.device != device || !asked.any({ y => y.0 == x.param }) }
+    for (param, seq) in asked { c.renewals.push(Renewal { device, param, seq, end }) }
+}
+
+/// Everything that was asked before the sync `end` has been answered. What had no answer is empty now.
+priv fn Connection.end_renewals(mut c: Connection, end: u32) {
+    for x in c.renewals {
+        if x.end != end { continue }
+        if c.devices.lookup(x.device) is .Some(dev) && dev.forget(x.param) { c.devices.insert(x.device, move dev) }
+    }
+    c.renewals.retain { x => x.end != end }
+}
+
+/// Empties one of the lists. Returns whether there was something in it.
+priv fn Device.forget(mut d: Device, param: u32) -> bool {
+    match param {
+        SPA_PARAM_ENUM_PROFILE => { let had = !d.profiles.is_empty(); d.profiles = []; had }
+        SPA_PARAM_ENUM_ROUTE => { let had = !d.routes.is_empty(); d.routes = []; had }
+        SPA_PARAM_ROUTE => { let had = !d.active_routes.is_empty(); d.active_routes = []; had }
+        _ => false
+    }
 }
 
 priv fn Connection.handle_metadata(mut c: Connection, frame: Frame) -> Option<Event> fails { Invalid } {

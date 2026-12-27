@@ -75,7 +75,7 @@ static void tell_node(const struct route *r) {
 static struct pw_proxy *node(const char *factory, const char *name, const char *description, const char *class, int part) {
     struct pw_properties *p = pw_properties_new(
         "factory.name", factory, "node.name", name, "node.description", description, "media.class", class,
-        "audio.position", "FL,FR", "audio.channels", "2", "audio.rate", "48000", NULL);
+        "priority.session", "1000", "audio.position", "FL,FR", "audio.channels", "2", "audio.rate", "48000", NULL);
     pw_properties_setf(p, "device.id", "%u", card.id);
     pw_properties_setf(p, "card.profile.device", "%d", part);
     struct pw_proxy *made = pw_core_create_object(card.core, "adapter", PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, &p->dict, 0);

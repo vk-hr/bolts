@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
 # Runs `bolts` in compositors that nobody can see, and uses it only from outside: it edits files, clicks, and looks at
 # the screen. Usage, from the repository root:
-#   nix shell nixpkgs#{cage,sway-unwrapped,foot,wlrctl,wtype,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
+#   nix shell nixpkgs#{cage,sway-unwrapped,labwc,foot,wlrctl,wtype,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
 #
-# Parts: use, crashes, popups, popups_away, ends, monitors, controls, services, switches, sound (without arguments all of them, four at a time), and on an idle
-# machine, one at a time: harm, speed, idle, levels. The parts services, switches, sound, levels, harm and idle download programs the first time.
+# Parts: use, crashes, popups, popups_away, ends, monitors, controls, services, switches, sound, wayland, previews, previews_old, wayland_niri, wayland_labwc
+# (without arguments all of them, four at a time), how much CPU time rests take, at the same time: rest_bare, rest_moved, rest_still, rest_hidden, rest_busy,
+# and on an idle machine, one at a time: harm, speed, idle, levels. The parts services, switches, sound, levels, harm and idle download programs the first time.
 # Set BOLTS to a finished program to try that one, such as `result/bin/bolts`.
-# Set SHOTS to a folder to keep screenshots of the popups.
+# Set SHOTS to a folder to keep screenshots, and LOGS to one to keep what Bolts and the compositors said.
 set -u
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 chmod 700 "$work"
-trap 'rm -rf "$work"' EXIT
+trap '[ -z "${LOGS:-}" ] || for d in "$work"/*/; do d=$(basename "$d"); cp "$work/$d/log" "$LOGS/$d.log"; cp "$work/$d/compositor.log" "$LOGS/$d-compositor.log"; done; rm -rf "$work"' EXIT
 if [ -n "${BOLTS:-}" ]; then
   bolts=$(realpath "$BOLTS")
 else
   bolts=$work/bolts
-  blood build bolts.cli.main --dev -o "$bolts" || exit 1
+  # Without optimizing, one large picture takes seconds.
+  mode=--dev; [[ " $* " =~ \ (harm|speed|idle|levels|rest_[a-z]+)\  ]] && mode=--release
+  blood build bolts.cli.main $mode -o "$bolts" || exit 1
   export BOLTS_ROOT=$PWD
 fi
 unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY NIRI_SOCKET SWAYSOCK
@@ -32,6 +35,7 @@ until_true() {
 }
 socket() { WAYLAND_DISPLAY=$(cd "$here" && ls -d wayland-[0-9] 2>/dev/null | sed -n "$1p"); [ -n "$WAYLAND_DISPLAY" ]; }
 
+# in_niri [MORE]: with more lines for its config
 in_niri() {
   cat > "$here/niri.kdl" <<'K'
 hotkey-overlay { skip-at-startup; }
@@ -42,6 +46,7 @@ animations { off; }
 workspace "chat"
 workspace "web"
 K
+  echo "${1:-}" >> "$here/niri.kdl"
   cage -- niri -c "$here/niri.kdl" > "$here/compositor.log" 2>&1 &
   compositor=$!
   # cage waits for niri to leave, so end niri first.
@@ -113,7 +118,8 @@ click() { wlrctl pointer move -5000 -5000; wlrctl pointer move -5000 -5000; wlrc
 
 # The default theme.
 background=181818 panel=282828 red=AB4642
-bar() { colour "$1" $background 400 16 "${2:-15}"; }
+# The first build takes long while others keep the machine busy.
+bar() { colour "$1" $background 400 16 "${2:-40}"; }
 problem() { colour "$1" $red 1 45; }
 no_problem() { colour "$1" 204060 1 45; }
 edit() { sed -i "$1" "$config/shell/shell.blood"; }
@@ -262,7 +268,8 @@ popups() {
   open_clock "a click on the clock opens a popup"
   grep -q 'xdg_popup#.*grab(' "$here/log" && ok "with a grab" || fail "no grab"
   sleep 0.3; [ -n "${SHOTS:-}" ] && grim "$SHOTS/popup.png"
-  colour "it ends inside the monitor" 212121 $((width - 1)) 70
+  # Its edge. Today's date decides how wide it is, and an odd width ends in the middle of a real pixel.
+  colour "it ends inside the monitor" '212121|313131' $((width - 1)) 70
   mark; click 200 300; closed "a click outside closes it"; expect "because niri says so" 'xdg_popup#.*popup_done' 1
   open_clock "it opens again"
   wtype -k Escape; closed "Escape closes it"
@@ -679,138 +686,11 @@ K
   grep -q 'ended with' "$here/log" && fail "the shell ended"; ok "all in one shell"
 }
 
-# --- Media and audio depth: the parts `sound` and `levels` ---
-
-# A PipeWire of our own, with a sound card that isn't there. WirePlumber must never run without `-p policy` here: it
-# would open the real sound card.
-in_sound() {
-  bus session; bus system
-  # None of them may find the user's own PipeWire, even if one here ends.
-  export PIPEWIRE_RUNTIME_DIR=$here PIPEWIRE_REMOTE=$here/pipewire-0 HOME=$here XDG_CONFIG_HOME=$here XDG_DATA_HOME=$here/data XDG_STATE_HOME=$here/state XDG_DATA_DIRS=$here/none
-  in_niri
-  trap 'kill -9 ${supervisor:-} 2>/dev/null; pkill -P $compositor; sleep 0.5; kill $(jobs -p) 2>/dev/null' EXIT
-  "${CC:-cc}" -O1 -o "$here/fake-card" examples/shell/fake-card.c -lpipewire-0.3 -lm || fail "can't build fake-card"
-  python3 -I - "$here/tone.wav" <<'K'
-import math, struct, sys, wave
-w = wave.open(sys.argv[1], "wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000)
-second = b"".join(struct.pack("<h", int(16384 * math.sin(math.tau * 440 * i / 48000))) for i in range(48000))
-w.writeframes(second * 60)
-K
-  pipewire_starts; "$here/fake-card" > "$here/card" 2>&1 &
-}
-pipewire_starts() {
-  rm -f "$here/pipewire-0"
-  pipewire -c "$PWD/examples/shell/pipewire.conf" > "$here/pipewire.log" 2>&1 & pipewire=$!
-  until_true 5 test -S "$here/pipewire-0" || fail "no PipeWire: $(tail -n 5 "$here/pipewire.log")"
-  "$programs/bin/wireplumber" -p policy > "$here/wireplumber.log" 2>&1 &
-}
-# tone NODE: half of full volume. Kill `tone` to end it.
-tone() { pw-cat -p --target "$1" "$here/tone.wav" > "$here/tone.log" 2>&1 & tone=$!; }
-# The streams of the shell that measure.
-meters() { pw-dump | grep -c '"node.name": "bolts-peak-meter"'; }
-has_meters() { [ "$(meters)" = "$1" ]; }
-measures() { until_true 5 has_meters "$2" && ok "$1" || fail "$1: $(meters) streams"; }
-do_it() { "$bolts" ctl action "$1" > "$here/ctl" 2>&1 || fail "ctl $1: $(cat "$here/ctl")"; }
-# What the config sees, which it puts in the title of a window.
-seen() { niri msg --json windows | grep -o '"title":"[^"]*"' | grep -qE -- "$1"; }
-sees() { until_true "${3:-5}" seen "$2" && ok "$1" || fail "$1: no '$2' in $(niri msg --json windows | grep -o '"title":"[^"]*"')"; }
-node() { pw-dump | python3 -I -c 'import json,sys; [print(o["id"]) for o in json.load(sys.stdin) if ((o.get("info") or {}).get("props") or {}).get("'"${2:-node.name}"'") == sys.argv[1]]' "$1" | head -n 1; }
-peaks() { printf '[theme]\n[services]\naudio_peaks = %s\n' "$1" > "$config/settings.toml"; }
-
-telling() {
-  remembering; cat > "$config/shell/shell.blood" <<'K'
-/// Tells what it sees in the title of a window.
-namespace shell
-
-@derive(Copy, std.Json)
-pub struct State { crash: bool = false }
-
-pub enum Msg { Never }
-
-pub fn update(mut _my: State, move _msg: Msg, mut _cmds: bolts.Cmds<Msg>) { () }
-
-pub fn on_io(mut my: State, move ev: bolts.IoEvent, mut cmds: bolts.Cmds<Msg>) {
-    match ev {
-        .Ipc { target, payload } => {
-            if target == "crash" { my.crash = true }
-            let id = std.num.parse_u64(payload) catch { std.Malformed { .. } | std.Overflow { .. } => return }
-            if target == "watch" { cmds.watch_audio_peak(id.to_u32()) }
-            if target == "unwatch" { cmds.unwatch_audio_peak(id.to_u32()) }
-        }
-        _ => ()
-    }
-}
-
-fn node(n: bolts.AudioNode) -> str { "${n.name} ${n.volume}% ${n.channel_volumes} bal ${n.balance} level ${n.peak}" }
-
-pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
-    let title = ""
-    if s.audio.sink is .Some(n) { title.push("out ${node(n)};") }
-    if s.audio.source is .Some(n) { title.push(" in ${node(n)};") }
-    for x in s.audio.streams { title.push(" stream ${x.app} level ${x.peak};") }
-    for n in s.audio.sinks { if !n.default { title.push(" other ${n.name} level ${n.peak};") } }
-    for d in s.audio.devices {
-        title.push(" card ${d.name} ${d.id}:")
-        for p in d.profiles { if p.active { title.push(" ${p.description},") } }
-        for p in d.ports { title.push(" ${p.description} ${p.index}/${p.card_device}${if p.active { " on" } else { "" }},") }
-    }
-    for p in s.players {
-        title.push(" player ${p.id} ${p.title} at ${p.position} of ${p.length ?? 0} vol ${p.volume ?? 0} ${p.shuffle ?? false} ${p.loop_status ?? .Off};")
-    }
-    v.window("told", title, 300, 100) { mut p => p.text("hello") }
-    if my.crash { let none: Vec<str> = []; v.window(none[title.len()], "", 1, 1) { mut p => p.text("") } }
-}
-K
-}
-
-sound() {
-  debug=${DEBUG_WAYLAND:-}
-  local tone pipewire card sink mic i sinks; in_sound; telling; peaks false
-  start; sees "the config sees the card" "card fake_card [0-9]+: Analog Stereo Duplex, .*Speakers 1/4 on, Headphones 2/4" 100
-  sees "the default output, with channels" 'out fake.output 100% \[100, 100\] bal 0\.0'
-  card=$(node fake_card device.name) sink=$(node fake.output) mic=$(node fake.input)
-
-  # Volumes. The card says what it is told.
-  do_it "{\"SetChannelVolumes\":{\"node\":$sink,\"percents\":[50,100]}}"
-  heard "volumes of channels reach the card's port" card 'route 1 on 4 volumes 0\.125 1\.000'
-  sees "and come back" 'out fake.output 100% \[50, 100\] bal 0\.5'
-  do_it "{\"SetBalance\":{\"node\":$sink,\"balance\":-0.5}}"; sees "balance" 'out fake.output 100% \[100, 50\] bal -0\.5'
-  "$bolts" ctl volume 50%; sees "the volume keeps it" 'out fake.output 50% \[50, 25\] bal -0\.5'
-  do_it "{\"SetAudioPort\":{\"device\":$card,\"port\":2,\"card_device\":4}}"
-  heard "another port" card 'route 2 on 4'; sees "with its own volume" 'out fake.output 50% \[50, 50\] .*Speakers 1/4, Headphones 2/4 on'
-  do_it "{\"SetAudioProfile\":{\"device\":$card,\"profile\":1}}"
-  heard "another profile" card 'profile 1'; sees "has no microphone" 'card fake_card [0-9]+: Analog Stereo Output, Speakers 1/4, Headphones 2/4 on,($| player)'
-  do_it "{\"SetAudioPort\":{\"device\":$card,\"port\":0,\"card_device\":3}}"
-  do_it "{\"SetAudioProfile\":{\"device\":$card,\"profile\":77}}"
-  do_it "{\"SetAudioProfile\":{\"device\":$card,\"profile\":0}}"; sees "and Off has no output" 'out quiet .*card fake_card [0-9]+: Off,'
-  grep -qE 'refused|profile 77' "$here/card" && fail "it asked for what isn't there" || ok "what isn't there isn't asked for"
-  do_it "{\"SetAudioProfile\":{\"device\":$card,\"profile\":2}}"; sees "back again" 'out fake.output .* in fake.input'
-
-  # Levels.
-  tone fake.output; sees "a program plays" 'stream pw-cat'; sleep 1
-  has_meters 0 && seen 'out fake.output .* level 0\.0; in' && ok "without the setting nothing is measured" || fail "it measures"
-  peaks true; measures "the setting measures two" 2
-  sees "the output has a level" 'out fake.output [^;]* level 0\.(4[5-9]|5)'
-  sees "the microphone sleeps, because nobody uses it" 'in fake.input [^;]* level 0\.0'
-  mic=$(node fake.input); "$bolts" ctl emit watch "$mic"; sees "until the config asks for it" 'in fake.input [^;]* level 0\.[1-9]'
-  "$bolts" ctl emit unwatch "$mic"; sees "and then sleeps again" 'in fake.input [^;]* level 0\.0'
-  "$bolts" ctl emit watch "$(node pw-cat)"; sees "a program's own level" 'stream pw-cat level 0\.(4[5-9]|5)'
-  kill $tone; sees "silence when it ends" 'out fake.output [^;]* level 0\.0'; measures "and its stream ends" 2
-  # Nodes to watch, more than there may be.
-  for i in $(seq 9); do pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=extra$i media.class=Audio/Sink object.linger=true audio.position=[FL FR] }" > /dev/null 2>&1; done
-  sees "nine more outputs" 'other extra9'
-  sinks=$(pw-dump | python3 -I -c 'import json,sys; [print(o["id"]) for o in json.load(sys.stdin) if ((o.get("info") or {}).get("props") or {}).get("node.name","").startswith("extra")]')
-  for i in $sinks; do "$bolts" ctl emit watch "$i"; done
-  measures "at most eight at once" 8
-  mark; edit 's/"hello"/"again"/'; expect "a reload" 'building' ; measures "ends what the config asked for" 2
-  "$bolts" ctl emit watch "$(echo "$sinks" | head -n 1)"; measures "it asks again" 3
-  mark; "$bolts" ctl emit crash 0; expect "a crash" 'The config crashed'; measures "ends what the config asked for too" 2
-  peaks false; measures "switched off, nothing is measured" 0
-  [ "$(ls "/proc/$(shell_pid)/task" | wc -l)" -ge 1 ] && ! grep -qh bolts-pwmeter "/proc/$(shell_pid)/task/"*/comm && ok "and the thread is gone" || fail "the thread stays"
-}
+. examples/shell/wayland.sh
+. examples/shell/sound.sh
 
 parts=("$@")
-[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors controls services switches sound)
+[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors controls services switches sound wayland previews previews_old wayland_niri wayland_labwc)
 if [[ " ${parts[*]} " =~ \ (services|switches|sound|levels|harm|idle)\  ]]; then
   programs=$(nix build --no-link --print-out-paths --impure --expr "import $PWD/examples/shell/programs.nix") || exit 1
 fi
