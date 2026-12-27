@@ -1,0 +1,525 @@
+/// Following the battery and the media players on a bus. Other programs decide what arrives here, so
+/// only short, cleaned values are kept, and nothing is believed for long without asking again.
+namespace bolts.lock
+
+priv const BUS_NAME: str = "org.freedesktop.DBus"
+priv const BUS_OBJECT: str = "/org/freedesktop/DBus"
+priv const PROPERTIES_NAME: str = "org.freedesktop.DBus.Properties"
+priv const UPOWER_NAME: str = "org.freedesktop.UPower"
+priv const UPOWER_DEVICE_NAME: str = "org.freedesktop.UPower.Device"
+priv const UPOWER_BATTERY: str = "/org/freedesktop/UPower/devices/DisplayDevice"
+priv const MPRIS_NAME: str = "org.mpris.MediaPlayer2"
+priv const MPRIS_PLAYER_NAME: str = "org.mpris.MediaPlayer2.Player"
+priv const MPRIS_OBJECT: str = "/org/mpris/MediaPlayer2"
+
+/// Everything shown is asked for again this often. What isn't confirmed disappears.
+const FOLLOW_REFRESH: u64 = 15_000
+/// How long a program may take to answer.
+const FOLLOW_TIMEOUT: u64 = 3000
+/// The least time between two questions to one program that says only that something changed.
+priv const FOLLOW_GAP: u64 = 500
+/// Most players that are followed. [[COVER_PLACES]] has a slot for each.
+const FOLLOW_PLAYERS: u64 = 8
+/// Most names whose owner is asked for at once.
+priv const FOLLOW_CANDIDATES: u64 = 16
+/// In bytes.
+const PLAYER_TEXT: u64 = 256
+const PLAYER_NAME_TEXT: u64 = 64
+/// The longest path of a cover, in bytes.
+priv const COVER_PATH: u64 = 4095
+
+/// A question that waits for its answer. No question has the number 0.
+@derive(Copy)
+priv struct Asked { serial: u32 = 0, until: u64 = 0 }
+
+priv fn Asked.is_late(a: Asked, now: u64) -> bool { a.serial != 0 && now >= a.until }
+priv fn Asked.wake_at(a: Asked) -> u64 { if a.serial == 0 { std.u64.MAX } else { a.until } }
+
+/// Asks a running program. This never starts one.
+priv fn ask(mut c: dbus.Connection, now: u64, to: str, path: str, interface: str, member: str, move body: Vec<dbus.Value>) -> Asked {
+    let call = dbus.Call { to: to.clone(), path: path.clone(), interface: interface.clone(), member: member.clone(), body, start: false }
+    Asked { serial: c.call(move call) catch { dbus.Invalid { .. } => 0 }, until: now + FOLLOW_TIMEOUT }
+}
+
+priv fn ask_bus(mut c: dbus.Connection, now: u64, member: str, move body: Vec<dbus.Value>) -> Asked {
+    ask(mut c, now, BUS_NAME, BUS_OBJECT, BUS_NAME, member, move body)
+}
+
+priv fn add_rule(mut c: dbus.Connection, rule: dbus.Match) { c.add_match(rule) catch { dbus.Invalid { .. } => () } }
+
+/// The owner of a name after a `NameOwnerChanged` from the bus itself, or `.None` for other events.
+priv fn new_owner(e: dbus.Event) -> Option<(str, str)> {
+    let .Signal { message } = e else { return .None }
+    if message.sender != BUS_NAME || !message.named(BUS_NAME, "NameOwnerChanged") || message.signature() != "sss" { return .None }
+    .Some(((message.body[0].str() ?? "").to_owned(), (message.body[2].str() ?? "").to_owned()))
+}
+
+/// The one string of an answer.
+priv fn only_text(r: Result<Vec<dbus.Value>, dbus.Failure>) -> str {
+    match r { .Ok(body) if body.len() == 1 => (body[0].str() ?? "").to_owned(), _ => "" }
+}
+
+/// The properties of one interface of one running program. Holds none of their values.
+priv struct Watch {
+    /// Its unique name, which no other program ever gets.
+    owner: str
+    path: str
+    interface: str
+    loading: Asked = Asked {}
+    refresh_at: u64 = 0
+    asked_at: u64 = 0
+}
+
+/// What an event means for a [[Watch]].
+priv enum Told {
+    Nothing
+    /// All properties, in an `a{sv}`.
+    All { of: dbus.Value }
+    /// Those that changed.
+    Some { of: dbus.Value }
+    /// It didn't want to say.
+    Refused
+}
+
+priv fn Watch.new(mut c: dbus.Connection, now: u64, owner: str, path: str, interface: str) -> Watch {
+    let w = Watch { owner: owner.clone(), path: path.clone(), interface: interface.clone() }
+    // The rule first, so that no change gets lost.
+    add_rule(mut c, w.rule())
+    w.load(mut c, now)
+    w
+}
+
+priv fn Watch.end(move w: Watch, mut c: dbus.Connection) {
+    c.forget(w.loading.serial)
+    c.remove_match(w.rule()) catch { dbus.Invalid { .. } => () }
+}
+
+priv fn Watch.rule(w: Watch) -> dbus.Match {
+    dbus.Match { sender: w.owner.clone(), path: w.path.clone(), interface: PROPERTIES_NAME, member: "PropertiesChanged", arg0: w.interface.clone() }
+}
+
+priv fn Watch.load(mut w: Watch, mut c: dbus.Connection, now: u64) {
+    w.loading = ask(mut c, now, w.owner, w.path, PROPERTIES_NAME, "GetAll", [.Str(w.interface.clone())])
+    w.asked_at = now
+    w.refresh_at = now + FOLLOW_REFRESH
+}
+
+priv fn Watch.wake_at(w: Watch) -> u64 { if w.loading.serial != 0 { w.loading.until } else { w.refresh_at } }
+
+/// Asks again if it is time to. Returns true if the program didn't answer.
+priv fn Watch.tick(mut w: Watch, mut c: dbus.Connection, now: u64) -> bool {
+    if w.loading.is_late(now) {
+        c.forget(w.loading.serial)
+        w.loading = Asked {}
+        return true
+    }
+    if w.loading.serial == 0 && now >= w.refresh_at { w.load(mut c, now) }
+    false
+}
+
+priv fn Watch.handle(mut w: Watch, e: dbus.Event) -> Told {
+    match e {
+        .Reply { serial, result } if serial != 0 && serial == w.loading.serial => {
+            w.loading = Asked {}
+            match result {
+                .Ok(body) if body.len() == 1 && body[0] is .Dict { .. } => .All(body[0].clone())
+                _ => .Refused
+            }
+        }
+        .Signal { message } if message.sender == w.owner && message.path == w.path && message.named(PROPERTIES_NAME, "PropertiesChanged") => {
+            if message.signature() != "sa{sv}as" || message.body[0].str() != .Some(w.interface) { return .Nothing }
+            // These changed too, but the signal doesn't say to what.
+            if (message.body[2].items() ?? []).len() > 0 { w.refresh_at = std.num.min(w.refresh_at, w.asked_at + FOLLOW_GAP) }
+            .Some(message.body[1].clone())
+        }
+        _ => .Nothing
+    }
+}
+
+// --- Battery ---
+
+/// The battery, as UPower sums it up.
+struct BatteryWatch {
+    priv finding: Asked = Asked {}
+    priv check_at: u64 = std.u64.MAX
+    priv device: Option<Watch> = .None
+    priv known: BatteryFacts = BatteryFacts {}
+}
+
+@derive(Copy)
+struct BatteryFacts { present: bool = false, percent: Option<u32> = .None, state: u32 = 0, to_empty: u64 = 0, to_full: u64 = 0 }
+
+fn BatteryWatch.start(mut b: BatteryWatch, mut c: dbus.Connection, now: u64) {
+    b = BatteryWatch {}
+    add_rule(mut c, dbus.Match { sender: BUS_NAME, path: BUS_OBJECT, interface: BUS_NAME, member: "NameOwnerChanged", arg0: UPOWER_NAME })
+    b.find(mut c, now)
+}
+
+priv fn BatteryWatch.find(mut b: BatteryWatch, mut c: dbus.Connection, now: u64) {
+    b.finding = ask_bus(mut c, now, "GetNameOwner", [.Str(UPOWER_NAME)])
+    b.check_at = now + FOLLOW_REFRESH
+}
+
+/// Returns false if the bus doesn't answer any more.
+fn BatteryWatch.tick(mut b: BatteryWatch, mut c: dbus.Connection, now: u64) -> bool {
+    if b.finding.is_late(now) { return false }
+    if b.finding.serial == 0 && now >= b.check_at { b.find(mut c, now) }
+    if b.device is .Some(w) {
+        let device = w.clone()
+        if device.tick(mut c, now) { b.known = BatteryFacts {} }
+        b.device = .Some(move device)
+    }
+    true
+}
+
+fn BatteryWatch.wake_at(b: BatteryWatch) -> u64 {
+    let at = std.num.min(b.finding.wake_at(), if b.finding.serial == 0 { b.check_at } else { std.u64.MAX })
+    if b.device is .Some(w) { std.num.min(at, w.wake_at()) } else { at }
+}
+
+fn BatteryWatch.handle(mut b: BatteryWatch, mut c: dbus.Connection, e: dbus.Event, now: u64) {
+    if e is .Reply { serial, result } && serial != 0 && serial == b.finding.serial {
+        b.finding = Asked {}
+        b.follow(mut c, now, only_text(result))
+        return
+    }
+    if new_owner(e) is .Some((name, owner)) {
+        if name == UPOWER_NAME { b.follow(mut c, now, owner) }
+        return
+    }
+    let device = std.mem.take(mut b.device) ?? { return }
+    match device.handle(e) {
+        .All { of } => { b.known = BatteryFacts {}; b.known.learn(of) }
+        .Some { of } => b.known.learn(of)
+        .Refused => b.known = BatteryFacts {}
+        .Nothing => ()
+    }
+    b.device = .Some(move device)
+}
+
+priv fn BatteryWatch.follow(mut b: BatteryWatch, mut c: dbus.Connection, now: u64, owner: str) {
+    if b.device is .Some(w) && w.owner == owner { return }
+    if std.mem.take(mut b.device) is .Some(old) { old.end(mut c) }
+    b.known = BatteryFacts {}
+    if owner.starts_with(":") { b.device = .Some(Watch.new(mut c, now, owner, UPOWER_BATTERY, UPOWER_DEVICE_NAME)) }
+}
+
+fn BatteryFacts.learn(mut k: BatteryFacts, of: dbus.Value) {
+    if of.get("IsPresent") is .Some(v) { k.present = v.bool() == .Some(true) }
+    if of.get("Percentage") is .Some(v) {
+        let p = v.f64() ?? -1.0
+        // Not a number is neither.
+        k.percent = if p >= 0.0 && p <= 100.0 { .Some(p.round().to_u32()) } else { .None }
+    }
+    if of.get("State") is .Some(v) { k.state = v.u32() ?? 0 }
+    if of.get("TimeToEmpty") is .Some(v) { k.to_empty = v.u64() ?? 0 }
+    if of.get("TimeToFull") is .Some(v) { k.to_full = v.u64() ?? 0 }
+}
+
+fn BatteryWatch.shown(b: BatteryWatch) -> Option<kit.LockBattery> {
+    if !b.known.present { return .None }
+    let percent = b.known.percent?
+    match b.known.state {
+        1 => .Some(kit.LockBattery { percent, charge: .Charging, minutes: whole_minutes(b.known.to_full) })
+        // 3 is empty. It is still in use.
+        2 | 3 => .Some(kit.LockBattery { percent, charge: .Discharging, minutes: whole_minutes(b.known.to_empty) })
+        4 => .Some(kit.LockBattery { percent, charge: .Full })
+        _ => .Some(kit.LockBattery { percent, charge: .Waiting })
+    }
+}
+
+/// UPower says 0 if it doesn't know. More than a week is a guess that helps nobody.
+priv fn whole_minutes(seconds: u64) -> Option<u32> {
+    if seconds == 0 || seconds > 604_800 { .None } else { .Some(((seconds + 59) / 60).to_u32()) }
+}
+
+// --- Players ---
+
+/// One program that plays. A program is followed once, however many names it has.
+priv struct Tracked {
+    /// Its name on the bus, without `org.mpris.MediaPlayer2.`.
+    alias: str
+    watch: Watch
+    naming: Asked
+    identity: str = ""
+    /// Which of the [[FOLLOW_PLAYERS]] places it has, for its cover.
+    place: u32
+    facts: PlayerFacts = PlayerFacts {}
+    known: bool = false
+}
+
+@derive(Eq)
+struct PlayerFacts {
+    playback: kit.LockPlayback = .Stopped
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    /// The path of the cover, or empty.
+    cover: str = ""
+    can_control: bool = true
+    can_play: bool = false
+    can_pause: bool = false
+    can_next: bool = false
+    can_previous: bool = false
+}
+
+/// A name whose owner was asked for.
+priv struct Candidate { name: str, asked: Asked }
+
+/// What is known about a player that can be shown.
+struct PlayerView {
+    /// Without a cover.
+    player: kit.LockPlayer
+    place: u32
+    cover: str
+}
+
+/// The media players on the session bus.
+struct PlayerWatch {
+    priv listing: Asked = Asked {}
+    priv list_at: u64 = std.u64.MAX
+    priv finding: Vec<Candidate> = []
+    /// Where in a long list of names to go on, so that many useless ones can't hide a good one.
+    priv skip: u64 = 0
+    priv tracked: Vec<Tracked> = []
+}
+
+fn PlayerWatch.start(mut p: PlayerWatch, mut c: dbus.Connection, now: u64) {
+    p = PlayerWatch {}
+    add_rule(mut c, dbus.Match { sender: BUS_NAME, path: BUS_OBJECT, interface: BUS_NAME, member: "NameOwnerChanged", arg0_namespace: MPRIS_NAME })
+    p.list(mut c, now)
+}
+
+priv fn PlayerWatch.list(mut p: PlayerWatch, mut c: dbus.Connection, now: u64) {
+    p.listing = ask_bus(mut c, now, "ListNames", [])
+    p.list_at = now + FOLLOW_REFRESH
+}
+
+/// Returns false if the bus doesn't answer any more.
+fn PlayerWatch.tick(mut p: PlayerWatch, mut c: dbus.Connection, now: u64) -> bool {
+    if p.listing.is_late(now) || p.finding.any({ f => f.asked.is_late(now) }) { return false }
+    if p.listing.serial == 0 && now >= p.list_at { p.list(mut c, now) }
+    for t in mut p.tracked {
+        if t.watch.tick(mut c, now) { t.known = false }
+        if t.naming.is_late(now) { c.forget(t.naming.serial); t.naming = Asked {} }
+    }
+    true
+}
+
+fn PlayerWatch.wake_at(p: PlayerWatch) -> u64 {
+    let at = if p.listing.serial != 0 { p.listing.until } else { p.list_at }
+    for f in p.finding { at = std.num.min(at, f.asked.wake_at()) }
+    for t in p.tracked { at = std.num.min(at, std.num.min(t.watch.wake_at(), t.naming.wake_at())) }
+    at
+}
+
+fn PlayerWatch.handle(mut p: PlayerWatch, mut c: dbus.Connection, e: dbus.Event, now: u64) {
+    if e is .Reply { serial, result } && serial != 0 {
+        if serial == p.listing.serial {
+            p.listing = Asked {}
+            if result is .Ok(body) && body.len() == 1 { p.listed(mut c, now, body[0]) }
+            return
+        }
+        if p.finding.find_index({ f => f.asked.serial == serial }) is .Some(i) {
+            let name = p.finding[i].name.clone()
+            p.finding.retain { f => f.asked.serial != serial }
+            p.found(mut c, now, name, only_text(result))
+            return
+        }
+    }
+    if new_owner(e) is .Some((name, owner)) {
+        if !is_player_name(name) { return }
+        // An older answer about this name doesn't count any more.
+        for f in p.finding { if f.name == name { c.forget(f.asked.serial) } }
+        p.finding.retain { f => f.name != name }
+        let alias = name[MPRIS_NAME.len() + 1..].clone()
+        if p.tracked.find_index({ t => t.alias == alias && t.watch.owner != owner }) is .Some(i) {
+            p.untrack(mut c, i)
+            // The program may have another name.
+            p.list_at = std.num.min(p.list_at, now + FOLLOW_GAP)
+        }
+        if owner != "" { p.found(mut c, now, name, owner) }
+        return
+    }
+    for t in mut p.tracked {
+        if e is .Reply { serial, result } && serial != 0 && serial == t.naming.serial {
+            t.naming = Asked {}
+            t.identity = plain_text(only_text(result), PLAYER_NAME_TEXT)
+            return
+        }
+        match t.watch.handle(e) {
+            .Nothing => continue
+            .All { of } => { t.facts = PlayerFacts {}; t.facts.learn(of); t.known = true }
+            // Before the first answer, a change says too little.
+            .Some { of } => if t.known { t.facts.learn(of) }
+            .Refused => t.known = false
+        }
+        return
+    }
+}
+
+priv fn is_player_name(name: str) -> bool {
+    // `playerctld` only repeats one of the others.
+    name.len() > MPRIS_NAME.len() + 1 && name.starts_with("$MPRIS_NAME.") && name != "$MPRIS_NAME.playerctld"
+}
+
+/// Takes in the names on the bus.
+priv fn PlayerWatch.listed(mut p: PlayerWatch, mut c: dbus.Connection, now: u64, names: dbus.Value) {
+    let there: Vec<str> = []
+    for v in names.items() ?? [] { if v.str() is .Some(name) && is_player_name(name) { there.push(name.to_owned()) } }
+    let i: u64 = 0
+    while i < p.tracked.len() {
+        if there.contains("$MPRIS_NAME.${p.tracked[i].alias}") { i += 1 } else { p.untrack(mut c, i) }
+    }
+    let fresh = [name.clone() for name in there if !p.tracked.any({ t => name[MPRIS_NAME.len() + 1..] == t.alias })]
+    if fresh.is_empty() || p.tracked.len() >= FOLLOW_PLAYERS { return }
+    for f in p.finding { c.forget(f.asked.serial) }
+    p.finding.clear()
+    for k in 0..std.num.min(fresh.len(), FOLLOW_CANDIDATES) {
+        let name = fresh[(p.skip % fresh.len() + k) % fresh.len()].clone()
+        let asked = ask_bus(mut c, now, "GetNameOwner", [.Str(name.clone())])
+        p.finding.push(Candidate { name: move name, asked })
+    }
+    p.skip = if fresh.len() > FOLLOW_CANDIDATES { p.skip % fresh.len() + FOLLOW_CANDIDATES } else { 0 }
+}
+
+/// Follows a program, unless it is followed already or there is no place.
+priv fn PlayerWatch.found(mut p: PlayerWatch, mut c: dbus.Connection, now: u64, name: str, owner: str) {
+    if !owner.starts_with(":") || p.tracked.any({ t => t.watch.owner == owner }) { return }
+    let place: u32 = 0
+    while p.tracked.any({ t => t.place == place }) { place += 1 }
+    if place.to_u64() >= FOLLOW_PLAYERS { return }
+    p.tracked.push(Tracked {
+        alias: name[MPRIS_NAME.len() + 1..].clone()
+        watch: Watch.new(mut c, now, owner, MPRIS_OBJECT, MPRIS_PLAYER_NAME)
+        naming: ask(mut c, now, owner, MPRIS_OBJECT, PROPERTIES_NAME, "Get", [.Str(MPRIS_NAME), .Str("Identity")])
+        place
+    })
+}
+
+priv fn PlayerWatch.untrack(mut p: PlayerWatch, mut c: dbus.Connection, i: u64) {
+    let gone = p.tracked.remove(i) catch { std.NotFound { .. } => return }
+    c.forget(gone.naming.serial)
+    let Tracked { watch, .. } = move gone
+    watch.end(mut c)
+}
+
+fn PlayerFacts.learn(mut k: PlayerFacts, of: dbus.Value) {
+    if of.get("PlaybackStatus") is .Some(v) {
+        let status = (v.str() ?? "").to_owned()
+        k.playback = match status { "Playing" => .Playing, "Paused" => .Paused, _ => .Stopped }
+    }
+    if of.get("CanControl") is .Some(v) { k.can_control = v.bool() != .Some(false) }
+    if of.get("CanPlay") is .Some(v) { k.can_play = v.bool() == .Some(true) }
+    if of.get("CanPause") is .Some(v) { k.can_pause = v.bool() == .Some(true) }
+    if of.get("CanGoNext") is .Some(v) { k.can_next = v.bool() == .Some(true) }
+    if of.get("CanGoPrevious") is .Some(v) { k.can_previous = v.bool() == .Some(true) }
+    if of.get("Metadata") is .Some(about) {
+        k.title = if about.get("xesam:title") is .Some(v) { text_in(v) } else { "" }
+        k.artist = if about.get("xesam:artist") is .Some(v) { text_in(v) } else { "" }
+        k.album = if about.get("xesam:album") is .Some(v) { text_in(v) } else { "" }
+        k.cover = if about.get("mpris:artUrl") is .Some(v) { cover_path((v.str() ?? "").to_owned()) } else { "" }
+    }
+}
+
+/// Those that can be shown: playing ones first, then paused ones.
+fn PlayerWatch.shown(p: PlayerWatch) -> Vec<PlayerView> {
+    let out: Vec<PlayerView> = []
+    for wanted in [kit.LockPlayback.Playing, .Paused, .Stopped] {
+        for t in p.tracked {
+            let k = t.facts
+            if !t.known || k.playback != wanted { continue }
+            let name = if t.identity != "" { t.identity.clone() } else { plain_text(std.text.split(t.alias, ".")[0], PLAYER_NAME_TEXT) }
+            out.push(PlayerView {
+                player: kit.LockPlayer {
+                    id: t.watch.owner.clone(), name, playback: k.playback
+                    title: k.title.clone(), artist: k.artist.clone(), album: k.album.clone()
+                    can_play: k.can_control && (if k.playback == .Playing { k.can_pause } else { k.can_play })
+                    can_next: k.can_control && k.can_next, can_previous: k.can_control && k.can_previous
+                }
+                place: t.place, cover: k.cover.clone()
+            })
+        }
+    }
+    out
+}
+
+/// Tells a player what to do. False if it isn't there or can't.
+fn PlayerWatch.act(p: PlayerWatch, mut c: dbus.Connection, id: str, action: kit.MediaAction) -> bool {
+    let i = p.tracked.find_index({ t => t.known && t.watch.owner == id }) ?? { return false }
+    let k = p.tracked[i].facts
+    if !k.can_control { return false }
+    let (can, member) = match action {
+        // PlayPause is an error for one that can't pause, but it can still start.
+        .PlayPause if k.playback == .Playing => (k.can_pause, "PlayPause")
+        .PlayPause => (k.can_play, if k.can_pause { "PlayPause" } else { "Play" })
+        .Next => (k.can_next, "Next")
+        .Previous => (k.can_previous, "Previous")
+    }
+    if !can { return false }
+    let asked = ask(mut c, 0, id, MPRIS_OBJECT, MPRIS_PLAYER_NAME, member, [])
+    // The player's properties say what became of it.
+    c.forget(asked.serial)
+    asked.serial != 0
+}
+
+// --- Cleaning ---
+
+/// A string, or a list of them with commas. Programs mix these up.
+priv fn text_in(v: dbus.Value) -> str {
+    if v.str() is .Some(s) { return plain_text(s, PLAYER_TEXT) }
+    let all = ""
+    for item in v.items() ?? [] {
+        let one = plain_text(item.str() ?? "", PLAYER_TEXT)
+        if one == "" { continue }
+        if all != "" { all.push(", ") }
+        all.push(one)
+        if all.len() >= PLAYER_TEXT { break }
+    }
+    all[0..all.floor_char_boundary(PLAYER_TEXT)].clone()
+}
+
+/// One line of at most `most` bytes, without what is invisible or turns text around.
+fn plain_text(raw: str, most: u64) -> str {
+    let out = ""
+    let space = false
+    // However much of it is dropped, only so much is looked at.
+    let head = raw[0..raw.floor_char_boundary(std.num.min(raw.len(), most * 8))].clone()
+    let at: u64 = 0
+    while at < head.len() {
+        let d = std.text.decode_char(head, at)
+        let from = at
+        at += d.len
+        let c: u32 = d.c
+        if c <= 0x20 || c == 0x7f || c >= 0x80 && c <= 0xa0 || c == 0x2028 || c == 0x2029 { space = true; continue }
+        let hidden = c == 0xad || c == 0x61c || c == 0x180e || c == 0x200b || c == 0x200e || c == 0x200f
+            || c >= 0x202a && c <= 0x202e || c >= 0x2060 && c <= 0x206f || c == 0xfeff || c >= 0xfff9 && c <= 0xfffb
+            || c >= 0xe0000 && c <= 0xe0fff
+        if hidden { continue }
+        let gap: u64 = if space && out != "" { 1 } else { 0 }
+        if out.len() + gap + (at - from) > most { break }
+        if gap == 1 { out.push(" ") }
+        out.push(head[from..at])
+        space = false
+    }
+    out
+}
+
+/// The path in a `file:` address on this machine, or empty. The lock screen doesn't use the network.
+///
+/// `#` and `?` stay in it. Players that forget to encode them are common, and a file's address has
+/// no use for them.
+fn cover_path(url: str) -> str {
+    // Every byte can take three.
+    if url.len() < 5 || url.len() > 3 * COVER_PATH || !std.bytes.eq_ignore_ascii_case(url, 0, 5, "file:") { return "" }
+    let rest = url[5..].clone()
+    if rest.starts_with("//") {
+        let after = rest[2..].clone()
+        let host = std.text.split(after, "/")[0].clone()
+        if host != "" && !std.text.eq_ignore_ascii_case(host, "localhost") { return "" }
+        rest = after[host.len()..].clone()
+    }
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, rest)
+    if !path.starts_with("/") || path.len() > COVER_PATH || path.contains("\0") { "" } else { path }
+}
