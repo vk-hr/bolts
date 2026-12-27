@@ -1,7 +1,7 @@
 /// Unit tests for [[IoRuntime]] (Milestone 6 host-managed I/O).
 namespace bolts.host
 
-priv fn pump_until_event(mut rt: IoRuntime, timeout_steps: u64) -> Option<bolts.IoEvent> needs {
+fn pump_until_event(mut rt: IoRuntime, timeout_steps: u64) -> Option<bolts.IoEvent> needs {
     Native, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.ProcSys
 } {
     for _ in 0..timeout_steps {
@@ -14,6 +14,7 @@ priv fn pump_until_event(mut rt: IoRuntime, timeout_steps: u64) -> Option<bolts.
         } else {
             let _ = wait_any([], 10)
         }
+        rt.flush()
         rt.tick(std.sys.Clock.now())
         if rt.next_event() is .Some(ev) { return .Some(ev) }
     }
@@ -198,13 +199,14 @@ test "IoRuntime ConnectSocket, SendSocket, SocketLine, and SocketClosed" {
     }
 }
 
-test "IoRuntime 20-reload reset cleans up children, watchers, timers, and sockets without FD leaks" {
+test "20 reloads leave no programs, sockets, files or descriptors behind" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
         let t = std.r#test.TempDir.with_prefix("ior")?
         defer std.r#test.TempDir.close_quiet(move t)
         let watch_path = "${t.path()}/w.txt"
         std.sys.Fs.write_atomic(watch_path, "v0")?
         let sock_path = "${t.path()}/s.sock"
+        let own_path = "${t.path()}/own.sock"
         let listener = std.os.unix_listen(sock_path, 32)?
         defer { std.os.close(move listener) ?? () }
         std.os.set_nonblocking(listener)?
@@ -222,6 +224,13 @@ test "IoRuntime 20-reload reset cleans up children, watchers, timers, and socket
 
         for round in 0..20 {
             rt.run(.Stream { id: "c$round", command: ["/bin/sh", "-c", "sleep 30"] }, now)
+            // More than the pipe holds, so that some of it waits.
+            rt.run(.WriteStdin { id: "c$round", data: "x".repeat(100_000) }, now)
+            rt.run(.ListenSocket { id: "l$round", path: own_path.clone() }, now)
+            assert rt.next_event() == .Some(.SocketListening { id: "l$round", ok: true, path: own_path.clone() })
+            let visitor = std.sys.Unix.connect(own_path)?
+            defer std.sys.Net.close_quiet(move visitor)
+            assert pump_until_event(mut rt, 20) == .Some(.SocketAccepted { id: "l$round", client: round + 1 })
             rt.run(.WatchFile { id: "w$round", path: watch_path.clone() }, now)
             rt.run(.Every { id: "t$round", ms: 100 }, now)
             rt.run(.ConnectSocket { id: "s$round", path: sock_path.clone() }, now)
@@ -236,8 +245,15 @@ test "IoRuntime 20-reload reset cleans up children, watchers, timers, and socket
             assert rt.active_watchers() == 1
             assert rt.active_timers() == 1
             assert rt.active_sockets() == 1
+            assert rt.active_clients() == 1
+            let pid = rt.children[0].pid
 
             rt.reset()
+
+            assert rt.listeners.is_empty()
+            assert !std.sys.Fs.exists(own_path)?
+            for _ in 0..100 { rt.reap_all(); if !is_running(pid) { break }; let _ = wait_any([], 10) }
+            assert !is_running(pid)
 
             assert rt.active_children() == 0
             assert rt.active_watchers() == 0
@@ -255,5 +271,55 @@ test "IoRuntime 20-reload reset cleans up children, watchers, timers, and socket
         let _ = Native.close(probe1[0])
         let _ = Native.close(probe1[1])
         assert after_fd <= baseline_fd + 2
+    }
+}
+
+priv fn is_running(pid: i32) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("/proc/$pid") ?? true }
+
+test "a stream reads what the config writes" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let rt = IoRuntime.new()
+        defer rt.close()
+        let now = std.sys.Clock.now()
+        rt.run(.Stream { id: "s", command: ["/bin/sh", "-c", "while read -r l; do echo \"got $$l\"; done; echo end; exit 3"] }, now)
+        rt.run(.WriteStdin { id: "s", data: "a\nb\n" }, now)
+        assert pump_until_event(mut rt, 100) == .Some(.StreamLine { id: "s", line: "got a", stderr: false })
+        assert pump_until_event(mut rt, 100) == .Some(.StreamLine { id: "s", line: "got b", stderr: false })
+        rt.run(.WriteStdin { id: "s", data: "last\n" }, now)
+        rt.run(.CloseStdin { id: "s" }, now)
+        // After it was closed, nothing more goes in.
+        rt.run(.WriteStdin { id: "s", data: "late\n" }, now)
+        assert pump_until_event(mut rt, 100) == .Some(.StreamLine { id: "s", line: "got last", stderr: false })
+        assert pump_until_event(mut rt, 100) == .Some(.StreamLine { id: "s", line: "end", stderr: false })
+        assert pump_until_event(mut rt, 100) == .Some(.StreamEnded { id: "s", code: 3 })
+        // Nobody listens to these.
+        rt.run(.WriteStdin { id: "s", data: "x" }, now)
+        rt.run(.CloseStdin { id: "s" }, now)
+        assert rt.next_event() is .None
+    }
+}
+
+test "a program that doesn't read its input holds up nothing, and is ended when too much waits" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        ignore_broken_pipes()
+        let rt = IoRuntime.new()
+        defer rt.close()
+        let now = std.sys.Clock.now()
+        rt.run(.Stream { id: "slow", command: ["/bin/sh", "-c", "sleep 0.3; wc -c"] }, now)
+        rt.run(.Stream { id: "never", command: ["/bin/sleep", "60"] }, now)
+        rt.run(.WriteStdin { id: "slow", data: "x".repeat(900_000) }, now)
+        rt.run(.CloseStdin { id: "slow" }, now)
+        rt.run(.WriteStdin { id: "never", data: "x".repeat(900_000) }, now)
+        assert (std.sys.Clock.now() - now) / 1_000_000 < 200
+        rt.run(.WriteStdin { id: "never", data: "x".repeat(900_000) }, now)
+        assert rt.next_event() == .Some(.StreamEnded { id: "never", code: -1 })
+        assert pump_until_event(mut rt, 200) == .Some(.StreamLine { id: "slow", line: "900000", stderr: false })
+        assert pump_until_event(mut rt, 100) == .Some(.StreamEnded { id: "slow", code: 0 })
+        // It closed its input itself. Writing there is no reason to wake or to end.
+        rt.run(.Stream { id: "deaf", command: ["/bin/sh", "-c", "exec <&-; echo up; sleep 0.2; echo down"] }, now)
+        assert pump_until_event(mut rt, 100) == .Some(.StreamLine { id: "deaf", line: "up", stderr: false })
+        rt.run(.WriteStdin { id: "deaf", data: "x" }, now)
+        assert pump_until_event(mut rt, 100) == .Some(.StreamLine { id: "deaf", line: "down", stderr: false })
+        assert pump_until_event(mut rt, 100) == .Some(.StreamEnded { id: "deaf", code: 0 })
     }
 }

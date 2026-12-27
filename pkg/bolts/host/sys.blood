@@ -9,6 +9,7 @@ pub extern service Native {
     priv fn recvmsg(fd: i32, @ptr mut message: [u64], flags: i32) -> i64 = "recvmsg"
     priv fn sendmsg(fd: i32, @ptr message: [u64], flags: i32) -> i64 = "sendmsg"
     priv fn close(fd: i32) -> i32 = "close"
+    priv fn pidfd_open(pid: i32, flags: u32) -> i32 = "pidfd_open"
     priv fn prctl(option: i32, value: u64) -> i32 = "prctl"
     priv fn actions_close_from(mut actions: std.sys.SpawnActions, first: i32) -> i32 = "posix_spawn_file_actions_addclosefrom_np"
     priv fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod"

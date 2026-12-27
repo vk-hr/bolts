@@ -118,7 +118,7 @@ test "programs get a session of their own and none of our descriptors" {
         let t = std.r#test.TempDir.with_prefix("bolts")?
         defer std.r#test.TempDir.close_quiet(move t)
         let at = "${t.path()}/said"
-        // Without `forget_children`, which would confuse other tests in this process.
+        // Without `ignore_broken_pipes`, which would confuse other tests in this process.
         let script = r#"
             for i in 0 1 2; do echo "$i $(readlink /proc/$$/fd/$i)"; done > "$0"
             for f in /proc/$$/fd/*; do n=${f##*/}; [ -e "$f" ] && [ "$n" -gt 2 ] && [ "$n" -lt 10 ] && echo "extra $n"; done >> "$0"
