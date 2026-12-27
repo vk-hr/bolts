@@ -1,0 +1,145 @@
+/// The pictures that a lock screen can show, by slot. Where they come from is up to the caller: this
+/// takes decoded pixels, keeps them for monitors that are plugged in later, and gives them to the
+/// renderer of each monitor.
+namespace bolts.lock
+
+/// Slot of the wallpaper. The built-in screen shows it too.
+pub const BG_IMAGE_ID: u32 = 1
+/// Slot of the user's picture.
+pub const AVATAR_SLOT: u32 = 2
+/// First of [[COVER_SLOTS]] slots for the covers of media players.
+pub const FIRST_COVER_SLOT: u32 = 3
+pub const COVER_SLOTS: u32 = 8
+/// First of [[SETTINGS_SLOTS]] slots for the pictures in the user's settings.
+pub const FIRST_SETTINGS_SLOT: u32 = 32
+pub const SETTINGS_SLOTS: u32 = 8
+
+/// Most pixels of a wallpaper: 3840 by 2160, which take 32 MiB.
+pub const MAX_BACKGROUND_PIXELS: u64 = 8_294_400
+/// Most pixels in any other slot: 512 by 512, which take 1 MiB.
+pub const MAX_IMAGE_PIXELS: u64 = 262_144
+/// Longest side of any picture. No renderer is asked for more.
+pub const MAX_IMAGE_SIDE: u32 = 8192
+/// All slots together never hold more: 32 MiB and 17 times 1 MiB. Each monitor's renderer holds as
+/// much again.
+pub const MAX_IMAGE_BYTES: u64 = (MAX_BACKGROUND_PIXELS + 17 * MAX_IMAGE_PIXELS) * 4
+
+priv struct Held {
+    slot: u32
+    /// Different for each picture ever put.
+    rev: u64
+    pixels: bolts.pictures.Pixels
+}
+
+/// The pixels in each slot.
+pub struct Images {
+    priv held: Vec<Held> = []
+    priv last_rev: u64 = 0
+}
+
+/// No pictures.
+pub fn Images.new() -> Images { Images {} }
+
+/// Most pixels that `slot` takes, or 0 if there is no such slot.
+pub fn slot_pixels(slot: u32) -> u64 {
+    if slot == BG_IMAGE_ID { return MAX_BACKGROUND_PIXELS }
+    let covers = slot >= FIRST_COVER_SLOT && slot < FIRST_COVER_SLOT + COVER_SLOTS
+    let settings = slot >= FIRST_SETTINGS_SLOT && slot < FIRST_SETTINGS_SLOT + SETTINGS_SLOTS
+    if slot == AVATAR_SLOT || covers || settings { MAX_IMAGE_PIXELS } else { 0 }
+}
+
+/// Puts a picture into a slot, instead of the one that is there. False, and the slot is empty, if
+/// there is no such slot, the picture is too large or empty, or its bytes don't match its size.
+pub fn Images.put(mut images: Images, slot: u32, move pixels: bolts.pictures.Pixels) -> bool {
+    images.remove(slot)
+    let (w, h) = (pixels.width, pixels.height)
+    if w == 0 || h == 0 || w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE { return false }
+    if w.to_u64() * h.to_u64() > slot_pixels(slot) { return false }
+    if !(bolts.gfx.Size { width: w, height: h }).fits(pixels.rgba) { return false }
+    images.last_rev += 1
+    images.held.push(Held { slot, rev: images.last_rev, pixels: move pixels })
+    true
+}
+
+/// Empties a slot.
+pub fn Images.remove(mut images: Images, slot: u32) { images.held.retain { h => h.slot != slot } }
+
+/// The size of the picture in `slot`, or `.None` if it is empty. Only tell a custom lock screen
+/// about slots that hold one.
+pub fn Images.size(images: Images, slot: u32) -> Option<bolts.gfx.Size> {
+    for h in images.held {
+        if h.slot == slot { return .Some(bolts.gfx.Size { width: h.pixels.width, height: h.pixels.height }) }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Sent {
+    slot: u32
+    rev: u64
+    size: bolts.gfx.Size
+    /// False if the renderer has no room for it.
+    there: bool
+}
+
+/// Which pictures one renderer has. Keep it beside the renderer, and start with a new one whenever
+/// a renderer is opened.
+pub struct SentImages { priv sent: Vec<Sent> = [] }
+
+/// For a renderer that was just opened.
+pub fn SentImages.new() -> SentImages { SentImages {} }
+
+/// Brings a renderer up to date: uploads what is new or was replaced, and frees what was removed.
+/// Call it before each frame. It does nothing when nothing changed.
+///
+/// False if the renderer couldn't take a picture, for example for lack of memory. Its slot counts
+/// as empty on that monitor, and isn't tried again until the picture is replaced.
+pub fn SentImages.update(mut s: SentImages, images: Images, mut r: bolts.gfx.Renderer) -> bool needs { bolts.gfx.Native } {
+    for old in s.sent {
+        if images.size(old.slot) is .None { r.remove_image(ui.ImageId { raw: old.slot }) }
+    }
+    s.sent.retain { old => images.size(old.slot).is_some() }
+    let all = true
+    for h in images.held {
+        let known = s.sent.find_index({ old => old.slot == h.slot })
+        if known is .Some(i) && s.sent[i].rev == h.rev {
+            all = all && s.sent[i].there
+            continue
+        }
+        let size = bolts.gfx.Size { width: h.pixels.width, height: h.pixels.height }
+        let there = (try { r.put_image(ui.ImageId { raw: h.slot }, size, h.pixels.rgba)? }).is_ok()
+        // The renderer keeps the old picture if it can't take the new one.
+        if !there { r.remove_image(ui.ImageId { raw: h.slot }) }
+        all = all && there
+        let now = Sent { slot: h.slot, rev: h.rev, size, there }
+        if known is .Some(i) { s.sent[i] = now } else { s.sent.push(now) }
+    }
+    all
+}
+
+/// The size of the picture that the renderer has in `slot`.
+pub fn SentImages.size(s: SentImages, slot: u32) -> Option<bolts.gfx.Size> {
+    for one in s.sent {
+        if one.slot == slot && one.there { return .Some(one.size) }
+    }
+    .None
+}
+
+/// Where a picture goes, and which part of it is shown: left, top, right and bottom from 0 to 1.
+fn placed(at: ui.Rect, size: bolts.gfx.Size, fit: kit.ImageFit) -> (ui.Rect, [f32; 4]) {
+    let whole: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    let (across, down) = (at.w / std.num.max(size.width, 1).to_f32(), at.h / std.num.max(size.height, 1).to_f32())
+    match fit {
+        .Fill => (at, whole)
+        .Contain => {
+            let k = std.f32.min(across, down)
+            let (w, h) = (std.f32.min(size.width.to_f32() * k, at.w), std.f32.min(size.height.to_f32() * k, at.h))
+            (ui.Rect.new(at.x + (at.w - w) * 0.5, at.y + (at.h - h) * 0.5, w, h), whole)
+        }
+        .Cover => {
+            let k = std.f32.max(across, down)
+            let (u, v) = (std.f32.min(across / k, 1.0) * 0.5, std.f32.min(down / k, 1.0) * 0.5)
+            (at, [0.5 - u, 0.5 - v, 0.5 + u, 0.5 + v])
+        }
+    }
+}
