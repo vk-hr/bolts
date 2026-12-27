@@ -1,0 +1,59 @@
+/// The global shortcuts that the config describes, on their way to the compositor.
+namespace bolts.host
+
+/// Wayland refuses longer messages by ending the connection, and all bars with it.
+priv const MAX_SHORTCUT_ID: u64 = 128
+priv const MAX_SHORTCUT_TEXT: u64 = 512
+
+/// Keeps the compositor's list the same as the config's. It outlives the config, so a reload that
+/// describes the same shortcuts changes nothing at the compositor.
+struct Shortcuts {
+    described: Vec<bolts.GlobalShortcut> = []
+    /// `described` isn't at the compositor yet.
+    changed: bool = false
+}
+
+fn Shortcuts.want(mut s: Shortcuts, described: Vec<bolts.GlobalShortcut>) {
+    if s.described == described { return }
+    s.described = described.clone()
+    s.changed = true
+}
+
+/// Tells the compositor. Without Hyprland's protocol nothing happens.
+fn Shortcuts.sync(mut s: Shortcuts, mut windows: bolts.windows.Windows) needs { std.sys.Stdio } fails { wayland.Error } {
+    if !s.changed { return }
+    s.changed = false
+    let (specs, refused) = shortcut_specs(s.described)
+    for id in refused { std.sys.Stdio.eprintln("this global shortcut has an id that can't be used: ${cut_wm_text(id)}") }
+    windows.set_global_shortcuts(specs)?
+}
+
+/// What to register, and the ids of those that can't be.
+///
+/// Hyprland ends the connection over a shortcut that is taken. It looks the two names up in the wrong
+/// order, so what counts as taken is another one with `id` and `app_id` swapped, by any program. With the
+/// same name for both, a second `bolts` would be enough.
+fn shortcut_specs(described: Vec<bolts.GlobalShortcut>) -> (Vec<bolts.windows.GlobalShortcutSpec>, Vec<str>) {
+    let specs: Vec<bolts.windows.GlobalShortcutSpec> = []
+    let refused: Vec<str> = []
+    for d in described {
+        let swapped = specs.any { s => s.id == d.app_id && s.app_id == d.id }
+        if !is_shortcut_name(d.id) || !is_shortcut_name(d.app_id) || d.id == d.app_id || swapped { refused.push(d.id.clone()); continue }
+        specs.push(bolts.windows.GlobalShortcutSpec {
+            id: d.id.clone(), app_id: d.app_id.clone(), description: shortcut_text(d.description), trigger: shortcut_text(d.trigger)
+        })
+    }
+    (specs, refused)
+}
+
+/// A compositor's config writes them as `app_id:id`.
+priv fn is_shortcut_name(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b <= ' ' || b == 0x7f || b == ':' { return false } }
+    !text.is_empty() && text.len() <= MAX_SHORTCUT_ID
+}
+
+/// Without a zero, which ends a string on the wire.
+priv fn shortcut_text(text: str) -> str {
+    let clean = text.replace("\0", "")
+    clean[0..clean.floor_char_boundary(MAX_SHORTCUT_TEXT)].clone()
+}
