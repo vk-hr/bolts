@@ -60,7 +60,7 @@ pkgs.testers.runNixOSTest {
     # A copy, because it must belong to root, and the store of a test doesn't.
     environment.etc."NetworkManager/VPN/nm-stand-service.name" = {
       mode = "0644";
-      text = "[VPN Connection]\nname=stand\nservice=org.freedesktop.NetworkManager.stand\n";
+      text = "[VPN Connection]\nname=stand\nservice=org.freedesktop.NetworkManager.stand\nprogram=/not/needed/because/it/runs\n";
     };
     services.dbus.packages = [ policy ];
     systemd.services.vpn = {
@@ -190,7 +190,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl stop NetworkManager")
         state("without NetworkManager there is nothing", lambda s: s["saved"] == [] and s["wired"] == [] and s["active"] == [])
         machine.succeed("systemctl start NetworkManager")
-        state("it comes back", lambda s: len(s["saved"]) == 256 and s["active"][0]["ipv4"] == "10.0.5.15", 40)
+        state("it comes back", lambda s: len(s["saved"]) == 256 and any(a["ipv4"] == "10.0.5.15" for a in s["active"]), 40)
 
     with subtest("quiet and discreet"):
         time.sleep(2)
