@@ -3,7 +3,7 @@
 # the screen. Usage, from the repository root:
 #   nix shell nixpkgs#{cage,sway-unwrapped,foot,wlrctl,wtype,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
 #
-# Parts: use, crashes, popups, popups_away, ends, monitors, controls, services, switches (without arguments all of them, four at a time), and on an idle
+# Parts: use, crashes, popups, popups_away, ends, monitors, controls, talk, named, greeter, services, switches (without arguments all of them, four at a time), and on an idle
 # machine, one at a time: harm, speed, idle. The parts services, switches, harm and idle download programs the first time.
 # Set BOLTS to a finished program to try that one, such as `result/bin/bolts`.
 # Set SHOTS to a folder to keep screenshots of the popups.
@@ -679,8 +679,10 @@ K
   grep -q 'ended with' "$here/log" && fail "the shell ended"; ok "all in one shell"
 }
 
+. examples/shell/try_talk.sh
+
 parts=("$@")
-[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors controls services switches)
+[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors controls talk named greeter services switches)
 if [[ " ${parts[*]} " =~ \ (services|switches|harm|idle)\  ]]; then
   programs=$(nix build --no-link --print-out-paths --impure --expr "import $PWD/examples/shell/programs.nix") || exit 1
 fi
