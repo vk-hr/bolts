@@ -12,6 +12,10 @@ const MAX_MEDIA_TEXT: u64 = 1024
 const MAX_COVER_PATH: u64 = 4096
 /// In logical pixels.
 const COVER_SIZE: u32 = 128
+/// The loudest that a player can say it is, in percent. Some go past their full volume.
+priv const MAX_PLAYER_VOLUME: f64 = 1000.0
+/// A year. No track is longer.
+priv const MAX_SEEK: i64 = 31_536_000
 
 /// Owns `players` in [[bolts.State]]. Make a new one on every connection to the session bus.
 ///
@@ -26,7 +30,15 @@ pub struct Media {
     priv shown: Vec<Shown> = []
 }
 
-priv struct Followed { id: str, about: dbus.Remote, player: dbus.Remote, playing: bool = false }
+priv struct Followed {
+    id: str, about: dbus.Remote, player: dbus.Remote
+    playing: bool = false
+    playhead: Playhead = Playhead {}
+    /// What tells this track from others, as [[track_of]] gives it.
+    track: str = ""
+    /// The number of the question for its position, or 0.
+    asking: u32 = 0
+}
 
 /// What the state gets. The cover's number comes later, from [[Pictures]].
 @derive(Eq)
@@ -35,7 +47,7 @@ priv struct Shown { player: bolts.Player, cover: Option<Source> }
 pub fn Media.new(mut bus: dbus.Connection) -> Media fails { dbus.Invalid } { Media { names: dbus.Names.new(mut bus, MPRIS)? } }
 
 /// Takes in an event of the connection. Returns whether [[Media.fill]] gives something else now.
-pub fn Media.handle(mut m: Media, mut bus: dbus.Connection, event: dbus.Event, _now: u64) -> bool {
+pub fn Media.handle(mut m: Media, mut bus: dbus.Connection, event: dbus.Event, now: u64) -> bool {
     let changed = false
     for change in m.names.handle(event) {
         match change {
@@ -46,6 +58,18 @@ pub fn Media.handle(mut m: Media, mut bus: dbus.Connection, event: dbus.Event, _
     let started: Option<u64> = .None
     for i in 0..m.players.len() {
         if m.players[i].about.handle(mut bus, event) { changed = true }
+        if event is .Reply { serial, result } && serial != 0 && serial == m.players[i].asking {
+            m.players[i].asking = 0
+            if result is .Ok(body) && body.len() == 1 && body[0].f64() is .Some(us) { m.players[i].playhead.set(us, now); changed = true }
+            continue
+        }
+        if event is .Signal { message } && m.players[i].player.sent(message) && message.named(MPRIS_PLAYER, "Seeked") {
+            // An answer that is on its way may be from before that.
+            bus.forget(m.players[i].asking)
+            m.players[i].asking = 0
+            if message.arg(0) is .Some(v) && v.f64() is .Some(us) { m.players[i].playhead.set(us, now); changed = true }
+            continue
+        }
         if !m.players[i].player.handle(mut bus, event) { continue }
         changed = true
         // It had the name before the player was there. Now the player speaks.
@@ -53,14 +77,61 @@ pub fn Media.handle(mut m: Media, mut bus: dbus.Connection, event: dbus.Event, _
         let playing = playback_of(m.players[i].player) == .Playing
         if playing && !m.players[i].playing && !m.is_double(m.players[i]) { started = .Some(i) }
         m.players[i].playing = playing
+        m.follow_position(mut bus, event, i, now)
     }
     if !changed { return false }
     // To the front, and the order of the others stays.
     if started is .Some(at) { for i in 0..at { m.players.swap(at - i, at - i - 1) } }
-    let now = m.read()
-    if now == m.shown { return false }
-    m.shown = move now
+    let shown = m.read()
+    if shown == m.shown { return false }
+    m.shown = move shown
     true
+}
+
+/// Counts on the positions of the players that play. Call it when [[set_clock]] changed something, so
+/// that the state changes once a second and not twice.
+pub fn Media.tick(mut m: Media, now: u64, mut state: bolts.State) {
+    for i in 0..m.players.len() {
+        if !m.players[i].playhead.tick(now) { continue }
+        let at = m.shown.find_index({ s => s.player.id == m.players[i].id }) ?? { continue }
+        let position = m.players[i].playhead.position(m.shown[at].player.length)
+        m.shown[at].player.position = position
+        if state.players.find_index({ p => p.id == m.players[i].id }) is .Some(shown) { state.players[shown].position = position }
+    }
+}
+
+/// After something changed for a player: goes on from the position that it told just now, or asks for it.
+priv fn Media.follow_position(mut m: Media, mut bus: dbus.Connection, event: dbus.Event, i: u64, now: u64) {
+    let r = m.players[i].player
+    let track = track_of(r)
+    let is_other = track != m.players[i].track
+    let speed = if m.players[i].playing { speed_of(r) } else { 0.0 }
+    let told = told_position(r, event)
+    if !r.is_ready() { m.players[i].playhead = Playhead {} }
+    let goes_on = speed == m.players[i].playhead.speed_now()
+    m.players[i].playhead.go(speed, now)
+    m.players[i].track = track
+    if told is .Some(us) { m.players[i].playhead.set(us, now) }
+    else if r.is_ready() && playback_of(r) == .Stopped { m.players[i].playhead.restart(now) }
+    else if r.is_ready() && (is_other || !goes_on) {
+        if is_other { m.players[i].playhead.restart(now) }
+        m.players[i].ask(mut bus)
+    }
+}
+
+/// The position that came with this event. The one in `r` may be much older.
+priv fn told_position(r: dbus.Remote, event: dbus.Event) -> Option<f64> {
+    match event {
+        .Reply { .. } => r.get("Position")?.f64()
+        .Signal { message } if r.sent(message) => message.arg(1)?.get("Position")?.f64()
+        _ => .None
+    }
+}
+
+/// Asks for the position. The answer to an earlier question doesn't matter any more.
+priv fn Followed.ask(mut f: Followed, mut bus: dbus.Connection) {
+    bus.forget(f.asking)
+    f.asking = f.player.get_property(mut bus, "Position") catch { dbus.Invalid { .. } => 0 }
 }
 
 pub fn Media.fill(m: Media, mut pictures: Pictures, mut state: bolts.State) {
@@ -72,26 +143,49 @@ pub fn Media.fill(m: Media, mut pictures: Pictures, mut state: bolts.State) {
     }
 }
 
-/// Does `PlayPause`, `NextTrack` and `PreviousTrack`, if that player is there and can. Always
-/// returns false, because the player itself says what became of it.
-pub fn Media.act(mut m: Media, mut bus: dbus.Connection, action: bolts.Action, _now: u64) -> bool {
-    let (id, member) = match action {
-        .PlayPause { player } => (player.clone(), "PlayPause")
-        .NextTrack { player } => (player.clone(), "Next")
-        .PreviousTrack { player } => (player.clone(), "Previous")
+/// Does what has a `player` in [[bolts.Action]], if that player is there and can. Always returns false,
+/// because the player itself says what became of it.
+pub fn Media.act(mut m: Media, mut bus: dbus.Connection, action: bolts.Action, now: u64) -> bool {
+    let id = match action {
+        .PlayPause { player } | .NextTrack { player } | .PreviousTrack { player } | .Seek { player, .. } | .SetPosition { player, .. }
+        | .SetPlayerVolume { player, .. } | .SetShuffle { player, .. } | .SetLoopStatus { player, .. } | .RaisePlayer { player } | .QuitPlayer { player } => player.clone()
         _ => return false
     }
     let shown = m.shown.find_index({ s => s.player.id == id }) ?? { return false }
-    let followed = m.players.find_index({ p => p.id == id }) ?? { return false }
+    let at = m.players.find_index({ p => p.id == id }) ?? { return false }
     let p = m.shown[shown].player
-    let can = match action { .NextTrack { .. } => p.can_next, .PreviousTrack { .. } => p.can_previous, _ => p.can_play }
-    if !can { return false }
-    let remote = m.players[followed].player
-    // PlayPause is an error for one that can't pause, but it can still start.
-    let member = if member == "PlayPause" && !is_true(remote, "CanPause") { "Play" } else { member }
-    let serial = remote.call(mut bus, member, []) catch { dbus.Invalid { .. } => return false }
-    bus.forget(serial)
+    let asked = try {
+        let remote = m.players[at].player
+        match action {
+            // PlayPause is an error for one that can't pause, but it can still start.
+            .PlayPause { .. } if p.can_play => remote.call(mut bus, if is_true(remote, "CanPause") { "PlayPause" } else { "Play" }, [])?
+            .NextTrack { .. } if p.can_next => remote.call(mut bus, "Next", [])?
+            .PreviousTrack { .. } if p.can_previous => remote.call(mut bus, "Previous", [])?
+            .Seek { seconds, .. } if p.can_seek => seek(remote, mut bus, seconds)?
+            .SetPosition { seconds, .. } if p.can_seek => {
+                let to = std.num.min(seconds, p.length ?? MAX_SEEK.to_u64()).to_i64()
+                // With the track, so that nothing happens if the next one has started meanwhile.
+                if track_path(remote) is .Some(track) { remote.call(mut bus, "SetPosition", [.Path(track), .Int64(to * 1_000_000)])? }
+                else { seek(remote, mut bus, to - m.players[at].playhead.exact(now))? }
+            }
+            .SetPlayerVolume { percent, .. } if p.volume is .Some(_) => remote.set_property(mut bus, "Volume", .Double(std.num.min(percent, 100).to_f64() / 100.0))?
+            .SetShuffle { shuffle, .. } if p.shuffle is .Some(_) => remote.set_property(mut bus, "Shuffle", .Bool(shuffle))?
+            .SetLoopStatus { status, .. } if p.loop_status is .Some(_) =>
+                remote.set_property(mut bus, "LoopStatus", .Str(match status { .Off => "None", .Track => "Track", .Playlist => "Playlist" }))?
+            .RaisePlayer { .. } if p.can_raise => m.players[at].about.call(mut bus, "Raise", [])?
+            .QuitPlayer { .. } if p.can_quit => m.players[at].about.call(mut bus, "Quit", [])?
+            _ => 0
+        }
+    } catch { dbus.Invalid { .. } => 0 }
+    if asked == 0 { return false }
+    bus.forget(asked)
+    // Not every player sends `Seeked`.
+    if action is .Seek { .. } | .SetPosition { .. } { m.players[at].ask(mut bus) }
     false
+}
+
+priv fn seek(r: dbus.Remote, mut bus: dbus.Connection, seconds: i64) -> u32 fails { dbus.Invalid } {
+    r.call(mut bus, "Seek", [.Int64(std.num.clamp(seconds, -MAX_SEEK, MAX_SEEK) * 1_000_000)])?
 }
 
 priv fn Media.add(mut m: Media, mut bus: dbus.Connection, name: str) {
@@ -105,7 +199,8 @@ priv fn Media.add(mut m: Media, mut bus: dbus.Connection, name: str) {
 
 priv fn Media.remove(mut m: Media, mut bus: dbus.Connection, name: str) {
     let i = m.players.find_index({ p => p.player.name() == name }) ?? { return }
-    let Followed { about, player, .. } = m.players.remove(i) catch { std.NotFound { .. } => return }
+    let Followed { about, player, asking, .. } = m.players.remove(i) catch { std.NotFound { .. } => return }
+    bus.forget(asking)
     about.close(mut bus)
     player.close(mut bus)
 }
@@ -134,15 +229,40 @@ priv fn read_player(p: Followed) -> Shown {
         player.can_play = is_true(r, if playback == .Playing { "CanPause" } else { "CanPlay" })
         player.can_next = is_true(r, "CanGoNext")
         player.can_previous = is_true(r, "CanGoPrevious")
+        player.can_seek = is_true(r, "CanSeek")
+        if r.get("Volume") is .Some(v) && v.f64() is .Some(volume) { player.volume = .Some(percent_of(volume)) }
+        if r.get("Shuffle") is .Some(v) { player.shuffle = v.bool() }
+        if r.get("LoopStatus") is .Some(v) { player.loop_status = match (v.str() ?? "").to_owned() { "None" => .Some(.Off), "Track" => .Some(.Track), "Playlist" => .Some(.Playlist), _ => .None } }
     }
+    player.can_raise = is_true(p.about, "CanRaise")
+    player.can_quit = is_true(p.about, "CanQuit")
     let cover: Option<Source> = .None
     if r.get("Metadata") is .Some(about) {
         if about.get("xesam:title") is .Some(v) { player.title = text_of(v) }
         if about.get("xesam:artist") is .Some(v) { player.artist = text_of(v) }
         if about.get("xesam:album") is .Some(v) { player.album = text_of(v) }
+        if about.get("mpris:length") is .Some(v) && v.f64() is .Some(us) { player.length = length_of(us) }
         if about.get("mpris:artUrl") is .Some(v) && v.str() is .Some(url) { cover = cover_of(url) }
     }
+    player.position = p.playhead.position(player.length)
     Shown { player, cover }
+}
+
+priv fn percent_of(volume: f64) -> u32 {
+    if std.f64.is_nan(volume) || volume <= 0.0 { return 0 }
+    std.f64.round(std.num.min(volume * 100.0, MAX_PLAYER_VOLUME)).to_u32()
+}
+
+/// Its id, title and address. Some players give every track the same id, and others no title.
+priv fn track_of(r: dbus.Remote) -> str {
+    let about = r.get("Metadata") ?? { return "" }
+    std.text.join([text_of(about.get(key) ?? { continue }) for key in ["mpris:trackid", "xesam:title", "xesam:url"]], "\n")
+}
+
+/// The track's id, if `SetPosition` can take it. Some players send it as a string.
+priv fn track_path(r: dbus.Remote) -> Option<str> {
+    let id = r.get("Metadata")?.get("mpris:trackid")?.str()?
+    if dbus.is_path(id) && id != "/org/mpris/MediaPlayer2/TrackList/NoTrack" { .Some(id.to_owned()) } else { .None }
 }
 
 priv fn playback_of(r: dbus.Remote) -> bolts.Playback {
