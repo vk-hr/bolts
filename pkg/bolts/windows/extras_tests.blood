@@ -819,7 +819,7 @@ test "request_output_preview_sized falls back to zwlr_screencopy_manager_v1 v3 a
         defer w.close()
 
         let .Some(sc_mgr) = w.globals.screencopy else { assert false; return }
-        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 5, 1)?
+        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 5, 4)?
         w.screens.push(Screen { global: 5, output, logical: .None, details: Details { name: "HDMI-1" } })
         assert w.prepare()?
         w.finish(false)?
@@ -872,6 +872,15 @@ test "request_output_preview_sized falls back to zwlr_screencopy_manager_v1 v3 a
         assert w.retrigger_preview("HDMI-1")?
         assert w.capture.screencopy_jobs[0].frame is .Some(_)
         w.cancel_preview("HDMI-1")?
+        assert w.capture.screencopy_jobs.is_empty()
+
+        // A monitor that leaves ends it, so it can start again with the one that comes back.
+        assert w.request_output_preview_sized("HDMI-1", 64, 64)?
+        let .Some(last) = w.capture.screencopy_jobs[0].frame else { assert false; return }
+        last.destroy(mut w.conn)?
+        w.capture.screencopy_jobs[0].frame = .None
+        output.release(mut w.conn)?
+        assert !w.retrigger_preview("HDMI-1")?
         assert w.capture.screencopy_jobs.is_empty()
     }
 }

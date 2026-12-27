@@ -305,3 +305,15 @@ test "Canvas tick drives opt-in animation to completion and settles is_animating
     }
     assert capped_settled
 }
+
+test "a live preview keeps the shape of what it shows" {
+    let box = ui.Size { w: 240.0, h: 150.0 }
+    let of: Vec<bolts.Preview> = [
+        bolts.Preview { target: .Output { name: "tall" }, picture: bolts.Picture { id: 3 }, width: 75, height: 150 }
+        bolts.Preview { target: .Output { name: "small" }, picture: bolts.Picture { id: 4 }, width: 24, height: 10 }
+    ]
+    assert fitted(of, 3, box) == ui.Size { w: 75.0, h: 150.0 }
+    assert fitted(of, 4, box) == ui.Size { w: 240.0, h: 100.0 }
+    // A picture that isn't a preview fills the box.
+    assert fitted(of, 5, box) == box
+}

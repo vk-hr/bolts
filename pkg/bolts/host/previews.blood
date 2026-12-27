@@ -222,6 +222,16 @@ fn PreviewScheduler.clear_with(
     ps.sync_with([], 0, mut pictures, mut state, exec)
 }
 
+/// Tries those again, after a while, whose picture will never come.
+fn PreviewScheduler.give_up(mut ps: PreviewScheduler, now: u64, waits: (str) -> bool from { waits }) {
+    for i in 0..ps.entries.len() {
+        if ps.entries[i].in_flight && ps.entries[i].capture_key is .Some(key) && !waits(key) {
+            ps.entries[i].in_flight = false
+            ps.entries[i].next_capture_at = now + PREVIEW_RETRY_NS
+        }
+    }
+}
+
 /// Starts newly added captures and retriggers persistent sessions whose `max_fps` interval elapsed.
 fn PreviewScheduler.tick_with(
     mut ps: PreviewScheduler,
@@ -371,6 +381,7 @@ fn PreviewScheduler.tick(
     mut windows: bolts.windows.Windows
 ) needs { bolts.windows.Native, std.sys.Stdio } {
     if ps.entries.is_empty() { return }
+    ps.give_up(now) { key => windows.waits_for_preview(key) }
     let needs_wm = ps.entries.any({ e => !e.in_flight && e.capture_key is .None && e.target is .Toplevel { .. } && now >= e.next_capture_at })
     let wm_tls = if needs_wm { windows.wm_toplevels() } else { [] }
     ps.tick_with(now, state_toplevels, wm_tls) { op =>

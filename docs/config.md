@@ -94,6 +94,55 @@ Blood closures can only be passed directly to a call. They can't be kept in a va
 
 Inside panels, popups, overlays, windows and backgrounds, you can also use `p.volume_slider`, `p.stream_slider`, `p.brightness_slider`, `p.text_field`, `p.text_field_with`, `p.password_field`, `p.scroll`, `p.styled`, `p.preview`, `v.field_text(id)` / `p.field_text(id)`, and `bolts.filter_apps(s.apps, query)`.
 
+## What a surface asks of the compositor
+
+Call these on a bar, panel, popup or overlay. Each also works in `p.options(bolts.SurfaceOptions { ... })`, which sets all of them at once.
+
+| Call | Does |
+|---|---|
+| `p.opacity(0.8)` | Makes the whole surface see-through, with its text. Needs `wp_alpha_modifier_v1`: sway and labwc have it, niri 26.04 doesn't, and there nothing happens |
+| `p.bg_alpha(0.6)` | Makes only its background see-through. Works everywhere |
+| `p.blur(true)`, `p.blur_region([...])` | Blurs what is behind it, or behind parts of it. Needs `ext_background_effect_v1`, as in niri 26.04, or KDE's. The background becomes 75 % opaque unless you set `bg_alpha` |
+| `p.pass_through(true)` | Lets every click through to what is behind it |
+| `p.input_mask([bolts.Rect { x, y, width, height }])` | Takes clicks only in these areas, at most 64, and lets the others through |
+| `p.layer(.Bottom)` | `.Background`, `.Bottom` (behind windows), `.Top` or `.Overlay` (over fullscreen windows) |
+| `p.margins(bolts.Margins { top: 8, left: 8 })` | Room around it. There are also `bolts.Margins.all(8)` and `.xy(8, 4)` |
+| `p.exclusive_zone(.None)` | How much room windows leave: `.Auto`, `.None`, `.Size { pixels }`, or `.Ignore` to not leave room for other bars either |
+| `p.inhibit_shortcuts(true)` | Has the compositor's own shortcuts reach the surface while it has the keyboard, as an overlay does |
+
+```blood
+v.bar(out, .Top, 32) { mut b =>
+    b.margins(bolts.Margins.xy(8, 4))
+    b.bg_alpha(0.6)
+    b.blur(true)
+    b.text("Floating")
+}
+```
+
+## Live previews
+
+`p.live_preview(id, target, width, height)` shows a window or a monitor as it is now, as large as fits in that box without changing its shape. Bolts takes pictures only while the preview is described, only when something changed, and at most 15 times a second. `p.live_preview_fps` takes another limit, up to 30. Up to 8 targets have a preview at the same time, and their pictures have at most 512 pixels per side.
+
+```blood
+b.popup("windows", "${s.toplevels.len()} windows") { mut p =>
+    for t in s.toplevels {
+        p.live_preview(t.id, .Toplevel { id: t.id.clone() }, 240, 150)
+        p.button(bolts.short(t.title, 30), .FocusToplevel { id: t.id.clone() })
+    }
+}
+```
+
+A preview of the monitor that it is on, `.Output { name: out.name.clone() }`, changes itself with every picture, so it never rests. Two windows of one program with the same title can get each other's picture, because niri and sway don't say which is which.
+
+## Animations
+
+With `animate_ms`, a change of what `p.styled` sets happens over time instead of at once, for at most 5 seconds. Nothing is drawn once it is over.
+
+```blood
+let bg = if my.recording { s.theme.urgent() } else { s.theme.bg() }
+p.styled("state", bolts.Style { bg: .Some(bg), pad: .Some(8.0), animate_ms: 200 }) { mut q => q.text("Recording") }
+```
+
 ## User-defined I/O (`Cmds` & `on_io`)
 
 Configs with `State`/`Msg`/`update` can also define `pub fn on_io(mut my: State, move ev: bolts.IoEvent, mut cmds: bolts.Cmds<Msg>)` and issue host-managed I/O commands from `cmds`: `exec`, `stream`, `kill`, `read_file`, `write_file`, `watch_file`, `unwatch_file`, `after`, `every`, `cancel_timer`, `socket_connect`, `socket_send`, `socket_close`. External scripts can send events via `bolts ctl emit <target> [payload]`. Every host-owned process, file watcher, timer, and socket is torn down automatically when the config reloads or crashes.
@@ -136,6 +185,8 @@ What Bolts can do when a button is clicked, or when `update` calls `cmds.run`:
 | Action | Does |
 |---|---|
 | `.FocusWorkspace { id }` | Goes to a workspace |
+| `.FocusToplevel { id }`, `.CloseToplevel { id }`, `.MoveToplevelToWorkspace { id, workspace }` | Focuses, closes or moves one of `s.toplevels`. Moving needs niri, sway or Hyprland |
+| `.SetToplevelFullscreen { id, fullscreen }`, `.SetToplevelMaximized { id, maximized }`, `.SetToplevelMinimized { id, minimized }` | Changes one of `s.toplevels`, which say what they are: `t.fullscreen`, `t.maximized`, `t.minimized`. niri and sway can't minimize, and sway can't maximize |
 | `.Spawn { command: ["foot", "--hold"] }` | Starts a program |
 | `.PlayPause { player }`, `.NextTrack { player }`, `.PreviousTrack { player }` | Controls the player with this `id` |
 | `.OpenNotification { id }`, `.ChooseNotification { id, key }`, `.CloseNotification { id }` | Clicks a notification or one of its buttons, or removes it |

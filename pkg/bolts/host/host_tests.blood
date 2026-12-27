@@ -486,3 +486,27 @@ test "Host.take tracks has_animations and wanted_previews from Reply" {
         assert !h.has_animations && h.wanted_previews.is_empty()
     }
 }
+
+test "a preview whose capture ended is tried again" {
+    let ps = PreviewScheduler.new()
+    let pictures = bolts.services.Pictures.new()
+    let st = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    let _ = ps.sync_with([bolts.PreviewRequest { target: .Output { name: "DP-1" }, width: 100, height: 100, max_fps: 10 }], 0, mut pictures, mut st) { _ => () }
+    ps.tick_with(1, [], []) { _ => true }
+    ps.give_up(2) { _ => true }
+    assert ps.wake_at() is .None
+    ps.give_up(2) { _ => false }
+    assert ps.wake_at() == .Some(2 + PREVIEW_RETRY_NS)
+}
+
+test "blur leaves the corners of a panel out" {
+    let rects = rounded(100, 50, 10)
+    let covers = 0u32
+    for r in rects { covers += r.width * r.height }
+    assert rects.len() <= bolts.windows.MAX_REGION_RECTS
+    // Four corners of 10 by 10 without a quarter of a circle each are 86 pixels.
+    assert covers < 5000 - 60 && covers > 5000 - 130
+    assert !rects.any({ r => r.x == 0 && r.y == 0 })
+    assert rects.all({ r => r.x >= 0 && r.y >= 0 && r.x + r.width.to_i32() <= 100 && r.y + r.height.to_i32() <= 50 })
+    assert rounded(4, 1, 10) == [bolts.windows.Rect { x: 0, y: 0, width: 4, height: 1 }]
+}
