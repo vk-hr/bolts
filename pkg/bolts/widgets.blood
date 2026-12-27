@@ -696,6 +696,7 @@ priv fn Sheet.join_item<Msg>(mut s: Sheet<Msg>, move item: bolts.boundary.Item, 
 /// Every widget comes through here.
 priv fn Sheet.push<Msg>(mut s: Sheet<Msg>, move item: bolts.boundary.Item) {
     s.known.widgets += 1
+    if item.style is .Some(style) { item.style = .Some(style.cleaned()) }
     if s.known.widgets <= MAX_WIDGETS && s.depth <= MAX_DEPTH { s.items.push(move item) } else { s.known.left_out = true }
 }
 

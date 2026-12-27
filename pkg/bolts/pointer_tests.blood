@@ -1,0 +1,86 @@
+/// Where tooltips go, and what the pointer is on.
+namespace bolts.boundary
+
+priv const SCREEN: bolts.Output = bolts.Output { name: "eDP-1", width: 1000, height: 800 }
+priv const SMALL: Extent = Extent { width: 100, height: 30 }
+
+/// Where on the monitor the tooltip starts, for a panel placed with these margins.
+priv fn start(corner: bolts.Corner, m: bolts.Margins) -> (i32, i32) {
+    let (left, top) = (corner is .TopLeft | .BottomLeft, corner is .TopLeft | .TopRight)
+    (if left { m.left } else { 1000 - m.right - 100 }, if top { m.top } else { 800 - m.bottom - 30 })
+}
+
+test "a tooltip is next to its widget, and never past the edge of the monitor" {
+    let bar = Extent { width: 1000, height: 32 }
+    let around = bolts.SurfaceOptions {}
+    // Below the middle of what it is for, or as far to the side as there is room.
+    for (x, left) in [(500u32, 460i32), (0, 0), (980, 900)] {
+        let (at, o) = place_tooltip(.Bar { edge: .Top, size: 32, length: 1000 }, "bar", around, Area { x, y: 0, width: 20, height: 32 }, SMALL, bar, SCREEN)
+        assert at == .Panel { corner: .TopLeft, width: 100, height: 30 }
+        // The compositor adds the height of the bar.
+        assert o.margins == .Some(bolts.Margins { top: 4, left }) && o.pass_through && o.layer == .Some(.Overlay)
+    }
+    let side = Extent { width: 40, height: 800 }
+    let (at, o) = place_tooltip(.Bar { edge: .Right, size: 40, length: 800 }, "bar", around, Area { x: 0, y: 780, width: 40, height: 20 }, SMALL, side, SCREEN)
+    assert at == .Panel { corner: .TopRight, width: 100, height: 30 } && o.margins == .Some(bolts.Margins { right: 4, top: 770 })
+    // A bar that reserves no room is left to us.
+    let free = bolts.SurfaceOptions { exclusive_zone: .None, margins: .Some(bolts.Margins.all(10)) }
+    let (_, o) = place_tooltip(.Bar { edge: .Bottom, size: 32, length: 1000 }, "bar", free, Area { x: 0, y: 0, width: 20, height: 32 }, SMALL, bar, SCREEN)
+    assert o.margins == .Some(bolts.Margins { bottom: 46, left: 10 })
+
+    // A panel in each corner: 300 by 200, 8 away from both edges.
+    let on = Extent { width: 300, height: 200 }
+    for (corner, x, y) in [(bolts.Corner.TopLeft, 8i32, 8i32), (.TopRight, 692, 8), (.BottomLeft, 8, 592), (.BottomRight, 692, 592)] {
+        let (_, o) = place_tooltip(.Panel { corner, width: 300 }, "p", around, Area { x: 120, y: 50, width: 60, height: 20 }, SMALL, on, SCREEN)
+        assert start(corner, o.margins ?? bolts.Margins {}) == (x + 100, y + 74)
+    }
+    // At the bottom of the monitor it goes above.
+    let (_, o) = place_tooltip(.Panel { corner: .BottomLeft, width: 300 }, "p", around, Area { x: 0, y: 180, width: 60, height: 20 }, SMALL, on, SCREEN)
+    assert start(.BottomLeft, o.margins ?? bolts.Margins {}) == (0, 592 + 180 - 34)
+    // Only the compositor knows where a menu is.
+    let (at, o) = place_tooltip(.Overlay { overlay_id: "o", width: 300 }, "o", around, Area { x: 1, y: 2, width: 3, height: 4 }, SMALL, on, SCREEN)
+    assert at == .Popup { parent: "o", button: Area { x: 1, y: 2, width: 3, height: 4 }, side: .Bottom, width: 100, height: 30 } && o.pass_through
+}
+
+priv fn drawn(body: |mut bolts.Panel| -> ()) -> Canvas {
+    let s = bolts.State { outputs: [SCREEN], clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    let v = bolts.Shell.new<()>(s, [])
+    v.panel("p", s.primary(), .TopLeft, 300) { mut p => body(mut p) }
+    let c = Canvas.open(v.into_surfaces()[0].items, s.theme, .Sheet, 300, 400)
+    c.update_headless()
+    c
+}
+
+/// The tooltips under the pointer, the one that shows last.
+priv fn Canvas.tips(mut c: Canvas, x: f32, y: f32) -> Vec<str> {
+    let _ = c.input_headless(.Motion { x, y })
+    [s.on.tooltip.clone() for s in c.spots()]
+}
+
+test "the pointer is on what is in front, and not on what is cut off" {
+    let c = drawn { mut p =>
+        p.on("outer", bolts.On { tooltip: "outer" }) { mut p =>
+            p.stack { mut p =>
+                p.on("back", bolts.On { tooltip: "back" }) { mut p => p.styled("large", bolts.Style { width: .Some(200.0), height: .Some(100.0) }) { mut p => p.text("") } }
+                p.on("front", bolts.On { tooltip: "front" }) { mut p => p.styled("small", bolts.Style { width: .Some(40.0), height: .Some(20.0) }) { mut p => p.text("") } }
+            }
+        }
+        p.scroll("list", 40.0) { mut p => for i in 0..9 { p.text(bolts.Label { text: "$i", tooltip: "entry $i" }) } }
+        p.text(bolts.Label { text: "last", tooltip: "last" })
+    }
+    // Both are in the middle of the stack.
+    assert c.tips(150.0, 56.0) == ["outer", "front"]
+    assert c.tips(150.0, 20.0) == ["outer", "back"]
+    assert c.tips(299.0, 399.0) == []
+    let list = c.rect_of_key("=list") ?? ui.Rect.zero()
+    assert list.h == 40.0 && c.tips(list.x + 12.0, list.y + 6.0) == ["entry 0"]
+    // Further entries would be here, if the list didn't end.
+    assert c.tips(list.x + 12.0, list.y + 50.0) == ["last"]
+}
+
+test "two clicks are a double click if they are close in time and place" {
+    let first = Pressed { at: 1_000_000_000, x: 10.0, y: 10.0, on: ui.key("a") }
+    for (ms, x, on, yes) in [(400u64, 14.0f32, "a", true), (401, 10.0, "a", false), (100, 14.5, "a", false), (100, 10.0, "b", false)] {
+        assert first.is_doubled_by(Pressed { at: first.at + ms * 1_000_000, x, y: 10.0, on: ui.key(on) }) == yes
+    }
+}
