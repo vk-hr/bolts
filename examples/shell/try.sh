@@ -262,7 +262,8 @@ popups() {
   open_clock "a click on the clock opens a popup"
   grep -q 'xdg_popup#.*grab(' "$here/log" && ok "with a grab" || fail "no grab"
   sleep 0.3; [ -n "${SHOTS:-}" ] && grim "$SHOTS/popup.png"
-  colour "it ends inside the monitor" 212121 $((width - 1)) 70
+  # Its edge. Today's date decides how wide it is, and an odd width ends in the middle of a real pixel.
+  colour "it ends inside the monitor" '212121|313131' $((width - 1)) 70
   mark; click 200 300; closed "a click outside closes it"; expect "because niri says so" 'xdg_popup#.*popup_done' 1
   open_clock "it opens again"
   wtype -k Escape; closed "Escape closes it"
