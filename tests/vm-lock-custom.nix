@@ -263,15 +263,18 @@ pkgs.testers.runNixOSTest {
     def calls():
         return read("/tmp/player.calls").split()
 
+    def mouse(*events):
+        machine.qmp_client.send("input-send-event", {"events": [{"type": kind, "data": data} for kind, data in events]})
+
     def move(x, y):
-        machine.send_monitor_command(f"mouse_move {round(x / 1280 * 32767)} {round(y / 800 * 32767)}")
+        mouse(("abs", {"axis": "x", "value": round(x / 1280 * 32767)}), ("abs", {"axis": "y", "value": round(y / 800 * 32767)}))
 
     def click(at):
         move(*at)
         time.sleep(0.3)
-        machine.send_monitor_command("mouse_button 1")
+        mouse(("btn", {"button": "left", "down": True}))
         time.sleep(0.05)
-        machine.send_monitor_command("mouse_button 0")
+        mouse(("btn", {"button": "left", "down": False}))
 
     def expect_call(what, before):
         wait_until(f"the player hears {what}", lambda: calls() == before + [what], timeout=5)
@@ -280,7 +283,9 @@ pkgs.testers.runNixOSTest {
     machine.succeed("systemctl start upower.service")
     machine.wait_until_succeeds("test -S /tmp/sway.sock && test -S /run/user/1000/wayland-1", timeout=30)
     wait_until("the desktop", lambda: share(GREEN) > 90)
-    print(machine.succeed("upower -d"))
+    # Of the mice that QEMU has, the one that can be put anywhere.
+    [tablet] = [line for line in machine.send_monitor_command("info mice").splitlines() if "Tablet" in line]
+    machine.send_monitor_command("mouse_set " + tablet.split("#")[1].split(":")[0])
     background("${python}/bin/python3 ${player} good /tmp/player.calls ${pictures} 2> /tmp/player.log")
     wait_until("the player", lambda: machine.execute(alice("busctl --user list | grep -q MediaPlayer2.good"))[0] == 0)
 
@@ -363,9 +368,10 @@ pkgs.testers.runNixOSTest {
     with subtest("nobody can look into the lock, and what it costs"):
         [pid] = pids()
         [helper] = machine.succeed("pgrep -u alice -x bolts-pictures").split()
-        for what in ["fd", "environ", "mem", "maps"]:
-            code, _ = machine.execute(alice(f"head -c 1 /proc/{pid}/{what} || ls /proc/{pid}/{what}"))
-            assert code != 0, f"alice's programs can read {what} of the lock"
+        for look in ["ls /proc/{}/fd", "head -c 1 /proc/{}/environ", "head -c 1 /proc/{}/maps"]:
+            # Any other program of alice's shows that the command works.
+            as_alice(look.format("self"))
+            assert machine.execute(alice(look.format(pid)))[0] != 0, f"alice can {look} of the lock"
         for who, p in [("lock", pid), ("helper", helper)]:
             rollup = machine.succeed(f"cat /proc/{p}/smaps_rollup /proc/{p}/status")
             size = {line.split(":")[0]: int(line.split()[1]) // 1024 for line in rollup.splitlines() if line.endswith(" kB")}
@@ -432,7 +438,7 @@ pkgs.testers.runNixOSTest {
             assert ms < 3000, f"locking took {ms} ms with frozen buses"
             machine.screenshot(f"4d-frozen-{config}")
             machine.send_chars("wrong\n")
-            wait_until("the password is wrong", lambda: share("#ab4642") > 0.05)
+            wait_until("the password is wrong", lambda: share("#ab4642", "312x50+484+455") > 0.5)
             unlock(f"frozen-{config}")
         freeze("CONT")
 
@@ -441,7 +447,7 @@ pkgs.testers.runNixOSTest {
         background("sleep 1000")
         machine.succeed("pkill -SEGV -u alice -x sleep")
         machine.wait_until_succeeds("coredumpctl list sleep", timeout=20)
-        lock("full", "crash")
+        lock("full", "killed")
         machine.send_chars(PASSWORD)
         time.sleep(0.5)
         machine.succeed("pkill -SEGV -u alice -x bolts")
@@ -451,8 +457,8 @@ pkgs.testers.runNixOSTest {
         assert machine.execute("coredumpctl list bolts")[0] != 0, "there is a core dump of the lock"
         wait_until("the helper goes with it", lambda: machine.execute("pgrep -x bolts-pictures")[0] != 0, timeout=5)
         # The next one takes over.
-        lock("full", "after-crash")
-        unlock("after-crash")
+        lock("full", "after-killed")
+        unlock("after-killed")
 
     print("\n".join(["MEASURED", *report]))
     machine.succeed("cat > /tmp/measured.txt <<'END'\n" + "\n".join(report) + "\nEND")

@@ -57,7 +57,8 @@ priv fn draw_login(state: bolts.lock.kit.LockState, at: bolts.lock.kit.LockRect,
     let dots = std.text.repeat("•", state.entered_dots.to_u64())
     v.text_styled(field, if dots.is_empty() { "Password" } else { dots }, bolts.lock.kit.TextStyle { size: 18.0, color: if dots.is_empty() { state.theme.muted() } else { fg } })
     let hint = if !state.status.is_empty() { state.status } else if state.caps_lock { "Caps Lock is on" } else { "" }
-    v.text_styled(rest.split_top(40.0).0, hint, bolts.lock.kit.TextStyle { size: 14.0, color: state.theme.urgent() })
+    let color = if state.auth == .Checking { state.theme.muted() } else { state.theme.urgent() }
+    v.text_styled(rest.split_top(40.0).0, hint, bolts.lock.kit.TextStyle { size: 14.0, color })
 }
 
 /// What plays, with three buttons.
