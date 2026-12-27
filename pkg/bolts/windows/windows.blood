@@ -695,6 +695,10 @@ pub fn Windows.retrigger_preview(mut w: Windows, key: str) -> bool needs { Nativ
     w.capture.retrigger_capture(key, mut w.conn)?
 }
 
+/// Whether a picture of `key` is still to come. If not, ask for one with [[Windows.retrigger_preview]],
+/// or start again if that fails too.
+pub fn Windows.waits_for_preview(w: Windows, key: str) -> bool { w.capture.waits_for(key) }
+
 /// Cancels and tears down the active preview capture for `key`, if any.
 pub fn Windows.cancel_preview(mut w: Windows, key: str) needs { Native } fails { wayland.Error } {
     let _ = w.capture.cancel_preview(key, mut w.conn)?

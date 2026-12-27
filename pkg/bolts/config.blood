@@ -352,12 +352,14 @@ priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, dr
                 let canvas = old.remove(i) catch { NotFound => broken<Canvas>() }
                 canvas.show(d.items, c.state.theme)
                 canvas.set_options(d.options)
+                canvas.set_previews(c.state.previews)
                 if way != .Sheet || d.shape is .Background { .. } { canvas.suggest(width, height) }
                 c.canvases.push(move canvas)
             }
             .None => {
                 let canvas = Canvas.open(d.items, c.state.theme, way, width, height)
                 canvas.set_options(d.options)
+                canvas.set_previews(c.state.previews)
                 if c.last_now_ns > 0 { canvas.sync_clock(c.last_now_ns) }
                 c.canvases.push(move canvas)
             }

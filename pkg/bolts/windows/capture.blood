@@ -101,6 +101,12 @@ fn CaptureManager.has_target(cm: CaptureManager, key: str) -> bool {
     cm.jobs.any({ j => j.target_id == key }) || cm.screencopy_jobs.any({ j => j.target_id == key })
 }
 
+/// Whether a picture of `key` is still to come, apart from those that are ready. The compositor can end a capture or fail it.
+fn CaptureManager.waits_for(cm: CaptureManager, key: str) -> bool {
+    cm.jobs.any({ j => j.target_id == key && (j.frame is .Some(_) || j.capture_pending || !j.constraints_ready) })
+        || cm.screencopy_jobs.any({ j => j.target_id == key && j.frame is .Some(_) })
+}
+
 fn CaptureManager.total_shm_bytes(cm: CaptureManager) -> u64 {
     let total: u64 = 0
     for j in cm.jobs {
