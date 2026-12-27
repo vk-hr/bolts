@@ -26,6 +26,14 @@ pub extern service Native {
     priv fn recv(fd: i32, mut to: [u8], flags: i32) -> i64 = "recv"
     priv fn send(fd: i32, from: [u8], flags: i32) -> i64 = "send"
     priv fn explicit_bzero(@ptr mut buf: [u8], len: u64) = "explicit_bzero"
+    priv fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl"
+}
+
+/// Other programs of the same user can't read the memory of this one from now on, and a crash
+/// doesn't write it to a file.
+fn keep_memory_private() needs { Native } {
+    // PR_SET_DUMPABLE
+    let _ = Native.prctl(4, 0, 0, 0, 0)
 }
 
 /// Overwrites `buf` with zeroes using `explicit_bzero` so sensitive bytes do not linger in memory.
@@ -126,7 +134,8 @@ pub fn UnixSocket.connect(path: str) -> Result<UnixSocket, str> needs { std.os.L
     let owned = std.os.unix_connect_nonblocking(path) catch {
         std.os.Errno { code } => return .Err(std.sys.io_of(code, path).kind.message())
     }
-    .Ok(UnixSocket { fd: std.os.into_raw(move owned), out: [], out_off: 0 })
+    // Room for every answer to a prompt. Growing would leave copies behind.
+    .Ok(UnixSocket { fd: std.os.into_raw(move owned), out: Vec.with_capacity(4 * MAX_SECRET_BYTES), out_off: 0 })
 }
 
 pub fn UnixSocket.is_open(s: UnixSocket) -> bool { s.fd >= 0 }

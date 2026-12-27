@@ -184,14 +184,14 @@ pub fn main() -> u8 needs {
     // Libraries are called by address.
     provide { std.Unsafe } {
         provide {
-            bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.lock.Native, bolts.gfx.Native
+            bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.lock.Native, bolts.greeter.Native, bolts.gfx.Native
             bolts.windows.Native, pam.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
         } { start() }
     }
 }
 
 priv fn start() -> u8 needs {
-    bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.lock.Native, bolts.gfx.Native
+    bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.lock.Native, bolts.greeter.Native, bolts.gfx.Native
     bolts.windows.Native, pam.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Unix
 } {
@@ -200,11 +200,13 @@ priv fn start() -> u8 needs {
     if !args.is_empty() && args[0] == "ctl" { return ctl(args[1..args.len()]) }
     let .Some(asked) = parse(args) else { std.sys.Stdio.eprintln(USAGE); return 2 }
     try {
-        let config = folder(asked.config ?? std.path.join(home("XDG_CONFIG_HOME", ".config")?, "bolts"))?
+        // greetd's user for the greeter usually has no home.
+        let config = folder(asked.config ?? if asked.command == "greeter" { "/etc/bolts" } else { std.path.join(home("XDG_CONFIG_HOME", ".config")?, "bolts") })?
         match asked.command {
             "run" => return run(config, asked.name)?
             "check" => return check(config, asked.name)?
             "init" => return init(config)?
+            "greeter" => return bolts.greeter.run(config)
             "lock" => return bolts.lock.run(config, asked.ready_fd)
             // What `run` starts. It only works with the supervisor on standard input.
             "shell" => bolts.host.run(config, asked.name)?

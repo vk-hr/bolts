@@ -4,7 +4,7 @@
 /// - Never depends on `bolts`, `bolts.host`, `bolts.supervisor`, `bolts.services`, `bolts.library`,
 ///   `bolts.glue`, `bolts.control`, `bolts.windows`, `bolts.lock`, `pam`, `dbus`, `pipewire`,
 ///   `niri`, `sway`, or `hyprland`.
-/// - Fails closed on missing, invalid, or unreachable `$GREETD_SOCK` / `opts.socket` BEFORE
+/// - Fails closed on missing, invalid, or unreachable `$GREETD_SOCK` / the given one BEFORE
 ///   contacting Wayland.
 /// - Immediately wipes BOTH `SecretBuf` AND encoded `PostAuthMessageResponse` wire buffers via
 ///   `explicit_bzero` after `send()`, on backspace, Escape/Ctrl+U, error, and teardown.
@@ -17,22 +17,9 @@ priv const FALLBACK_WIDTH: u32 = 1280
 priv const FALLBACK_HEIGHT: u32 = 720
 priv const XDG_SURFACE_KEY: u32 = 0xffffffff
 
-/// Configuration options for [[run]].
-@derive(Eq, Show)
-pub struct Options {
-    pub socket: Option<str> = .None
-    pub sessions_dir: Option<str> = .None
-    pub cmd: Option<str> = .None
-    pub default_user: Option<str> = .None
-    pub default_session: Option<str> = .None
-    pub background: Option<str> = .None
-}
-
-/// Resolves the `greetd` socket path from `options.socket` or `$GREETD_SOCK`.
-pub fn resolve_socket_path(options: Options) -> Option<str> needs { std.sys.Env } {
-    if options.socket is .Some(path) && !path.is_empty() {
-        return .Some(path.clone())
-    }
+/// Resolves the `greetd` socket path from `socket` or `$GREETD_SOCK`.
+pub fn resolve_socket_path(socket: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if socket is .Some(path) && !path.is_empty() { return .Some(path.clone()) }
     std.sys.Env.var_non_empty("GREETD_SOCK")
 }
 
@@ -76,17 +63,19 @@ pub fn execute_action(
     }
 }
 
-/// Runs the standalone Wayland login greeter.
+/// Runs the standalone Wayland login greeter, with `[theme]` and `[greeter]` from `settings.toml` in
+/// `config_dir`. `socket` takes the place of `$GREETD_SOCK`.
 ///
 /// Returns `0` only after `greetd` accepts `StartSession` with `Success`.
 /// Fails closed and returns `1` before touching Wayland if the `greetd` socket is missing,
 /// invalid, or cannot be connected.
-pub fn run(config_dir: str, options: Options) -> u8 needs {
+pub fn run(config_dir: str, socket: Option<str> = .None) -> u8 needs {
     Native, bolts.gfx.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio
 } {
-    // Fail-closed pre-check on $GREETD_SOCK / options.socket BEFORE touching Wayland.
-    let .Some(sock_path) = resolve_socket_path(options) else {
+    // Other programs of the greeter's user can't look at our memory, and a crash writes none of it.
+    keep_memory_private()
+    let .Some(sock_path) = resolve_socket_path(socket) else {
         std.sys.Stdio.eprintln("bolts greeter: GREETD_SOCK is not set; refusing to start")
         return 1
     }
@@ -103,10 +92,9 @@ pub fn run(config_dir: str, options: Options) -> u8 needs {
     }
     defer sock.close()
 
-    let theme = load_theme(config_dir)
-    let background = load_background(config_dir, options.background)
-    let sessions = load_sessions(options)
-    let state = State.new(sessions, options.default_user, options.default_session)
+    let (theme, settings) = load_settings(config_dir)
+    let background = load_background(config_dir, settings.background)
+    let state = State.new(discover_sessions(settings.sessions_dir), settings.default_user, settings.default_session)
     defer state.wipe()
 
     let conn = wayland.libwayland.Connection.open() catch {
@@ -125,24 +113,35 @@ pub fn run(config_dir: str, options: Options) -> u8 needs {
     }
 }
 
-// --- Settings, background, and session assembly ---
+// --- Settings and background ---
 
-priv fn load_theme(config_dir: str) -> bolts.settings.Theme needs { std.sys.Fs } {
-    let fallback = bolts.settings.Theme.default()
-    if config_dir.is_empty() { return fallback }
-    let text = std.sys.Fs.read(std.path.join(config_dir, "settings.toml")) catch {
-        std.sys.IoError { .. } => return fallback
-    }
-    let reading = bolts.settings.read(text, bolts.settings.Theme.default(), bolts.settings.Services {})
-    let theme = reading.theme
-    if reading.scheme is .Some(scheme_path) {
-        let full_path = resolve_config_path(config_dir, scheme_path)
-        let scheme_res = try { std.sys.Fs.read(full_path)? }
-        if scheme_res is .Ok(scheme_bytes) {
-            theme = bolts.settings.read_scheme(scheme_bytes, theme).theme
+/// Nothing in the settings can keep anyone from logging in. What is wrong with them is printed, and
+/// the rest counts.
+priv fn load_settings(config_dir: str) -> (bolts.settings.Theme, bolts.settings.GreeterConfig) needs { std.sys.Fs, std.sys.Stdio } {
+    let plain = bolts.settings.Theme.default()
+    let file = std.path.join(config_dir, "settings.toml")
+    let text = std.sys.Fs.read(file) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { std.sys.Stdio.eprintln("bolts greeter: can't read $file: ${kind.message()}") }
+            return (plain, bolts.settings.GreeterConfig {})
         }
     }
-    theme
+    let reading = bolts.settings.read(text, plain, bolts.settings.Services {})
+    for p in reading.problems { std.sys.Stdio.eprintln("$file:${p.line}: ${p.message}") }
+    let theme = reading.theme.clone()
+    if reading.scheme is .Some(scheme) {
+        let path = resolve_config_path(config_dir, scheme)
+        let colors = std.sys.Fs.read(path) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bolts greeter: can't read $path: ${kind.message()}")
+                return (theme, reading.greeter.clone())
+            }
+        }
+        let colored = bolts.settings.read_scheme(colors, theme)
+        for p in colored.problems { std.sys.Stdio.eprintln("$path:${p.line}: ${p.message}") }
+        theme = colored.theme.clone()
+    }
+    (theme, reading.greeter.clone())
 }
 
 priv fn resolve_config_path(config_dir: str, rel_or_abs: str) -> str {
@@ -153,28 +152,16 @@ priv fn resolve_config_path(config_dir: str, rel_or_abs: str) -> str {
     }
 }
 
-priv fn load_background(config_dir: str, background: Option<str>) -> Option<bolts.pictures.Pixels> needs { std.sys.Fs } {
+priv fn load_background(config_dir: str, background: Option<str>) -> Option<bolts.pictures.Pixels> needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(raw_path) = background else { return .None }
     let path = resolve_config_path(config_dir, raw_path)
-    let bytes = std.sys.Fs.read_regular_bounded(path, bolts.pictures.MAX_BYTES) catch {
-        std.sys.IoError { .. } => return .None
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, bolts.pictures.MAX_BYTES)?
+        .Some(bolts.pictures.decode(bytes.view_of(), bolts.pictures.MAX_SIDE)?)
+    } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("bolts greeter: can't read $path: ${kind.message()}"); .None }
+        e => { std.sys.Stdio.eprintln("bolts greeter: can't show $path: $e"); .None }
     }
-    let pixels = bolts.pictures.decode(bytes.view_of(), bolts.pictures.MAX_SIDE) catch {
-        bolts.pictures.Error.Unsupported | bolts.pictures.Error.Damaged | bolts.pictures.Error.TooLarge => return .None
-    }
-    .Some(move pixels)
-}
-
-priv fn load_sessions(opts: Options) -> Vec<Session> needs { std.sys.Env, std.sys.Fs } {
-    let discovered = discover_sessions(opts.sessions_dir)
-    if opts.cmd is .Some(cmd_line) {
-        if custom_session(cmd_line) is .Some(custom) {
-            let out: Vec<Session> = [custom]
-            for s in move discovered { out.push(move s) }
-            return out
-        }
-    }
-    discovered
 }
 
 // --- Dual Wayland shell (zwlr_layer_shell_v1 + xdg_wm_base fallback) ---
@@ -192,6 +179,7 @@ priv struct Globals {
     seat: wayland.protocols.WlSeat
     shell: ShellMode
     fractional: Option<(wayland.protocols.WpFractionalScaleManagerV1, wayland.protocols.WpViewporter)>
+    cursors: Option<wayland.protocols.WpCursorShapeManagerV1>
 }
 
 @derive(Copy)
@@ -218,6 +206,8 @@ priv struct GreeterSurface {
     scale: bolts.gfx.Scale
     configured: bool
     dirty: bool
+    /// It couldn't be drawn, and that was said.
+    failed: bool = false
     hits: HitRects
 }
 
@@ -252,6 +242,7 @@ priv fn run_wayland(
     let xkb_states: Vec<xkb.State> = Vec.new_linear<xkb.State>()
     let keyboard: Option<wayland.protocols.WlKeyboard> = .None
     let pointer: Option<wayland.protocols.WlPointer> = .None
+    let cursor: Option<wayland.protocols.WpCursorShapeDeviceV1> = .None
     let pointer_surface: Option<wayland.ObjectId> = .None
     let pointer_x: f32 = 0.0
     let pointer_y: f32 = 0.0
@@ -279,6 +270,9 @@ priv fn run_wayland(
     conn.submit()?
 
     let clock_text = current_clock_text()
+    // With a user from the settings, the first thing to type is the password.
+    let first = state.begin()
+    let _ = execute_action(mut state, first, mut sock)
 
     loop {
         // 1. Flush any queued greetd bytes.
@@ -301,7 +295,7 @@ priv fn run_wayland(
             }
         }
 
-        // 4. Poll Wayland fd + greetd socket fd + 1s clock tick.
+        // 4. Poll Wayland fd + greetd socket fd, until the clock shows another minute.
         let quiet = conn.prepare()?
         let fds: [PollWait; 2] = [
             PollWait { fd: conn.poll_fd(), write: conn.wants_write() }
@@ -311,7 +305,8 @@ priv fn run_wayland(
         for s in surfaces {
             if s.configured && s.dirty { any_dirty = true }
         }
-        let timeout = if !quiet || any_dirty { 0 } else { 1000 }
+        // Something that couldn't be drawn just now is tried again, but not all the time.
+        let timeout = if !quiet { 0 } else if any_dirty { 1000 } else { until_next_minute() }
         let ready = poll_fds(fds, timeout)
         conn.finish(ready[0].read)?
 
@@ -326,7 +321,11 @@ priv fn run_wayland(
                     reader.feed(greetd_in.view_of())
                     while reader.next() is .Some(packet) {
                         let action = match packet {
-                            .Response { response } => state.on_response(response)
+                            .Response { response } => {
+                                // The screen says it in simpler words.
+                                if response is .Error { description, .. } { std.sys.Stdio.eprintln("bolts greeter: greetd says: $description") }
+                                state.on_response(response)
+                            }
                             .Invalid { reason } => state.on_protocol_error(reason)
                         }
                         if execute_action(mut state, action, mut sock) {
@@ -383,10 +382,13 @@ priv fn run_wayland(
                 }
                 let has_ptr = capabilities.has(wayland.protocols.WlSeat.Capability.POINTER)
                 if has_ptr && pointer is .None {
-                    pointer = .Some(globals.seat.get_pointer(mut conn)?)
+                    let ptr = globals.seat.get_pointer(mut conn)?
+                    pointer = .Some(ptr)
+                    if globals.cursors is .Some(manager) { cursor = .Some(manager.get_pointer(mut conn, ptr)?) }
                 } else if !has_ptr && pointer is .Some(ptr) {
                     pointer = .None
                     pointer_surface = .None
+                    if cursor.take() is .Some(shape) { shape.destroy(mut conn)? }
                     if (wayland.Backend.version(conn, ptr.id) ?? 0) >= 3 {
                         ptr.release(mut conn)?
                     }
@@ -436,7 +438,9 @@ priv fn run_wayland(
 
             if pointer is .Some(ptr) && ptr.event(e) is .Some(ptr_ev) {
                 match ptr_ev {
-                    .Enter { surface, surface_x, surface_y, .. } => {
+                    .Enter { serial, surface, surface_x, surface_y } => {
+                        // Until then nobody says how it looks, and it may stay invisible.
+                        if cursor is .Some(shape) { shape.set_shape(mut conn, serial, .Default)? }
                         pointer_surface = match surface {
                             .Some(s) => .Some(s.id)
                             .None => .None
@@ -601,7 +605,8 @@ priv fn discover_globals(
     let viewports: Option<wayland.protocols.WpViewporter> = bind_global(mut conn, registry, found)?
     let fractional: Option<(wayland.protocols.WpFractionalScaleManagerV1, wayland.protocols.WpViewporter)> =
         if scales is .Some(s) && viewports is .Some(v) { .Some((s, v)) } else { .None }
-    .Some(Globals { registry, compositor, seat, shell, fractional })
+    let cursors: Option<wayland.protocols.WpCursorShapeManagerV1> = bind_global(mut conn, registry, found)?
+    .Some(Globals { registry, compositor, seat, shell, fractional, cursors })
 }
 
 priv fn bind_global<T: wayland.Object>(
@@ -753,7 +758,8 @@ priv fn draw_surface(
         }
         let renderer = bolts.gfx.Renderer.open(target, s.size, s.scale, false) catch {
             e => {
-                std.sys.Stdio.eprintln("bolts greeter: renderer open failed: $e")
+                if !s.failed { std.sys.Stdio.eprintln("bolts greeter: can't draw, and tries again every second: $e") }
+                s.failed = true
                 return false
             }
         }
@@ -784,6 +790,7 @@ priv fn draw_surface(
             close_renderer(mut renderers, s.key)
             return false
         }
+        s.failed = false
         return true
     }
     false
@@ -831,6 +838,12 @@ priv fn current_clock_text() -> str needs { std.sys.Clock } {
     let wall = std.sys.Clock.wall()
     let offset = std.sys.Clock.zone_offset(wall) ?? 0
     format_clock(wall.ns / 1_000_000_000, offset)
+}
+
+/// In milliseconds, and rounded up.
+priv fn until_next_minute() -> i32 needs { std.sys.Clock } {
+    let ms = std.sys.Clock.wall().ns / 1_000_000 % 60_000
+    (60_001 - ms).to_i32()
 }
 
 priv fn roundtrip(mut conn: wayland.libwayland.Connection) needs { wayland.libwayland.Native } fails { wayland.Error } {
