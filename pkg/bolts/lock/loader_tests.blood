@@ -125,9 +125,11 @@ test "a slow picture is stopped, in a process that can do nothing but compute" {
         assert test_shell("ls /proc/${l.pid}/fd | wc -l")? == "4"
 
         assert l.ask(test_picture(path, 5000, 16_777_216), test_now())
-        // Look at the child while it decodes.
+        // Look at the child while it decodes. It has one filter more than the helper, which already has
+        // some when the test runs inside a build of Nix.
         let children = "/proc/${l.pid}/task/${l.pid}/children"
-        let look = "read c rest < $children; if grep -q '^Seccomp:.*2' /proc/$$c/status; then ls /proc/$$c/fd | wc -l; grep NoNewPrivs /proc/$$c/status | cut -f2; exit; fi"
+        let before = std.num.parse_u64(test_shell("grep '^Seccomp_filters:' /proc/${l.pid}/status | cut -f2")?.trim())?
+        let look = "read c rest < $children; if grep -q '^Seccomp_filters:.${before + 1}$$' /proc/$$c/status; then ls /proc/$$c/fd | wc -l; grep NoNewPrivs /proc/$$c/status | cut -f2; exit; fi"
         let seen = test_shell("for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do { $look; sleep 0.005; } 2>/dev/null; done; echo never")?
         assert seen == "3\n1"
         loop {
