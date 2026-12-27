@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Copies `ui` and its renderer from a checkout of github.com/anomalyco/blood, then applies our
+# Copies `ui`, what it needs and its renderer from a checkout of github.com/anomalyco/blood, then applies our
 # patches. Usage, from the repository root: vendor/update.sh PATH/TO/blood
 #
 # If a patch no longer applies, fix the patch. Never edit the copies directly.
 set -euo pipefail
 from=$(realpath "$1")
 cd "$(dirname "$0")"
-[ -z "$(git -C "$from" status --porcelain pkg/ui pkg/abi)" ] || { echo "$from has changes in pkg/ui or pkg/abi"; exit 1; }
-rm -rf abi ui ui_renderer
+[ -z "$(git -C "$from" status --porcelain pkg)" ] || { echo "$from has changes in pkg"; exit 1; }
+rm -rf abi color gpu motion svg ui ui_renderer
 
 # Blood sources without tests, and without the parts for other systems, programs and examples.
-(cd "$from/pkg" && find abi ui -name '*.blood' ! -name '*_tests.blood' ! -path 'abi/export_tests/*' \
+(cd "$from/pkg" && find abi color gpu motion svg ui -name '*.blood' ! -name '*_tests.blood' ! -path 'abi/export_tests/*' ! -path 'gpu/sim/*' \
   | grep -vE '^ui/(android|app|desktop|examples|inbox|ios|terminal|web|win|mac|linux)/') \
   | while read -r file; do install -Dm644 "$from/pkg/$file" "$file"; done
 

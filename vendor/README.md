@@ -1,6 +1,6 @@
 # Copied from Blood
 
-`abi`, `ui` and `ui_renderer` come from [Blood](https://github.com/anomalyco/blood) at the commit in [`upstream/COMMIT`](upstream/COMMIT), under Blood's own [license](upstream/LICENSE) and [notices](upstream/THIRD-PARTY-NOTICES.md). [Why we copy them](../docs/packages.md#pinned-copy-of-ui).
+`abi`, `color`, `gpu`, `motion`, `svg`, `ui` and `ui_renderer` come from [Blood](https://github.com/anomalyco/blood) at the commit in [`upstream/COMMIT`](upstream/COMMIT), under Blood's own [license](upstream/LICENSE) and [notices](upstream/THIRD-PARTY-NOTICES.md). [Why we copy them](../docs/packages.md#pinned-copy-of-ui).
 
 Never edit the copies. Change or add a patch, then run the script on a checkout of Blood:
 

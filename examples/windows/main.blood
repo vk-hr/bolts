@@ -18,13 +18,19 @@ const STDIN: i32 = 0
 const WAYLAND: std.sys.Token = std.sys.Token { raw: 1 }
 const COMMANDS: std.sys.Token = std.sys.Token { raw: 2 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { wayland.Error, bolts.gfx.Error, bolts.windows.Missing, std.sys.IoError, std.Malformed } {
-    provide { wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
-        let demo = Demo {}
-        let windows = bolts.windows.Windows.open("windows-demo")?
-        defer windows.close()
-        demo.run(mut windows)?
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { wayland.Error, bolts.gfx.Error, std.sys.IoError, std.Malformed } {
+    try {
+        provide { wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+            let demo = Demo {}
+            let windows = bolts.windows.Windows.open("windows-demo")?
+            defer windows.close()
+            demo.run(mut windows)?
+        }
+    } catch {
+        bolts.windows.Missing { interface } => { std.sys.Stdio.eprintln("the compositor has no $interface"); return 1 }
+        _ => ?
     }
+    0
 }
 
 priv struct Demo {

@@ -1,5 +1,6 @@
 Make the manifests work outside of upstream's workspace: drop the lists of files, which name
 upstream's folders, the tests' needs, and the C sources of the native window hosts.
+`xml` comes from Blood's release.
 
 diff --git a/abi/package.blood b/abi/package.blood
 index 98458f3..e3b10f6 100644
@@ -15,50 +16,22 @@ index 98458f3..e3b10f6 100644
 -        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/abi/*_tests.blood"] }
 -    ]
  }
-diff --git a/ui/authority/package.blood b/ui/authority/package.blood
-index a78b769..40ec03b 100644
---- a/ui/authority/package.blood
-+++ b/ui/authority/package.blood
-@@ -2,8 +2,4 @@
+diff --git a/svg/package.blood b/svg/package.blood
+--- a/svg/package.blood
++++ b/svg/package.blood
+@@ -2,5 +2,5 @@
+ /// Reuses `pkg/xml` for bounded XML 1.0 scanning and entity decoding; no capabilities and no FFI.
  Package {
-     name: "ui.authority"
+     name: "svg"
+-    deps: [Dep { name: "color" }, Dep { name: "xml" }]
++    deps: [Dep { name: "color" }, Dep { name: "xml", source: .Blood }]
+     src: "."
      caps: []
--    batches: [
--        Batch { name: "ui.authority", include: ["pkg/ui/authority/*.blood"], exclude: ["pkg/ui/authority/*_tests.blood"] }
--        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/authority/*_tests.blood"] }
--    ]
- }
-diff --git a/ui/doc/package.blood b/ui/doc/package.blood
-index 7ad57cc..fecf7f7 100644
---- a/ui/doc/package.blood
-+++ b/ui/doc/package.blood
-@@ -2,8 +2,4 @@
- Package {
-     name: "ui.doc"
-     caps: []
--    batches: [
--        Batch { name: "ui.doc", include: ["pkg/ui/doc/*.blood"], exclude: ["pkg/ui/doc/*_tests.blood"] }
--        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/doc/*_tests.blood"] }
--    ]
- }
-diff --git a/ui/handoff/package.blood b/ui/handoff/package.blood
-index ced0191..18f177c 100644
---- a/ui/handoff/package.blood
-+++ b/ui/handoff/package.blood
-@@ -2,8 +2,4 @@
- Package {
-     name: "ui.handoff"
-     caps: []
--    batches: [
--        Batch { name: "ui.handoff", include: ["pkg/ui/handoff/*.blood"], exclude: ["pkg/ui/handoff/*_tests.blood"] }
--        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/handoff/*_tests.blood"] }
--    ]
- }
 diff --git a/ui/package.blood b/ui/package.blood
-index a3b2a1b..517b0d8 100644
+index 23e78f2..1e43a21 100644
 --- a/ui/package.blood
 +++ b/ui/package.blood
-@@ -1,10 +1,10 @@
+@@ -1,62 +1,20 @@
  /// `ui`: the retained UI toolkit, over the pure routing, document, handoff and render kernels; `tests`
  /// holds its tests; runnable examples live in the nested `ui.examples` package under `examples/`.
 -/// `ffi` is the native host: `blood build` of any program in or depending on `ui` compiles `mac/*.m` (ARC only) on macOS, `linux/*.c` (Wayland/X11 + wgpu/Vulkan + HarfBuzz/FreeType) on Linux, or `win/*.c` (Win32/DirectComposition + D3D12 + DirectWrite + IMM32 + UIA) on Windows.
@@ -70,14 +43,18 @@ index a3b2a1b..517b0d8 100644
 -    test_caps: [.Env, .Fs, .Process, .Stdio]
      deps: [
          Dep { name: "abi" },
+         Dep { name: "color" },
+         Dep { name: "gpu" },
+         Dep { name: "motion" },
          Dep { name: "ui.authority" },
-@@ -13,48 +13,5 @@ Package {
+         Dep { name: "ui.doc" },
+         Dep { name: "ui.handoff" },
          Dep { name: "ui.render_plan" },
          Dep { name: "ui.tokens" },
      ]
 -    test_deps: [Dep { name: "verify" }]
 -    ffi: .Some { value: Ffi {
--        symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*"]
+-        symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*", "blood_win_*"]
 -        // Common C sources would root desktop callbacks even in a zero-import WebAssembly build.
 -        common: Link { include_dirs: ["."] }
 -        macos: Link {
@@ -94,7 +71,6 @@ index a3b2a1b..517b0d8 100644
 -            include_dirs: ["linux", "linux/third_party", "mac"]
 -            c_flags: ["-std=c23", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz", "-I/usr/local/include"]
 -            libs: [
--                "m",
 -                "optional=wayland-client",
 -                "optional=xkbcommon",
 -                "optional=xcb",
@@ -119,31 +95,5 @@ index a3b2a1b..517b0d8 100644
 -        Batch { name: "ui", include: ["pkg/ui/*.blood"], exclude: ["pkg/ui/*_tests.blood"] }
 -        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/*_tests.blood"] }
 -    ]
-+    ffi: .Some { value: Ffi { symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*"] } }
- }
-diff --git a/ui/render_plan/package.blood b/ui/render_plan/package.blood
-index 9e73f6a..ff01b0c 100644
---- a/ui/render_plan/package.blood
-+++ b/ui/render_plan/package.blood
-@@ -2,8 +2,4 @@
- Package {
-     name: "ui.render_plan"
-     caps: []
--    batches: [
--        Batch { name: "ui.render_plan", include: ["pkg/ui/render_plan/*.blood"], exclude: ["pkg/ui/render_plan/*_tests.blood"] }
--        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/render_plan/*_tests.blood"] }
--    ]
- }
-diff --git a/ui/tokens/package.blood b/ui/tokens/package.blood
-index a653ce9..e64af33 100644
---- a/ui/tokens/package.blood
-+++ b/ui/tokens/package.blood
-@@ -4,8 +4,4 @@
- Package {
-     name: "ui.tokens"
-     caps: []
--    batches: [
--        Batch { name: "ui.tokens", include: ["pkg/ui/tokens/*.blood"], exclude: ["pkg/ui/tokens/*_tests.blood"] }
--        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/tokens/*.blood"] }
--    ]
++    ffi: .Some { value: Ffi { symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*", "blood_win_*"] } }
  }

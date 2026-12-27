@@ -24,7 +24,7 @@ pub fn copies(bolts: str) -> Vec<Copy> {
     let out = [Copy { from: "$bolts/pkg/bolts/$name.blood", to: "bolts/$name.blood" } for name in SOURCES]
     // Without the code that reads settings.toml, which needs a package from the network.
     for name in ["types", "theme"] { out.push(Copy { from: "$bolts/pkg/bolts/settings/$name.blood", to: "bolts/settings/$name.blood" }) }
-    for name in ["ui", "abi"] { out.push(Copy { from: "$bolts/vendor/$name", to: name.clone() }) }
+    for name in ["ui", "abi", "color", "gpu", "motion"] { out.push(Copy { from: "$bolts/vendor/$name", to: name.clone() }) }
     out
 }
 
@@ -77,7 +77,7 @@ priv fn Names.check(n: Names) -> bool fails { Error } {
     true
 }
 
-priv const WORKSPACE: str = r#"Workspace { members: ["shell", "glue", "bolts", "bolts/settings", "ui", "ui/*", "abi"] }
+priv const WORKSPACE: str = r#"Workspace { members: ["shell", "glue", "bolts", "bolts/settings", "ui", "ui/*", "abi", "color", "gpu", "motion"] }
 "#
 
 priv const SHELL_PACKAGE: str = r#"Package {

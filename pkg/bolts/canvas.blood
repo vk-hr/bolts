@@ -596,7 +596,7 @@ priv fn apply_style(base: ui.Style, over: Option<bolts.Style>) -> ui.Style {
     let (border, border_w): (Option<ui.Color>, f32) = if st.border is .Some(c) { (.Some(color(c)), 1.0) } else { (base.border, base.border_w) }
     let (animate, transition) = if st.animate_ms > 0 {
         let ms = std.num.min(st.animate_ms, MAX_ANIMATE_MS)
-        (true, ui.Transition.Curve(ui.motion.Spring { duration: ms.to_f32() / 1000.0, bounce: 0.0 }))
+        (true, ui.Transition.Curve(motion.Spring { duration: ms.to_f32() / 1000.0, bounce: 0.0 }))
     } else {
         (base.animate, base.transition)
     }

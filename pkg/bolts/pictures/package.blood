@@ -5,7 +5,7 @@ Package {
     test_caps: [.Fs]
     deps: [
         Dep { name: "image", source: .Blood }
-        Dep { name: "svg", source: .Blood }
+        Dep { name: "svg" }
         Dep { name: "xml", source: .Blood }
     ]
 }

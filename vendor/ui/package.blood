@@ -7,11 +7,14 @@ Package {
     caps: []
     deps: [
         Dep { name: "abi" },
+        Dep { name: "color" },
+        Dep { name: "gpu" },
+        Dep { name: "motion" },
         Dep { name: "ui.authority" },
         Dep { name: "ui.doc" },
         Dep { name: "ui.handoff" },
         Dep { name: "ui.render_plan" },
         Dep { name: "ui.tokens" },
     ]
-    ffi: .Some { value: Ffi { symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*"] } }
+    ffi: .Some { value: Ffi { symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*", "blood_win_*"] } }
 }

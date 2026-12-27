@@ -3,15 +3,21 @@ namespace shm_bar
 
 const LIMIT: u64 = 3
 
-pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { wayland.Error, bar.Missing, std.os.Errno } {
-    provide { fdio.Native, std.os.Libc } {
-        let socket = fdio.connect_wayland()?
-        defer socket.close()
-        let client = wayland.Client.new()
-        // Close what's left even if the bar fails.
-        defer fdio.close_all(client.close())
-        run(mut client, mut socket)?
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { wayland.Error, std.os.Errno } {
+    try {
+        provide { fdio.Native, std.os.Libc } {
+            let socket = fdio.connect_wayland()?
+            defer socket.close()
+            let client = wayland.Client.new()
+            // Close what's left even if the bar fails.
+            defer fdio.close_all(client.close())
+            run(mut client, mut socket)?
+        }
+    } catch {
+        bar.Missing { interface } => { std.sys.Stdio.eprintln("the compositor has no $interface"); return 1 }
+        _ => ?
     }
+    0
 }
 
 priv fn run(mut client: wayland.Client, mut socket: fdio.Socket) needs { std.sys.Stdio, fdio.Native, std.os.Libc } fails { wayland.Error, bar.Missing, std.os.Errno } {

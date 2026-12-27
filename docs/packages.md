@@ -46,9 +46,10 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 
 ## Pinned copy of `ui`
 
-[`vendor/`](../vendor/README.md) has a copy of `pkg/ui` and the packages it needs, at a recorded upstream commit. Its C renderer is a package of its own, `ui_renderer`, so only what draws has to link it.
+[`vendor/`](../vendor/README.md) has a copy of `pkg/ui` and the packages it needs (`abi`, `color`, `gpu`, `motion`), at a recorded upstream commit. Its C renderer is a package of its own, `ui_renderer`, so only what draws has to link it.
 
 - It is copied because `ui` cannot be built as an external package on NixOS. See [#1775](https://github.com/anomalyco/blood/issues/1775).
+- What it needs is copied too, because configs are built without the network. So is `svg`: it needs `color`, and Blood doesn't let a locked package use one from the workspace.
 - Our changes are kept as patch files in `vendor/patches/`, one per change, so an update is copy, reapply, test.
 - Only `bolts`, `bolts.gfx`, `bolts.host`, `bolts.library`, `bolts.windows` and `bolts.lock` may import it. No `ui` type appears in the public config API.
 - Upstream's license and third-party notices are copied with it.
@@ -59,7 +60,7 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 |---|---|
 | Settings file | `toml` |
 | Protocol XML | `xml` |
-| Icons and images | `svg`, `image` |
+| Images | `image` |
 | Launcher search | `fuzzy` |
 | JSON, polling, Unix sockets, tasks | `std` |
 

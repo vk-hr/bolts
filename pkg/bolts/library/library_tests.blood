@@ -10,6 +10,8 @@ fn build(name: str, sources: Vec<bolts.glue.File>) -> str needs { std.sys.Fs, st
     for c in bolts.glue.copies(".") {
         let to = "$at/${c.to}"
         std.sys.Fs.make_dir_all(std.path.parent(to) ?? at)?
+        // Files that are gone from there must not stay from the last time.
+        if std.sys.Fs.exists(to)? && std.sys.Fs.stat(to)?.kind is .Dir { std.sys.Fs.remove_tree(to)? }
         let _ = std.sys.Process.run(std.sys.Command { args: ["-rT", c.from.clone(), to], ..std.sys.command("cp") })?
     }
     for f in files {

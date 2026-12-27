@@ -5,8 +5,14 @@ const HEIGHT: u32 = 30
 /// The bar closes after this many clicks.
 const LIMIT: u64 = 2
 
-pub fn main() needs { std.sys.Stdio } fails { wayland.Error, bolts.gfx.Error, Missing } {
-    provide { wayland.libwayland.Native, bolts.gfx.Native } { run()? }
+pub fn main() -> u8 needs { std.sys.Stdio } fails { wayland.Error, bolts.gfx.Error } {
+    try {
+        provide { wayland.libwayland.Native, bolts.gfx.Native } { run()? }
+    } catch {
+        Missing { interface } => { std.sys.Stdio.eprintln("the compositor has no $interface"); return 1 }
+        _ => ?
+    }
+    0
 }
 
 /// The compositor doesn't have a global we need.
