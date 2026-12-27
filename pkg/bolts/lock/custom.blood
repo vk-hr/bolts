@@ -61,7 +61,11 @@ pub struct CustomLock {
 }
 
 /// Why a custom lock can't be used.
-struct Reason { text: str }
+struct Reason {
+    text: str
+    /// It may work another time, on a computer that is less busy.
+    late: bool = false
+}
 
 /// No custom lock.
 pub fn CustomLock.off() -> CustomLock { CustomLock {} }
@@ -144,7 +148,7 @@ pub fn CustomLock.open_with(mut c: CustomLock, env: BuildEnv) needs { Native, st
     if c.socket < 0 { return }
     let source = c.source.clone()
     try { c.start(source, env)? } catch {
-        Reason { text } => c.disable(text)
+        Reason { text, .. } => c.disable(text)
         e => c.disable("$e")
     }
 }
@@ -183,9 +187,9 @@ priv fn CustomLock.start(mut c: CustomLock, source: str, env: BuildEnv) needs { 
     let so = std.path.join(env.cache, so_name)
     if std.sys.Fs.exists(so)? {
         c.load(env.cache, so_name) catch {
-            Reason { text } => {
-                remove_file_quiet(so)
-                fail Reason { text }
+            Reason { text, late } => {
+                if !late { remove_file_quiet(so) }
+                fail Reason { text, late }
             }
         }
         return
@@ -243,7 +247,7 @@ fn CustomLock.load(mut c: CustomLock, cache_dir: str, so_name: str) needs { Nati
     if abi != LATE && abi != TRAP && c.answer(256) is .Some(text) && text[0] != 0 {
         why = std.text.split(std.text.from_utf8_lossy(text), "\0")[0].clone()
     }
-    fail Reason { text: "cannot load $so_name: $why" }
+    fail Reason { text: "cannot load $so_name: $why", late: abi == LATE }
 }
 
 /// Gives the other process something to do and waits for its result. After a negative one it has to end.
@@ -309,7 +313,7 @@ pub fn CustomLock.poll_for(mut c: CustomLock, wait_ms: u32) -> bool needs { Nati
         std.sys.Fs.rename(tmp, so) catch { e => fail Reason { text: "cannot publish the build: $e" } }
     }
     remove_dir(work)
-    if loaded is .Err(Reason { text }) {
+    if loaded is .Err(Reason { text, .. }) {
         remove_file_quiet(tmp)
         c.disable(text)
         return false

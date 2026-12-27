@@ -17,7 +17,7 @@ Separate process. **Never depends on `bolts.host`, `bolts.library`, `bolts.servi
 
 - Reads only `settings.toml` (`[theme]` and `[lock]`), the color scheme that `[theme]` names, the files that `[lock]` names, and `lock/lock.blood`.
 - Prints what is wrong with the settings, and uses the defaults for it. If it can't tell what they say about media, it shows none.
-- With `--ready-fd` it says there what became of it: byte 1 once the screen is locked and drawn, byte 2 if another lock screen has the session, or else a text that says why it isn't locked. Nobody has to listen.
+- With `--ready-fd` it says there what became of it: byte 1 once the screen is locked and drawn, byte 2 if the compositor refuses because of another lock screen, which may still be starting, or else a text that says why it isn't locked. Nobody has to listen.
 - Refuses to lock (exits non-zero without calling `ext_session_lock_manager_v1.lock`) if `pam.service_exists(pam_service)` is false.
 - Binds `ext_session_lock_manager_v1`, `wl_compositor`, `wl_output`, `wl_seat` (`wl_keyboard`, `wl_pointer`), `wp_cursor_shape_manager_v1`, `wp_fractional_scale_v1`, `wp_viewporter`.
 - Creates an `ext_session_lock_surface_v1` for every existing monitor AND every monitor added while locked; cleans up when a monitor leaves.
@@ -49,7 +49,7 @@ They come from outside, so nothing about them may hold up or decide anything. Ea
 `lock/lock.blood` is a library in a process of its own, `bolts-lock-draw` (`artist.c`). It is the user's own code, and is protected against mistakes, not against malice.
 
 - It gets a `LockState` as text, and returns commands and media zones as text (`kit.blood`). A password, PAM or a way to unlock isn't in there.
-- Each frame has 500 ms and the process 1 GiB. If it is late, crashes or ends, it is killed, and the lock screen goes on without it. The two share a socket and a piece of memory, and nothing else: no Wayland, bus or file of the lock.
+- Each frame has 500 ms and the process 1 GiB. If it is late, crashes or ends, it is killed, and the lock screen goes on without it. The two share a socket, a piece of memory and stderr, and nothing else: no Wayland, bus or file of the lock.
 - Its answer is checked as a whole: numbers, counts, sizes, clips, that each slot has a picture on this monitor, and that each zone names a player that is shown. One mistake, and the built-in screen is there until it is unlocked. Nothing that was typed is lost.
 
 ## Polkit agent (`bolts.services.Polkit`)
@@ -67,7 +67,7 @@ Off unless `services.polkit_agent = true` in `settings.toml`.
 - Follows `org.freedesktop.login1.Manager.PrepareForSleep(bool)`, `org.freedesktop.login1.Session.Lock`, and `UPower`/`logind` `LidClosed`.
 - Holds a `logind` `delay` sleep inhibitor (`Inhibit("sleep", "bolts", "Lock screen before suspend", "delay")`) while `idle.lock_on_sleep` is true: when `PrepareForSleep(true)` arrives, spawns `bolts lock`, waits up to 4 s until it says that the screen is locked, then releases the inhibitor fd so suspend proceeds; re-acquires the inhibitor on `PrepareForSleep(false)`.
 - **Suspend can win.** logind lets a program delay it for 5 s at most by default, not prevent it. If the lock refuses to start or needs longer, the computer sleeps unlocked, or locks when it wakes up.
-- The shell listens to every lock that it starts, and shows on screen why one didn't lock.
+- The shell listens to every lock that it starts, and shows on screen why one didn't lock, or that it needs more than 4 s. It starts no second one meanwhile. A lock screen that something else started, such as `swaylock`, counts as locked, although it may still be starting.
 - Binds `ext_idle_notifier_v1` in `bolts.windows` for `idle.dim_seconds` (dims brightness on idle, restores on resume) and `idle.lock_seconds` (spawns `bolts lock` on idle), and `zwp_idle_inhibit_manager_v1` for `Action.SetIdleInhibit` / `Action.ToggleIdleInhibit` / `bolts ctl inhibit`.
 - `bolts ctl lock` and `Action.Lock` spawn `bolts lock`. There is never an `Unlock` action or `bolts ctl unlock`, and `ctl.sock` rejects credential-bearing actions (`RespondPolkit`, `ConnectWifi` with password).
 
@@ -77,4 +77,5 @@ Off unless `services.polkit_agent = true` in `settings.toml`.
 - [x] [`tests/vm-lock-custom.nix`](../../tests/vm-lock-custom.nix) covers a custom lock with battery, a player and pictures, clicks and media keys, every kind of broken frame while typing, a starter that is gone, and a frozen or dead bus, player and helper while locking, typing and unlocking
 - [x] Killing any Bolts process while locked never shows the desktop
 - [x] A dedicated security review has audited only Milestone 4's code (all 14 findings fixed)
+- [x] Another has audited Milestone 12's code, and a third the fixes (all findings fixed)
 - [ ] Tested in a nested session before a real one

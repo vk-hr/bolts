@@ -188,9 +188,11 @@ struct Settings {
 /// Reads `settings.toml` (and its optional Base16 scheme) from `config_dir`, falling back to defaults.
 fn load_settings(config_dir: str) -> Settings needs { std.sys.Fs, std.sys.Stdio } {
     let fallback = Settings { theme: bolts.settings.Theme.default(), lock: bolts.settings.LockConfig {} }
-    let text = std.sys.Fs.read(std.path.join(config_dir, "settings.toml")) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return fallback
+    let path = std.path.join(config_dir, "settings.toml")
+    let text = std.sys.Fs.read(path) catch {
         std.sys.IoError { kind, .. } => {
+            // A link to a file that is gone isn't the same as no settings.
+            if kind is .NotFound && !is_link(path) { return fallback }
             std.sys.Stdio.eprintln("bolts lock: can't read settings.toml: ${kind.message()}")
             return Settings { theme: fallback.theme, lock: bolts.settings.LockConfig.private() }
         }
@@ -207,6 +209,8 @@ fn load_settings(config_dir: str) -> Settings needs { std.sys.Fs, std.sys.Stdio 
     }
     Settings { theme, lock: reading.lock }
 }
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.read_link(path)? } is .Ok(_) }
 
 priv fn resolve_config_path(config_dir: str, rel_or_abs: str) -> str {
     if rel_or_abs.starts_with("/") { rel_or_abs.clone() } else { std.path.join(config_dir, rel_or_abs) }

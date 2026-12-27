@@ -513,7 +513,7 @@ lock_on_lid = false           # lock when UPower reports the laptop lid closed
 - A service that is switched off gives its name on the bus back at once, so another program can take over. If another program has the name of the notifications, Bolts says so on screen and waits for it.
 - Settings reload without compiling. Bolts notices changes of files that are directly in the config folder.
 - A scheme's path starts at the config folder.
-- A wrong value is reported on screen, and the previous value stays in use. The lock screen has no previous value. It says so on stderr and uses the default, but shows no media if `show_media` or the whole file can't be read.
+- A wrong value is reported on screen, and the previous value stays in use. The lock screen has no previous value. It says so on stderr and uses the default, but shows no media if `show_media` or the whole file can't be read. Names have to be exact: `[Lock]` is only an unknown setting, and leaves media on.
 - `lock_on_sleep` can delay suspend for a few seconds, but not prevent it. If the screen can't be locked, the computer sleeps anyway, and Bolts shows on screen what went wrong.
 - Colors use Base16 names: `base00` to `base0F`. Configs read roles, which map to them: `s.theme.fg()`, `bg()`, `muted()`, `accent()` and `urgent()`.
 - The lock screen (`bolts lock`) is a program of its own. It reads `settings.toml` once, when it starts, and never loads your bar. Only a [custom lock screen](#custom-lock-screen-locklockblood) is code of yours that it runs.

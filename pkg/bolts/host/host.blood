@@ -149,7 +149,7 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     h.clip_io.expire(now)
     h.io.reap_all()
     h.io.tick(now)
-    h.sleep.expire(now)
+    if h.sleep.expire(now) is .Some(problem) { h.lock_said(.Some(problem)) }
     while h.io.next_event() is .Some(io_ev) {
         if h.alive { h.heard(try { h.library.input_at("", .Io { event: io_ev }, now)? }, fonts, mut windows) }
     }
@@ -595,7 +595,7 @@ priv fn Host.act(mut h: Host, action: bolts.Action, fonts: bolts.gfx.Fonts, mut 
         .Emit { target, payload } => {
             if h.alive { h.heard(try { h.library.input_at("", .Io { event: .Ipc { target: target.clone(), payload: payload.clone() } }, now)? }, fonts, mut windows) }
         }
-        .Lock => h.spawn_lock()
+        .Lock => h.spawn_lock(now)
         .SetIdleInhibit { active } => h.set_idle_inhibited(active, mut windows)
         .ToggleIdleInhibit => h.set_idle_inhibited(!h.state.idle_inhibited, mut windows)
         _ => ()
@@ -630,7 +630,7 @@ priv fn Host.handle_idle(mut h: Host, ev: bolts.windows.IdleEvent, now: u64) nee
                 h.services.stale = true
             }
         }
-        .LockIdle => h.spawn_lock()
+        .LockIdle => h.spawn_lock(now)
         .LockResumed => ()
     }
 }
@@ -639,15 +639,15 @@ priv fn Host.handle_session(mut h: Host, ev: bolts.services.SessionEvent, now: u
     Native, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio
 } {
     match ev {
-        .Lock => h.spawn_lock()
-        .LidClosed => if h.idle.lock_on_lid { h.spawn_lock() }
+        .Lock => h.spawn_lock(now)
+        .LidClosed => if h.idle.lock_on_lid { h.spawn_lock(now) }
         .PrepareForSleep { going: true } => if h.idle.lock_on_sleep && h.sleep.on_sleep(h.config, now) is .Some(problem) { h.lock_said(.Some(problem)) }
         .PrepareForSleep { going: false } => h.sleep.on_resume_dbus(mut h.services.system.connection)
     }
 }
 
-priv fn Host.spawn_lock(mut h: Host) needs { Native, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
-    if h.sleep.lock(h.config) is .Some(problem) { h.lock_said(.Some(problem)) }
+priv fn Host.spawn_lock(mut h: Host, now: u64) needs { Native, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+    if h.sleep.lock(h.config, now) is .Some(problem) { h.lock_said(.Some(problem)) }
 }
 
 /// Nobody may think that the screen is locked when it isn't. `problem` says why that is so.

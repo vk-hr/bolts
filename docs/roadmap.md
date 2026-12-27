@@ -12,7 +12,8 @@ Milestones 1 to 3, 5 to 7, and 9 to 11 are prototype quality (with security-sens
 | Polish & remaining features | Completed: `wl_shm` copy fallback, `v.background` layer, `zwp_idle_inhibit_manager_v1` (`bolts ctl inhibit`), systemd session-ID fallback, architecture Mermaid diagrams |
 | Milestones 5–7 (Compositors, User I/O, Wayland Extras & Rich UI) | Implemented and verified (prototype quality): generic `ext_workspace_v1`/`ext_foreign_toplevel_list_v1`, Sway/i3 & Hyprland & `greetd` IPC, `PowerProfiles`, per-device UPower, `logind` power actions, PipeWire links, D-Bus `SCM_RIGHTS` FD passing, `bolts.io` (`Cmds` + `on_io` + `bolts ctl emit`), `v.window`, `wl_region` pass-through, `wp_alpha_modifier_v1`, shortcut inhibit, `ext_image_copy_capture_v1`, `Panel.scroll`/`styled`/`preview` |
 | Milestone 8 (Custom Lock Screen UI) | Implemented, independently security-audited (all findings fixed), and verified in KVM NixOS VM (`nix build .#vm-lock-test` Session 3: custom UI, crash fallback, 500 ms watchdog fallback) — **production grade** |
-| Next | Milestones 9–12 (close all remaining Quickshell gaps: full M5–M7 wiring & Wayland polish, service/compositor/I/O depth, rich UI & multi-instance & greeter, richer production-grade custom lock UI) |
+| Milestones 9–11 (Wiring, service depth, rich UI, named shells, greeter) | Implemented and verified (prototype quality). The rich widgets are tested on Sway only, and the `org_kde_kwin_blur_manager` fallback only in unit tests |
+| Milestone 12 (Rich Custom Lock Screen UI) | Implemented, reviewed for security twice (all findings fixed), and verified in KVM NixOS VMs (`nix build .#vm-lock-test`) — **production grade**. Not tested: a real suspend, a monitor that is off, and a 4K monitor on a real GPU |
 
 ## First three experiments
 
@@ -175,7 +176,7 @@ Match Quickshell's depth across compositors, system services, and `bolts.io`.
 
 **Done when:**
 
-- [ ] Private-bus, PipeWire, and headless compositor tests verify MPRIS seek/shuffle/loop, real non-zero `AudioNode.peak` updates, PipeWire profile switching, Notification DND + inline reply, `Cmds.listen_socket` + `Cmds.write_stdin`, and synchronous `bolts ctl call` responses with zero reload leaks.
+- [x] Private-bus, PipeWire, and headless compositor tests verify MPRIS seek/shuffle/loop, real non-zero `AudioNode.peak` updates, PipeWire profile switching, Notification DND + inline reply, `Cmds.listen_socket` + `Cmds.write_stdin`, and synchronous `bolts ctl call` responses with zero reload leaks.
 
 ## Milestone 11: Rich UI Primitives, Multi-Instance & Greeter
 
@@ -187,20 +188,20 @@ Close remaining UI expressiveness, multi-instance, and login greeter gaps.
 
 **Done when:**
 
-- [ ] Headless tests verify grid/stack/clip/tooltip/bar-meter rendering, two concurrent named `bolts run --name` instances communicating over separate `ctl` sockets, and a mock-`greetd` integration test authenticating a session via `bolts greeter`.
+- [x] Headless tests verify grid/stack/clip/tooltip/bar-meter rendering, two concurrent named `bolts run --name` instances communicating over separate `ctl` sockets, and a mock-`greetd` integration test authenticating a session via `bolts greeter`.
 
 ## Milestone 12: Rich Custom Lock Screen UI (Production Grade)
 
 Expand custom `lock/lock.blood` capabilities without weakening any Milestone 4/8 security invariant.
 
-- [ ] Extend password-free `bolts.lock.kit.LockState` with read-only session context: `battery`, `players` (MPRIS metadata + safe transport actions only), and `keyboard_layout` — sourced directly inside `bolts lock` with zero shell/host dependencies
-- [ ] Extend `bolts.lock.kit.LockView` with bounded image/icon commands (`Cmd.Image` referencing pre-decoded background/cover/icon slots) and richer layout/clipping/border primitives under strict per-frame resource caps
-- [ ] Keep every Milestone 4/8 invariant intact: zero password/PAM/unlock exposure to custom code, user code in a process of its own that is killed after 500 ms, automatic built-in fallback
+- [x] Extend password-free `bolts.lock.kit.LockState` with read-only session context: `battery`, `players` (MPRIS metadata + safe transport actions only), and `keyboard_layout` — sourced directly inside `bolts lock` with zero shell/host dependencies
+- [x] Extend `bolts.lock.kit.LockView` with bounded image/icon commands (`Cmd.Image` referencing pre-decoded background/cover/icon slots) and richer layout/clipping/border primitives under strict per-frame resource caps
+- [x] Keep every Milestone 4/8 invariant intact: zero password/PAM/unlock exposure to custom code, user code in a process of its own that is killed after 500 ms, automatic built-in fallback
 
 **Done when:**
 
-- [ ] A dedicated security review audits all Milestone 12 code (including `bolts lock`'s read-only D-Bus/MPRIS/UPower intake).
-- [ ] NixOS KVM VM tests (`tests/vm-lock.nix`) verify a custom `lock.blood` displaying battery, keyboard layout, and images unlocks cleanly and falls back to the built-in screen on crash/hang or malformed image commands.
+- [x] A dedicated security review audits all Milestone 12 code (including `bolts lock`'s read-only D-Bus/MPRIS/UPower intake).
+- [x] NixOS KVM VM tests (`tests/vm-lock.nix`) verify a custom `lock.blood` displaying battery, keyboard layout, and images unlocks cleanly and falls back to the built-in screen on crash/hang or malformed image commands.
 
 ## Not planned
 

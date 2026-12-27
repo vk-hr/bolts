@@ -123,6 +123,8 @@ static int64_t artist_load(const uint8_t *in, uint32_t len, uint8_t *out, uint64
     return version > INT64_MAX ? ARTIST_BAD : (int64_t)version;
 }
 
+extern void __asan_init(void) __attribute__((weak));
+
 static _Noreturn void artist(int sock, pid_t lock, uint8_t *in, uint64_t in_room, uint8_t *out, uint64_t out_room) {
     const int back_to_normal[] = {SIGSEGV, SIGABRT, SIGFPE, SIGILL, SIGBUS, SIGPIPE, SIGCHLD, SIGTERM};
     struct artist_job job;
@@ -143,7 +145,8 @@ static _Noreturn void artist(int sock, pid_t lock, uint8_t *in, uint64_t in_room
     for (size_t i = 0; i < sizeof back_to_normal / sizeof *back_to_normal; i++) signal(back_to_normal[i], SIG_DFL);
     struct rlimit none = {0, 0}, most = {ARTIST_MEMORY, ARTIST_MEMORY};
     (void)setrlimit(RLIMIT_CORE, &none);
-    (void)setrlimit(RLIMIT_DATA, &most);
+    /* AddressSanitizer reserves far more than it uses. */
+    if (!__asan_init) (void)setrlimit(RLIMIT_DATA, &most);
     /* If memory runs out, this goes before the lock does. */
     int oom = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
     if (oom >= 0) {

@@ -6,11 +6,12 @@
 /// when the system bus has negotiated Unix FD passing, falling back to `systemd-inhibit` otherwise.
 namespace bolts.host
 
-/// How long suspend waits for the lock. logind waits 5 s at most by default, for all programs together.
-priv const SLEEP_LOCK_TIMEOUT: u64 = 4_000_000_000
-/// What `bolts lock --ready-fd` says if the screen is locked, and if another lock screen did that.
+/// How long a lock may take. Suspend waits for it, and logind ends that after 5 s by default.
+priv const LOCK_TIMEOUT: u64 = 4_000_000_000
+/// What `bolts lock --ready-fd` says if the screen is locked, and if the compositor refuses because of
+/// another lock screen. That one may not have drawn yet.
 priv const LOCKED: u8 = 1
-priv const ALREADY_LOCKED: u8 = 2
+priv const ANOTHER_LOCK: u8 = 2
 priv const LOGIN1_BUS: str = "org.freedesktop.login1"
 priv const LOGIN1_PATH: str = "/org/freedesktop/login1"
 priv const LOGIN1_MANAGER: str = "org.freedesktop.login1.Manager"
@@ -23,9 +24,11 @@ struct SleepInhibitor {
     hold_fd: i32 = -1
     /// Read end of the `--ready-fd` pipe of the last `bolts lock`, until that says what became of it.
     ready_fd: i32 = -1
-    /// Suspend waits for it, until `ready_deadline`.
-    waiting: bool = false
     ready_deadline: u64 = 0
+    /// It had nothing to say by `ready_deadline`. It may still.
+    late: bool = false
+    /// Suspend waits for it.
+    waiting: bool = false
     /// In-flight `org.freedesktop.login1.Manager.Inhibit` D-Bus call serial, or 0.
     inhibit_serial: u32 = 0
     /// Set if direct D-Bus `Inhibit` failed on the current system bus connection.
@@ -37,8 +40,11 @@ fn SleepInhibitor.new() -> SleepInhibitor { SleepInhibitor {} }
 fn SleepInhibitor.poll_fd(s: SleepInhibitor) -> i32 { s.ready_fd }
 
 fn SleepInhibitor.wake_at(s: SleepInhibitor) -> Option<u64> {
-    if s.waiting { .Some(s.ready_deadline) } else { .None }
+    if s.starting() { .Some(s.ready_deadline) } else { .None }
 }
+
+/// A lock is on its way, and not late.
+priv fn SleepInhibitor.starting(s: SleepInhibitor) -> bool { s.ready_fd >= 0 && !s.late }
 
 /// Enables or disables holding the sleep delay inhibitor (using the `systemd-inhibit` fallback).
 fn SleepInhibitor.set_enabled(mut s: SleepInhibitor, enabled: bool) needs { Native, std.sys.Env, std.sys.ProcSys } {
@@ -127,14 +133,17 @@ fn SleepInhibitor.on_dbus_lost(mut s: SleepInhibitor) {
     s.inhibit_serial = 0
 }
 
-/// Starts `bolts lock`. [[SleepInhibitor.hear]] tells what becomes of it. Returns why it can't start.
-fn SleepInhibitor.lock(mut s: SleepInhibitor, config: str) -> Option<str> needs { Native, std.sys.Env, std.sys.Process, std.sys.ProcSys } {
+/// Starts `bolts lock`, unless one is on its way. [[SleepInhibitor.hear]] tells what becomes of it.
+/// Returns why it can't start.
+fn SleepInhibitor.lock(mut s: SleepInhibitor, config: str, now: u64) -> Option<str> needs { Native, std.sys.Env, std.sys.Process, std.sys.ProcSys } {
     let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "bolts" }
-    s.lock_with([exe, "lock", "--config", config.clone(), "--ready-fd", "3"])
+    s.lock_with([exe, "lock", "--config", config.clone(), "--ready-fd", "3"], now)
 }
 
 /// Like [[SleepInhibitor.lock]], for a `cmd` that has the write end of the pipe as its fd 3.
-fn SleepInhibitor.lock_with(mut s: SleepInhibitor, cmd: Vec<str>) -> Option<str> needs { Native, std.sys.Env, std.sys.ProcSys } {
+fn SleepInhibitor.lock_with(mut s: SleepInhibitor, cmd: Vec<str>, now: u64) -> Option<str> needs { Native, std.sys.Env, std.sys.ProcSys } {
+    // The compositor would refuse the second at once, while the first still draws. That says nothing.
+    if s.starting() { return .None }
     let fds: [i32; 2] = [-1, -1]
     if Native.pipe2(mut fds, O_CLOEXEC | O_NONBLOCK) != 0 {
         // Better a lock that nobody listens to than none.
@@ -147,25 +156,26 @@ fn SleepInhibitor.lock_with(mut s: SleepInhibitor, cmd: Vec<str>) -> Option<str>
         let _ = Native.close(fds[0])
         return .Some("Can't lock the screen. ${cmd[0]} doesn't start: ${std.sys.io_of(code, cmd[0]).kind.message()}")
     }
-    // An earlier one that hasn't said anything yet goes on without us.
+    // One that is late goes on without us.
     s.close_ready()
     s.ready_fd = fds[0]
+    s.ready_deadline = now + LOCK_TIMEOUT
     .None
 }
 
 /// Called on `PrepareForSleep(true)`: locks, and holds up suspend until the screen is locked or
-/// [[SLEEP_LOCK_TIMEOUT]] has passed. Returns why it can't start.
+/// [[LOCK_TIMEOUT]] has passed. Returns why it can't start.
 fn SleepInhibitor.on_sleep(mut s: SleepInhibitor, config: str, now: u64) -> Option<str> needs { Native, std.sys.Env, std.sys.Process, std.sys.ProcSys } {
     if !s.enabled { return .None }
-    let problem = s.lock(config)
+    let problem = s.lock(config, now)
     s.wait_for_lock(now)
     problem
 }
 
 fn SleepInhibitor.wait_for_lock(mut s: SleepInhibitor, now: u64) needs { Native } {
-    if s.ready_fd < 0 { s.release_hold(); return }
+    if !s.starting() { s.release_hold(); return }
     s.waiting = true
-    s.ready_deadline = now + SLEEP_LOCK_TIMEOUT
+    s.ready_deadline = now + LOCK_TIMEOUT
 }
 
 /// Called on `PrepareForSleep(false)` (resumed from sleep): re-acquires the delay inhibitor.
@@ -191,17 +201,18 @@ fn SleepInhibitor.hear(mut s: SleepInhibitor) -> Option<str> needs { Native } {
     s.close_ready()
     // Without suspend, the inhibitor stays for the next one.
     if s.waiting { s.waiting = false; s.release_hold() }
-    if n > 0 && (buf[0] == LOCKED || buf[0] == ALREADY_LOCKED) { return .None }
+    if n > 0 && (buf[0] == LOCKED || buf[0] == ANOTHER_LOCK) { return .None }
     let why = if n == 0 { "`bolts lock` ended too early" } else { bolts.services.plain_line(std.text.from_utf8_lossy(buf[0..n])) }
     .Some("The screen could not be locked: $why")
 }
 
-/// Lets suspend proceed if the lock isn't there by the deadline. It may still get there.
-fn SleepInhibitor.expire(mut s: SleepInhibitor, now: u64) needs { Native } {
-    if s.waiting && now >= s.ready_deadline {
-        s.waiting = false
-        s.release_hold()
-    }
+/// Returns that the screen isn't locked if that takes too long, and lets suspend proceed. The lock may still
+/// get there.
+fn SleepInhibitor.expire(mut s: SleepInhibitor, now: u64) -> Option<str> needs { Native } {
+    if !s.starting() || now < s.ready_deadline { return .None }
+    s.late = true
+    if s.waiting { s.waiting = false; s.release_hold() }
+    .Some("The screen isn't locked yet: `bolts lock` takes very long")
 }
 
 fn SleepInhibitor.close(mut s: SleepInhibitor) needs { Native } {
@@ -218,6 +229,7 @@ priv fn SleepInhibitor.close_ready(mut s: SleepInhibitor) needs { Native } {
     if s.ready_fd >= 0 {
         let _ = Native.close(s.ready_fd)
         s.ready_fd = -1
+        s.late = false
     }
 }
 

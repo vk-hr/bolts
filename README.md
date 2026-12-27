@@ -4,7 +4,7 @@
 
 A toolkit for building status bars, widgets, lock screens and other desktop components on Wayland, written in [Blood](https://github.com/anomalyco/blood). You write your desktop in Blood, and it reloads when you save.
 
-> **Status.** All four roadmap milestones are implemented (bars, popups, panels, overlays, background layers, battery, media, tray, notifications, PipeWire audio, NetworkManager, BlueZ, brightness/OSD, keyboard/IME, app launcher, clipboard history, `bolts ctl`, standalone PAM/`ext_session_lock_v1` lock screen, Polkit agent, and `logind`/idle handling). Milestones 1–3 are prototype quality; Milestone 4 (Security) is production grade and verified in a NixOS KVM VM test. See the [roadmap](docs/roadmap.md).
+> **Status.** All 12 roadmap milestones are implemented (bars, popups, panels, overlays, background layers, battery, media, tray, notifications, PipeWire audio, NetworkManager, BlueZ, brightness/OSD, keyboard/IME, app launcher, clipboard history, `bolts ctl`, standalone PAM/`ext_session_lock_v1` lock screen, Polkit agent, and `logind`/idle handling). The lock screen (Milestones 4, 8 and 12) is production grade and verified in NixOS VM tests; the rest is prototype quality. See the [roadmap](docs/roadmap.md).
 
 Bolts has two goals:
 
@@ -37,7 +37,7 @@ The download is large, because configs are compiled and that needs Clang.
 | [Architecture](docs/architecture.md) | Processes, data flow, reload and crash handling |
 | [Packages](docs/packages.md) | Every package, what it depends on and what is missing |
 | [Config](docs/config.md) | What users write, with target examples |
-| [Roadmap](docs/roadmap.md) | Four milestones and how each one is finished |
+| [Roadmap](docs/roadmap.md) | The milestones and how each one is finished |
 | [Decisions](docs/decisions/README.md) | Why things are the way they are |
 | [Specs](docs/specs/README.md) | Detailed specs for the current milestone |
 | [Upstream](docs/upstream/README.md) | Blood issues we filed or follow, and the rules for filing them |
