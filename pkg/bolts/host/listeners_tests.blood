@@ -1,0 +1,144 @@
+namespace bolts.host
+
+test "a listener talks to several clients" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("l")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/s"
+        let rt = IoRuntime.new()
+        defer rt.close()
+        rt.run(.ListenSocket { id: "l", path: path.clone() }, 0)
+        assert rt.next_event() == .Some(.SocketListening { id: "l", ok: true, path: path.clone() })
+        assert (std.sys.Fs.stat(path)?).mode & 0o777 == 0o600
+
+        let one = std.sys.Unix.connect(path)?
+        defer std.sys.Net.close_quiet(move one)
+        assert pump_until_event(mut rt, 20) == .Some(.SocketAccepted { id: "l", client: 1 })
+        {
+            let two = std.sys.Unix.connect(path)?
+            defer std.sys.Net.close_quiet(move two)
+            assert pump_until_event(mut rt, 20) == .Some(.SocketAccepted { id: "l", client: 2 })
+            std.sys.Net.send(two, b"from two\r\nand the rest")?
+            assert pump_until_event(mut rt, 20) == .Some(.SocketClientLine { id: "l", client: 2, line: "from two" })
+        }
+        // What had no line end counts as well.
+        assert pump_until_event(mut rt, 20) == .Some(.SocketClientLine { id: "l", client: 2, line: "and the rest" })
+        assert rt.next_event() == .Some(.SocketClientClosed { id: "l", client: 2 })
+
+        rt.run(.SendSocketClient { id: "l", client: 1, data: "hello\n" }, 0)
+        rt.run(.SendSocketClient { id: "l", client: 2, data: "nobody\n" }, 0)
+        rt.run(.CloseSocketClient { id: "l", client: 1 }, 0)
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(one, mut got, 64)? > 0 {}
+        assert (got.to_str() ?? "") == "hello\n"
+        assert rt.next_event() is .None
+
+        rt.run(.CloseListener { id: "l" }, 0)
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "a client that doesn't read is disconnected, and the others stay" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("l")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/s"
+        let rt = IoRuntime.new()
+        defer rt.close()
+        rt.run(.ListenSocket { id: "l", path: path.clone() }, 0)
+        let _ = rt.next_event()
+        let slow = std.sys.Unix.connect(path)?
+        defer std.sys.Net.close_quiet(move slow)
+        let good = std.sys.Unix.connect(path)?
+        defer std.sys.Net.close_quiet(move good)
+        assert pump_until_event(mut rt, 20) == .Some(.SocketAccepted { id: "l", client: 1 })
+        assert pump_until_event(mut rt, 20) == .Some(.SocketAccepted { id: "l", client: 2 })
+        let before = std.sys.Clock.now()
+        for _ in 0..3 { rt.run(.SendSocketClient { id: "l", client: 1, data: "x".repeat(900_000) }, 0) }
+        assert (std.sys.Clock.now() - before) / 1_000_000 < 500
+        assert rt.next_event() == .Some(.SocketClientClosed { id: "l", client: 1 })
+        assert rt.active_clients() == 1
+        rt.run(.SendSocketClient { id: "l", client: 2, data: "hi" }, 0)
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(good, mut got, 64)? == 2
+    }
+}
+
+test "listeners and clients have limits" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("l")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let rt = IoRuntime.new()
+        defer rt.close()
+        for i in 0..9 {
+            rt.run(.ListenSocket { id: "l$i", path: "${t.path()}/$i" }, 0)
+            assert rt.next_event() == .Some(.SocketListening { id: "l$i", ok: i < 8, path: "${t.path()}/$i" })
+        }
+        let clients: Vec<i32> = []
+        for _ in 0..65 {
+            clients.push(std.os.into_raw(std.sys.Unix.connect("${t.path()}/0")?))
+            let _ = pump_until_event(mut rt, 1)
+        }
+        assert rt.active_clients() == 64
+        // The one too many hears that at once.
+        let none: Vec<u8> = [0]
+        assert Native.recv(clients[64], mut none, 0) == 0
+        for c in clients { let _ = Native.close(c) }
+    }
+}
+
+test "a listener only takes the place of a dead socket" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("l")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let rt = IoRuntime.new()
+        defer rt.close()
+        std.sys.Fs.write_atomic("$dir/file", "mine")?
+        let live = std.os.unix_listen("$dir/live", 4)?
+        defer std.os.close_quiet(move live)
+        let dead = std.os.unix_listen("$dir/dead", 4)?
+        std.os.close_quiet(move dead)
+        std.sys.Fs.symlink("$dir/live", "$dir/link")?
+        let long = "$dir/${"x".repeat(100)}"
+        for (path, ok) in [("$dir/file", false), ("$dir/live", false), ("$dir/link", false), ("$dir/none/s", false), (long, false), ("", false), ("relative", false), ("$dir/dead", true)] {
+            rt.run(.ListenSocket { id: "l", path: path.clone() }, 0)
+            assert rt.next_event() == .Some(.SocketListening { id: "l", ok, path: path.clone() })
+        }
+        assert std.sys.Fs.read_text("$dir/file")? == "mine"
+        assert someone_listens("$dir/live")
+        // Something else took the place of ours. It stays.
+        std.sys.Fs.remove("$dir/dead")?
+        std.sys.Fs.write_atomic("$dir/dead", "new")?
+        rt.run(.CloseListener { id: "l" }, 0)
+        assert std.sys.Fs.read_text("$dir/dead")? == "new"
+    }
+}
+
+test "the next shell removes the sockets of one that was killed" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("l")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        let killed = IoRuntime.open_in(dir, "a")
+        killed.run(.ListenSocket { id: "l", path: "mine" }, 0)
+        let path = "$dir/mine"
+        assert killed.next_event() == .Some(.SocketListening { id: "l", ok: true, path: path.clone() })
+
+        // While it runs, nobody takes its socket away.
+        let same = IoRuntime.open_in(dir, "a")
+        assert std.sys.Fs.exists(path)?
+        same.close()
+
+        let _ = Native.close(killed.listeners[0].fd)
+        // One with another name isn't responsible for it.
+        let other = IoRuntime.open_in(dir, "")
+        other.close()
+        assert std.sys.Fs.exists(path)?
+        killed.remember()
+        let next = IoRuntime.open_in(dir, "a")
+        next.close()
+        assert !std.sys.Fs.exists(path)?
+        assert !std.sys.Fs.exists("$dir/listeners-a.json")?
+    }
+}

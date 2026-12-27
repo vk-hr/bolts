@@ -7,6 +7,15 @@ test "arguments" {
     assert parse(["run", "--config"]) == .None
     assert parse(["run", "x"]) == .None
     assert parse(["run", "--ready-fd", "4"]) == .None
+    assert parse(["run", "--name", "left", "--config", "x"]) == .Some(Args { command: "run", config: .Some("x"), name: "left" })
+    assert parse(["check", "--name", "left"]) == .Some(Args { command: "check", name: "left" })
+    assert parse(["run", "--name", "../x"]) == .None
+    assert parse(["run", "--name", ""]) == .None
+    assert parse(["run", "--name"]) == .None
+    assert parse(["run", "--name", "a", "--name", "b"]) == .None
+    // These have nothing to do with a shell.
+    assert parse(["lock", "--name", "a"]) == .None
+    assert parse(["init", "--name", "a"]) == .None
     assert parse(["lock"]) == .Some(Args { command: "lock" })
     assert parse(["lock", "--config", "x"]) == .Some(Args { command: "lock", config: .Some("x") })
     assert parse(["lock", "--ready-fd", "4"]) == .Some(Args { command: "lock", ready_fd: .Some(4) })
@@ -55,6 +64,10 @@ test "ctl argument parsing" {
     assert parse_ctl(["emit"]) is .Error(_)
     assert parse_ctl(["emit", ""]) is .Error(_)
     assert parse_ctl(["emit", "a", "b", "c"]) is .Error(_)
+    assert parse_ctl(["call", "music"]) == .Call { target: "music", payload: "", timeout_ms: 2000 }
+    assert parse_ctl(["call", "--timeout", "100", "music", "{}"]) == .Call { target: "music", payload: "{}", timeout_ms: 100 }
+    let wrong: Vec<Vec<str>> = [["call"], ["call", ""], ["call", "a", "b", "c"], ["call", "--timeout", "99", "a"], ["call", "--timeout", "10001", "a"], ["call", "--timeout", "x", "a"], ["call", "--timeout", "100"], ["call", "--timeout"]]
+    for bad in wrong { assert parse_ctl(bad) is .Error(_) }
     let raw = std.json.encode(bolts.Action.ClearClipboard)
     assert parse_ctl(["action", raw]) == .Action(.ClearClipboard)
     assert parse_ctl(["action", "not json"]) is .Error(_)
@@ -74,4 +87,16 @@ test "a build has the config, the glue and Bolts' own sources" {
         let bad = [bolts.supervisor.SourceFile { path: "shell.blood", bytes: [0xff] }]
         assert (try { let _ = bolts.supervisor.Packager.package(sources, bad)?; "" } catch { bolts.supervisor.Unusable { message } => message.clone() }) == "shell/shell.blood is not text"
     }
+}
+
+test "every setting in the example is one" {
+    // Without the `# ` before each `key = value`.
+    let lines: Vec<str> = []
+    for line in SETTINGS.split("\n") {
+        let words = line.split(" ")
+        lines.push(if words.len() > 3 && words[0] == "#" && words[2] == "=" { line[2..line.len()].clone() } else { line.clone() })
+    }
+    let r = bolts.settings.read(std.bytes.of_str(std.text.join(lines, "\n")), bolts.settings.Theme.default(), bolts.settings.Services {})
+    assert r.problems == []
+    assert r.services.audio_peaks && r.greeter.default_user == .Some("ada") && r.lock.images == [("logo", "logo.png")] && r.lock.avatar == .Some("me.png")
 }

@@ -2,12 +2,10 @@
 namespace bolts.host
 
 const SIGPIPE: i32 = 13
-const SIGCHLD: i32 = 17
 
-/// Has the kernel forget children when they end, since nobody waits for them, and ignores SIGPIPE
-/// so broken pipes never terminate the shell. Call it once.
-fn forget_children() needs { std.sys.ProcSys } {
-    let _ = std.sys.ProcSys.signal(SIGCHLD, std.sys.SIG_IGN)
+/// Ignores SIGPIPE, so that broken pipes never end the shell. Call it once. SIGCHLD stays as it is,
+/// or the kernel would forget how the config's programs ended. [[IoRuntime.reap_all]] collects them.
+fn ignore_broken_pipes() needs { std.sys.ProcSys } {
     let _ = std.sys.ProcSys.signal(SIGPIPE, std.sys.SIG_IGN)
 }
 

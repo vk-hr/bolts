@@ -115,11 +115,11 @@ test "run fails closed before Wayland when GREETD_SOCK is missing or unreachable
         defer std.r#test.TempDir.close_quiet(move tmp)
 
         // Invalid relative socket path fails closed.
-        assert run(tmp.path(), Options { socket: .Some("relative.sock") }) == 1
+        assert run(tmp.path(), .Some("relative.sock")) == 1
 
         // Missing socket file fails closed without touching Wayland.
         let missing = std.path.join(tmp.path(), "does-not-exist.sock")
-        assert run(tmp.path(), Options { socket: .Some(missing) }) == 1
+        assert run(tmp.path(), .Some(missing)) == 1
     }
 }
 
@@ -520,28 +520,23 @@ test "in-process mock-greetd Unix socket integration: AuthError -> CancelSession
         assert bad_frame.all({ b => b == 0 })
         assert mock_read_request(server_fd)? == .PostAuthMessageResponse { response: .Some("bad") }
 
-        // 4. Mock greetd returns AuthError -> client shows error, resets to Username, sends CancelSession.
-        mock_send_response(server_fd, .Error { error_type: .AuthError, description: "Invalid password" })
+        // 4. Mock greetd returns AuthError -> client shows error, sends CancelSession.
+        mock_send_response(server_fd, .Error { error_type: .AuthError, description: "pam_authenticate: AUTH_ERR" })
         assert !client_pump_response(mut client_sock, mut reader, mut state)
-        assert state.phase == .Username
-        assert state.status_message == "Invalid password"
+        assert state.phase == .Waiting
+        assert state.status_message == "Login failed. Try again."
         assert state.status_kind == .Error
         assert state.pending_cancel
         assert mock_read_request(server_fd)? == .CancelSession
 
-        // 5. Mock greetd acknowledges CancelSession with Success.
+        // 5. Mock greetd acknowledges CancelSession -> client asks for the password again by itself.
         mock_send_response(server_fd, .Success)
         assert !client_pump_response(mut client_sock, mut reader, mut state)
         assert !state.pending_cancel
-        assert !state.session_active
-        assert state.phase == .Username
-        assert state.username == "alice"
-
-        // 6. Retry: user hits Enter -> CreateSession -> Info -> Ack -> Secret -> right password.
-        let a3 = state.on_key(key_ev(xkb.RETURN, ""))
-        assert !execute_action(mut state, a3, mut client_sock)
         assert mock_read_request(server_fd)? == .CreateSession { username: "alice" }
+        assert state.status_message == "Login failed. Try again."
 
+        // 6. Retry: Info -> Ack -> Secret -> right password.
         mock_send_response(server_fd, .AuthMessage { auth_message_type: .Info, auth_message: "PAM info" })
         assert !client_pump_response(mut client_sock, mut reader, mut state)
         assert state.status_message == "PAM info"
@@ -577,4 +572,49 @@ test "in-process mock-greetd Unix socket integration: AuthError -> CancelSession
         assert client_pump_response(mut client_sock, mut reader, mut state)
         assert state.phase == .Authenticated
     }
+}
+
+test "the password is asked for again, but only after an answer" {
+    provide { Native } {
+        let one: Vec<Session> = [Session { id: "a", name: "A", cmd: ["a"] }]
+        // A known user starts at the password.
+        let s = State.new(one, .Some("ada"), .None)
+        assert s.begin() == .SendCreateSession { username: "ada" }
+        // Refused without a prompt. Trying again would never end.
+        assert s.on_response(.Error { error_type: .AuthError, description: "AUTH_ERR" }) == .SendCancel
+        assert s.phase == .Username && s.on_response(.Success) == .Redraw
+
+        assert s.on_key(key_ev(xkb.RETURN, "")) == .SendCreateSession { username: "ada" }
+        assert s.on_response(.AuthMessage { auth_message_type: .Secret, auth_message: "Password:" }) == .Redraw
+        // Clicks on the arrows don't take the keyboard away from the password.
+        assert s.on_click(.SessionNext) == .Redraw && s.focus == .Input
+        assert s.on_key(key_ev(0x61, "a")) == .Redraw
+        assert s.on_key(key_ev(xkb.RETURN, "")) == .SendAuthResponse
+        // What PAM says is better than what we would.
+        assert s.on_response(.AuthMessage { auth_message_type: .Error, auth_message: "Account locked" }) == .SendAck
+        assert s.on_response(.Error { error_type: .AuthError, description: "AUTH_ERR" }) == .SendCancel
+        assert s.on_response(.Success) == .SendCreateSession { username: "ada" }
+        assert s.status_message == "Account locked" && s.phase == .Waiting
+        assert s.on_response(.AuthMessage { auth_message_type: .Secret, auth_message: "Password:" }) == .Redraw
+        assert s.phase == .Prompt { kind: .Secret, message: "Password:" } && s.username == "ada"
+
+        // Nobody known, and nothing to start.
+        let empty = State.new([], .None, .None)
+        assert empty.begin() == .None && empty.status_kind == .Error && empty.status_message != ""
+    }
+}
+
+test "passwords and commands arrive as they are" {
+    provide { Native } {
+        let s = State.new()
+        for text in ["a\"\\é", "🔒/"] { assert s.secret.push_text(text) }
+        let frame = s.take_auth_response_frame()
+        assert greetd.decode_request(frame[greetd.HEADER_LEN..])? == .PostAuthMessageResponse { response: .Some("a\"\\é🔒/") }
+        assert std.bytes.load_u32_le(frame, 0).to_u64() == frame.len() - greetd.HEADER_LEN
+        for _ in 0..MAX_SECRET_BYTES { assert s.secret.push_text("\"") }
+        // More would move it, and leave a copy behind.
+        assert s.take_auth_response_frame().len() <= 2 * MAX_SECRET_BYTES + 128
+    }
+    let s = Session { id: "x", name: "X", cmd: ["/nix/store/a-b_1/bin/x", "--title", "a b; rm $$HOME", "it's", ""] }
+    assert s.shell_cmd() == ["/nix/store/a-b_1/bin/x", "--title", "'a b; rm $$HOME'", "'it'\\''s'", "''"]
 }
