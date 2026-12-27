@@ -110,7 +110,8 @@ talk() {
   until_true 10 test ! -e "$here/bolts/door" && ok "the next one removes its socket" || fail "a stale socket"
   want=1; answers "and answers again" "call echo 1"
   ctl emit setup; until_true 5 test -S "$here/bolts/door" || fail "no listener"
-  kill -9 "$supervisor"; wait "$supervisor" 2> /dev/null; sleep 0.5; [ -S "$here/bolts/door" ] || fail "who removed the socket?"
+  # Stopped first: otherwise the shell may see that its input closed and still tidy up before it gets killed.
+  kill -STOP "$(shell_pid)"; kill -9 "$supervisor"; wait "$supervisor" 2> /dev/null; sleep 0.5; [ -S "$here/bolts/door" ] || fail "who removed the socket?"
   start; want=1; answers "a new start after both were killed" "call echo 1"
   [ ! -e "$here/bolts/door" ] && ok "cleans up after them" || fail "a stale socket"
   ctl emit setup; until_true 5 test -S "$here/bolts/door" || fail "no listener"
