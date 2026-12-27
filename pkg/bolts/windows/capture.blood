@@ -263,7 +263,15 @@ fn CaptureManager.retrigger_capture<B: wayland.Backend>(
     for i in 0..cm.screencopy_jobs.len() {
         if cm.screencopy_jobs[i].target_id != key { continue }
         if cm.screencopy_jobs[i].frame is .Some(_) { return false }
-        let frame = cm.screencopy_jobs[i].sc_mgr.capture_output(mut conn, 0, cm.screencopy_jobs[i].output)?
+        let frame = cm.screencopy_jobs[i].sc_mgr.capture_output(mut conn, 0, cm.screencopy_jobs[i].output) catch {
+            // The monitor went away. When it is back it is another output, so start again then.
+            wayland.Error.Destroyed { .. } => {
+                let job = cm.screencopy_jobs.remove(i) catch { std.NotFound { .. } => return false }
+                destroy_screencopy_job(job, mut conn)?
+                return false
+            }
+            e => fail e
+        }
         cm.screencopy_jobs[i].width = 0
         cm.screencopy_jobs[i].height = 0
         cm.screencopy_jobs[i].stride = 0
