@@ -148,11 +148,11 @@ sound() {
   [ "$(ls "/proc/$(shell_pid)/task" | wc -l)" -ge 1 ] && ! grep -qh bolts-pwmeter "/proc/$(shell_pid)/task/"*/comm && ok "and the thread is gone" || fail "the thread stays"
 }
 
-# cost NAME: what the shell and PipeWire need for 6 s, and how often the shell shows something new
+# cost NAME: what the shell and PipeWire need for 5 s, and how often the shell shows something new
 cost() {
   local shell a b c; shell=$(shell_pid)
-  a=$(cpu "$shell") b=$(cpu "$pipewire") c=$(grep -c 'wl_surface#.*commit' "$here/log"); sleep 6
-  printf '      %-16s shell %4d ms, PipeWire %4d ms, %3d frames in 6 s\n' "$1" $(($(cpu "$shell") - a)) $(($(cpu "$pipewire") - b)) $(($(grep -c 'wl_surface#.*commit' "$here/log") - c))
+  a=$(cpu "$shell") b=$(cpu "$pipewire") c=$(grep -c 'wl_surface#.*commit' "$here/log"); sleep 5
+  printf '      %-16s shell %4d ms, PipeWire %4d ms, %3d frames in 5 s\n' "$1" $(($(cpu "$shell") - a)) $(($(cpu "$pipewire") - b)) $(($(grep -c 'wl_surface#.*commit' "$here/log") - c))
 }
 # What the levels cost, in CPU time of the shell with all its threads. Best on an idle machine, but not more than a
 # minute. A line for each: the levels are off, silent because nothing plays, silent although something plays, and loud.
@@ -160,6 +160,9 @@ levels() {
   debug=1
   local tone pipewire shows; in_sound
   config=$here/config; "$bolts" init --config "$config" 2>> "$here/log" || fail "init"
+  # As many as people have, because the config gets them all with every state.
+  mkdir -p "$here/data/applications"
+  for i in $(seq 200); do printf '[Desktop Entry]\nType=Application\nName=Program number %s\nComment=Does what programs of its kind do\nIcon=program-%s\nExec=program%s --open %%U\n' "$i" "$i" "$i" > "$here/data/applications/org.example.Program$i.desktop"; done
   for shows in no yes; do
     cat > "$config/shell/shell.blood" <<K
 namespace shell
@@ -169,7 +172,8 @@ pub fn shell(s: bolts.State, mut v: bolts.Shell) {
             b.workspaces(out)
             b.title()
             b.spacer()
-            $([ $shows = yes ] && echo 'if s.audio.sink is .Some(n) { b.text("Level ${(n.peak * 100.0).to_u32()}%") }')
+            $([ $shows = yes ] && echo 'if s.audio.sink is .Some(n) { b.text("Level ${(n.peak * 100.0).to_u32()}%") }
+            for p in s.players { b.text("${p.position}") }')
             b.text(s.clock.format("%H:%M"))
         }
     }
@@ -180,7 +184,10 @@ K
     cost "off"
     peaks true; measures "it measures" 2 > /dev/null; sleep 1; cost "nothing plays"
     pw-cat -p --target fake.output --raw --rate 48000 --channels 1 --format s16 /dev/zero > /dev/null 2>&1 & tone=$!; sleep 1; cost "silence plays"
-    kill $tone; tone fake.output music; sleep 1; cost "music plays"; kill $tone; sleep 1
+    kill $tone; tone fake.output music; sleep 1; cost "music plays"; kill $tone; peaks false; sleep 1
+    # Its position changes once a second.
+    if [ $shows = no ]; then stand player player demo "First song" none; else do_it '{"PlayPause":{"player":"demo"}}'; fi; sleep 1; cost "a player plays"
+    do_it '{"PlayPause":{"player":"demo"}}'; cost "a player waits"
   done
   echo "      load average: $(cut -d' ' -f1-3 /proc/loadavg)"
 }

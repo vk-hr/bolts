@@ -120,9 +120,9 @@ pub fn Audio.set_peaks(mut a: Audio, peaks: Vec<(u32, f32)>, mut state: bolts.St
     a.peaks = move new
     if state.audio.sink.take() is .Some(n) { n.peak = a.peak_of(n.id); state.audio.sink = .Some(n) }
     if state.audio.source.take() is .Some(n) { n.peak = a.peak_of(n.id); state.audio.source = .Some(n) }
-    for i in 0..state.audio.sinks.len() { state.audio.sinks[i].peak = a.peak_of(state.audio.sinks[i].id) }
-    for i in 0..state.audio.sources.len() { state.audio.sources[i].peak = a.peak_of(state.audio.sources[i].id) }
-    for i in 0..state.audio.streams.len() { state.audio.streams[i].peak = a.peak_of(state.audio.streams[i].id) }
+    for n in mut state.audio.sinks { n.peak = a.peak_of(n.id) }
+    for n in mut state.audio.sources { n.peak = a.peak_of(n.id) }
+    for n in mut state.audio.streams { n.peak = a.peak_of(n.id) }
     true
 }
 

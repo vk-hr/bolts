@@ -178,6 +178,28 @@ b.popup("news", "✉ ${s.notifications.len()}") { mut p =>
 
 A tray menu needs `b.menu` with `.OpenMenu`: programs only send a menu when it opens. When it closes, Bolts tells the program.
 
+### A player's position, and sound
+
+```blood
+for p in s.players {
+    b.text("${p.title} ${p.position}/${p.length ?? 0} s")
+    if p.can_seek { b.button("-10 s", .Seek { player: p.id.clone(), seconds: -10 }) }
+    if p.shuffle is .Some(on) { b.button("Shuffle", .SetShuffle { player: p.id.clone(), shuffle: !on }) }
+}
+if s.audio.sink is .Some(out) { b.text("${(out.peak * 100.0).to_u32()}%") }
+for d in s.audio.devices {
+    for p in d.ports { b.button(p.description, .SetAudioPort { device: d.id, port: p.index, card_device: p.card_device }) }
+}
+```
+
+- `length`, `volume`, `shuffle` and `loop_status` are `None` if the player doesn't have that. `position` counts on once a second while it plays. A bar that doesn't show it isn't drawn again for that.
+- `n.channel_volumes` and `n.balance` are there for outputs, inputs and programs. `.SetChannelVolumes` needs as many volumes as there are.
+- `s.audio.devices` are the sound cards. Another profile can bring other outputs and inputs, with other ids. `ports` only has those that the active profile can use.
+- `n.peak` is how loud something is, before its volume counts. It is only measured for the default output and input with `audio_peaks = true` in the [settings](#settings), and for others after `cmds.watch_audio_peak(id)`, at most 8 together. Otherwise it is 0.
+- The setting alone doesn't switch a microphone on: its level stays 0 until a program records. `cmds.watch_audio_peak(id)` does switch it on, until `cmds.unwatch_audio_peak(id)`.
+- A reload, a crash, or the end of the node or of PipeWire also ends `watch_audio_peak`, so ask again then.
+- Levels change up to 25 times a second, and the config runs each time. That took about 3 % of one CPU core with 200 installed programs, and 5 % with a bar that shows the level. In silence it takes nothing.
+
 ## Actions
 
 What Bolts can do when a button is clicked, or when `update` calls `cmds.run`:
@@ -189,9 +211,12 @@ What Bolts can do when a button is clicked, or when `update` calls `cmds.run`:
 | `.SetToplevelFullscreen { id, fullscreen }`, `.SetToplevelMaximized { id, maximized }`, `.SetToplevelMinimized { id, minimized }` | Changes one of `s.toplevels`, which say what they are: `t.fullscreen`, `t.maximized`, `t.minimized`. niri and sway can't minimize, and sway can't maximize |
 | `.Spawn { command: ["foot", "--hold"] }` | Starts a program |
 | `.PlayPause { player }`, `.NextTrack { player }`, `.PreviousTrack { player }` | Controls the player with this `id` |
+| `.Seek { player, seconds }`, `.SetPosition { player, seconds }`, `.SetPlayerVolume { player, percent }`, `.SetShuffle { player, shuffle }`, `.SetLoopStatus { player, status }`, `.RaisePlayer { player }`, `.QuitPlayer { player }` | The same, for a player that can: see `p.can_seek`, `p.volume`, `p.shuffle`, `p.loop_status`, `p.can_raise` and `p.can_quit` |
 | `.OpenNotification { id }`, `.ChooseNotification { id, key }`, `.CloseNotification { id }` | Clicks a notification or one of its buttons, or removes it |
 | `.ActivateTray { item }`, `.OpenMenu { item }`, `.ChooseMenu { item, id }`, `.CloseMenu { item }` | Clicks a tray item, or uses its menu |
 | `.SetVolume { node, percent }`, `.StepVolume { delta }`, `.ToggleMute { node }`, `.SetDefaultSink { node }`, `.SetDefaultSource { node }`, `.SetStreamVolume { id, percent }`, `.ToggleStreamMute { id }` | Controls PipeWire audio outputs, inputs and streams (`node: 0` is the default sink) |
+| `.SetChannelVolumes { node, percents }`, `.SetBalance { node, balance }` | Volumes of the channels of an output, input or program |
+| `.SetAudioProfile { device, profile }`, `.SetAudioPort { device, port, card_device }` | Uses a sound card in another way, or another port of it |
 | `.SetWifiEnabled { enabled }`, `.ScanWifi`, `.ConnectWifi { ssid, password }`, `.DisconnectNet { id }`, `.CancelWifiPrompt` | Controls NetworkManager and Wi-Fi password prompts |
 | `.SetBluetoothPowered { powered }`, `.ScanBluetooth { active }`, `.ConnectBluetooth { address }`, `.DisconnectBluetooth { address }`, `.PairBluetooth { address }`, `.RemoveBluetooth { address }`, `.RespondBluetooth { accept, text }` | Controls BlueZ and pairing prompts |
 | `.SetBrightness { percent }`, `.StepBrightness { delta }` | Controls screen brightness |
@@ -223,6 +248,7 @@ notifications = true          # instead of mako, dunst or swaync
 tray_watcher = true           # instead of the tray of waybar or another bar
 polkit_agent = false
 clipboard_history = false
+audio_peaks = false           # measure how loud the default output and input are
 
 [lock]
 background = "/path/to/image.png"

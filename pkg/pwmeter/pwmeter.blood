@@ -33,9 +33,21 @@ pub extern service Native {
     ) -> i32 = "bolts_pwmeter_read"
 }
 
+/// What kind of node to measure.
+@derive(Eq, Show, Copy)
+pub enum Source {
+    /// What an output plays.
+    Output
+    /// What an input records or a program plays. It may sleep while nobody else uses it, and its level is 0
+    /// then. With `keep_awake`, a microphone records for as long as it is watched.
+    Input { keep_awake: bool }
+}
+
 /// Measures up to [[MAX_STREAMS]] nodes, on a thread of its own.
 ///
-/// Always release resources with [[Meter.close]]. A closed one measures nothing.
+/// Always release resources with [[Meter.close]]. A closed one measures nothing. A copy is the same meter, so
+/// don't use one after closing the other.
+@derive(Copy)
 pub struct Meter {
     priv ctx: u64
 }
@@ -60,14 +72,13 @@ pub fn Meter.is_lost(m: Meter) -> bool needs { Native } { Native.bolts_pwmeter_l
 
 /// Starts measuring the node with this global id.
 ///
-/// Set `is_sink` for outputs, and not for inputs or the streams of programs. A session manager such as
-/// WirePlumber has to run, because it makes the link. Without `keep_awake`, a node that nobody else
-/// uses may sleep, and its level is 0. With it, a microphone records for as long as it is watched.
+/// A session manager such as WirePlumber has to run, because it makes the link.
 ///
 /// Returns `false` if there are [[MAX_STREAMS]] already or it didn't work. If the node is watched already,
 /// nothing changes.
-pub fn Meter.watch(mut m: Meter, node_id: u32, is_sink: bool, keep_awake: bool) -> bool needs { Native } {
-    Native.bolts_pwmeter_watch(m.ctx, node_id, if is_sink { 1 } else { 0 }, if keep_awake { 1 } else { 0 }) != 0
+pub fn Meter.watch(mut m: Meter, node_id: u32, source: Source) -> bool needs { Native } {
+    let (is_sink, keep_awake): (i32, i32) = match source { .Output => (1, 0), .Input { keep_awake } => (0, if keep_awake { 1 } else { 0 }) }
+    Native.bolts_pwmeter_watch(m.ctx, node_id, is_sink, keep_awake) != 0
 }
 
 /// Stops monitoring `node_id`. Returns `true` if the node was being watched.

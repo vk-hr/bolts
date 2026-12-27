@@ -154,7 +154,7 @@ fn AudioLink.measure(mut a: AudioLink, alive: bool, now: u64, mut state: bolts.S
             }
         }
         for old in a.measured { if !wanted.contains(old) { let _ = meter.unwatch(old.node) } }
-        for new in wanted { if !a.measured.contains(new) { let _ = meter.watch(new.node, new.is_sink, new.keep_awake) } }
+        for new in wanted { if !a.measured.contains(new) { let _ = meter.watch(new.node, if new.is_sink { .Output } else { .Input { keep_awake: new.keep_awake } }) } }
         a.meter = .Some(meter)
     }
     a.measured = move wanted

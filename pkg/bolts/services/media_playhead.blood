@@ -10,6 +10,7 @@ priv const SLACK: f64 = 0.1
 /// MPRIS never says that the position changes. So this calculates it from the last known one, the time
 /// and the player's rate. It only counts on in [[Playhead.tick]], so that a config runs once a second
 /// for all players together.
+@derive(Copy)
 struct Playhead {
     /// Microseconds since the start of the track at the time `at`. `None` until the player tells.
     priv base: Option<f64> = .None

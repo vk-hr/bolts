@@ -12,8 +12,9 @@ provide { pwmeter.Native } {
     let meter = pwmeter.Meter.open(path)?
     defer meter.close()
 
-    // What a sink plays. A microphone or a program's stream is `is_sink: false`.
-    let _ = meter.watch(sink_id, true, false)
+    let _ = meter.watch(sink_id, .Output)
+    // A microphone, or a program that plays.
+    let _ = meter.watch(source_id, .Input { keep_awake: false })
 
     // Poll for `meter.wakeup_fd()`. When it is readable:
     if meter.is_lost() { return }
