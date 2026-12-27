@@ -1,11 +1,11 @@
-/// Workspaces and the focused window, from niri. See docs/specs/niri.md.
+/// Workspaces, windows and the keyboard layout, from niri. See docs/specs/niri.md.
 namespace bolts.services
 
 /// Bytes of a title or name to keep: more than fits on a screen.
 const MAX_TEXT: u64 = 512
 const MAX_RETRY: u64 = 30
 
-/// Owns `workspaces` and `window` in [[bolts.State]]. Keep one for as long as the shell runs.
+/// Owns `workspaces`, `window`, `toplevels` and `keyboard_layout` in [[bolts.State]]. Keep one for as long as the shell runs.
 ///
 /// On each new connection, send `niri.Request.EventStream.encode()`, then pass everything that
 /// arrives to [[Niri.receive]]. Call [[Niri.lost]] when it ends or can't be made.
@@ -107,19 +107,36 @@ priv fn Niri.show(n: Niri, mut s: bolts.State) -> bool {
     let window: Option<bolts.Window> = if n.state.focused_window() is .Some(w) {
         .Some(bolts.Window { title: cut(w.title.clone() ?? ""), app: cut(w.app_id.clone() ?? "") })
     } else { .None }
-    let toplevels: Vec<bolts.Toplevel> = [bolts.Toplevel {
+    let toplevels: Vec<bolts.Toplevel> = [n.toplevel(w) for w in n.state.windows]
+    let keyboard_layout = n.state.keyboard_layout().map({ move t => cut(t) })
+    if s.workspaces == workspaces && s.window == window && s.toplevels == toplevels && s.keyboard_layout == keyboard_layout { return false }
+    s.workspaces = workspaces
+    s.window = window
+    s.toplevels = toplevels
+    s.keyboard_layout = keyboard_layout
+    true
+}
+
+/// Niri tells neither what is fullscreen nor where a window is among all monitors.
+priv fn Niri.toplevel(n: Niri, w: niri.Window) -> bolts.Toplevel {
+    let output: Option<str> = .None
+    for ws in n.state.workspaces { if w.workspace_id == .Some(ws.id) { output = ws.output.clone() } }
+    let size: Vec<i64> = if w.layout is .Some(l) { l.window_size.clone() } else { [] }
+    bolts.Toplevel {
         id: "niri:${w.id}"
         title: cut(w.title.clone() ?? "")
         app: cut(w.app_id.clone() ?? "")
         focused: w.is_focused
         workspace: w.workspace_id
-    } for w in n.state.windows]
-    if s.workspaces == workspaces && s.window == window && s.toplevels == toplevels { return false }
-    s.workspaces = workspaces
-    s.window = window
-    s.toplevels = toplevels
-    true
+        output
+        floating: w.is_floating
+        pid: w.pid
+        width: if size.len() == 2 { length(size[0]) } else { .None }
+        height: if size.len() == 2 { length(size[1]) } else { .None }
+    }
 }
+
+priv fn length(n: i64) -> Option<u32> { if n >= 0 && n <= std.u32.MAX.to_i64() { .Some(n.to_u32()) } else { .None } }
 
 /// Programs choose their titles, and one can be of any length.
 priv fn cut(text: str) -> str { text[0..text.floor_char_boundary(MAX_TEXT)].clone() }

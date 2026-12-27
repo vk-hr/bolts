@@ -157,7 +157,7 @@ Finish end-to-end host/DSL plumbing for M5–M7 capabilities and close Wayland p
 - [ ] Prove the `org_kde_kwin_blur_manager` fallback on a compositor that has only that (only unit tested so far)
 - [x] Wire a `wl_surface.frame`-driven animation ticker in `bolts.host` so opt-in `Style.animate_ms > 0` transitions animate smoothly to completion and return to 0% idle CPU once settled
 - [x] Wire `Action.FocusToplevel` and full window management actions (activate, close, minimize, maximize, fullscreen, move-to-workspace) via `zwlr_foreign_toplevel_management_v1` and WM IPC
-- [ ] Prove the same actions on Hyprland, which none of the headless tests run (niri, sway and labwc are covered)
+- [x] Prove the same actions on Hyprland, which can't minimize
 
 **Done when:**
 
@@ -167,7 +167,7 @@ Finish end-to-end host/DSL plumbing for M5–M7 capabilities and close Wayland p
 
 Match Quickshell's depth across compositors, system services, and `bolts.io`.
 
-- [ ] Compositor depth: Hyprland `GlobalShortcut` (`hyprland_global_shortcuts_v1`), `HyprlandFocusGrab` (`hyprland_focus_grab_v1`), full `HyprlandToplevel` metadata & arbitrary dispatchers; active XKB keyboard layout (`s.keyboard_layout`) across compositors
+- [x] Compositor depth: Hyprland `GlobalShortcut` (`hyprland_global_shortcuts_v1`), `HyprlandFocusGrab` (`hyprland_focus_grab_v1`), full `HyprlandToplevel` metadata & arbitrary dispatchers; active XKB keyboard layout (`s.keyboard_layout`) across compositors
 - [ ] MPRIS depth: track `position`/`length`, `Seek`/`SetPosition`, player `volume`, `Shuffle`, `LoopStatus`, `Raise`/`Quit`
 - [ ] PipeWire depth: real-time audio peak/level monitoring (`AudioNode.peak`), per-channel volume/balance, and card/device profile & port switching (e.g., Bluetooth A2DP vs HFP)
 - [ ] Notifications & Network depth: Do-Not-Disturb (`s.dnd` + `SetDnd`/`ToggleDnd`), inline reply, `resident`/`transient`/`expireTimeout` metadata; wired/VPN/IP/frequency details and saved-profile/hotspot controls in NetworkManager

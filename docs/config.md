@@ -143,6 +143,61 @@ let bg = if my.recording { s.theme.urgent() } else { s.theme.bg() }
 p.styled("state", bolts.Style { bg: .Some(bg), pad: .Some(8.0), animate_ms: 200 }) { mut q => q.text("Recording") }
 ```
 
+## The keyboard layout
+
+`s.keyboard_layout` is the full name of the active layout, such as `English (US)` or `German`, the same on every compositor. niri, sway and Hyprland tell it whichever window has the focus. On other compositors Bolts only sees it while one of its own surfaces has the keyboard: until then it is `.None`, and afterwards it is the last one seen. With several keyboards it is that of the one that changed last, or on Hyprland the main one.
+
+There is no short name, because the compositors don't tell one. Choose your own:
+
+```blood
+if s.keyboard_layout is .Some(layout) {
+    b.text(match layout { "English (US)" => "us", "German" => "de", _ => layout })
+}
+```
+
+## Windows
+
+`s.toplevels` has every window, as far as the compositor tells. What it doesn't tell is `.None` or `false`:
+
+| | niri | sway | Hyprland | Others |
+|---|---|---|---|---|
+| `workspace`, `output`, `pid`, `floating` | Yes | Yes | Yes | No |
+| `width`, `height` | Yes | Yes | Yes | No |
+| `x`, `y` | No | Yes | Yes | No |
+| `pinned`, `xwayland` | No | Yes | Yes | No |
+| `fullscreen`, `maximized` | Yes | Only `fullscreen` | Yes | Yes |
+
+Sway and Hyprland don't say when a window is only moved or resized, so the place and size are those from the last time something else happened to a window. Hyprland's special workspaces are not in `s.workspaces`, and a window on one has no `workspace`.
+
+## Only on Hyprland
+
+**Keys that work while another program has the focus.** The config describes them, `on_io` hears them, and Hyprland's own config chooses the keys:
+
+```blood
+pub fn on_io(mut my: State, move ev: bolts.IoEvent, mut cmds: bolts.Cmds<Msg>) {
+    if ev is .GlobalShortcut { id, pressed } && id == "launcher" && pressed { cmds.run(.ToggleOverlay { id: "launcher" }) }
+}
+// In `shell`:
+v.global_shortcut(bolts.GlobalShortcut { id: "launcher", description: "Opens the launcher" })
+```
+
+```lua
+hl.bind("SUPER + D", hl.dsp.global("bolts:launcher"))  -- in hyprland.lua
+```
+
+In the older `hyprland.conf` that is `bind = SUPER, D, global, bolts:launcher`. An `id` has at most 128 bytes, without spaces or colons. A reload keeps the shortcuts that are still described. Other compositors have no such thing: bind `bolts ctl toggle launcher` or `bolts ctl emit` to a key there.
+
+**`focus_grab(true)`** on an overlay keeps the keyboard on it, and a click outside closes it. A bar holds the keyboard this way only while one of its popups is open. A panel that you always describe only loses the keyboard. Elsewhere it does nothing: popups still close when you click outside, and overlays stay until they are toggled.
+
+**`.HyprDispatch { dispatcher, args }`** runs a dispatcher. With `hyprland.lua` it is one from `hl.dsp`, with its arguments as Lua values; with `hyprland.conf`, a word and the rest of the line:
+
+```blood
+b.button("Float", .HyprDispatch { dispatcher: "window.float", args: "{ action = 'toggle' }" })  // hyprland.lua
+b.button("Float", .HyprDispatch { dispatcher: "togglefloating" })                               // hyprland.conf
+```
+
+The arguments can only be texts, numbers, `true`, `false`, `nil` and tables of those. Anything else is refused and logged, so a text from elsewhere in them can't add a second command. What Hyprland itself refuses is logged too.
+
 ## User-defined I/O (`Cmds` & `on_io`)
 
 Configs with `State`/`Msg`/`update` can also define `on_io`. It hears what programs, files, timers and sockets have to say:
@@ -252,7 +307,8 @@ What Bolts can do when a button is clicked, or when `update` calls `cmds.run`:
 |---|---|
 | `.FocusWorkspace { id }` | Goes to a workspace |
 | `.FocusToplevel { id }`, `.CloseToplevel { id }`, `.MoveToplevelToWorkspace { id, workspace }` | Focuses, closes or moves one of `s.toplevels`. Moving needs niri, sway or Hyprland |
-| `.SetToplevelFullscreen { id, fullscreen }`, `.SetToplevelMaximized { id, maximized }`, `.SetToplevelMinimized { id, minimized }` | Changes one of `s.toplevels`, which say what they are: `t.fullscreen`, `t.maximized`, `t.minimized`. niri and sway can't minimize, and sway can't maximize |
+| `.SetToplevelFullscreen { id, fullscreen }`, `.SetToplevelMaximized { id, maximized }`, `.SetToplevelMinimized { id, minimized }` | Changes one of `s.toplevels`, which say what they are: `t.fullscreen`, `t.maximized`, `t.minimized`. niri, sway and Hyprland can't minimize, and sway can't maximize |
+| `.HyprDispatch { dispatcher, args }` | Runs one of Hyprland's dispatchers. See [Only on Hyprland](#only-on-hyprland) |
 | `.Spawn { command: ["foot", "--hold"] }` | Starts a program |
 | `.PlayPause { player }`, `.NextTrack { player }`, `.PreviousTrack { player }` | Controls the player with this `id` |
 | `.OpenNotification { id }`, `.ChooseNotification { id, key }`, `.CloseNotification { id }` | Clicks a notification or one of its buttons, or removes it |

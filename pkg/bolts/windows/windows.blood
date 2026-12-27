@@ -162,6 +162,8 @@ priv struct WindowExtras {
     blur_mode: BlurMode = .Off
     blur_handle: Option<BlurHandle> = .None
     focus_grab: bool = false
+    /// The user clicked outside, which ended the grab. It returns when this opens again.
+    grab_ended: bool = false
 }
 
 /// `pictures` are the numbers of those that its renderer has. `copy` is true when presenting via
@@ -1004,12 +1006,47 @@ priv fn Windows.reapply_all_blurs(mut w: Windows) fails { wayland.Error } {
     }
 }
 
+/// The surface that the popup `key` was opened from, through any other popups. Itself if it is no popup.
+priv fn Windows.root_of(w: Windows, key: u64) -> u64 {
+    let at = key
+    for _ in w.plan.shown {
+        let .Some(i) = w.plan.find(at) else { return at }
+        let Place.Popup { parent, .. } = w.plan.shown[i].surface.place else { return at }
+        let .Some(up) = w.plan.shown.find_index({ s => s.surface.id == parent && !s.closed }) else { return at }
+        at = w.plan.shown[up].key
+    }
+    at
+}
+
+/// Whether the focus grab holds the popups of `root`. Then they must not take the popup grab, because
+/// Hyprland has only one grab at a time, and a second one ends the first.
+priv fn Windows.grab_covers(w: Windows, root: u64) -> bool {
+    let .Some(_) = w.globals.focus_grab else { return false }
+    let .Some(i) = w.windows.find_index({ x => x.key == root }) else { return false }
+    w.extras[i].focus_grab && !w.extras[i].grab_ended
+}
+
+/// What the grab should hold: each surface that wants it, with its popups. A bar only while it has a
+/// popup, because it is always there, and a grab keeps the focus from everything else.
+priv fn Windows.wanted_grab(mut w: Windows) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..w.windows.len() {
+        let key = w.windows[i].key
+        let .Some(at) = w.plan.find(key) else { continue }
+        let popups: Vec<u64> = [s.key for s in w.plan.shown if s.key != key && !s.closed && s.drawn && w.root_of(s.key) == key]
+        let idle = w.plan.shown[at].surface.place is .Bar { .. } && popups.is_empty()
+        if !w.extras[i].focus_grab || idle { w.extras[i].grab_ended = false; continue }
+        // Hyprland gives the keyboard to one of these at once, so it has to be on the screen.
+        if w.extras[i].grab_ended || !w.plan.shown[at].drawn { continue }
+        out.push(key)
+        for k in popups { out.push(k) }
+    }
+    out
+}
+
 priv fn Windows.sync_focus_grab(mut w: Windows) fails { wayland.Error } {
     let .Some(mgr) = w.globals.focus_grab else { return }
-    let wanted_keys: Vec<u64> = []
-    for i in 0..w.windows.len() {
-        if w.extras[i].focus_grab { wanted_keys.push(w.windows[i].key) }
-    }
+    let wanted_keys = w.wanted_grab()
     if wanted_keys.is_empty() {
         if std.mem.replace(mut w.focus_grab, .None) is .Some(fg) {
             for k in fg.keys {
@@ -1162,7 +1199,7 @@ priv fn Windows.open_popup(mut w: Windows, surface: wayland.protocols.WlSurface,
     if under is .Layer { layer } { layer.get_popup(mut w.conn, popup)? }
     positioner.destroy(mut w.conn)?
     // A popup may only take the grab from one that has it.
-    let grabs = !(under is .Popup { grabs: false, .. })
+    let grabs = !(under is .Popup { grabs: false, .. }) && !w.grab_covers(w.root_of(on))
     if grabs && w.pressed is .Some(serial) { popup.grab(mut w.conn, w.globals.seat, serial)? } else { grabs = false }
     .Some(.Popup { xdg, popup, size: bolts.gfx.Size { width: 0, height: 0 }, grabs })
 }
@@ -1300,12 +1337,9 @@ priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Nativ
         if fg.grab.event(e) is .Some(.Cleared) {
             fg.grab.destroy(mut w.conn)?
             for k in fg.keys {
-                if w.surface_id(k) is .Some(id) {
-                    w.events.push_back(.Dismissed { id })
-                }
-                if w.windows.find_index({ x => x.key == k }) is .Some(wi) {
-                    w.extras[wi].focus_grab = false
-                }
+                let .Some(s) = w.plan.find(k) else { continue }
+                if !(w.plan.shown[s].surface.place is .Bar { .. }) { w.events.push_back(.Dismissed { id: w.plan.shown[s].surface.id.clone() }) }
+                if w.windows.find_index({ x => x.key == k }) is .Some(wi) { w.extras[wi].grab_ended = true }
             }
             return
         }

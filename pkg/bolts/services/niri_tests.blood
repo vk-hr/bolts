@@ -33,10 +33,12 @@ test "a recorded stream shows workspaces and the focused window" {
     assert s.window is .None
     assert s.toplevels == [bolts.Toplevel {
         id: "niri:2", title: "First window", app: "first", focused: false, workspace: .Some(1)
+        output: .Some("winit"), pid: .Some(1765280), width: .Some(612), height: .Some(656)
     }]
+    assert s.keyboard_layout == .Some("English (US)")
     assert titles.contains("First window") && titles.contains("Ünïcode \"quoted\" 🦀")
     // Many lines are about things that no config sees.
-    assert changes <= lines.len() / 2
+    assert changes + 10 <= lines.len()
 }
 
 test "how the stream is cut doesn't matter" {
@@ -164,8 +166,8 @@ test "State.toplevels tracks multiple windows, focus, workspace, and close" {
     let ev1 = "$STARTED{\"WindowsChanged\":{\"windows\":[{\"id\":10,\"title\":\"Editor\",\"app_id\":\"foot\",\"pid\":1,\"workspace_id\":2,\"is_focused\":true},{\"id\":11,\"title\":\"Docs\",\"app_id\":\"firefox\",\"pid\":2,\"workspace_id\":3,\"is_focused\":false}]}}\n"
     assert n.receive(ev1, mut s).changed
     assert s.toplevels == [
-        bolts.Toplevel { id: "niri:10", title: "Editor", app: "foot", focused: true, workspace: .Some(2) }
-        bolts.Toplevel { id: "niri:11", title: "Docs", app: "firefox", focused: false, workspace: .Some(3) }
+        bolts.Toplevel { id: "niri:10", title: "Editor", app: "foot", focused: true, workspace: .Some(2), pid: .Some(1) }
+        bolts.Toplevel { id: "niri:11", title: "Docs", app: "firefox", focused: false, workspace: .Some(3), pid: .Some(2) }
     ]
 
     assert n.receive("{\"WindowFocusChanged\":{\"id\":11}}\n", mut s).changed
@@ -173,9 +175,21 @@ test "State.toplevels tracks multiple windows, focus, workspace, and close" {
 
     assert n.receive("{\"WindowClosed\":{\"id\":10}}\n", mut s).changed
     assert s.toplevels == [
-        bolts.Toplevel { id: "niri:11", title: "Docs", app: "firefox", focused: true, workspace: .Some(3) }
+        bolts.Toplevel { id: "niri:11", title: "Docs", app: "firefox", focused: true, workspace: .Some(3), pid: .Some(2) }
     ]
 
     assert n.lost(mut s).changed
     assert s.toplevels.is_empty()
+}
+
+test "the layout follows a switch, and is unknown without niri" {
+    let n = bolts.services.Niri.new()
+    let s = empty()
+    let layouts = "{\"KeyboardLayoutsChanged\":{\"keyboard_layouts\":{\"names\":[\"English (US)\",\"German\"],\"current_idx\":0}}}\n"
+    assert n.receive("$STARTED$layouts", mut s).changed
+    assert s.keyboard_layout == .Some("English (US)")
+    assert n.receive("{\"KeyboardLayoutSwitched\":{\"idx\":1}}\n", mut s).changed
+    assert s.keyboard_layout == .Some("German")
+    assert n.lost(mut s).changed
+    assert s.keyboard_layout is .None
 }

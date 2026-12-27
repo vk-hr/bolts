@@ -38,6 +38,7 @@ struct Host {
     has_animations: bool = false
     /// Live preview targets requested by the latest config reply.
     wanted_previews: Vec<bolts.PreviewRequest> = []
+    shortcuts: Shortcuts = Shortcuts {}
     /// Live preview capture scheduler owning pinned slots and Wayland sessions.
     previews: PreviewScheduler = PreviewScheduler {}
     problems: Problems = Problems {}
@@ -128,12 +129,16 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
             .Send { fd, text } => h.clip_io.start_send(fd, text, now)
         }
     }
+    while windows.next_global_shortcut() is .Some(e) {
+        if h.alive { h.heard(try { h.library.input_at("", .Io { event: .GlobalShortcut { id: e.id.clone(), pressed: e.pressed } }, now)? }, fonts, mut windows) }
+    }
     while windows.next_idle() is .Some(iev) { h.handle_idle(iev, now) }
     while h.services.next_session_event() is .Some(sev) { h.handle_session(sev, now) }
     let wall = std.sys.Clock.wall()
     if bolts.services.set_clock(mut h.state, wall, std.sys.Clock.zone_offset(wall) ?? h.state.clock.offset) { h.news = true }
     if h.wm.connect(now, mut h.state) { h.changed() }
     if h.wm.sync_wayland(mut windows, mut h.state) { h.changed() }
+    if h.wm.sync_layout(keyboard, mut h.state) { h.changed() }
     h.services.wake(now)
     h.ctl.expire(now)
     h.clip_io.expire(now)
@@ -185,6 +190,8 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
 
     if h.previews.sync(h.wanted_previews, now, mut h.services.pictures, mut h.state, mut windows) { h.news = true }
     h.previews.tick(now, h.state.toplevels, mut windows)
+
+    h.shortcuts.sync(mut windows)?
 
     // Drawing can change where popups go. It can also crash the config, which may want others then.
     windows.want(wanted(h.surfaces, h.problems.lines().len(), h.state))
@@ -307,6 +314,7 @@ fn wanted(surfaces: Vec<bolts.boundary.Surface>, problems: u64, s: bolts.State) 
             input_mask: .Some(same_input_mask(x.options))
             blur: same_blur(x)
             inhibit_shortcuts: x.options.inhibit_shortcuts
+            focus_grab: x.options.focus_grab
             animating: x.animating
         })
     }
@@ -421,6 +429,7 @@ fn Host.take(mut h: Host, reply: bolts.boundary.Reply) {
     h.want_text_input = reply.text_input
     h.has_animations = reply.has_animations
     h.wanted_previews = reply.previews.clone()
+    h.shortcuts.want(reply.shortcuts)
     h.show_menus(reply.menus)
 }
 
@@ -480,6 +489,7 @@ priv fn Host.replace(mut h: Host, path: str, fonts: bolts.gfx.Fonts, mut windows
     h.alive = true
     h.has_animations = s.has_animations
     h.wanted_previews = s.previews.clone()
+    h.shortcuts.want(s.shortcuts)
     if h.previews.sync(h.wanted_previews, std.sys.Clock.now(), mut h.services.pictures, mut h.state, mut windows) || cleared {
         h.news = true
     }

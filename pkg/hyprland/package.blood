@@ -2,4 +2,5 @@
 Package {
     name: "hyprland"
     caps: []
+    test_caps: [.Fs]
 }

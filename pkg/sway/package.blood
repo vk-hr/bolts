@@ -2,4 +2,5 @@
 Package {
     name: "sway"
     caps: []
+    test_caps: [.Fs]
 }

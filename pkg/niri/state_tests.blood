@@ -5,7 +5,7 @@ fn workspace(id: u64, idx: u64, output: str) -> niri.Workspace {
 }
 
 fn window(id: u64, focused: bool) -> niri.Window {
-    niri.Window { id, title: .Some("w$id"), app_id: .None, pid: .None, workspace_id: .Some(1), is_focused: focused }
+    niri.Window { id, title: .Some("w$id"), app_id: .None, pid: .None, workspace_id: .Some(1), is_focused: focused, layout: .None }
 }
 
 /// Two outputs with two workspaces each, given out of order, and two windows.
@@ -64,6 +64,28 @@ test "urgency" {
     assert [w.id for w in s.windows if w.is_urgent] == [2]
 }
 
+test "a layout switch changes which name is active" {
+    let s = niri.State {}
+    s.apply(.KeyboardLayoutSwitched { idx: 1 })
+    assert s.keyboard_layout() is .None
+    s.apply(.KeyboardLayoutsChanged { keyboard_layouts: niri.KeyboardLayouts { names: ["English (US)", "German"], current_idx: 0 } })
+    assert s.keyboard_layout() == .Some("English (US)")
+    s.apply(.KeyboardLayoutSwitched { idx: 1 })
+    assert s.keyboard_layout() == .Some("German")
+    s.apply(.KeyboardLayoutSwitched { idx: 7 })
+    assert s.keyboard_layout() is .None
+}
+
+test "a window that was resized" {
+    let s = two_outputs()
+    s.apply(.WindowLayoutsChanged { changes: [
+        niri.WindowLayoutChange { id: 2, layout: niri.WindowLayout { window_size: [800, 600] } }
+        niri.WindowLayoutChange { id: 99, layout: niri.WindowLayout {} }
+    ] })
+    assert s.windows[0].layout is .None
+    assert s.windows[1].layout == .Some(niri.WindowLayout { window_size: [800, 600] })
+}
+
 test "events about things that aren't there change nothing" {
     let s = two_outputs()
     s.apply(.WorkspaceActivated { id: 99, focused: true })
@@ -86,5 +108,7 @@ test "a recorded stream ends in the state niri was in" {
     assert active(s) == [2]
     assert s.workspaces[0].active_window_id == .Some(2)
     assert [w.title.clone() ?? "" for w in s.windows] == ["First window"]
+    assert s.windows[0].layout is .Some(l) && l.window_size == [612, 656]
+    assert s.keyboard_layout() == .Some("English (US)")
     assert s.focused_window() is .None
 }
