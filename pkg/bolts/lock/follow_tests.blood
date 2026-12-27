@@ -1,0 +1,80 @@
+/// What is kept of values from other programs.
+namespace bolts.lock
+
+priv fn facts_of(move entries: Vec<(str, dbus.Value)>) -> PlayerFacts {
+    let k = PlayerFacts {}
+    k.learn(dbus.dict(move entries))
+    k
+}
+
+test "text from other programs is one short, visible line" {
+    assert plain_text("Hello", 64) == "Hello"
+    assert plain_text("  a\n\tb\r\n  c\x00d\x1b[31m ", 64) == "a b c d [31m"
+    // Text that is turned around, and characters that nobody sees.
+    assert plain_text("a\u{202e}b\u{2066}c\u{200b}d\u{feff}e\u{e0041}f\u{ad}", 64) == "abcdef"
+    assert plain_text("x\u{2028}y\u{85}z", 64) == "x y z"
+    // Never half a character.
+    assert plain_text("äöü", 3) == "ä"
+    assert plain_text("👨‍👩‍👧 family", 64) == "👨‍👩‍👧 family"
+    assert plain_text("", 64) == "" && plain_text("\n\n", 64) == ""
+    let long = std.text.repeat("a b", 100_000)
+    assert plain_text(long, PLAYER_TEXT).len() <= PLAYER_TEXT
+    // What is dropped costs nothing either.
+    assert plain_text("${std.text.repeat("\n", 100_000)}x", PLAYER_TEXT) == ""
+}
+
+test "covers are files on this machine" {
+    assert cover_path("file:///tmp/a.png") == "/tmp/a.png"
+    assert cover_path("FILE://localhost/tmp/a%20b.png") == "/tmp/a b.png"
+    assert cover_path("file:/tmp/a#1?.png") == "/tmp/a#1?.png"
+    for url in [
+        "", "file:", "file://", "file://evil.example/a.png", "http://localhost/a.png", "https://a/b", "data:image/png;base64,AAAA"
+        "/tmp/a.png", "file:tmp/a.png", "file:///tmp/a%00.png", "file://%2f/etc", "smb://a/b", "javascript:1"
+    ] { assert cover_path(url) == "" }
+    assert cover_path("file:///${std.text.repeat("a", 5000)}") == ""
+    assert cover_path("file:///${std.text.repeat("%61", 100_000)}") == ""
+}
+
+test "a player that lies about its types says nothing" {
+    let all: Vec<dbus.Value> = [
+        .Byte(1), .Bool(true), .Int64(-1), .Uint64(18_446_744_073_709_551_615), .Double(1e308), .Str("x"), .Path("/"), .Signature("s"), .Bytes([1, 2])
+        .Array { of: "i", items: [.Int32(1)] }, .Array { of: "s", items: [] }, .Struct([.Str("a"), .Int32(1)]), dbus.dict([]), dbus.variant(dbus.variant(.Int32(3)))
+    ]
+    for v in all {
+        let k = facts_of([
+            ("PlaybackStatus", v.clone()), ("CanControl", v.clone()), ("CanPlay", v.clone()), ("CanPause", v.clone())
+            ("CanGoNext", v.clone()), ("CanGoPrevious", v.clone()), ("Metadata", v.clone())
+        ])
+        assert k.playback == .Stopped && k.can_control && k.title == "" && k.cover == ""
+        let m = facts_of([("Metadata", dbus.dict([("xesam:title", v.clone()), ("xesam:artist", v.clone()), ("mpris:artUrl", v.clone())]))])
+        assert m.title.len() <= PLAYER_TEXT && m.cover == ""
+        let b = BatteryFacts {}
+        b.learn(dbus.dict([("IsPresent", v.clone()), ("Percentage", v.clone()), ("State", v.clone()), ("TimeToEmpty", v.clone()), ("TimeToFull", v.clone())]))
+        let shown = (BatteryWatch { known: b }).shown()
+        if shown is .Some(battery) { assert battery.percent <= 100 }
+    }
+}
+
+test "artists come as a list or as one string" {
+    let k = facts_of([("Metadata", dbus.dict([("xesam:artist", dbus.strs(["A", "", "B\n"])), ("xesam:title", .Str("T"))]))])
+    assert k.artist == "A, B" && k.title == "T"
+    let many = [std.text.repeat("ü", 100) for _ in 0..1000]
+    let long = facts_of([("Metadata", dbus.dict([("xesam:artist", dbus.strs(many))]))])
+    assert long.artist.len() <= PLAYER_TEXT && long.artist.ends_with("ü")
+}
+
+test "battery numbers that can't be are no battery" {
+    for (percent, right) in [(0.0f64, 0u32), (42.4, 42), (99.6, 100), (100.0, 100)] {
+        let b = BatteryFacts {}
+        b.learn(dbus.dict([("IsPresent", .Bool(true)), ("Percentage", .Double(percent)), ("State", .Uint32(1)), ("TimeToFull", .Int64(61))]))
+        assert (BatteryWatch { known: b }).shown() == .Some(kit.LockBattery { percent: right, charge: .Charging, minutes: .Some(2) })
+    }
+    for percent in [-0.1f64, 100.1, 1e300, 0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0] {
+        let b = BatteryFacts {}
+        b.learn(dbus.dict([("IsPresent", .Bool(true)), ("Percentage", .Double(percent))]))
+        assert (BatteryWatch { known: b }).shown() is .None
+    }
+    for (seconds, minutes) in [(0u64, Option<u32>.None), (60, .Some(1)), (604_800, .Some(10_080)), (604_801, .None), (std.u64.MAX, .None)] {
+        assert whole_minutes(seconds) == minutes
+    }
+}

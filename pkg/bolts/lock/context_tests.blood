@@ -1,0 +1,699 @@
+/// The battery and the players against a real `dbus-daemon` that each test starts for itself, and
+/// against sockets that only pretend to be a bus. Never the user's own buses.
+namespace bolts.lock
+
+priv const TEST_PLAYER: str = "org.mpris.MediaPlayer2.test"
+extern service TestTime {
+    priv fn clock_gettime(clock: i32, @ptr mut out: [i64]) -> i32 = "clock_gettime"
+}
+
+/// The most that one step may compute, in microseconds, without optimization. The test of a flood
+/// prints what it really is.
+priv const STEP_CPU: u64 = 50_000
+/// The most that one step may take, in microseconds. The machine may be busy, so this only finds
+/// steps that wait for something.
+priv const STEP_WALL: u64 = 1_000_000
+
+// --- A bus and programs on it ---
+
+priv struct TestDaemon { folder: std.r#test.TempDir, child: std.sys.ReadPipeChild, path: str, pid: str }
+
+priv fn TestDaemon.start() -> TestDaemon needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let config = std.sys.Env.var("BOLTS_TEST_BUS") ?? { fail std.sys.io(.Invalid, "BOLTS_TEST_BUS isn't set. Run this in the Nix shell") }
+    // A socket's path must be short.
+    let folder = std.r#test.TempDir.new_in("/tmp", "lock")?
+    let path = "${folder.path()}/bus"
+    // If a test fails, nothing stops the daemon but `timeout`, also when it is frozen.
+    let words = ["timeout", "--foreground", "-k", "1", "90", "dbus-daemon", "--config-file=$config", "--nofork", "--print-pid", "--address=unix:path=$path"]
+    let argv: Vec<std.bytes.Bytes> = []
+    for w in words { let b = std.bytes.Bytes.new(); b.push_str(w); argv.push(b) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), options) catch { e => { folder.close_quiet(); fail e } }
+    // It prints its number when it is ready.
+    let ready = std.bytes.Bytes.new()
+    let _ = child.read_some(mut ready) catch { std.sys.IoError { .. } => 0 }
+    TestDaemon { folder, child, path, pid: std.text.from_utf8_lossy(ready.view_of()).trim() }
+}
+
+priv fn TestDaemon.signal(d: TestDaemon, name: str) needs { std.sys.Process } fails { std.sys.IoError } { let _ = test_shell("kill -$name ${d.pid}")? }
+
+priv fn TestDaemon.stop(move d: TestDaemon) needs { std.sys.Fs, std.sys.Process } {
+    let TestDaemon { folder, child, pid, .. } = move d
+    let _ = try { test_shell("kill -KILL $pid")? }
+    child.abort()
+    folder.close_quiet()
+}
+
+/// A program on the bus. Its socket never blocks, so a test can go on while the bus is stuck.
+priv struct TestPeer { fd: i32, bus: dbus.Connection, name: str = "", heard: Vec<dbus.Event> = [] }
+
+priv fn TestDaemon.join(d: TestDaemon) -> TestPeer needs { Native, std.sys.Clock } fails { std.sys.IoError } {
+    let p = TestPeer { fd: Native.bus_connect("${d.path}\0"), bus: dbus.Connection.new() }
+    for _ in 0..2000 {
+        p.turn()
+        if p.name != "" { return p }
+        test_nap(1)
+    }
+    fail std.sys.io(.Invalid, "the test's program can't join the bus")
+}
+
+priv fn TestPeer.turn(mut p: TestPeer) needs { Native } {
+    let buffer: Vec<u8> = Vec.zeroed_u8(65_536)
+    loop {
+        let news = try {
+            while p.bus.next()? is .Some(e) {
+                if e is .Connected { name } { p.name = name.clone() }
+                p.heard.push(e)
+            }
+        }
+        if news.is_err() { return }
+        let waiting = p.bus.output().len()
+        let sent = Native.bus_send(p.fd, p.bus.output().view_of(), waiting)
+        if sent > 0 { p.bus.sent(sent.to_u64()) }
+        let n = Native.bus_recv(p.fd, mut buffer, 65_536)
+        if n <= 0 { return }
+        p.bus.feed(buffer[..n.to_u64()])
+    }
+}
+
+/// The names of the methods that were called.
+priv fn TestPeer.calls(p: TestPeer) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in p.heard { if e is .Call { message } { out.push(message.member.clone()) } }
+    out
+}
+
+priv fn TestPeer.leave(mut p: TestPeer) needs { Native } { close_fd(p.fd); p.fd = -1 }
+
+priv fn song(title: str, art: str) -> dbus.Value {
+    dbus.dict([("xesam:title", .Str(title.clone())), ("xesam:artist", dbus.strs(["Someone"])), ("xesam:album", .Str("Album")), ("mpris:artUrl", .Str(art.clone()))])
+}
+
+/// Makes it a media player.
+priv fn TestPeer.play(mut p: TestPeer, name: str, title: str, art: str = "") fails { dbus.Invalid } {
+    p.bus.export(MPRIS_OBJECT, dbus.Interface { name: MPRIS_NAME, properties: [dbus.Property { name: "Identity", value: .Str("Test Player") }] })?
+    p.bus.export(MPRIS_OBJECT, dbus.Interface {
+        name: MPRIS_PLAYER_NAME
+        methods: [dbus.Method { name: "PlayPause" }, dbus.Method { name: "Play" }, dbus.Method { name: "Next" }, dbus.Method { name: "Previous" }]
+        properties: [
+            dbus.Property { name: "PlaybackStatus", value: .Str("Playing") }, dbus.Property { name: "Metadata", value: song(title, art) }
+            dbus.Property { name: "CanPlay", value: .Bool(true) }, dbus.Property { name: "CanPause", value: .Bool(true) }
+            dbus.Property { name: "CanGoNext", value: .Bool(true) }, dbus.Property { name: "CanGoPrevious", value: .Bool(false) }
+            dbus.Property { name: "CanControl", value: .Bool(true) }
+        ]
+    })?
+    p.bus.request_name(name, dbus.NameOptions {})?
+}
+
+/// Makes it UPower.
+priv fn TestPeer.power(mut p: TestPeer, percent: f64) fails { dbus.Invalid } {
+    p.bus.export(UPOWER_BATTERY, dbus.Interface { name: UPOWER_DEVICE_NAME, properties: [
+        dbus.Property { name: "IsPresent", value: .Bool(true) }, dbus.Property { name: "Percentage", value: .Double(percent) }
+        dbus.Property { name: "State", value: .Uint32(2) }, dbus.Property { name: "TimeToEmpty", value: .Int64(3600) }
+    ] })?
+    p.bus.request_name(UPOWER_NAME, dbus.NameOptions {})?
+}
+
+// --- The lock screen ---
+
+/// A main loop without a screen.
+priv struct TestLock {
+    /// What the tests add to the clock, to skip a pause.
+    skip: u64 = 0
+    /// The longest call of `step`, and the one that computed most, in microseconds.
+    slowest: u64 = 0
+    dearest: u64 = 0
+    pictures: Vec<SlotPicture> = []
+    changes: u64 = 0
+}
+
+priv fn TestLock.now(t: TestLock) -> u64 needs { std.sys.Clock } { test_now() + t.skip }
+
+priv fn TestLock.step(mut t: TestLock, mut c: Context) needs { Native, TestTime, std.sys.Clock } {
+    let now = t.now()
+    let started = std.sys.Clock.now()
+    let computed = computed_us()
+    if c.step(now) { t.changes += 1 }
+    t.dearest = std.num.max(t.dearest, computed_us() - computed)
+    t.slowest = std.num.max(t.slowest, (std.sys.Clock.now() - started) / 1000)
+    for p in move c.take_pictures() { t.pictures.push(p) }
+}
+
+/// How long this thread has computed, in microseconds.
+priv fn computed_us() -> u64 needs { TestTime } {
+    let out: [i64; 2] = [0; 2]
+    // CLOCK_THREAD_CPUTIME_ID
+    let _ = TestTime.clock_gettime(3, mut out)
+    out[0].to_u64() * 1_000_000 + out[1].to_u64() / 1000
+}
+
+priv fn TestLock.is_quick(t: TestLock) -> bool { t.dearest < STEP_CPU && t.slowest < STEP_WALL }
+
+priv fn seen(c: Context) -> kit.LockState {
+    let s = kit.LockState { user: "", clock_hm: "", entered_dots: 0, width: 1, height: 1, theme: bolts.settings.Theme.default() }
+    c.fill(mut s)
+    s
+}
+
+/// Runs everything for `ms`, or until `done`.
+priv fn TestLock.run(mut t: TestLock, mut c: Context, mut peers: Vec<TestPeer>, ms: u64, done: |kit.LockState| -> bool) -> bool needs { Native, TestTime, std.sys.Clock } {
+    let until = test_now() + ms
+    loop {
+        for p in mut peers { p.turn() }
+        t.step(mut c)
+        if done(seen(c)) { return true }
+        if test_now() >= until { return false }
+        let waits = c.waits(t.now())
+        let _ = poll_fds(waits, std.num.min(c.wait_ms(t.now(), 5), 5).to_i32())
+    }
+}
+
+priv fn both(d: TestDaemon) -> BusAddresses { BusAddresses { system: "unix:path=${d.path}", session: "unix:path=${d.path}" } }
+
+priv fn context(a: BusAddresses, move config: bolts.settings.LockConfig = bolts.settings.LockConfig {}) -> Context needs { Native } {
+    Context.open_with("/", config, a)
+}
+
+test "battery and player come, change and go" {
+    provide { Native, TestTime, std.sys.Host } {
+        let d = TestDaemon.start()?
+        defer d.stop()
+        let c = context(both(d))
+        defer c.close()
+        let t = TestLock {}
+        let peers: Vec<TestPeer> = [d.join()?, d.join()?]
+        // Before there is anything.
+        assert !t.run(mut c, mut peers, 50, { s => s.battery is .Some(_) || !s.players.is_empty() })
+        peers[0].power(42.0)?
+        peers[1].play(TEST_PLAYER, "One\n\u{202e}")?
+        assert t.run(mut c, mut peers, 5000, { s => s.battery is .Some(_) && s.players.any({ p => p.name == "Test Player" }) })
+        let s = seen(c)
+        assert s.battery == .Some(kit.LockBattery { percent: 42, charge: .Discharging, minutes: .Some(60) })
+        assert s.media_controls
+        assert s.players == [kit.LockPlayer {
+            id: peers[1].name.clone(), name: "Test Player", playback: .Playing, title: "One", artist: "Someone", album: "Album"
+            can_play: true, can_next: true, can_previous: false
+        }]
+        peers[0].bus.set_property(UPOWER_BATTERY, UPOWER_DEVICE_NAME, "Percentage", .Double(41.0))?
+        peers[1].bus.set_property(MPRIS_OBJECT, MPRIS_PLAYER_NAME, "PlaybackStatus", .Str("Paused"))?
+        assert t.run(mut c, mut peers, 5000, { s => s.battery is .Some(b) && b.percent == 41 && s.players.any({ p => p.playback == .Paused }) })
+        // One program with two names is one player, and stays while it has one of them.
+        peers[1].bus.request_name("$TEST_PLAYER.two", dbus.NameOptions {})?
+        peers[1].bus.release_name(TEST_PLAYER)?
+        t.skip += FOLLOW_REFRESH
+        assert t.run(mut c, mut peers, 5000, { s => s.players.is_empty() })
+        t.skip += FOLLOW_REFRESH
+        assert t.run(mut c, mut peers, 5000, { s => s.players.len() == 1 })
+        for p in mut peers { p.leave() }
+        assert t.run(mut c, mut peers, 5000, { s => s.battery is .None && s.players.is_empty() })
+    }
+}
+
+test "nothing is asked of a bus that the settings leave out, and no program is started" {
+    provide { Native, TestTime, std.sys.Host } {
+        let d = TestDaemon.start()?
+        defer d.stop()
+        let c = context(both(d), bolts.settings.LockConfig { show_battery: false, show_media: false })
+        defer c.close()
+        assert c.wait_ms(1000, 777) == 777
+        assert !c.step(1000)
+        assert c.system.fd < 0 && c.session.fd < 0 && !c.loader.works()
+        // Every question says so in its flags.
+        let connection = dbus.Connection.new()
+        connection.feed("OK 1234\r\n")
+        let _ = connection.next()?
+        connection.sent(connection.output().len())
+        let _ = ask(mut connection, 0, dbus.Call { to: UPOWER_NAME, path: "/", interface: UPOWER_NAME, member: "Hi" })
+        let sent = dbus.Message.decode(connection.output().view_of())? ?? { fail std.NotFound {} }
+        assert sent.no_start
+    }
+}
+
+test "media actions reach the one player that was meant, and not too many" {
+    provide { Native, TestTime, std.sys.Host } {
+        let d = TestDaemon.start()?
+        defer d.stop()
+        let c = context(both(d))
+        defer c.close()
+        let t = TestLock {}
+        let peers: Vec<TestPeer> = [d.join()?, d.join()?]
+        peers[0].play("$TEST_PLAYER.a", "A")?
+        peers[1].play("$TEST_PLAYER.b", "B")?
+        assert t.run(mut c, mut peers, 5000, { s => s.players.len() == 2 })
+        let (a, b) = (peers[0].name.clone(), peers[1].name.clone())
+        let now = t.now()
+        assert c.media(a, .Next, now)
+        // Too soon, for any player.
+        assert !c.media(a, .Next, now + 1) && !c.media(b, .PlayPause, now + ACTION_GAP - 1)
+        // It can't do that, and these aren't there.
+        assert !c.media(a, .Previous, now + 1000)
+        for id in ["", ":1.9999", "org.mpris.MediaPlayer2.test.a", "org.freedesktop.DBus", UPOWER_NAME, "x\0y"] { assert !c.media(id, .Next, now + 1000) }
+        assert c.media(b, .PlayPause, now + 1000)
+        // Only so many in a while.
+        let done: u64 = 0
+        for i in 0..100 { if c.media(b, .Next, now + 1200 + i * ACTION_GAP / 5) { done += 1 } }
+        assert done == ACTION_MOST - 2
+        assert t.run(mut c, mut peers, 300, { _s => false }) == false
+        assert peers[0].calls() == ["Next"]
+        assert peers[1].calls().len() == ACTION_MOST - 1 && peers[1].calls()[0] == "PlayPause"
+
+        // The player is gone, and another program takes its name. An old click must not reach it.
+        peers[0].leave()
+        assert t.run(mut c, mut peers, 5000, { s => s.players.len() == 1 })
+        assert !c.media(a, .Next, now + 60_000)
+
+        let off = context(both(d), bolts.settings.LockConfig { media_controls: false })
+        defer off.close()
+        assert t.run(mut off, mut peers, 5000, { s => s.players.len() == 1 })
+        assert !seen(off).media_controls && !off.media(b, .Next, now + 60_000)
+    }
+}
+
+test "a frozen bus makes its information go away and holds up nothing" {
+    provide { Native, TestTime, std.sys.Host } {
+        let d = TestDaemon.start()?
+        defer d.stop()
+        let c = context(both(d))
+        defer c.close()
+        let t = TestLock {}
+        let peers: Vec<TestPeer> = [d.join()?, d.join()?]
+        peers[0].power(50.0)?
+        peers[1].play(TEST_PLAYER, "One")?
+        assert t.run(mut c, mut peers, 5000, { s => s.battery is .Some(_) && s.players.len() == 1 })
+        d.signal("STOP")?
+        t.slowest = 0
+        t.dearest = 0
+        let id = peers[1].name.clone()
+        // The first click may still go into the socket. No later one does anything harmful.
+        for i in 0..50 { let _ = c.media(id, .Next, t.now() + i * 200) }
+        t.skip += FOLLOW_REFRESH + 10_000
+        t.step(mut c)
+        t.skip += FOLLOW_TIMEOUT
+        t.step(mut c)
+        assert seen(c).battery is .None && seen(c).players.is_empty()
+        assert !c.media(id, .Next, t.now())
+        // A lock that starts now finds a socket that takes the connection, and then silence.
+        let late = context(both(d))
+        defer late.close()
+        for _ in 0..200 {
+            t.skip += 500
+            t.step(mut c)
+            t.step(mut late)
+            assert c.wait_ms(t.now(), 1000) > 0 || !c.system.is_joined()
+        }
+        assert t.is_quick()
+        // It comes back.
+        d.signal("CONT")?
+        t.skip += BUS_RETRY_MAX
+        t.step(mut c)
+        assert t.run(mut c, mut peers, 5000, { s => s.battery is .Some(_) && s.players.len() == 1 })
+    }
+}
+
+test "a frozen player disappears, and the bus and others stay" {
+    provide { Native, TestTime, std.sys.Host } {
+        let d = TestDaemon.start()?
+        defer d.stop()
+        let c = context(both(d))
+        defer c.close()
+        let t = TestLock {}
+        let peers: Vec<TestPeer> = [d.join()?, d.join()?]
+        peers[0].play("$TEST_PLAYER.a", "A")?
+        peers[1].play("$TEST_PLAYER.b", "B")?
+        assert t.run(mut c, mut peers, 5000, { s => s.players.len() == 2 })
+        // The first one is frozen: nobody runs it any more.
+        let running: Vec<TestPeer> = [peers.pop()?]
+        t.skip += FOLLOW_REFRESH
+        assert !t.run(mut c, mut running, 100, { _s => false })
+        t.skip += FOLLOW_TIMEOUT
+        assert t.run(mut c, mut running, 3000, { s => s.players.len() == 1 && s.players[0].title == "B" })
+    }
+}
+
+test "covers are loaded, replaced and removed" {
+    provide { Native, TestTime, std.sys.Host } {
+        let d = TestDaemon.start()?
+        defer d.stop()
+        let here = std.path.resolve(PICTURES)?
+        let c = context(both(d), bolts.settings.LockConfig {
+            background: .Some("$here/wide.jpg"), avatar: .Some("$here/missing.png"), images: [("logo", "$here/halves.png"), ("bad", "/dev/zero")]
+        })
+        defer c.close()
+        let t = TestLock {}
+        let peers: Vec<TestPeer> = [d.join()?]
+        peers[0].play(TEST_PLAYER, "One", "file://$here/halves.png")?
+        assert t.run(mut c, mut peers, 8000, { s => s.background_image == 1 && s.images.len() == 1 && s.players.len() == 1 && s.players[0].cover_image == 3 })
+        let s = seen(c)
+        assert s.avatar_image == 0
+        assert s.images == [kit.LockImage { name: "logo", slot: 32, width: 8, height: 4 }]
+        assert t.pictures.len() == 3 && t.pictures.all({ p => p.pixels is .Some(_) })
+        // Text of the next track with the picture of the last one would be wrong.
+        peers[0].bus.set_property(MPRIS_OBJECT, MPRIS_PLAYER_NAME, "Metadata", song("Two", "file:///dev/zero"))?
+        assert t.run(mut c, mut peers, 5000, { s => s.players.len() == 1 && s.players[0].title == "Two" })
+        assert seen(c).players[0].cover_image == 0
+        assert t.pictures[t.pictures.len() - 1].slot == 3 && t.pictures[t.pictures.len() - 1].pixels is .None
+        assert !t.run(mut c, mut peers, 600, { s => s.players[0].cover_image != 0 })
+        peers[0].bus.set_property(MPRIS_OBJECT, MPRIS_PLAYER_NAME, "Metadata", song("Three", "file://$here/wide.jpg"))?
+        assert t.run(mut c, mut peers, 5000, { s => s.players.len() == 1 && s.players[0].cover_image == 3 })
+        peers[0].leave()
+        assert t.run(mut c, mut peers, 5000, { s => s.players.is_empty() })
+        assert t.pictures[t.pictures.len() - 1].pixels is .None
+    }
+}
+
+test "signals and answers from the wrong program are ignored" {
+    provide { Native, TestTime, std.sys.Host } {
+        let d = TestDaemon.start()?
+        defer d.stop()
+        let c = context(both(d))
+        defer c.close()
+        let t = TestLock {}
+        let peers: Vec<TestPeer> = [d.join()?, d.join()?]
+        peers[0].play(TEST_PLAYER, "Real")?
+        assert t.run(mut c, mut peers, 5000, { s => s.players.len() == 1 })
+        // Another program guesses our name on the bus and writes to us directly.
+        for k in 0..12 {
+            for (path, interface, member) in [(MPRIS_OBJECT, PROPERTIES_NAME, "PropertiesChanged"), (BUS_OBJECT, BUS_NAME, "NameOwnerChanged")] {
+                let body: Vec<dbus.Value> = if member == "NameOwnerChanged" { [.Str(TEST_PLAYER), .Str(peers[0].name.clone()), .Str("")] }
+                    else { [.Str(MPRIS_PLAYER_NAME), dbus.dict([("Metadata", song("Fake", ""))]), dbus.strs([])] }
+                peers[1].bus.emit(dbus.Signal { path: path.clone(), interface: interface.clone(), member: member.clone(), body, to: ":1.$k" })?
+            }
+            // And calls us.
+            let _ = peers[1].bus.call(dbus.Call { to: ":1.$k", path: "/", interface: "a.b", member: "Unlock" })?
+        }
+        assert !t.run(mut c, mut peers, 300, { s => s.players.len() != 1 || s.players[0].title != "Real" })
+        assert c.session.is_joined()
+    }
+}
+
+test "a flood is slowed down, then cut off, and memory stays small" {
+    provide { Native, TestTime, std.sys.Host } {
+        let d = TestDaemon.start()?
+        defer d.stop()
+        let c = context(both(d))
+        defer c.close()
+        let t = TestLock {}
+        let peers: Vec<TestPeer> = [d.join()?]
+        peers[0].power(50.0)?
+        peers[0].play(TEST_PLAYER, "x")?
+        assert t.run(mut c, mut peers, 5000, { s => s.players.len() == 1 })
+        let before = resident_kb()?
+        t.slowest = 0
+        t.dearest = 0
+        t.changes = 0
+        let started = test_now()
+        let k: u64 = 0
+        let busy: u64 = 0
+        let times: Vec<u64> = []
+        while c.session.is_joined() && test_now() - started < 30_000 {
+            // Small ones, and ones that are as expensive as the limits allow.
+            while peers[0].bus.output().len() < 1_000_000 {
+                k += 1
+                let title = "${std.text.repeat("t", 200)}$k"
+                let more = if k % 50 == 0 { dbus.dict([("k$i", .Int32(1)) for i in 0..330]) } else { dbus.dict([]) }
+                peers[0].bus.emit(dbus.Signal { path: MPRIS_OBJECT, interface: PROPERTIES_NAME, member: "PropertiesChanged", body: [.Str(MPRIS_PLAYER_NAME), dbus.dict([("Metadata", song(title, "file:///tmp/$k.png")), ("More", more)]), dbus.strs(["x"])] })?
+            }
+            peers[0].turn()
+            peers[0].heard.clear()
+            let at = computed_us()
+            t.step(mut c)
+            let took = computed_us() - at
+            busy += took
+            times.push(took)
+            // Ten windows would take ten seconds.
+            t.skip += 5
+            test_nap(1)
+        }
+        assert !c.session.is_joined()
+        assert seen(c).players.is_empty()
+        let grown = resident_kb()? - std.num.min(before, resident_kb()?)
+        times.sort()
+        std.sys.Stdio.eprintln("flood: a step computes at most ${t.dearest} us, 99% under ${times[times.len() * 99 / 100]} us, half under ${times[times.len() / 2]} us, all of them ${busy / 1000} ms of ${test_now() - started + t.skip} ms, ${t.changes} changes, memory +$grown KB")
+        assert t.is_quick()
+        assert t.changes <= (test_now() - started + t.skip) / CONTEXT_CHANGE_GAP + 2
+        // Each of these messages had another cover.
+        assert c.loader.last.to_u64() <= (test_now() - started + t.skip) / COVER_PAUSE + 2
+        // The test's own buffers are in there too. ASan, which reserves terabytes, keeps what was freed.
+        assert grown < 65_536 || reserved_kb()? > 1_000_000_000
+    }
+}
+
+priv fn reserved_kb() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    std.num.parse_u64(std.sys.Fs.read_text("/proc/self/statm")?.split(" ")[0])? * 4
+}
+
+priv fn resident_kb() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    std.num.parse_u64(std.sys.Fs.read_text("/proc/self/statm")?.split(" ")[1])? * 4
+}
+
+test "many useless names can't hide the player for long" {
+    provide { Native, TestTime, std.sys.Host } {
+        let d = TestDaemon.start()?
+        defer d.stop()
+        let t = TestLock {}
+        let peers: Vec<TestPeer> = [d.join()?, d.join()?]
+        for i in 0..300 { peers[0].bus.request_name("org.mpris.MediaPlayer2.a$i", dbus.NameOptions {})? }
+        peers[1].play(TEST_PLAYER, "Real")?
+        for _ in 0..50 { for p in mut peers { p.turn() }; test_nap(1) }
+        let c = context(both(d))
+        defer c.close()
+        for _ in 0..30 {
+            if t.run(mut c, mut peers, 150, { s => s.players.any({ p => p.title == "Real" }) }) { break }
+            t.skip += FOLLOW_REFRESH
+        }
+        assert seen(c).players.any({ p => p.title == "Real" })
+        assert c.players.tracked.len() <= FOLLOW_PLAYERS && c.players.finding.len() <= 16
+    }
+}
+
+// --- Sockets that only pretend to be a bus ---
+
+/// Connects a bus to a socket of the test, lets it answer, and says how long the connection lived.
+priv fn pretend(answers: Vec<Vec<u8>>, skip: u64) -> (Bus, u64) needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let folder = std.r#test.TempDir.new_in("/tmp", "fake")?
+    defer folder.close_quiet()
+    let listener = std.sys.Unix.listen("${folder.path()}/bus", 4)?
+    defer std.sys.Net.close_quiet(move listener)
+    let b = Bus.new("unix:path=${folder.path()}/bus")
+    let slowest: u64 = 0
+    let now: u64 = 1000
+    let _ = b.step(now)
+    assert b.fd >= 0
+    let them = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move them)
+    for i in 0..answers.len() {
+        if b.fd < 0 { break }
+        let said = std.bytes.Bytes.new()
+        said.push_bytes(answers[i])
+        let _ = std.sys.Net.send_from(them, said, 0) catch { std.sys.IoError { .. } => 0 }
+        for _ in 0..20 {
+            let at = std.sys.Clock.now()
+            let _ = b.step(now)
+            let _ = b.flush(now)
+            slowest = std.num.max(slowest, (std.sys.Clock.now() - at) / 1000)
+            if (std.sys.Net.readable(them) catch { std.sys.IoError { .. } => 0 }) > 0 {
+                let got = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(them, mut got, 100_000)?
+            }
+        }
+        if b.fd >= 0 { now += skip }
+    }
+    if b.fd >= 0 { let _ = b.step(now) }
+    (b, slowest)
+}
+
+test "what isn't a bus is dropped" {
+    provide { Native, TestTime, std.sys.Host } {
+        let long: Vec<u8> = std.bytes.of_str(std.text.repeat("x", 60_000))
+        let lines: Vec<u8> = std.bytes.of_str(std.text.repeat("X\n", 15_000))
+        let ok: Vec<u8> = std.bytes.of_str("DATA\r\nOK 1234\r\n")
+        // Says it is a message of 100 MiB.
+        let huge: Vec<u8> = [0x6c, 2, 0, 1, 0, 0, 0x40, 6, 1, 0, 0, 0, 0, 0, 0, 0]
+        let zeros: Vec<u8> = Vec.zeroed_u8(5000)
+        let cases: Vec<(Vec<Vec<u8>>, u64)> = [
+            // Silence.
+            ([[]], BUS_TIMEOUT)
+            ([long.clone()], 0)
+            ([std.bytes.of_str("REJECTED\r\n")], 0)
+            ([ok.clone(), zeros.clone()], 0)
+            ([ok.clone(), std.bytes.of_str("GET / HTTP/1.1\r\n\r\n....")], 0)
+            // Lets us in, and never says our name.
+            ([ok.clone(), huge], BUS_TIMEOUT)
+            // Talks all the time, but never to the point.
+            ([lines.clone(), lines.clone(), lines.clone(), lines.clone()], BUS_TIMEOUT / 4)
+        ]
+        for i in 0..cases.len() {
+            let (b, slowest) = pretend(cases[i].0, cases[i].1)?
+            if b.fd >= 0 { std.sys.Stdio.eprintln("case $i stays connected") }
+            assert b.fd < 0 && !b.is_joined()
+            assert b.connection.output().len() < 1000
+            assert slowest < STEP_WALL
+            b.close()
+        }
+    }
+}
+
+test "a bus that sends without end is left alone for a minute" {
+    provide { Native, std.sys.Host } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "fake")?
+        defer folder.close_quiet()
+        let listener = std.sys.Unix.listen("${folder.path()}/bus", 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        let b = Bus.new("unix:path=${folder.path()}/bus")
+        defer b.close()
+        let now: u64 = 1000
+        let _ = b.step(now)
+        let them = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move them)
+        let hello = std.bytes.Bytes.new()
+        hello.push_str("OK 1234\r\n")
+        hello.push_bytes((dbus.Message { kind: .Return, serial: 1, reply_to: 1, sender: BUS_NAME, body: [.Str(":1.1")] }).encode(.Little)?)
+        let _ = std.sys.Net.send_from(them, hello, 0)?
+        assert b.step(now).joined && b.is_joined()
+        let signal = (dbus.Message { kind: .Signal, serial: 2, sender: ":1.2", path: "/", interface: "a.b", member: "C", body: [.Str(std.text.repeat("x", 16_000))] }).encode(.Little)?
+        let windows: u64 = 0
+        while b.fd >= 0 {
+            let read: u64 = 0
+            // It reads only so much, and then doesn't even look.
+            while b.fd >= 0 && b.wait(now).fd >= 0 {
+                let _ = std.sys.Net.send_from(them, signal, 0)?
+                read += b.step(now).events.len() * signal.len()
+            }
+            assert read <= BUS_WINDOW_BYTES + signal.len()
+            windows += 1
+            assert windows <= BUS_FULL_WINDOWS.to_u64()
+            if b.fd >= 0 { assert b.wake_at() == now + 1000; now += 1000 }
+        }
+        assert windows == BUS_FULL_WINDOWS.to_u64()
+        assert b.wake_at() == now + BUS_RETRY_MAX
+    }
+}
+
+test "a bus that doesn't read what we send is dropped" {
+    provide { Native, std.sys.Host } {
+        // Once with more than may wait, and once with little that waits for long.
+        for (len, first) in [(100_000u64, true), (1000, false)] {
+            let folder = std.r#test.TempDir.new_in("/tmp", "fake")?
+            defer folder.close_quiet()
+            let listener = std.sys.Unix.listen("${folder.path()}/bus", 4)?
+            defer std.sys.Net.close_quiet(move listener)
+            let b = Bus.new("unix:path=${folder.path()}/bus")
+            defer b.close()
+            let _ = b.step(1000)
+            let them = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move them)
+            let ok = std.bytes.Bytes.new()
+            ok.push_str("OK 1234\r\n")
+            let _ = std.sys.Net.send_from(them, ok, 0)?
+            let _ = b.step(1000)
+            // More than a socket holds.
+            for _ in 0..2000 {
+                let _ = b.connection.call(dbus.Call { to: "a.b", path: "/", interface: "a.b", member: "C", body: [.Str(std.text.repeat("x", len))] })?
+                let _ = b.flush(1000)
+                if b.fd < 0 || !first && !b.connection.output().is_empty() { break }
+            }
+            assert (b.fd < 0) == first
+            let _ = b.flush(1000 + BUS_TIMEOUT)
+            assert b.fd < 0
+        }
+    }
+}
+
+test "a bus that isn't there is tried less and less often" {
+    provide { Native, TestTime, std.sys.Host } {
+        for address in [
+            "", "unix:path=/tmp/bolts-nothing-here", "unix:abstract=/tmp/x", "tcp:host=localhost,port=1", "unix:path=relative", "nonsense", "unix:path=/dev/null"
+            "unix:path=/${std.text.repeat("x", 200)}"
+        ] {
+            let b = Bus.new(address)
+            let now: u64 = 0
+            let tries: u64 = 0
+            while now < 600_000 && b.wake_at() < 600_000 {
+                now = b.wake_at()
+                let news = b.step(now)
+                assert news.events.is_empty() && !news.joined && b.fd < 0
+                tries += 1
+            }
+            assert tries <= 16
+            b.close()
+        }
+    }
+}
+
+test "waiting costs next to nothing" {
+    provide { Native, TestTime, std.sys.Host } {
+        let d = TestDaemon.start()?
+        defer d.stop()
+        let c = context(both(d))
+        defer c.close()
+        let t = TestLock {}
+        let peers: Vec<TestPeer> = [d.join()?, d.join()?]
+        peers[0].power(50.0)?
+        peers[1].play(TEST_PLAYER, "x")?
+        assert t.run(mut c, mut peers, 5000, { s => s.battery is .Some(_) && s.players.len() == 1 && s.players[0].name == "Test Player" })
+        let _ = t.run(mut c, mut peers, 200, { _s => false })
+        let rounds: u64 = 0
+        let until = test_now() + 1000
+        while test_now() < until {
+            let wait = c.wait_ms(t.now(), 1000)
+            let _ = poll_fds(c.waits(t.now()), std.num.min(wait, 1000).to_i32())
+            t.step(mut c)
+            rounds += 1
+        }
+        assert rounds <= 3
+    }
+}
+
+test "a bus that lies about names" {
+    provide { Native, std.sys.Host } {
+        let c = dbus.Connection.new()
+        let p = PlayerWatch {}
+        p.start(mut c, 0)
+        let long = std.text.repeat("1", 200)
+        for owner in ["", ":", "x", ":1", ":1.2\n", ":1.$long", "org.a.b", ":1.2\"}"] {
+            p.found(mut c, 0, TEST_PLAYER, owner)
+            assert p.tracked.is_empty()
+        }
+        let names = dbus.strs(["$MPRIS_NAME.", "$MPRIS_NAME.a\n", "$MPRIS_NAME.playerctld", MPRIS_NAME, "$MPRIS_NAME.${std.text.repeat("a", 100_000)}", "$MPRIS_NAME.."])
+        p.listed(mut c, 0, names)
+        assert p.finding.is_empty()
+        p.listed(mut c, 0, .Int32(1))
+        p.found(mut c, 0, TEST_PLAYER, ":1.2")
+        assert p.tracked.len() == 1
+    }
+}
+
+priv const TWO_LAYOUTS: str = """
+xkb_keymap {
+    xkb_keycodes { minimum = 8; maximum = 255; <AC01> = 38; <CAPS> = 66; };
+    xkb_types {
+        type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+    };
+    xkb_compatibility { interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods,clearLocks); }; };
+    xkb_symbols {
+        name[group1] = "English (US)";
+        name[group2] = "German";
+        key <AC01> { symbols[Group1] = [ a ], symbols[Group2] = [ b ] };
+        key <CAPS> { [ Caps_Lock ] };
+        modifier_map Lock { <CAPS> };
+    };
+};
+"""
+
+test "keyboard layout and caps lock" {
+    provide { xkb.Native } {
+        let k = xkb.State.from_string(TWO_LAYOUTS)?
+        defer k.close()
+        assert Keyboard.read(k) == Keyboard { layout: "English (US)", index: 0, count: 2 }
+        // Lock is modifier 2.
+        k.update_mask(0, 0, 2, 1)
+        let now = Keyboard.read(k)
+        assert now == Keyboard { layout: "German", index: 1, count: 2, caps_lock: true }
+        // Whatever number the compositor says, it is a layout that exists.
+        k.update_mask(0, 0, 0, 4_000_000_000)
+        assert Keyboard.read(k).index < 2
+        let s = kit.LockState { user: "", clock_hm: "", entered_dots: 0, width: 1, height: 1, theme: bolts.settings.Theme.default() }
+        now.fill(mut s)
+        assert (s.keyboard_layout, s.keyboard_layout_index, s.keyboard_layout_count, s.caps_lock) == ("German", 1, 2, true)
+    }
+}
