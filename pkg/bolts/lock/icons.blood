@@ -1,0 +1,342 @@
+/// The icons of `bolts.lock.kit`, drawn as triangles: no font and no file, sharp at every size.
+///
+/// An icon is a few closed outlines on a grid of 24 by 24. The renderer doesn't smooth the edges of
+/// triangles, so each outline is drawn as a fringe of one pixel that fades out, around a solid
+/// inside. No two triangles overlap: a translucent icon has the same alpha everywhere.
+namespace bolts.lock
+
+/// Side of the grid that the icons are designed on.
+priv const GRID: f32 = 24.0
+/// Half the width of the fringe can't be more than this on the grid. Every part of every icon is at
+/// least 2 wide, so that something solid is left between two fringes.
+priv const MAX_FEATHER: f32 = 0.75
+priv const MAX_ARC_STEPS: u64 = 24
+
+@derive(Copy)
+priv struct Dot { x: f32, y: f32 }
+
+/// The outlines of one icon. The inside is at the right hand of each, so holes run the other way.
+priv struct Outline {
+    loops: Vec<Vec<Dot>> = []
+    holes: Vec<Vec<Dot>> = []
+    /// Pixels per unit of the grid, which decides how many corners a curve gets.
+    unit_px: f32
+}
+
+/// Draws `icon` into the middle of `at`. `unit` is how many logical pixels a real one has.
+fn push_icon(mut tris: Vec<ui.engine.TriInst>, icon: kit.LockIcon, at: ui.Rect, unit: f32, ink: ui.Color, clip_ix: u32, flags: u32, band: u32) {
+    let side = std.f32.min(at.w, at.h)
+    let (left, top) = (at.x + (at.w - side) * 0.5, at.y + (at.h - side) * 0.5)
+    let k = side / GRID
+    let feather = std.f32.min(0.5 * unit / k, MAX_FEATHER)
+    for t in icon_mesh(icon, k / unit, feather) {
+        let c = [if t.solid[i] { ink } else { ink.with_alpha(0.0) } for i in 0..3u64]
+        let d = t.at
+        tris.push(ui.engine.tri_inst(
+            left + d[0].x * k, top + d[0].y * k, left + d[1].x * k, top + d[1].y * k, left + d[2].x * k, top + d[2].y * k
+            c[0], c[1], c[2], 1.0, clip_ix, flags
+        ).with_band(band))
+    }
+}
+
+/// A triangle on the grid. Corners that aren't solid are fully transparent.
+@derive(Copy)
+priv struct MeshTri { at: [Dot; 3], solid: [bool; 3] }
+
+priv fn icon_mesh(icon: kit.LockIcon, unit_px: f32, feather: f32) -> Vec<MeshTri> {
+    let o = outline(icon, unit_px)
+    let out: Vec<MeshTri> = []
+    let inner = Outline { unit_px }
+    for l in o.loops { inner.loops.push(fringe(l, feather, mut out)) }
+    for h in o.holes { inner.holes.push(fringe(h, feather, mut out)) }
+    fill(inner, mut out)
+    out
+}
+
+/// Adds the fringe along one outline, and returns the outline of the solid part.
+priv fn fringe(line: [Dot], feather: f32, mut out: Vec<MeshTri>) -> Vec<Dot> {
+    let n = line.len()
+    let inner: Vec<Dot> = Vec.with_capacity(n)
+    let outer: Vec<Dot> = Vec.with_capacity(n)
+    for i in 0..n {
+        let (a, b, c) = (line[(i + n - 1) % n], line[i], line[(i + 1) % n])
+        let (p, q) = (normal(a, b), normal(b, c))
+        // Moves both edges by `feather`. At a very sharp corner that would go far, so it stops.
+        let by = feather / std.f32.max(1.0 + p.x * q.x + p.y * q.y, 0.3)
+        let (mx, my) = ((p.x + q.x) * by, (p.y + q.y) * by)
+        inner.push(Dot { x: b.x + mx, y: b.y + my })
+        outer.push(Dot { x: b.x - mx, y: b.y - my })
+    }
+    for i in 0..n {
+        let j = (i + 1) % n
+        out.push(MeshTri { at: [outer[i], outer[j], inner[j]], solid: [false, false, true] })
+        out.push(MeshTri { at: [outer[i], inner[j], inner[i]], solid: [false, true, true] })
+    }
+    inner
+}
+
+/// Points into the icon, with a length of 1.
+priv fn normal(a: Dot, b: Dot) -> Dot {
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let len = std.f32.max(std.f32.sqrt(dx * dx + dy * dy), 1.0e-6)
+    Dot { x: -dy / len, y: dx / len }
+}
+
+/// Twice the area of a triangle, positive if it runs clockwise on the screen.
+priv fn cross(a: Dot, b: Dot, c: Dot) -> f32 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+/// Cuts what is inside the outlines into triangles, by cutting off one corner after the other.
+priv fn fill(o: Outline, mut out: Vec<MeshTri>) {
+    for i in 0..o.loops.len() {
+        // Only an icon's first outline has holes.
+        let ring = if i == 0 { with_holes(o.loops[0], o.holes) } else { o.loops[i].clone() }
+        while ring.len() >= 3 {
+            let n = ring.len()
+            let ear: u64 = 0
+            for e in 0..n {
+                if is_ear(ring, e) { ear = e; break }
+            }
+            let (a, b, c) = (ring[(ear + n - 1) % n], ring[ear], ring[(ear + 1) % n])
+            if cross(a, b, c) > 0.0 { out.push(MeshTri { at: [a, b, c], solid: [true, true, true] }) }
+            let _ = ring.remove(ear) catch { std.NotFound { .. } => return }
+        }
+    }
+}
+
+/// Whether the corner at `e` can be cut off without touching another part of the outline.
+priv fn is_ear(ring: [Dot], e: u64) -> bool {
+    let n = ring.len()
+    let (a, b, c) = (ring[(e + n - 1) % n], ring[e], ring[(e + 1) % n])
+    if cross(a, b, c) <= 0.0 { return false }
+    for p in ring {
+        if same(p, a) || same(p, b) || same(p, c) { continue }
+        if cross(a, b, p) >= 0.0 && cross(b, c, p) >= 0.0 && cross(c, a, p) >= 0.0 { return false }
+    }
+    true
+}
+
+priv fn same(a: Dot, b: Dot) -> bool { a.x == b.x && a.y == b.y }
+
+/// One outline that goes into each hole and back out the same way.
+priv fn with_holes(outer: [Dot], holes: Vec<Vec<Dot>>) -> Vec<Dot> {
+    let ring = outer.to_vec()
+    let left: Vec<Vec<Dot>> = holes.clone()
+    while left.len() > 0 {
+        // From right to left, so that a hole's rightmost point sees the outline.
+        let (which, start) = (0u64, 0u64)
+        for h in 0..left.len() {
+            for i in 0..left[h].len() {
+                if left[h][i].x > left[which][start].x { which = h; start = i }
+            }
+        }
+        let from = left[which][start]
+        let best: Option<u64> = .None
+        let best_d = std.f32.INFINITY
+        for v in 0..ring.len() {
+            let to = ring[v]
+            let d = (to.x - from.x) * (to.x - from.x) + (to.y - from.y) * (to.y - from.y)
+            // Not straight up or down: that could run along the hole's own side.
+            if d < best_d && to.x > from.x && opens_to(ring, v, from) && !crosses(ring, from, to) { best = .Some(v); best_d = d }
+        }
+        let .Some(at) = best else { return ring }
+        let hole = left.remove(which) catch { std.NotFound { .. } => return ring }
+        let next: Vec<Dot> = Vec.with_capacity(ring.len() + hole.len() + 2)
+        for i in 0..at + 1 { next.push(ring[i]) }
+        for i in 0..hole.len() + 1 { next.push(hole[(start + i) % hole.len()]) }
+        for i in at..ring.len() { next.push(ring[i]) }
+        ring = move next
+    }
+    ring
+}
+
+/// Whether the inside at corner `v` is on the side of `p`. Where two holes hang on the same corner,
+/// the outline comes by more than once, and only one of those times is the right one.
+priv fn opens_to(ring: [Dot], v: u64, p: Dot) -> bool {
+    let n = ring.len()
+    let (a, b, c) = (ring[(v + n - 1) % n], ring[v], ring[(v + 1) % n])
+    let (after, before) = (cross(a, b, p) > 0.0, cross(b, c, p) > 0.0)
+    if cross(a, b, c) > 0.0 { after && before } else { after || before }
+}
+
+/// Whether the line from `a` to `b` crosses an outline somewhere else than at its own ends.
+priv fn crosses(ring: [Dot], a: Dot, b: Dot) -> bool {
+    for i in 0..ring.len() {
+        let (p, q) = (ring[i], ring[(i + 1) % ring.len()])
+        if same(p, b) || same(q, b) { continue }
+        if (cross(a, b, p) > 0.0) != (cross(a, b, q) > 0.0) && (cross(p, q, a) > 0.0) != (cross(p, q, b) > 0.0) { return true }
+    }
+    false
+}
+
+priv fn Outline.steps(o: Outline, r: f32, degrees: f32) -> u64 {
+    // Keeps the corners within a quarter of a pixel of the circle.
+    let quarter = std.f32.ceil(1.2 * std.f32.sqrt(std.f32.min(r * o.unit_px, 1.0e4)))
+    let steps = std.f32.ceil(quarter * std.f32.abs(degrees) / 90.0)
+    std.num.clamp(steps.to_u64(), 2, MAX_ARC_STEPS * 4)
+}
+
+/// Adds a part of a circle. 0 degrees is right, 90 is down.
+priv fn Outline.arc(o: Outline, mut line: Vec<Dot>, x: f32, y: f32, r: f32, from: f32, to: f32) {
+    let n = o.steps(r, to - from)
+    for i in 0..n + 1 {
+        let angle = (from + (to - from) * i.to_f32() / n.to_f32()) * std.f32.PI / 180.0
+        line.push(Dot { x: x + r * std.f32.cos(angle), y: y + r * std.f32.sin(angle) })
+    }
+}
+
+/// A rectangle with one radius for its upper and one for its lower corners.
+priv fn Outline.block(o: Outline, x0: f32, y0: f32, x1: f32, y1: f32, top: f32, bottom: f32) -> Vec<Dot> {
+    let line: Vec<Dot> = []
+    if top > 0.0 {
+        o.arc(mut line, x0 + top, y0 + top, top, 180.0, 270.0)
+        o.arc(mut line, x1 - top, y0 + top, top, 270.0, 360.0)
+    } else {
+        line.push(Dot { x: x0, y: y0 })
+        line.push(Dot { x: x1, y: y0 })
+    }
+    if bottom > 0.0 {
+        o.arc(mut line, x1 - bottom, y1 - bottom, bottom, 0.0, 90.0)
+        o.arc(mut line, x0 + bottom, y1 - bottom, bottom, 90.0, 180.0)
+    } else {
+        line.push(Dot { x: x1, y: y1 })
+        line.push(Dot { x: x0, y: y1 })
+    }
+    line
+}
+
+/// A circle. The last point isn't the first one again.
+priv fn Outline.disc(o: Outline, x: f32, y: f32, r: f32) -> Vec<Dot> {
+    let line: Vec<Dot> = []
+    let n = o.steps(r, 360.0)
+    for i in 0..n {
+        let angle = 2.0 * std.f32.PI * i.to_f32() / n.to_f32()
+        line.push(Dot { x: x + r * std.f32.cos(angle), y: y + r * std.f32.sin(angle) })
+    }
+    line
+}
+
+/// A triangle whose corners are rounded, starting `cut` away from each.
+priv fn Outline.soft(o: Outline, corners: [Dot; 3], cut: f32) -> Vec<Dot> {
+    let line: Vec<Dot> = []
+    let n = o.steps(cut, 120.0)
+    for i in 0..3u64 {
+        let (a, b, c) = (corners[(i + 2) % 3], corners[i], corners[(i + 1) % 3])
+        let (p, q) = (towards(b, a, cut), towards(b, c, cut))
+        for s in 0..n + 1 {
+            let t = s.to_f32() / n.to_f32()
+            let u = 1.0 - t
+            line.push(Dot { x: u * u * p.x + 2.0 * u * t * b.x + t * t * q.x, y: u * u * p.y + 2.0 * u * t * b.y + t * t * q.y })
+        }
+    }
+    line
+}
+
+priv fn towards(from: Dot, to: Dot, by: f32) -> Dot {
+    let (dx, dy) = (to.x - from.x, to.y - from.y)
+    let k = by / std.f32.sqrt(dx * dx + dy * dy)
+    Dot { x: from.x + dx * k, y: from.y + dy * k }
+}
+
+priv fn mirrored(line: [Dot]) -> Vec<Dot> {
+    let out: Vec<Dot> = []
+    for i in 0..line.len() {
+        let d = line[line.len() - 1 - i]
+        out.push(Dot { x: GRID - d.x, y: d.y })
+    }
+    out
+}
+
+priv fn Outline.hole(mut o: Outline, line: [Dot]) {
+    let back = line.to_vec()
+    back.reverse()
+    o.holes.push(move back)
+}
+
+/// The case of a battery, with its contact at the right.
+priv fn Outline.battery_case(o: Outline) -> Vec<Dot> {
+    let line: Vec<Dot> = []
+    o.arc(mut line, 4.0, 8.0, 2.5, 180.0, 270.0)
+    o.arc(mut line, 17.5, 8.0, 2.5, 270.0, 360.0)
+    for (x, y) in [(20.0f32, 9.8f32), (22.5, 9.8), (22.5, 14.2), (20.0, 14.2)] { line.push(Dot { x, y }) }
+    o.arc(mut line, 17.5, 16.0, 2.5, 0.0, 90.0)
+    o.arc(mut line, 4.0, 16.0, 2.5, 90.0, 180.0)
+    line
+}
+
+priv fn outline(icon: kit.LockIcon, unit_px: f32) -> Outline {
+    let o = Outline { unit_px }
+    match icon {
+        .Lock => {
+            let line: Vec<Dot> = [Dot { x: 6.8, y: 10.0 }]
+            o.arc(mut line, 12.0, 7.4, 5.2, 180.0, 360.0)
+            line.push(Dot { x: 17.2, y: 10.0 })
+            o.arc(mut line, 18.2, 12.3, 2.3, 270.0, 360.0)
+            o.arc(mut line, 18.2, 19.7, 2.3, 0.0, 90.0)
+            o.arc(mut line, 5.8, 19.7, 2.3, 90.0, 180.0)
+            o.arc(mut line, 5.8, 12.3, 2.3, 180.0, 270.0)
+            o.loops.push(move line)
+            let shackle: Vec<Dot> = []
+            o.arc(mut shackle, 12.0, 7.4, 2.9, 180.0, 360.0)
+            // Not level with the shoulders at 10, because three points in a row make a bad triangle.
+            shackle.push(Dot { x: 14.9, y: 10.5 })
+            shackle.push(Dot { x: 9.1, y: 10.5 })
+            o.hole(shackle)
+            o.hole(o.disc(12.0, 16.0, 1.9))
+        }
+        .Play => o.loops.push(o.soft([Dot { x: 6.0, y: 3.0 }, Dot { x: 21.0, y: 12.0 }, Dot { x: 6.0, y: 21.0 }], 2.6))
+        .Pause => {
+            o.loops.push(o.block(5.5, 4.0, 10.0, 20.0, 1.0, 1.0))
+            o.loops.push(o.block(14.0, 4.0, 18.5, 20.0, 1.0, 1.0))
+        }
+        .Next | .Previous => {
+            let arrow = o.soft([Dot { x: 4.0, y: 4.0 }, Dot { x: 16.5, y: 12.0 }, Dot { x: 4.0, y: 20.0 }], 2.6)
+            let bar = o.block(17.0, 4.5, 20.0, 19.5, 1.0, 1.0)
+            if icon == .Next {
+                o.loops.push(move arrow)
+                o.loops.push(move bar)
+            } else {
+                o.loops.push(mirrored(arrow))
+                o.loops.push(mirrored(bar))
+            }
+        }
+        .Music => {
+            // Down each stem, around its head, and back up to the beam.
+            let line: Vec<Dot> = [Dot { x: 7.6, y: 5.4 }, Dot { x: 20.5, y: 2.6 }]
+            o.arc(mut line, 17.0, 16.5, 3.5, 0.0, 291.0)
+            line.push(Dot { x: 18.254, y: 7.3 })
+            line.push(Dot { x: 10.0, y: 9.1 })
+            o.arc(mut line, 6.5, 18.5, 3.5, 0.0, 288.0)
+            o.loops.push(move line)
+        }
+        .Battery | .BatteryLow => {
+            o.loops.push(o.battery_case())
+            o.hole(o.block(3.7, 7.7, 17.8, 16.3, 0.0, 0.0))
+            let full = if icon == .Battery { 15.6f32 } else { 8.6 }
+            o.loops.push(o.block(5.9, 9.9, full, 14.1, 0.0, 0.0))
+        }
+        .BatteryCharging => {
+            o.loops.push(o.battery_case())
+            let bolt: Vec<Dot> = []
+            for (x, y) in [(12.4f32, 8.3f32), (12.0, 11.0), (15.2, 11.0), (9.1, 15.7), (9.5, 13.0), (6.3, 13.0)] { bolt.push(Dot { x, y }) }
+            o.hole(bolt)
+        }
+        .Keyboard => {
+            o.loops.push(o.block(1.5, 5.0, 22.5, 19.0, 2.5, 2.5))
+            for i in 0..4u64 {
+                let x = 4.0 + i.to_f32() * 4.6
+                o.hole(o.block(x, 7.6, x + 2.2, 9.9, 0.0, 0.0))
+            }
+            o.hole(o.block(6.5, 13.8, 17.5, 16.1, 0.0, 0.0))
+        }
+        .User => {
+            o.loops.push(o.disc(12.0, 7.2, 4.6))
+            o.loops.push(o.block(3.5, 14.0, 20.5, 21.5, 6.2, 1.0))
+        }
+        .Warning => {
+            o.loops.push(o.soft([Dot { x: 12.0, y: 0.8 }, Dot { x: 23.6, y: 21.8 }, Dot { x: 0.4, y: 21.8 }], 2.4))
+            o.hole(o.block(10.9, 8.0, 13.1, 14.2, 0.0, 0.0))
+            o.hole(o.block(10.9, 16.4, 13.1, 18.6, 0.0, 0.0))
+        }
+    }
+    o
+}

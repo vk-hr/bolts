@@ -323,10 +323,6 @@ pub fn CustomLock.draw(mut c: CustomLock, state: kit.LockState) -> Option<Vec<ki
         c.disable("a frame of the custom lock is malformed or breaks a limit of bolts.lock.kit")
         return .None
     }
-    if !can_render(answer.cmds) {
-        c.disable("the custom lock draws images, icons or clips, which are not supported yet")
-        return .None
-    }
     .Some(std.mem.take(mut answer.cmds))
 }
 

@@ -720,7 +720,13 @@ priv fn draw_frame(view: View, user: str, theme: bolts.settings.Theme, s: Output
             height: s.size.height
             theme: theme.clone()
         }
-        if custom.draw(state) is .Some(cmds) { return render_custom(cmds, theme, s.size) }
+        if custom.draw(state) is .Some(cmds) {
+            let frame = try { render_custom(cmds, theme, s.size, s.scale, Faces.system(theme), SentImages.new())? }
+            match move frame {
+                .Ok(f) => return f
+                .Err(e) => custom.disable("a frame ${e.reason()}")
+            }
+        }
     }
     render_frame(view, theme, s.size)
 }
