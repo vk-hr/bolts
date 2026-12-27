@@ -8,7 +8,9 @@ pub const MAX_VISIBLE_BULLETS: u64 = 32
 /// Font face slot registered when `theme.font` is set.
 pub const THEME_FACE: u8 = ui.FACE_USER
 
+priv const ALIGN_LEFT: u8 = 0
 priv const ALIGN_CENTER: u8 = 1
+priv const ALIGN_RIGHT: u8 = 2
 
 /// Visual status shown below the password field.
 @derive(Eq, Show, Copy)
@@ -126,7 +128,19 @@ pub fn render_frame(view: View, theme: bolts.settings.Theme, size: bolts.gfx.Siz
     Frame { buffers: move b, text: text.view_of().to_vec() }
 }
 
-/// Turns the commands of a custom lock screen into a frame.
+/// Whether [[render_custom]] can draw all of `cmds`. If not, the built-in screen has to be drawn: a
+/// custom one without its icons or clips could hide what the user needs to see.
+pub fn can_render(cmds: [kit.Cmd]) -> bool {
+    for cmd in cmds {
+        match cmd {
+            .Fill { .. } | .Rect { .. } | .Text { .. } | .Box { .. } => {}
+            .Image { .. } | .Icon { .. } | .PushClip { .. } | .PopClip => return false
+        }
+    }
+    true
+}
+
+/// Turns the commands of a custom lock screen into a frame. Only for what [[can_render]] accepts.
 pub fn render_custom(cmds: [kit.Cmd], theme: bolts.settings.Theme, size: bolts.gfx.Size) -> Frame {
     let b = ui.engine.FrameBuffers.empty()
     let text = std.bytes.Bytes.new()
@@ -151,21 +165,54 @@ pub fn render_custom(cmds: [kit.Cmd], theme: bolts.settings.Theme, size: bolts.g
                 let rect = ui.Rect.new(x, y, cw, ch)
                 push_quad(mut b, rect, cr, 0.0, ui.Color.srgb(r, g, blue, a.to_f32() / 255.0), ui.Color.clear(), 0.0, 0.0, 0.0)
             }
-            .Text { x, y, w: rw, h: rh, size: pt, text: content, r, g, b: blue, a } => {
+            .Box { x, y, w: rw, h: rh, radius, r, g, b: blue, a, border_w, br, bg, bb, ba, shadow_blur, shadow_dy, shadow_alpha } => {
+                push_quad(
+                    mut b
+                    ui.Rect.new(x, y, rw, rh)
+                    radius
+                    border_w
+                    ui.Color.srgb(r, g, blue, a.to_f32() / 255.0)
+                    ui.Color.srgb(br, bg, bb, ba.to_f32() / 255.0)
+                    shadow_blur
+                    shadow_dy
+                    shadow_alpha
+                )
+            }
+            .Image { .. } | .Icon { .. } | .PushClip { .. } | .PopClip => {}
+            .Text { x, y, w: rw, h: rh, size: pt, text: content, r, g, b: blue, a, align, weight } => {
                 if content.is_empty() || content.len() > kit.MAX_TEXT_BYTES { continue }
                 if text.len() + content.len() > kit.MAX_TOTAL_TEXT_BYTES { continue }
                 if !(x >= -kit.MAX_COORD && x <= kit.MAX_COORD && y >= -kit.MAX_COORD && y <= kit.MAX_COORD) { continue }
                 let cw = clamp_finite(rw, 1.0, kit.MAX_COORD)
                 let ch = clamp_finite(rh, 1.0, kit.MAX_COORD)
                 let cpt = clamp_finite(pt, kit.MIN_FONT_SIZE, kit.MAX_FONT_SIZE)
-                let rect = ui.Rect.new(x, y, cw, ch)
+                // In a taller box the renderer would wrap the text, and start it at the top left.
+                let line_h = std.f32.min(ch, cpt * 2.0)
+                let rect = ui.Rect.new(x, y + (ch - line_h) * 0.5, cw, line_h)
                 let off = text.len().to_u32()
                 text.push_str(content)
-                b.runs.push(ui.engine.text_run(rect, ui.Rect.new(0.0, 0.0, w, h), off, content.len().to_u32(), cpt, face, ALIGN_CENTER, r, g, blue, a))
+                b.runs.push(ui.engine.text_run(rect, ui.Rect.new(0.0, 0.0, w, h), off, content.len().to_u32(), cpt, face_of(weight, face), align_of(align), r, g, blue, a))
             }
         }
     }
     Frame { buffers: move b, text: text.view_of().to_vec() }
+}
+
+/// Bold and monospaced text use the built-in fonts, since only one face of `theme.font` is loaded.
+priv fn face_of(weight: kit.TextWeight, regular: u8) -> u8 {
+    match weight {
+        .Regular => regular
+        .Bold => ui.FACE_BOLD
+        .Mono => ui.FACE_MONO
+    }
+}
+
+priv fn align_of(align: kit.TextAlign) -> u8 {
+    match align {
+        .Left => ALIGN_LEFT
+        .Center => ALIGN_CENTER
+        .Right => ALIGN_RIGHT
+    }
 }
 
 priv fn clamp_finite(v: f32, lo: f32, hi: f32) -> f32 {
