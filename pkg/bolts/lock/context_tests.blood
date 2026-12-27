@@ -435,8 +435,6 @@ test "a flood is slowed down, then cut off, and memory stays small" {
         assert c.loader.last.to_u64() <= (test_now() - started + t.skip) / COVER_PAUSE + 2
         // The test's own buffers are in there too. ASan, which reserves terabytes, keeps what was freed.
         assert grown < 65_536 || reserved_kb()? > 1_000_000_000
-        // It isn't tried again for a minute.
-        assert c.session.wake_at() > t.now() + BUS_RETRY_MAX - 2000
     }
 }
 
@@ -532,6 +530,42 @@ test "what isn't a bus is dropped" {
             assert slowest < STEP_WALL
             b.close()
         }
+    }
+}
+
+test "a bus that sends without end is left alone for a minute" {
+    provide { Native, std.sys.Host } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "fake")?
+        defer folder.close_quiet()
+        let listener = std.sys.Unix.listen("${folder.path()}/bus", 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        let b = Bus.new("unix:path=${folder.path()}/bus")
+        defer b.close()
+        let now: u64 = 1000
+        let _ = b.step(now)
+        let them = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move them)
+        let hello = std.bytes.Bytes.new()
+        hello.push_str("OK 1234\r\n")
+        hello.push_bytes((dbus.Message { kind: .Return, serial: 1, reply_to: 1, sender: BUS_NAME, body: [.Str(":1.1")] }).encode(.Little)?)
+        let _ = std.sys.Net.send_from(them, hello, 0)?
+        assert b.step(now).joined && b.is_joined()
+        let signal = (dbus.Message { kind: .Signal, serial: 2, sender: ":1.2", path: "/", interface: "a.b", member: "C", body: [.Str(std.text.repeat("x", 16_000))] }).encode(.Little)?
+        let windows: u64 = 0
+        while b.fd >= 0 {
+            let read: u64 = 0
+            // It reads only so much, and then doesn't even look.
+            while b.fd >= 0 && b.wait(now).fd >= 0 {
+                let _ = std.sys.Net.send_from(them, signal, 0)?
+                read += b.step(now).events.len() * signal.len()
+            }
+            assert read <= BUS_WINDOW_BYTES + signal.len()
+            windows += 1
+            assert windows <= BUS_FULL_WINDOWS.to_u64()
+            if b.fd >= 0 { assert b.wake_at() == now + 1000; now += 1000 }
+        }
+        assert windows == BUS_FULL_WINDOWS.to_u64()
+        assert b.wake_at() == now + BUS_RETRY_MAX
     }
 }
 

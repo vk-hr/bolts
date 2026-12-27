@@ -89,7 +89,7 @@ fn Bus.step(mut b: Bus, now: u64) -> BusNews needs { Native } {
     }
     if now < b.quiet_until { return news }
     b.quiet_until = 0
-    if now - b.window >= BUS_WINDOW {
+    if now.saturating_sub(b.window) >= BUS_WINDOW {
         if b.window_bytes < BUS_WINDOW_BYTES { b.full_windows = 0 }
         b.window = now
         b.window_bytes = 0
@@ -111,13 +111,10 @@ fn Bus.step(mut b: Bus, now: u64) -> BusNews needs { Native } {
         if b.window_bytes >= BUS_WINDOW_BYTES {
             b.quiet_until = b.window + BUS_WINDOW
             b.full_windows += 1
-            if b.full_windows >= BUS_FULL_WINDOWS {
-                b.pause = BUS_RETRY_MAX
-                over = true
-            }
+            if b.full_windows >= BUS_FULL_WINDOWS { over = true }
         }
     }
-    if !b.joined && now - b.since >= BUS_TIMEOUT { over = true }
+    if !b.joined && now.saturating_sub(b.since) >= BUS_TIMEOUT { over = true }
     if over {
         b.drop(now)
         return BusNews { lost: was_joined }
@@ -134,7 +131,7 @@ fn Bus.flush(mut b: Bus, now: u64) -> bool needs { Native } {
     if n > 0 { b.connection.sent(n.to_u64()) }
     if n > 0 || b.stalled == 0 { b.stalled = std.num.max(now, 1) }
     if n > 0 && n.to_u64() == waiting { b.stalled = 0; return true }
-    if n < 0 || now - std.num.min(b.stalled, now) >= BUS_TIMEOUT || b.connection.output().len() > BUS_WAITING {
+    if n < 0 || now.saturating_sub(b.stalled) >= BUS_TIMEOUT || b.connection.output().len() > BUS_WAITING {
         let was_joined = b.joined
         b.drop(now)
         return !was_joined
@@ -147,8 +144,10 @@ fn Bus.drop(mut b: Bus, now: u64) needs { Native } {
     close_fd(b.fd)
     b.fd = -1
     b.connection = dbus.Connection.new()
+    // During a flood, answers can be late too, and then the connection ends for that reason.
+    if b.full_windows > 0 { b.pause = BUS_RETRY_MAX }
     // One that worked for a while may come back soon.
-    if b.joined && now - b.since >= BUS_RETRY_MAX && b.full_windows < BUS_FULL_WINDOWS { b.pause = BUS_RETRY }
+    else if b.joined && now.saturating_sub(b.since) >= BUS_RETRY_MAX { b.pause = BUS_RETRY }
     b.joined = false
     b.stalled = 0
     b.quiet_until = 0

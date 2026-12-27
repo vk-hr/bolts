@@ -7,8 +7,10 @@
 ///    process that gets a copy of our memory, so no password may be in there yet.
 /// 2. Nothing more until the lock is confirmed and drawn.
 /// 3. From then on, once in each round, after PAM, drawing and all Wayland events: [[Context.step]].
-///    If it returns true, put [[Context.take_pictures]] where the renderer finds them, and draw.
-/// 4. When filling in a `LockState`: [[Context.fill]] and [[Keyboard.fill]].
+///    If it returns true, draw.
+/// 4. Before each frame, whatever it is drawn for: put [[Context.take_pictures]] where the renderer
+///    finds them, and then fill in the `LockState` with [[Context.fill]] and [[Keyboard.fill]]. In
+///    another order, a player could be shown with the cover of the one before.
 /// 5. Wait for [[Context.waits]] too, and no longer than [[Context.wait_ms]].
 /// 6. [[Context.close]] after unlocking.
 ///
@@ -238,7 +240,7 @@ priv fn Context.step_pictures(mut c: Context, now: u64) needs { Native } {
                 c.changed = true
             }
             .Cover { place, since } => {
-                c.covers_at = now + std.num.max(COVER_PAUSE, (now - since) * COVER_REST)
+                c.covers_at = now + std.num.max(COVER_PAUSE, now.saturating_sub(since) * COVER_REST)
                 if !c.stale {
                     let had = c.covers[place].there
                     c.covers[place].there = pixels.is_some()
@@ -310,8 +312,8 @@ pub fn Context.media(mut c: Context, player_id: str, action: kit.MediaAction, no
     // The bus doesn't read. This would happen much later.
     if !c.session.connection.output().is_empty() { return false }
     if !c.shown_players.any({ p => p.id == player_id }) { return false }
-    c.actions.retain { at => now - at < ACTION_WINDOW }
-    if c.actions.len() >= ACTION_MOST || !c.actions.is_empty() && now - c.actions[c.actions.len() - 1] < ACTION_GAP { return false }
+    c.actions.retain { at => now.saturating_sub(at) < ACTION_WINDOW }
+    if c.actions.len() >= ACTION_MOST || !c.actions.is_empty() && now.saturating_sub(c.actions[c.actions.len() - 1]) < ACTION_GAP { return false }
     if !c.players.act(mut c.session.connection, player_id, action) { return false }
     c.actions.push(now)
     if !c.session.flush(now) { c.players = PlayerWatch {} }
