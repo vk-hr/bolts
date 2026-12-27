@@ -102,6 +102,45 @@ test "whatever a custom lock does wrong, the built-in screen shows the same dots
     }
 }
 
+test "the example of the documentation draws everything, and its buttons are where they are drawn" {
+    provide { Native, bolts.gfx.Native, TestEnv, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-example-")?
+        defer { let _ = try { tmp.close()? } }
+        let size = bolts.gfx.Size { width: 1280, height: 800 }
+        let r = open_test(size, bolts.gfx.Scale {})?
+        defer r.close()
+        let theme = bolts.settings.Theme { font: .Some("DejaVu Sans"), ..bolts.settings.Theme.default() }
+        let sent = SentImages.new()
+        assert sent.update(sample_images(), mut r)
+        let custom = open_custom(tmp.path(), std.sys.Fs.read("tests/lock/lock.blood")?.to_str()?)?
+        defer custom.close()
+        assert custom.is_ready()
+
+        let view = View { time_text: "12:34", user: "alice", bullet_count: 5, keyboard: Keyboard { layout: "German", index: 1, count: 2, caps_lock: true } }
+        let bare = state_of(view, theme)
+        bare.width = size.width
+        bare.height = size.height
+        let full = bare.clone()
+        full.battery = .Some(kit.LockBattery { percent: 7, charge: .Discharging })
+        full.background_image = BG_IMAGE_ID
+        full.avatar_image = AVATAR_SLOT
+        full.images = [kit.LockImage { name: "logo", slot: FIRST_SETTINGS_SLOT, width: 50, height: 100 }]
+        full.media_controls = true
+        full.players = [kit.LockPlayer {
+            id: ":1.1", name: "a", playback: .Playing, title: "Title", artist: "Artist", cover_image: FIRST_COVER_SLOT
+            can_play: true, can_next: true, can_previous: true
+        }]
+        full.hover = .Some(kit.LockHover { player_id: ":1.1", action: .Next })
+        for (state, images, buttons) in [(bare, 0u64, 0u64), (full, 4, 3)] {
+            let (frame, zones) = draw_frame(view, state.clone(), bolts.gfx.Scale {}, Faces.system(theme), sent, mut custom)
+            assert custom.is_ready() && frame.buffers.images.len() == images && zones.len() == buttons
+            std.sys.Fs.make_dir_all("out/lock")?
+            std.sys.Fs.write("out/lock/example-$buttons.png", image.png_encode(shot(mut r, frame, size)?)?)?
+            for z in zones { std.sys.Stdio.eprintln("${z.action}: ${z.x + z.w * 0.5}, ${z.y + z.h * 0.5}") }
+        }
+    }
+}
+
 extern service TestPrctl {
     priv fn prctl(what: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl"
 }

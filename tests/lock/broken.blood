@@ -1,0 +1,23 @@
+/// A lock screen that works until three characters are typed, and then does what the first picture in
+/// the settings is named after.
+namespace lock
+
+pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
+    let screen = bolts.lock.kit.LockRect.screen(state)
+    if state.images.is_empty() {
+        v.fill(255, 0, 255, 255)
+        return
+    }
+    v.fill(0, 0, 255, 255)
+    if state.entered_dots < 3 { return }
+    match state.images[0].name {
+        // Nothing is ever in this slot.
+        "slot" => v.image(screen, 39)
+        "size" => v.rect(0.0, 0.0, -5.0, 1.0e30, 0.0, 255, 255, 255, 255)
+        "zone" => v.media_zone(screen, "org.mpris.MediaPlayer2.nobody", .Next)
+        "clip" => v.push_clip(screen)
+        "crash" => { assert state.width == 12345 }
+        "hang" => { let n: u64 = 0; while state.width != 12345 { n += 1 } }
+        _ => {}
+    }
+}

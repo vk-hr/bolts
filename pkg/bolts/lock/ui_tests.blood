@@ -153,7 +153,7 @@ priv fn everything() -> kit.LockView {
     v
 }
 
-priv fn sample_images() -> Images {
+fn sample_images() -> Images {
     let images = Images.new()
     assert images.put(BG_IMAGE_ID, quarters(320, 100))
     assert images.put(AVATAR_SLOT, quarters(100, 100))
