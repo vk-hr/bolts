@@ -1,0 +1,198 @@
+/// Turns the clips of a custom lock screen into the one rounded rectangle that the renderer takes
+/// for each thing it draws.
+namespace bolts.lock
+
+/// A rounded rectangle that hides what is outside of it. Radii are clockwise from the top left.
+/// They can be larger than the rectangle, which then only has a part of that corner.
+@derive(Copy)
+struct ClipShape { x0: f32, y0: f32, x1: f32, y1: f32, radii: [f32; 4] }
+
+/// What is left of the screen.
+@derive(Copy)
+enum ClipArea {
+    Everything
+    Nothing
+    Shape { shape: ClipShape }
+}
+
+fn ClipShape.new(r: ui.Rect, radius: f32) -> ClipShape {
+    let c = std.f32.min(radius, std.f32.min(r.w, r.h) * 0.5)
+    ClipShape { x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h, radii: [c, c, c, c] }
+}
+
+fn ClipShape.rect(c: ClipShape) -> ui.Rect { ui.Rect.new(c.x0, c.y0, c.x1 - c.x0, c.y1 - c.y0) }
+
+/// Corner `k`, and the directions from there into the shape.
+priv fn ClipShape.corner(c: ClipShape, k: u64) -> (f32, f32, f32, f32) {
+    match k {
+        0 => (c.x0, c.y0, 1.0, 1.0)
+        1 => (c.x1, c.y0, -1.0, 1.0)
+        2 => (c.x1, c.y1, -1.0, -1.0)
+        _ => (c.x0, c.y1, 1.0, -1.0)
+    }
+}
+
+/// How far a point is outside, or inside if negative. The renderer's shader computes the same.
+priv fn ClipShape.distance(c: ClipShape, x: f32, y: f32) -> f32 {
+    let d = std.f32.max(std.f32.max(c.x0 - x, x - c.x1), std.f32.max(c.y0 - y, y - c.y1))
+    for k in 0..4u64 {
+        let r = c.radii[k]
+        let (cx, cy, sx, sy) = c.corner(k)
+        let (dx, dy) = (r - (x - cx) * sx, r - (y - cy) * sy)
+        if dx > 0.0 && dy > 0.0 { d = std.f32.max(d, std.f32.sqrt(dx * dx + dy * dy) - r) }
+    }
+    d
+}
+
+priv fn outside(all: [ClipShape], x: f32, y: f32) -> f32 {
+    let d = -std.f32.INFINITY
+    for c in all { d = std.f32.max(d, c.distance(x, y)) }
+    d
+}
+
+/// What all of these clips leave together. The renderer only knows rounded rectangles, so this is
+/// `.None` if none comes within `tolerance` of the right shape.
+fn clip_together(all: [ClipShape], tolerance: f32) -> Option<ClipArea> {
+    if all.len() == 0 { return .Some(.Everything) }
+    let s = ClipShape { radii: [0.0, 0.0, 0.0, 0.0], ..all[0] }
+    for c in all {
+        s.x0 = std.f32.max(s.x0, c.x0)
+        s.y0 = std.f32.max(s.y0, c.y0)
+        s.x1 = std.f32.min(s.x1, c.x1)
+        s.y1 = std.f32.min(s.y1, c.y1)
+    }
+    if !(s.x1 > s.x0 && s.y1 > s.y0) { return .Some(.Nothing) }
+    // Clips that have all four corners inside of them change nothing more.
+    let cuts: Vec<ClipShape> = [s]
+    for c in all {
+        if c.distance(s.x0, s.y0) > 0.0 || c.distance(s.x1, s.y0) > 0.0 || c.distance(s.x1, s.y1) > 0.0 || c.distance(s.x0, s.y1) > 0.0 { cuts.push(c) }
+    }
+    if cuts.len() == 1 { return .Some(.Shape { shape: s }) }
+    for k in 0..4u64 { s.radii[k] = best_radius(cuts, s, k) }
+    if s.error(cuts) <= tolerance { return .Some(.Shape { shape: s }) }
+    // Rounded corners can miss each other where their rectangles overlap.
+    if deepest(cuts, s) >= -0.5 * tolerance { return .Some(.Nothing) }
+    .None
+}
+
+/// The radius for one corner that comes closest.
+priv fn best_radius(all: [ClipShape], s: ClipShape, k: u64) -> f32 {
+    let (x, y, sx, sy) = s.corner(k)
+    if outside(all, x, y) <= 0.0 { return 0.0 }
+    let best: f32 = 0.0
+    let least = s.corner_error(all, k, 0.0)
+    for c in all {
+        let (cx, cy, _, _) = c.corner(k)
+        if std.f32.abs(cx - x) < 0.01 && std.f32.abs(cy - y) < 0.01 {
+            let e = s.corner_error(all, k, c.radii[k])
+            if e < least { best = c.radii[k]; least = e }
+        }
+    }
+    // The circle that is right halfway around the corner.
+    let (lo, hi) = (0.0f32, std.f32.min(s.x1 - s.x0, s.y1 - s.y0) * 0.5)
+    if outside(all, x + hi * sx, y + hi * sy) > 0.0 { return best }
+    for _ in 0..20 {
+        let mid = (lo + hi) * 0.5
+        if outside(all, x + mid * sx, y + mid * sy) > 0.0 { lo = mid } else { hi = mid }
+    }
+    let fitted = hi / 0.292_893_2
+    if s.corner_error(all, k, fitted) < least { fitted } else { best }
+}
+
+/// How far corner `k` is off with radius `r`.
+priv fn ClipShape.corner_error(s: ClipShape, all: [ClipShape], k: u64, r: f32) -> f32 {
+    let (x, y, sx, sy) = s.corner(k)
+    let worst: f32 = 0.0
+    for i in 0..17u64 {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() * std.f32.PI / 32.0)
+        let (dx, dy) = (r * (1.0 - cos), r * (1.0 - sin))
+        if dx <= s.x1 - s.x0 && dy <= s.y1 - s.y0 {
+            worst = std.f32.max(worst, std.f32.abs(outside(all, x + dx * sx, y + dy * sy)))
+        }
+    }
+    worst
+}
+
+/// How far the edge of `s` is from that of all clips together.
+priv fn ClipShape.error(s: ClipShape, all: [ClipShape]) -> f32 {
+    let worst: f32 = 0.0
+    for k in 0..4u64 { worst = std.f32.max(worst, s.corner_error(all, k, s.radii[k])) }
+    for i in 0..65u64 {
+        let t = i.to_f32() / 64.0
+        let (x, y) = (s.x0 + (s.x1 - s.x0) * t, s.y0 + (s.y1 - s.y0) * t)
+        for (px, py) in [(x, s.y0), (x, s.y1), (s.x0, y), (s.x1, y)] {
+            // Only what the corners leave of the sides.
+            if s.distance(px, py) <= 0.0 { worst = std.f32.max(worst, outside(all, px, py)) }
+        }
+    }
+    worst
+}
+
+/// How deep inside of all clips one can get. The distance has no other low points than its lowest,
+/// so a search that halves both directions finds it.
+priv fn deepest(all: [ClipShape], s: ClipShape) -> f32 {
+    let (lo, hi) = (s.x0, s.x1)
+    for _ in 0..24 {
+        let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0)
+        if deepest_at(all, s, a) < deepest_at(all, s, b) { hi = b } else { lo = a }
+    }
+    deepest_at(all, s, (lo + hi) * 0.5)
+}
+
+priv fn deepest_at(all: [ClipShape], s: ClipShape, x: f32) -> f32 {
+    let (lo, hi) = (s.y0, s.y1)
+    for _ in 0..24 {
+        let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0)
+        if outside(all, x, a) < outside(all, x, b) { hi = b } else { lo = a }
+    }
+    outside(all, x, (lo + hi) * 0.5)
+}
+
+/// Whether the renderer clips a line of text in `box` wrongly: it moves a rounded corner to where
+/// the box begins, and hides too much there.
+priv fn ClipShape.bends(c: ClipShape, box: ClipShape) -> bool {
+    for k in 0..4u64 {
+        let r = c.radii[k]
+        let (cx, cy, sx, sy) = c.corner(k)
+        let (bx, by, _, _) = box.corner(k)
+        let (dx, dy) = (std.f32.max((bx - cx) * sx, 0.0), std.f32.max((by - cy) * sy, 0.0))
+        if (dx > 0.0 || dy > 0.0) && dx < r && dy < r && (r - dx) * (r - dx) + (r - dy) * (r - dy) > r * r { return true }
+    }
+    false
+}
+
+/// The clips to draw a line of text with, once for each. Together they show what `c` leaves of
+/// `box`. Mostly that is `c` itself; where [[ClipShape.bends]] says no, rectangles on whole pixels.
+fn ClipShape.for_text(c: ClipShape, box: ClipShape, scale: f32) -> Vec<ClipShape> {
+    if !c.bends(box) { return [c] }
+    let out: Vec<ClipShape> = []
+    let (top, bottom) = (std.f32.max(c.y0, box.y0), std.f32.min(c.y1, box.y1))
+    // The renderer drops text whose clip isn't higher than half a logical pixel.
+    let step = std.f32.floor(0.5 * scale) + 1.0
+    let y = std.f32.floor(top * scale)
+    while y < bottom * scale {
+        let middle = (y + step * 0.5) / scale
+        let (x0, x1) = (c.x0, c.x1)
+        for k in 0..4u64 {
+            let r = c.radii[k]
+            let (cx, cy, sx, sy) = c.corner(k)
+            let dy = r - (middle - cy) * sy
+            if dy > 0.0 {
+                let reach = r - std.f32.sqrt(std.f32.max(r * r - dy * dy, 0.0))
+                if sx > 0.0 { x0 = std.f32.max(x0, cx + reach) } else { x1 = std.f32.min(x1, cx - reach) }
+            }
+        }
+        x0 = std.f32.max(std.f32.round(x0 * scale) / scale, box.x0)
+        x1 = std.f32.min(std.f32.round(x1 * scale) / scale, box.x1)
+        let (from, to) = (std.f32.max(y / scale, top), std.f32.min((y + step) / scale, bottom))
+        y += step
+        if x1 - x0 <= 0.5 || to <= from { continue }
+        let last = out.len()
+        if last > 0 && out[last - 1].x0 == x0 && out[last - 1].x1 == x1 {
+            out[last - 1].y1 = to
+        } else {
+            out.push(ClipShape { x0, y0: from, x1, y1: to, radii: [0.0, 0.0, 0.0, 0.0] })
+        }
+    }
+    out
+}

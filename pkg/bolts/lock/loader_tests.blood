@@ -1,0 +1,184 @@
+/// Files that a player may point to, and what becomes of the processes that read them.
+namespace bolts.lock
+
+priv const PICTURES: str = "pkg/bolts/pictures/testdata"
+
+fn test_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+fn test_nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+/// Runs a line in the shell, and returns what it prints.
+fn test_shell(line: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    // Only the standard error is captured.
+    let out = std.sys.run_argvs([["sh", "-c", "exec 3>&2 2>/dev/null >&3; $line"]], 1)?
+    out[0].stderr.trim()
+}
+
+fn test_picture(path: str, limit_ms: u32 = 5000, max_file: u64 = 4_194_304) -> PictureRequest {
+    PictureRequest { path: path.clone(), side: 128, max_file, limit_ms }
+}
+
+/// Loads one, and waits for it as a main loop would.
+fn Loader.test_load(mut l: Loader, r: PictureRequest) -> LoaderNews needs { Native, std.sys.Clock } {
+    if !l.ask(r, test_now()) { return .Failed }
+    loop {
+        let news = l.answer(test_now())
+        if !(news is .Waiting) { return news }
+        let _ = poll_fds([l.wait()], 20)
+    }
+}
+
+/// A picture that takes a while to read.
+priv fn large_png(side: u32) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = Vec.zeroed_u8(side.to_u64() * side.to_u64() * 4)
+    let x: u32 = 1
+    for i in 0..pixels.len() {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+        pixels[i] = if i % 4 == 3 { 255 } else { (x >> 28).to_u8() }
+    }
+    image.png_encode(image.Image { w: side, h: side, pixels: move pixels })?
+}
+
+test "png and jpeg files are loaded and made smaller" {
+    provide { Native, std.sys.Host } {
+        let l = Loader.start()
+        defer l.close()
+        let .Loaded { pixels } = l.test_load(test_picture("$PICTURES/halves.png")) else { fail std.NotFound {} }
+        assert (pixels.width, pixels.height, pixels.rgba.len()) == (8, 4, 128)
+        assert pixels.rgba[0..4] == [255, 0, 0, 255]
+        for name in ["wide.jpg", "wide-progressive.jpg"] {
+            let .Loaded { pixels: jpeg } = l.test_load(test_picture("$PICTURES/$name")) else { fail std.NotFound {} }
+            assert (jpeg.width, jpeg.height) == (128, 64)
+        }
+    }
+}
+
+test "everything else is refused, and the next picture still works" {
+    provide { Native, std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "pics")?
+        defer tmp.close_quiet()
+        let at = tmp.path()
+        let _ = test_shell("cd $at && mkfifo pipe && ln -s /dev/zero zero && ln -s /proc/self/fd/0 stdin && ln -s loop loop && : > empty && mkdir dir && printf '\\211PNG\\r\\n\\032\\n' > short.png && head -c 5000000 /dev/zero > big && chmod 000 short.png")?
+        std.sys.write_text("$at/a.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"/>")?
+        std.sys.write_text("$at/a.png", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"/>")?
+        std.sys.write_text("$at/a.gif", "GIF89a")?
+        let png = std.sys.Fs.read("$PICTURES/halves.png")?
+        std.sys.Fs.write("$at/cut.png", png[..60].to_vec())?
+        let listener = std.sys.Unix.listen("$at/socket", 1)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let l = Loader.start()
+        defer l.close()
+        let started = test_now()
+        for path in [
+            "$at/missing", "$at/pipe", "$at/zero", "$at/stdin", "$at/loop", "$at/empty", "$at/dir", "$at/short.png", "$at/big", "$at/a.svg"
+            "$at/a.png", "$at/a.gif", "$at/cut.png", "$at/socket", "$PICTURES/claims-20000.png", "/dev/zero", "/dev/random", "/dev/tty"
+            "/proc/self/status", "/proc/kmsg", "/proc/self/mem", "/sys/power/state", "/", "", "relative", "a\0b", "/${std.text.repeat("a/", 3000)}"
+        ] {
+            if !(l.test_load(test_picture(path)) is .Failed) { fail std.sys.io(.Invalid, "loaded $path") }
+            assert l.works()
+        }
+        // Nothing waited for the pipe or a device.
+        assert test_now() - started < 5000
+        assert l.test_load(test_picture("$PICTURES/halves.png", 5000, 84)) is .Failed
+        assert l.test_load(test_picture("$PICTURES/halves.png")) is .Loaded { .. }
+    }
+}
+
+test "damaged pictures never hurt anyone but their own process" {
+    provide { Native, std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "pics")?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/x"
+        let l = Loader.start()
+        defer l.close()
+        let x: u32 = 7
+        for name in ["halves.png", "wide.jpg", "wide-progressive.jpg"] {
+            let whole = std.sys.Fs.read("$PICTURES/$name")?
+            for _ in 0..60 {
+                let bytes = whole.clone()
+                for _ in 0..4 {
+                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+                    bytes[3 + (x >> 8).to_u64() % (bytes.len() - 3)] = (x >> 3).to_u8()
+                }
+                std.sys.Fs.write(path, bytes)?
+                match l.test_load(test_picture(path)) {
+                    .Loaded { pixels } => assert pixels.width <= 128 && pixels.height <= 128 && pixels.rgba.len() == (pixels.width * pixels.height * 4).to_u64()
+                    .Failed | .Waiting => ()
+                }
+                assert l.works()
+            }
+        }
+    }
+}
+
+test "a slow picture is stopped, in a process that can do nothing but compute" {
+    provide { Native, std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "pics")?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/large.png"
+        std.sys.Fs.write(path, large_png(2048)?)?
+        let l = Loader.start()
+        defer l.close()
+        // The helper has nothing open but its socket and /dev/null.
+        test_nap(20)
+        assert test_shell("ls /proc/${l.pid}/fd | wc -l")? == "4"
+
+        assert l.ask(test_picture(path, 5000, 16_777_216), test_now())
+        // Look at the child while it decodes.
+        let children = "/proc/${l.pid}/task/${l.pid}/children"
+        let look = "read c rest < $children; if grep -q '^Seccomp:.*2' /proc/$$c/status; then ls /proc/$$c/fd | wc -l; grep NoNewPrivs /proc/$$c/status | cut -f2; exit; fi"
+        let seen = test_shell("for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do { $look; sleep 0.005; } 2>/dev/null; done; echo never")?
+        assert seen == "3\n1"
+        loop {
+            let news = l.answer(test_now())
+            if news is .Loaded { .. } { break }
+            assert news is .Waiting
+            test_nap(5)
+        }
+
+        let started = test_now()
+        assert l.test_load(test_picture(path, 10, 16_777_216)) is .Failed
+        assert test_now() - started < 3000
+        assert l.works() && l.test_load(test_picture("$PICTURES/halves.png")) is .Loaded { .. }
+    }
+}
+
+test "a dead or frozen helper ends pictures and nothing else" {
+    provide { Native, std.sys.Host } {
+        let dead = Loader.start()
+        defer dead.close()
+        let _ = test_shell("kill -KILL ${dead.pid}")?
+        assert dead.test_load(test_picture("$PICTURES/halves.png")) is .Failed
+        assert !dead.works() && !dead.ask(test_picture("$PICTURES/halves.png"), test_now())
+
+        let frozen = Loader.start()
+        defer frozen.close()
+        let pid = frozen.pid
+        let _ = test_shell("kill -STOP $pid")?
+        let now = test_now()
+        assert frozen.ask(test_picture("$PICTURES/halves.png", 1000), now)
+        assert frozen.answer(now + 1999) is .Waiting
+        assert frozen.answer(now + 2000) is .Failed
+        assert !frozen.works()
+        // It is gone, although it was frozen.
+        assert test_shell("[ -e /proc/$pid ] && echo there")? == ""
+    }
+}
+
+test "the helper ends with the lock screen" {
+    provide { Native, std.sys.Host } {
+        let l = Loader.start()
+        defer l.close()
+        let pid = l.pid
+        // As if the lock died: the socket closes, and nobody kills anything.
+        close_fd(l.socket)
+        l.socket = -1
+        for _ in 0..200 {
+            if test_shell("grep State /proc/$pid/status")?.contains("Z") { break }
+            test_nap(5)
+        }
+        assert test_shell("grep State /proc/$pid/status")?.contains("Z")
+        Native.loader_stop(-1, pid, l.address, l.size)
+    }
+}
