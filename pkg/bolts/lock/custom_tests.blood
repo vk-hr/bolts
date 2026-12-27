@@ -115,7 +115,7 @@ test "valid custom lock builds, draws expected pixels, and is cached" {
         let size = bolts.gfx.Size { width: 320, height: 200 }
         let r = bolts.gfx.Renderer.open(.Offscreen, size, bolts.gfx.Scale {}, false)?
         defer r.close()
-        let frame = render_custom(cmds, bolts.settings.Theme.default(), size)
+        let frame = plain_frame(cmds, size)?
         r.draw(frame.buffers, frame.text)?
         let px: Vec<u8> = [0 for _ in 0..size.width.to_u64() * size.height.to_u64() * 4]
         r.read_pixels(mut px)?

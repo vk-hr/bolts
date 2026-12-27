@@ -1,12 +1,12 @@
 /// Lock screen layout and GPU frame generation using `ui` and `bolts.settings`.
 namespace bolts.lock
 
-/// Image slot used for an optional `[lock].background` wallpaper.
-pub const BG_IMAGE_ID: u32 = 1
 /// Maximum number of masked bullet dots shown inside the password field.
 pub const MAX_VISIBLE_BULLETS: u64 = 32
 /// Font face slot registered when `theme.font` is set.
 pub const THEME_FACE: u8 = ui.FACE_USER
+priv const THEME_BOLD_FACE: u8 = ui.FACE_USER + 1
+priv const THEME_MONO_FACE: u8 = ui.FACE_USER + 2
 
 priv const ALIGN_LEFT: u8 = 0
 priv const ALIGN_CENTER: u8 = 1
@@ -128,84 +128,310 @@ pub fn render_frame(view: View, theme: bolts.settings.Theme, size: bolts.gfx.Siz
     Frame { buffers: move b, text: text.view_of().to_vec() }
 }
 
-/// Whether [[render_custom]] can draw all of `cmds`. If not, the built-in screen has to be drawn: a
-/// custom one without its icons or clips could hide what the user needs to see.
-pub fn can_render(cmds: [kit.Cmd]) -> bool {
-    for cmd in cmds {
-        match cmd {
-            .Fill { .. } | .Rect { .. } | .Text { .. } | .Box { .. } => {}
-            .Image { .. } | .Icon { .. } | .PushClip { .. } | .PopClip => return false
-        }
+/// The fonts for the text of a custom lock screen.
+@derive(Eq, Show, Copy)
+pub struct Faces { priv regular: u8, priv bold: u8, priv mono: u8 }
+
+/// Those that need no [[Faces.load]]: `theme.font` has to be registered as [[THEME_FACE]], and bold
+/// and monospaced text use the system's fonts.
+pub fn Faces.system(theme: bolts.settings.Theme) -> Faces {
+    Faces { regular: if theme.font is .Some(_) { THEME_FACE } else { ui.FACE_REGULAR }, bold: ui.FACE_BOLD, mono: ui.FACE_MONO }
+}
+
+/// Registers `theme.font` with a renderer that was just opened: also as [[THEME_FACE]], for the
+/// built-in screen, and in bold. For monospaced text it is `theme.font` itself if that has `mono` in
+/// its name, or the family that adds ` Mono` to it. What isn't installed falls back to the system's.
+pub fn Faces.load(mut r: bolts.gfx.Renderer, theme: bolts.settings.Theme) -> Faces needs { bolts.gfx.Native } {
+    let faces = Faces.system(theme)
+    let .Some(font) = theme.font else { return faces }
+    let _ = r.use_font(THEME_FACE, font, ui.FACE_REGULAR)
+    // One file has one weight.
+    if !font.contains("/") && r.use_font(THEME_BOLD_FACE, font, ui.FACE_BOLD) { faces.bold = THEME_BOLD_FACE }
+    if font.contains("Mono") || font.contains("mono") {
+        faces.mono = THEME_FACE
+    } else if !font.contains("/") && r.use_font(THEME_MONO_FACE, "$font Mono", ui.FACE_REGULAR) {
+        faces.mono = THEME_MONO_FACE
     }
+    faces
+}
+
+/// Why a frame of a custom lock screen can't be drawn as it is meant.
+@derive(Eq, Show, Copy)
+pub enum Undrawable {
+    /// It names an image slot that has no picture on this monitor.
+    EmptySlot { slot: u32 }
+    /// Rounded clips, or a clip and a rounded picture, cut each other to a shape that isn't a
+    /// rounded rectangle, not even within a pixel.
+    ClipShape
+    /// A character is larger than the renderer can draw on a monitor with this scale.
+    HugeText
+    /// There are more large characters than the renderer has room for in one frame.
+    TooMuchText
+    /// It covers the monitor too many times over.
+    TooMuchArea
+}
+
+/// The rest of a sentence that starts with `a frame`.
+pub fn Undrawable.reason(u: Undrawable) -> str {
+    match u {
+        .EmptySlot { slot } => "shows image slot $slot, which has no picture"
+        .ClipShape => "has rounded clips that cut each other to a shape that can't be drawn"
+        .HugeText => "has text that is too large for the scale of this monitor"
+        .TooMuchText => "has more large text than fits into one frame"
+        .TooMuchArea => "covers the monitor more than $MAX_LAYERS times over"
+    }
+}
+
+/// How often the things of one frame may cover the monitor, counting all of them. Drawing takes as
+/// long as it covers pixels, so this keeps a frame at 4K within a frame or two on a slow GPU.
+pub const MAX_LAYERS: u32 = 16
+
+/// Most glyphs in one frame, in the renderer.
+priv const MAX_GLYPHS: u64 = 32_768
+/// The renderer leaves out glyphs that are wider or higher, in real pixels.
+priv const MAX_GLYPH_PX: f32 = 256.0
+/// Side of the picture that holds each glyph of a frame once for each quarter of a pixel.
+priv const GLYPH_ATLAS: u32 = 2048
+
+/// The kinds of things to draw, in the order that the renderer draws them within a band.
+@derive(Eq, Copy)
+priv enum Kind { Quad, Triangle, Image, Glyph }
+
+priv fn Kind.rank(k: Kind) -> u8 {
+    match k { .Quad => 0, .Triangle => 1, .Image => 2, .Glyph => 3 }
+}
+
+/// Puts a frame together. The renderer sorts what it gets by kind, except that it draws one band
+/// after the other. So a new band begins wherever a command would otherwise come too early. It has
+/// 256 bands in each of two layers, which is one for every command.
+priv struct Painter {
+    b: ui.engine.FrameBuffers
+    text: std.bytes.Bytes
+    size: bolts.gfx.Size
+    /// Real pixels per logical one.
+    scale: f32
+    band: u32 = 0
+    last: Kind = .Quad
+    clips: Vec<ClipShape> = []
+    /// What each depth of `clips` leaves, from no clip at all.
+    areas: Vec<ClipArea> = [ClipArea.Everything]
+    glyphs: u64 = 0
+    /// Logical pixels that everything so far covers.
+    covered: f64 = 0.0
+}
+
+/// The band for the next command, and the flag for its layer.
+priv fn Painter.next(mut p: Painter, kind: Kind) -> (u32, u32) {
+    if kind.rank() < p.last.rank() { p.band += 1 }
+    p.last = kind
+    (p.band & ui.engine.MAX_DRAW_BAND, if p.band > ui.engine.MAX_DRAW_BAND { ui.engine.QUAD_OVERLAY } else { 0 })
+}
+
+priv fn Painter.tolerance(p: Painter) -> f32 { 1.0 / p.scale }
+
+/// Where the renderer finds a clip.
+priv fn Painter.slot(mut p: Painter, area: ClipArea) -> u32 {
+    let .Shape { shape } = area else { return ui.engine.NO_CLIP }
+    let r = shape.radii
+    p.b.clips.push(ui.engine.clip_rect_rounded(shape.rect(), r[0], r[1], r[2], r[3]))
+    (p.b.clips.len() - 1).to_u32()
+}
+
+/// Whether any of `r` can be seen. Counts what is drawn then, which is at most `most`.
+priv fn Painter.sees(mut p: Painter, r: ui.Rect, most: f32 = std.f32.INFINITY) -> bool fails { Undrawable } {
+    let area = p.area()
+    if area is .Nothing { return false }
+    let x = std.f32.min(r.x + r.w, p.size.width.to_f32()) - std.f32.max(r.x, 0.0)
+    let y = std.f32.min(r.y + r.h, p.size.height.to_f32()) - std.f32.max(r.y, 0.0)
+    if !(x > 0.0 && y > 0.0) { return false }
+    if area is .Shape { shape } {
+        if r.x >= shape.x1 || r.y >= shape.y1 || r.x + r.w <= shape.x0 || r.y + r.h <= shape.y0 { return false }
+    }
+    p.covered += std.f32.min(x * y, most).to_f64()
+    if p.covered > p.size.width.to_f64() * p.size.height.to_f64() * MAX_LAYERS.to_f64() { fail .TooMuchArea }
     true
 }
 
-/// Turns the commands of a custom lock screen into a frame. Only for what [[can_render]] accepts.
-pub fn render_custom(cmds: [kit.Cmd], theme: bolts.settings.Theme, size: bolts.gfx.Size) -> Frame {
-    let b = ui.engine.FrameBuffers.empty()
-    let text = std.bytes.Bytes.new()
-    let w = std.f32.max(size.width.to_f32(), 1.0)
-    let h = std.f32.max(size.height.to_f32(), 1.0)
-    let face = if theme.font is .Some(_) { THEME_FACE } else { ui.FACE_REGULAR }
+priv fn Painter.area(p: Painter) -> ClipArea { p.areas[p.areas.len() - 1] }
+
+/// Turns the commands of a custom lock screen into a frame, in their order. The commands have to
+/// come from [[kit.decode_output]]. `images` is what the renderer has, after [[SentImages.update]].
+///
+/// It fails if the renderer can't draw all of it, because a custom screen with something missing
+/// could hide what the user needs to see. Then the built-in screen has to be drawn.
+pub fn render_custom(
+    cmds: [kit.Cmd]
+    theme: bolts.settings.Theme
+    size: bolts.gfx.Size
+    scale: bolts.gfx.Scale
+    faces: Faces
+    images: SentImages
+) -> Frame fails { Undrawable } {
+    let p = Painter {
+        b: ui.engine.FrameBuffers.empty(), text: std.bytes.Bytes.new(), size
+        scale: std.f32.max(scale.in_120ths.to_f32() / 120.0, 0.25)
+    }
+    let screen = ui.Rect.new(0.0, 0.0, std.num.max(size.width, 1).to_f32(), std.num.max(size.height, 1).to_f32())
     // Start from an opaque backdrop, so that the desktop never shows through.
-    push_quad(mut b, ui.Rect.new(0.0, 0.0, w, h), 0.0, 0.0, color_of(theme.bg(), 1.0), ui.Color.clear(), 0.0, 0.0, 0.0)
-    let count: u64 = 0
+    push_quad(mut p.b, screen, 0.0, 0.0, color_of(theme.bg(), 1.0), ui.Color.clear(), 0.0, 0.0, 0.0)
     for cmd in cmds {
-        if count >= kit.MAX_COMMANDS { break }
-        count += 1
         match cmd {
-            .Fill { r, g, b: blue, a } => {
-                push_quad(mut b, ui.Rect.new(0.0, 0.0, w, h), 0.0, 0.0, ui.Color.srgb(r, g, blue, a.to_f32() / 255.0), ui.Color.clear(), 0.0, 0.0, 0.0)
+            .Fill { r, g, b, a } => p.quad(screen, 0.0, 0.0, ink(r, g, b, a), ui.Color.clear(), 0.0, 0.0, 0.0)?
+            .Rect { x, y, w, h, radius, r, g, b, a } => {
+                p.quad(ui.Rect.new(x, y, w, h), radius, 0.0, ink(r, g, b, a), ui.Color.clear(), 0.0, 0.0, 0.0)?
             }
-            .Rect { x, y, w: rw, h: rh, radius, r, g, b: blue, a } => {
-                if !(x >= -kit.MAX_COORD && x <= kit.MAX_COORD && y >= -kit.MAX_COORD && y <= kit.MAX_COORD) { continue }
-                let cw = clamp_finite(rw, 0.0, kit.MAX_COORD)
-                let ch = clamp_finite(rh, 0.0, kit.MAX_COORD)
-                let cr = clamp_finite(radius, 0.0, kit.MAX_COORD)
-                let rect = ui.Rect.new(x, y, cw, ch)
-                push_quad(mut b, rect, cr, 0.0, ui.Color.srgb(r, g, blue, a.to_f32() / 255.0), ui.Color.clear(), 0.0, 0.0, 0.0)
+            .Box { x, y, w, h, radius, r, g, b, a, border_w, br, bg, bb, ba, shadow_blur, shadow_dy, shadow_alpha } => {
+                p.quad(ui.Rect.new(x, y, w, h), radius, border_w, ink(r, g, b, a), ink(br, bg, bb, ba), shadow_blur, shadow_dy, shadow_alpha)?
             }
-            .Box { x, y, w: rw, h: rh, radius, r, g, b: blue, a, border_w, br, bg, bb, ba, shadow_blur, shadow_dy, shadow_alpha } => {
-                push_quad(
-                    mut b
-                    ui.Rect.new(x, y, rw, rh)
-                    radius
-                    border_w
-                    ui.Color.srgb(r, g, blue, a.to_f32() / 255.0)
-                    ui.Color.srgb(br, bg, bb, ba.to_f32() / 255.0)
-                    shadow_blur
-                    shadow_dy
-                    shadow_alpha
-                )
+            .Text { x, y, w, h, size: pt, text, r, g, b, a, align, weight } => {
+                let face = match weight { .Regular => faces.regular, .Bold => faces.bold, .Mono => faces.mono }
+                p.write(ui.Rect.new(x, y, w, h), text, pt, face, align_of(align), [r, g, b, a])?
             }
-            .Image { .. } | .Icon { .. } | .PushClip { .. } | .PopClip => {}
-            .Text { x, y, w: rw, h: rh, size: pt, text: content, r, g, b: blue, a, align, weight } => {
-                if content.is_empty() || content.len() > kit.MAX_TEXT_BYTES { continue }
-                if text.len() + content.len() > kit.MAX_TOTAL_TEXT_BYTES { continue }
-                if !(x >= -kit.MAX_COORD && x <= kit.MAX_COORD && y >= -kit.MAX_COORD && y <= kit.MAX_COORD) { continue }
-                let cw = clamp_finite(rw, 1.0, kit.MAX_COORD)
-                let ch = clamp_finite(rh, 1.0, kit.MAX_COORD)
-                let cpt = clamp_finite(pt, kit.MIN_FONT_SIZE, kit.MAX_FONT_SIZE)
-                // In a taller box the renderer would wrap the text, and start it at the top left.
-                let line_h = std.f32.min(ch, cpt * 2.0)
-                let rect = ui.Rect.new(x, y + (ch - line_h) * 0.5, cw, line_h)
-                let off = text.len().to_u32()
-                text.push_str(content)
-                b.runs.push(ui.engine.text_run(rect, ui.Rect.new(0.0, 0.0, w, h), off, content.len().to_u32(), cpt, face_of(weight, face), align_of(align), r, g, blue, a))
+            .Image { x, y, w, h, slot, fit, radius, alpha } => {
+                let .Some(picture) = images.size(slot) else { fail .EmptySlot { slot } }
+                p.image(ui.Rect.new(x, y, w, h), slot, picture, fit, radius, alpha)?
+            }
+            .Icon { x, y, w, h, icon, r, g, b, a } => {
+                let at = ui.Rect.new(x, y, w, h)
+                if !p.sees(at)? { continue }
+                let (band, layer) = p.next(.Triangle)
+                let clip = p.slot(p.area())
+                push_icon(mut p.b.tris, icon, at, 1.0 / p.scale, ink(r, g, b, a), clip, layer, band)
+            }
+            .PushClip { x, y, w, h, radius } => {
+                p.clips.push(ClipShape.new(ui.Rect.new(x, y, w, h), radius))
+                let .Some(area) = clip_together(p.clips, p.tolerance()) else { fail .ClipShape }
+                p.areas.push(area)
+            }
+            .PopClip => if p.clips.len() > 0 {
+                p.clips.truncate(p.clips.len() - 1)
+                p.areas.truncate(p.areas.len() - 1)
             }
         }
     }
-    Frame { buffers: move b, text: text.view_of().to_vec() }
+    check_glyphs(cmds, p.scale)?
+    let Painter { b, text, .. } = move p
+    Frame { buffers: move b, text: std.bytes.Bytes.into_vec(move text) }
 }
 
-/// Bold and monospaced text use the built-in fonts, since only one face of `theme.font` is loaded.
-priv fn face_of(weight: kit.TextWeight, regular: u8) -> u8 {
-    match weight {
-        .Regular => regular
-        .Bold => ui.FACE_BOLD
-        .Mono => ui.FACE_MONO
+priv fn Painter.quad(
+    mut p: Painter, rect: ui.Rect, radius: f32, border_w: f32, fill: ui.Color, border: ui.Color
+    shadow_blur: f32, shadow_dy: f32, shadow_alpha: f32
+) fails { Undrawable } {
+    // The renderer would draw a hairline.
+    if !(rect.w > 0.0 && rect.h > 0.0) { return }
+    // As far as the shader draws a shadow.
+    let reach = if shadow_blur > 0.0 && shadow_alpha > 0.0 { shadow_blur * 2.4 + std.f32.abs(shadow_dy) + 2.0 } else { 0.0 }
+    if !p.sees(ui.Rect.new(rect.x - reach, rect.y - reach, rect.w + 2.0 * reach, rect.h + 2.0 * reach))? { return }
+    let (band, layer) = p.next(.Quad)
+    // The renderer keeps radii in 16 bits, which are only exact while they are small.
+    let round = std.f32.min(radius, std.f32.min(rect.w, rect.h) * 0.5)
+    let clip = p.slot(p.area())
+    push_quad(mut p.b, rect, round, border_w, fill, border, shadow_blur, shadow_dy, shadow_alpha)
+    let last = p.b.quads.len() - 1
+    let q = p.b.quads[last]
+    q.flags = ui.engine.quad_flags_for_band(band, layer != 0)
+    p.b.quads[last] = q.with_clip_ix(clip)
+}
+
+priv fn Painter.image(
+    mut p: Painter, at: ui.Rect, slot: u32, picture: bolts.gfx.Size, fit: kit.ImageFit, radius: f32, alpha: u8
+) fails { Undrawable } {
+    let (rect, uv) = placed(at, picture, fit)
+    if !p.sees(rect)? { return }
+    let area = p.area()
+    if radius > 0.0 {
+        // Pictures have no corners of their own, so that takes a clip.
+        p.clips.push(ClipShape.new(rect, radius))
+        let .Some(cut) = clip_together(p.clips, p.tolerance()) else { fail .ClipShape }
+        p.clips.truncate(p.clips.len() - 1)
+        area = cut
+    }
+    if area is .Nothing { return }
+    let (band, layer) = p.next(.Image)
+    let clip = p.slot(area)
+    let flags = ui.engine.quad_flags_for_band(band, layer != 0)
+    let one = ui.engine.image_inst(rect, ui.Rect.zero(), ui.ImageId { raw: slot }, flags, alpha.to_f32() / 255.0)
+    one.uv = std.simd.f32x4.from_array(uv)
+    p.b.images.push(one.with_clip_ix(clip))
+}
+
+priv fn Painter.write(mut p: Painter, box: ui.Rect, content: str, size: f32, face: u8, align: u8, rgba: [u8; 4]) fails { Undrawable } {
+    if content.is_empty() { return }
+    let (w, h) = (std.f32.max(box.w, 1.0), std.f32.max(box.h, 1.0))
+    // In a taller box the renderer would wrap the text, and start it at the top left.
+    let line_h = std.f32.min(h, size * 2.0)
+    let rect = ui.Rect.new(box.x, box.y + (h - line_h) * 0.5, w, line_h)
+    if !p.sees(rect, content.len().to_f32() * size * size)? { return }
+    let clips: Vec<u32> = []
+    if p.area() is .Shape { shape } {
+        for part in shape.for_text(ClipShape.new(rect, 0.0), p.scale) { clips.push(p.slot(.Shape { shape: part })) }
+    } else {
+        clips.push(ui.engine.NO_CLIP)
+    }
+    p.glyphs += content.len() * clips.len()
+    if p.glyphs > MAX_GLYPHS { fail .TooMuchText }
+    let (band, layer) = p.next(.Glyph)
+    let flags = align | ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_BANDED | if layer != 0 { OVERLAY_RUN } else { 0 }
+    let off = p.text.len().to_u32()
+    p.text.push_str(content)
+    let run = ui.engine.text_run(rect, ui.Rect.zero(), off, content.len().to_u32(), size, face, flags, rgba[0], rgba[1], rgba[2], rgba[3])
+    for clip in clips {
+        run.clip = std.simd.f32x4.from_array([std.f32.from_bits(clip), std.f32.from_bits(band), 0.0, 0.0])
+        p.b.runs.push(run)
     }
 }
+
+/// In `TextRun.align`: draws in the second layer.
+priv const OVERLAY_RUN: u8 = 128
+
+/// The largest side of a character's box, in parts of the font size. A guess on the safe side.
+priv fn em_of(c: u32) -> f32 {
+    if c >= '0' && c <= ':' { 0.8 } else if c < 0x7f { 1.0 } else { 1.2 }
+}
+
+/// Makes sure that the renderer has room for every glyph, by placing boxes that are a little too
+/// large just as it does: in rows, from the top left.
+priv fn check_glyphs(cmds: [kit.Cmd], scale: f32) fails { Undrawable } {
+    // Font, size and character of each glyph, above its place in the frame.
+    let all: Vec<u64> = []
+    for cmd in cmds {
+        let .Text { size, text, weight, .. } = cmd else { continue }
+        let weight_at: u64 = match weight { .Regular => 0, .Bold => 1, .Mono => 2 }
+        for c in text.chars() {
+            if c <= ' ' { continue }
+            if size * scale * em_of(c) > MAX_GLYPH_PX { fail .HugeText }
+            if all.len() >= kit.MAX_TOTAL_TEXT_BYTES { fail .TooMuchText }
+            all.push((((weight_at << 13 | (size * 16.0).to_u64()) << 21 | c.to_u64()) << 13) | all.len())
+        }
+    }
+    let sides: Vec<(u32, u32)> = [(0, 0) for _ in 0..all.len()]
+    all.sort()
+    let times: u64 = 0
+    for i in 0..all.len() {
+        times = if i > 0 && all[i - 1] >> 13 == all[i] >> 13 { times + 1 } else { 0 }
+        let c = (all[i] >> 13 & 0x1f_ffff).to_u32()
+        let px = (all[i] >> 34 & 0x1fff).to_f32() / 16.0 * scale
+        let side = (std.f32.ceil(px * em_of(c)) + 1.0).to_u32()
+        // A glyph is there once for each quarter of a pixel, and a coloured one once in four parts.
+        let coloured = c >= 0x2300
+        if times < (if coloured { 1 } else { 4 }) { sides[all[i] & 0x1fff] = (if coloured { side * 4 } else { side }, side) }
+    }
+    let (x, y, row) = (1u32, 1u32, 0u32)
+    for (w, h) in sides {
+        if w == 0 { continue }
+        if x + w + 1 >= GLYPH_ATLAS {
+            x = 1
+            y += row + 1
+            row = 0
+        }
+        if x + w + 1 >= GLYPH_ATLAS || y + h + 1 >= GLYPH_ATLAS { fail .TooMuchText }
+        x += w + 1
+        row = std.num.max(row, h)
+    }
+}
+
+priv fn ink(r: u8, g: u8, b: u8, a: u8) -> ui.Color { ui.Color.srgb(r, g, b, a.to_f32() / 255.0) }
 
 priv fn align_of(align: kit.TextAlign) -> u8 {
     match align {
@@ -213,12 +439,6 @@ priv fn align_of(align: kit.TextAlign) -> u8 {
         .Center => ALIGN_CENTER
         .Right => ALIGN_RIGHT
     }
-}
-
-priv fn clamp_finite(v: f32, lo: f32, hi: f32) -> f32 {
-    if !(v >= lo) { return lo }
-    if v > hi { return hi }
-    v
 }
 
 priv fn color_of(c: bolts.settings.Color, alpha: f32) -> ui.Color {
