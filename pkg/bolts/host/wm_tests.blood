@@ -440,3 +440,21 @@ test "SwayLink.act sends validated toplevel commands over IPC socket" {
         assert reader.next() is .None
     }
 }
+
+test "niri's windows get their flags from Wayland, and fullscreen isn't toggled by accident" {
+    let s = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    s.toplevels = [
+        bolts.Toplevel { id: "niri:1", title: "a", app: "foot" }
+        bolts.Toplevel { id: "niri:2", title: "a", app: "foot" }
+    ]
+    let from: Vec<bolts.windows.WmToplevel> = [
+        bolts.windows.WmToplevel { id: "t1", title: "a", app: "foot" }
+        bolts.windows.WmToplevel { id: "t2", title: "a", app: "foot", maximized: true, fullscreen: true }
+    ]
+    assert add_window_flags(from, mut s)
+    assert !add_window_flags(from, mut s)
+    assert !s.toplevels[0].fullscreen && s.toplevels[1].fullscreen && s.toplevels[1].maximized
+    assert already_fullscreen(.SetToplevelFullscreen { id: "niri:2", fullscreen: true }, s.toplevels)
+    assert !already_fullscreen(.SetToplevelFullscreen { id: "niri:2", fullscreen: false }, s.toplevels)
+    assert !already_fullscreen(.SetToplevelFullscreen { id: "niri:1", fullscreen: true }, s.toplevels)
+}

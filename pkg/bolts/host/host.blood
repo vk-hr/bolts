@@ -297,7 +297,7 @@ fn wanted(surfaces: Vec<bolts.boundary.Surface>, problems: u64, s: bolts.State) 
             opacity: x.options.opacity
             pass_through: x.options.pass_through
             input_mask: .Some(same_input_mask(x.options))
-            blur: same_blur(x.options)
+            blur: same_blur(x)
             inhibit_shortcuts: x.options.inhibit_shortcuts
             focus_grab: x.options.focus_grab
             animating: x.animating
@@ -342,10 +342,27 @@ priv fn same_input_mask(o: bolts.SurfaceOptions) -> bolts.windows.InputMask {
     else { .Full }
 }
 
-priv fn same_blur(o: bolts.SurfaceOptions) -> bolts.windows.BlurMode {
-    if !o.blur { .Off }
-    else if o.blur_regions is .Some(rects) { .Regions(same_rects(rects)) }
-    else { .Full }
+priv fn same_blur(x: bolts.boundary.Surface) -> bolts.windows.BlurMode {
+    if !x.options.blur { return .Off }
+    if x.options.blur_regions is .Some(rects) { return .Regions(same_rects(rects)) }
+    match x.place {
+        .Panel { width, height, .. } | .Popup { width, height, .. } | .Overlay { width, height } => .Regions(rounded(width, height, bolts.boundary.CORNER))
+        _ => .Full
+    }
+}
+
+/// Rectangles that cover a surface with round corners, and nothing outside of them.
+fn rounded(width: u32, height: u32, corner: u32) -> Vec<bolts.windows.Rect> {
+    let r = std.num.min(corner, std.num.min(width, height) / 2)
+    let out: Vec<bolts.windows.Rect> = [bolts.windows.Rect { x: 0, y: r.to_i32(), width, height: height - r * 2 }]
+    for y in 0..r {
+        // From the middle of the corner's circle to the outer edge of this row.
+        let up = (r - y).to_f32()
+        let in_ = r - std.f32.floor(std.f32.sqrt(std.f32.max((r * r).to_f32() - up * up, 0.0))).to_u32()
+        if in_ * 2 >= width { continue }
+        for row in [y, height - 1 - y] { out.push(bolts.windows.Rect { x: in_.to_i32(), y: row.to_i32(), width: width - in_ * 2, height: 1 }) }
+    }
+    out
 }
 
 priv fn same_keyboard(k: bolts.boundary.KeyboardFocus) -> bolts.windows.KeyboardInteractivity {

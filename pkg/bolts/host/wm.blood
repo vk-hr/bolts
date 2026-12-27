@@ -422,7 +422,8 @@ fn WmLink.act(mut w: WmLink, action: bolts.Action, state_toplevels: Vec<bolts.To
     }
     if w.niri.take() is .Some(l) {
         let handled = false
-        if bolts.services.niri_request(action) is .Some(request) {
+        if already_fullscreen(action, state_toplevels) { handled = true }
+        else if bolts.services.niri_request(action) is .Some(request) {
             l.ask(request)
             handled = true
         }
@@ -458,6 +459,7 @@ fn WmLink.act(mut w: WmLink, action: bolts.Action, state_toplevels: Vec<bolts.To
 /// action fallback.
 fn WmLink.sync_wayland(w: WmLink, mut windows: bolts.windows.Windows, mut s: bolts.State) -> bool {
     let _ = windows.wm_changed()
+    if w.kind == .Niri { return add_window_flags(windows.wm_toplevels(), mut s) }
     if w.kind != .Wayland { return false }
     let changed = false
     if windows.has_wm_workspaces() {
@@ -476,6 +478,30 @@ fn WmLink.sync_layout(w: WmLink, keyboard: bolts.windows.Keyboard, mut s: bolts.
     if s.keyboard_layout == layout { return false }
     s.keyboard_layout = layout
     true
+}
+
+/// Whether nothing is left to do. niri's request for fullscreen toggles it.
+fn already_fullscreen(action: bolts.Action, toplevels: Vec<bolts.Toplevel>) -> bool {
+    let .SetToplevelFullscreen { id: wanted, fullscreen } = action else { return false }
+    toplevels.any({ t => t.id == wanted && t.fullscreen == fullscreen })
+}
+
+/// niri only says over Wayland whether a window is maximized or fullscreen. Of windows with the same
+/// program and title, those in the same place of both lists belong together.
+fn add_window_flags(from: Vec<bolts.windows.WmToplevel>, mut s: bolts.State) -> bool {
+    let changed = false
+    let used: Vec<str> = []
+    for t in mut s.toplevels {
+        for w in from {
+            if used.contains(w.id) || cut_wm_text(w.app) != t.app || cut_wm_text(w.title) != t.title { continue }
+            used.push(w.id.clone())
+            if t.maximized != w.maximized || t.fullscreen != w.fullscreen { changed = true }
+            t.maximized = w.maximized
+            t.fullscreen = w.fullscreen
+            break
+        }
+    }
+    changed
 }
 
 fn WmLink.close(mut w: WmLink) needs { Native } {
