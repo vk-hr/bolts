@@ -178,7 +178,7 @@ priv fn AudioLink.take_levels(mut a: AudioLink, mut state: bolts.State) -> bool 
 }
 
 priv fn AudioLink.close_meter(mut a: AudioLink) needs { pwmeter.Native } {
-    if a.meter.take() is .Some(m) { m.close() }
+    if a.meter.take() is .Some(m) { let it = m; it.close() }
     a.measured.clear()
 }
 
