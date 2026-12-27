@@ -67,5 +67,6 @@ click
 for _ in $(seq 30); do kill -0 "$bar_pid" 2>/dev/null || break; sleep 0.1; done
 wait "$bar_pid"; code=$?
 [ "$code" = 0 ] && echo "ok    closes after the second click" || { echo "FAIL  exit $code"; cat "$runtime/log"; exit 1; }
-[ -z "$(grep -vE '^(drew|shown|click)' "$runtime/log")" ] || { echo "FAIL  unexpected output:"; cat "$runtime/log"; exit 1; }
+# Mesa complains about each driver that this machine has no GPU for.
+[ -z "$(grep -vE '^(drew|shown|click|MESA: )' "$runtime/log")" ] || { echo "FAIL  unexpected output:"; cat "$runtime/log"; exit 1; }
 exit 0
