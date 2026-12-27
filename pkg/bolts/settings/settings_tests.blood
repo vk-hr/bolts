@@ -187,3 +187,48 @@ test "a line can be looked up" {
     assert bolts.settings.line_of(text, "theme", "font") == 1
     assert bolts.settings.line_of("= broken", "theme", "font") == 1
 }
+
+test "the lock screen and the greeter" {
+    let r = read("[services]\naudio_peaks = true\n[lock]\navatar = \"me.png\"\nshow_battery = false\nshow_media = false\nmedia_controls = false\n[lock.images]\nlogo = \"logo.png\"\ncat-2_b = \"/cat.png\"\n[greeter]\nbackground = \"login.png\"\ndefault_user = \"ada\"\ndefault_session = \"niri\"\nsessions_dir = \"/sessions\"")
+    assert problems(r) == []
+    assert r.services.audio_peaks
+    assert r.lock == bolts.settings.LockConfig {
+        avatar: .Some("me.png"), show_battery: false, show_media: false, media_controls: false
+        images: [("logo", "logo.png"), ("cat-2_b", "/cat.png")]
+    }
+    assert r.greeter == bolts.settings.GreeterConfig {
+        background: .Some("login.png"), default_user: .Some("ada"), default_session: .Some("niri"), sessions_dir: .Some("/sessions")
+    }
+}
+
+test "wrong values for the lock screen and the greeter leave the defaults" {
+    let r = read("[lock]\navatar = 1\nshow_media = \"no\"\nimages = 3\n[greeter]\nbackground = false\ndefault_user = \"\"\ndefault_session = 1\nsessions_dir = []\nx = 1")
+    assert problems(r) == [
+        "2:1 lock.avatar: must be the path of a file"
+        "3:1 lock.show_media: must be true or false"
+        "4:1 lock.images: must be a table"
+        "6:1 greeter.background: must be the path of a file"
+        "7:1 greeter.default_user: must be the name of a user"
+        "8:1 greeter.default_session: must be the name of a session"
+        "9:1 greeter.sessions_dir: must be the path of a folder"
+        "10:1 greeter.x: unknown setting"
+    ]
+    assert r.lock == bolts.settings.LockConfig {} && r.greeter == bolts.settings.GreeterConfig {}
+}
+
+test "images with a wrong name or path are left out, and so are those after the eighth" {
+    let longest = "a".repeat(32)
+    let r = read("[lock.images]\nLogo = \"x\"\n\"a b\" = \"x\"\n${longest}a = \"x\"\nnone = \"\"\n$longest = \"y\"")
+    let name = "the name must have 1 to 32 of a-z, 0-9, _ and -"
+    assert problems(r) == [
+        "2:1 lock.images.Logo: $name", "3:1 lock.images.\"a b\": $name", "4:1 lock.images.${longest}a: $name"
+        "5:1 lock.images.none: must be the path of a file"
+    ]
+    assert r.lock.images == [(longest, "y")]
+
+    let many = "[lock.images]\n"
+    for i in 0..10u64 { many.push("i$i = \"x\"\n") }
+    let r = read(many)
+    assert problems(r) == ["10:1 lock.images.i8: there can be at most 8 images"]
+    assert r.lock.images.len() == 8
+}
