@@ -214,7 +214,7 @@ pub fn on_io(mut my: State, move ev: bolts.IoEvent, mut cmds: bolts.Cmds<Msg>) {
 | `send_socket_client(id, client, data)`, `close_socket_client(id, client)` | Nothing |
 | `reply_ipc(id, json)`, `fail_ipc(id, message)` | Nothing. They answer an `.IpcCall` |
 
-- Everything ends when the config reloads or crashes, and nothing starts it again by itself. `on_io` gets `.Started` each time the config starts, which is the place for timers and programs that should always run.
+- Everything ends when the config reloads or crashes. `.Started` comes after every start, so ask for what you always need there.
 - `data` goes out as it is, so end lines with `\n`.
 - The input of a `stream` stays open until `close_stdin`. A program that would wait for its end needs that call.
 - Nothing waits for a slow reader. If more than 1 MiB waits for one, Bolts gives up on it: a client or socket is disconnected, and a program is ended with the code -1.

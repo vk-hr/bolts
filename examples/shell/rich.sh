@@ -30,6 +30,10 @@ rich() {
     [ $scale = 1.5 ] || try_widget calendar 10 60
     a_calendar $scale; try_widget monitor $((width - 90)) 40; a_monitor $scale; try_widget media 10 60; a_media $scale
   done
+  mark; edit 's/^        b.spacer()/        b.text(bolts.Label { text: "x", style: bolts.Style { font: .Some("no such font") } }); b.spacer()/'
+  expect "a font that isn't there is named" 'There is no font called no such font' 60
+  problem "also on the screen"; click 300 45; no_problem "until a click"
+  click 40 16; sleep 1.5; no_problem "and not again"
   grep -q 'wl_display#1.error' "$here/log" && fail "a protocol error"; ok "without a protocol error"
   grep -q 'ended with' "$here/log" && fail "the shell ended"; ok "all in one shell"
 }

@@ -21,6 +21,7 @@ pub fn update(mut _my: State, move _msg: Msg, mut _cmds: bolts.Cmds<Msg>) {}
 /// Answers.
 pub fn on_io(mut my: State, move ev: bolts.IoEvent, mut cmds: bolts.Cmds<Msg>) {
     match ev {
+        .Started => my.said.push("started")
         .Ipc { target: "setup", .. } => {
             cmds.listen_socket("door", "door")
             cmds.stream("cat", ["cat"])
@@ -98,6 +99,7 @@ talk() {
     until_true 5 none_left || fail "round $i left something: $(children) programs, $(ls "$here/bolts")"
   done
   wait "${pids[@]}"; ok "$i reloads end the programs, clients and calls, and remove the socket"
+  want=$((i + 1)); until_true 5 eval '[ "$(ctl call said | grep -o started | wc -l)" = "$want" ]' && ok "the config hears each time that it starts" || fail "$(ctl call said)"
   [ "$(shell_pid)" = "$shell" ] || fail "another shell"
   [ "$(descriptors)" -le "$before" ] && ok "without a descriptor more" || fail "$(descriptors) descriptors after $before"
 

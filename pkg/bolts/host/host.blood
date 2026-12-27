@@ -415,7 +415,9 @@ priv fn Host.heard(mut h: Host, answer: Result<bolts.boundary.Reply, bolts.libra
     match answer {
         .Ok(reply) => {
             for s in reply.surfaces { if s.redraw { h.redraw.push(s.id.clone()) } }
+            let told = h.told.clone()
             h.take(reply)
+            if h.told != told { for p in h.told { std.sys.Stdio.eprintln(p) } }
         }
         .Err(e) => h.crashed(e, fonts, mut windows)
     }
@@ -492,6 +494,7 @@ priv fn Host.replace(mut h: Host, path: str, fonts: bolts.gfx.Fonts, mut windows
     let cleared = h.previews.clear(mut h.services.pictures, mut h.state, mut windows)
     h.io.reset()
     h.io_cmds.clear()
+    h.io.events.push_back(.Started)
     h.ctl.fail_calls("the config was loaded again before it answered")
     h.path = path.clone()
     h.alive = true
@@ -509,8 +512,6 @@ priv fn Host.replace(mut h: Host, path: str, fonts: bolts.gfx.Fonts, mut windows
         else { ["These fields of `State` have another type now and were reset: ${std.text.join(s.reset, ", ")}"] })
     h.told = []
     h.problems.widgets = []
-    h.heard(try { h.library.input_at("", .Io { event: .Started }, std.sys.Clock.now())? }, fonts, mut windows)
-    for p in h.problems.widgets { std.sys.Stdio.eprintln(p) }
 }
 
 priv fn Host.report(mut h: Host, lines: Vec<str>) {

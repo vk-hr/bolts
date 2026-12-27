@@ -56,7 +56,8 @@ pub enum IoCmd {
 /// An asynchronous I/O result or custom IPC message delivered back to the config's `on_io` handler.
 @derive(Eq, Show, std.Json)
 pub enum IoEvent {
-    /// The config has just started, also after a change to it or a crash. The place to start timers.
+    /// The config was loaded, for the first time or again. What an earlier one started has ended, so
+    /// this is the place to start programs, timers and sockets.
     Started
     ExecDone { id: str, code: i32, stdout: str, stderr: str }
     StreamLine { id: str, line: str, stderr: bool }
