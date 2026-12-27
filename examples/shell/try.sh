@@ -10,7 +10,8 @@
 # Set SHOTS to a folder to keep screenshots, and LOGS to one to keep what Bolts and the compositors said.
 set -u
 cd "$(dirname "$0")/../.."
-work=$(mktemp -d)
+# The path of a socket has at most 107 bytes, and Hyprland uses up most of them.
+work=$(mktemp -d /tmp/try.XXXXXX)
 chmod 700 "$work"
 trap '[ -z "${LOGS:-}" ] || for d in "$work"/*/; do d=$(basename "$d"); cp "$work/$d/log" "$LOGS/$d.log"; cp "$work/$d/compositor.log" "$LOGS/$d-compositor.log"; done; rm -rf "$work"' EXIT
 if [ -n "${BOLTS:-}" ]; then
@@ -690,6 +691,10 @@ K
 . examples/shell/compositors.sh
 . examples/shell/quiet.sh
 . examples/shell/talk.sh
+
+# They share one shell, where the last function of a name wins.
+twice=$(grep -ohE '^[a-z_]+\(\)' examples/shell/*.sh | sort | uniq -d)
+[ -z "$twice" ] || { echo "defined twice: $twice"; exit 1; }
 
 parts=("$@")
 [ $# = 0 ] && parts=(use crashes popups popups_away ends monitors controls talk named greeter services switches quiet network wayland previews previews_old wayland_niri wayland_labwc layouts hyprland)

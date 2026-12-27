@@ -2,7 +2,7 @@
 # tests/vm-network.nix has the real one.
 
 # A config with a button at the left that writes the state to a file.
-telling() {
+quiet_config() {
   printf '#!/bin/sh\nprintf "%%s\\n" "$@" > %s/state.new; mv %s/state.new %s/state\n' "$here" "$here" "$here" > "$here/tell"; chmod +x "$here/tell"
   cat > "$config/shell/shell.blood" <<K
 namespace shell
@@ -23,12 +23,12 @@ state_has() { rm -f "$here/state"; click 25 16; until_true 1 test -s "$here/stat
 state() { until_true "${3:-5}" state_has "$2" && ok "$1" || fail "$1: no '$2' in: $(cut -c 1-3000 "$here/state")"; }
 state_lacks() { ! state_has "$1" && [ -s "$here/state" ]; }
 
-# Where toasts are. The panel of `telling` has the accent colour too.
+# Where toasts are. The panel of `quiet_config` has the accent colour too.
 corner() { echo 420 33 $((width - 420)) 300; }
 # Do not disturb, and answers from a notification.
 quiet() {
   local width fx fy; in_services
-  telling; switch true false; start; bar "a config with toasts" 45; until_true 5 owned org.freedesktop.Notifications || fail "no name"
+  quiet_config; switch true false; start; bar "a config with toasts" 45; until_true 5 owned org.freedesktop.Notifications || fail "no name"
   state "it starts without do not disturb" '^loud'
   "$programs/bin/notify-send" -t 60000 "Before"; shows "a toast shows" 5 $accent $(corner)
   "$bolts" ctl dnd on || fail "ctl dnd on"
@@ -61,7 +61,7 @@ network() {
   local width height nm; in_services; height=$(grim - | magick - -format '%[fx:floor(h/1.5)]' info:)
   mkfifo "$here/nm.in"; "$programs/bin/stand" network < "$here/nm.in" > "$here/nm" 2>&1 & nm=$!
   exec 7> "$here/nm.in"
-  telling; start; bar "a config that tells" 45
+  quiet_config; start; bar "a config that tells" 45
   state "a cable with its speed" '"wired":\[\{"device":"enp3s0","carrier":true,"speed_mbps":1000\}\]' 10
   state "with addresses and gateway" '"name":"Cable","kind":"Ethernet",.*"uuid":"dddd-cable","device":"enp3s0","ipv4":"192.168.1.7","ipv6":"2001:db8::7","gateway":"192.168.1.1"'
   state "saved networks, the last used first" '"saved":\[\{"uuid":"bbbb-work","name":"Work","kind":"Vpn"\},\{"uuid":"cccc-open".*\{"uuid":"aaaa-home"'
