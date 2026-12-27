@@ -2,8 +2,10 @@
 /// one, see loader.c. The worst that a file can do is not to show up.
 namespace bolts.lock
 
-/// Longest side of a picture that comes out. `bolts.pictures` makes no larger ones.
+/// Longest side of a picture that isn't a wallpaper.
 const LOADER_SIDE: u32 = bolts.pictures.MAX_SIDE
+/// Most pixels of one that isn't a wallpaper.
+const LOADER_PIXELS: u64 = LOADER_SIDE.to_u64() * LOADER_SIDE.to_u64()
 /// The longest path that Linux opens, in bytes.
 priv const LOADER_PATH: u64 = 4095
 /// How much longer than its limit the helper may take to say that a picture failed.
@@ -12,12 +14,20 @@ priv const LOADER_GRACE: u64 = 1000
 /// What to load.
 struct PictureRequest {
     path: str
-    /// The result is at most this long on each side.
-    side: u32
+    size: PictureSize
     /// Larger files are refused.
     max_file: u64
     /// Slower ones are stopped.
     limit_ms: u32
+}
+
+/// How large the result is. No picture is ever enlarged.
+@derive(Copy)
+enum PictureSize {
+    /// At most this long on each side.
+    Within { side: u32 }
+    /// A wallpaper for a screen of this size, see `bolts.pictures.decode_to_cover`.
+    Cover { width: u32, height: u32 }
 }
 
 /// The answer to the last [[Loader.ask]].
@@ -37,19 +47,24 @@ linear struct Loader {
     priv size: u64 = 0
     priv last: u32 = 0
     priv busy: bool = false
+    /// Longest side of what was asked for.
     priv side: u32 = 0
+    /// Most pixels.
+    priv pixels: u64 = 0
     priv until: u64 = 0
 }
 
 /// Starts the other process, which gets a copy of our memory. So call this before a password or
 /// anything like it is in there, and before other threads run.
-fn Loader.start() -> Loader needs { Native } {
-    let out: [u64; 4] = [0; 4]
-    let room = LOADER_SIDE.to_u64() * LOADER_SIDE.to_u64() * 4
-    match Native.loader_start(room, mut out) {
-        1 => Loader { socket: out[0].to_i32(), pid: out[1].to_i64(), address: out[2], size: out[3] }
+///
+/// No picture gets more than `pixels`, for which it reserves memory. Only what is used takes any.
+fn Loader.start(pixels: u64) -> Loader needs { Native } {
+    let out: [u64; 6] = [0; 6]
+    match Native.loader_start(pixels * 4, mut out) {
+        1 => Loader { socket: out[0].to_i32(), pid: out[1].to_i64(), address: out[2], size: out[3], pixels }
         0 => {
-            decode_and_exit(out[0], out[1], out[2].to_u32())
+            let (width, height) = (out[2].to_u32(), out[3].to_u32())
+            decode_and_exit(out[0], out[1], if out[4] != 0 { .Cover { width, height } } else { .Within(width) }, out[5])
             Loader {}
         }
         _ => Loader {}
@@ -57,15 +72,20 @@ fn Loader.start() -> Loader needs { Native } {
 }
 
 /// Runs in the process that is there for one picture.
-priv fn decode_and_exit(address: u64, len: u64, side: u32) needs { Native } {
-    let bytes: Vec<u8> = [0 for _ in 0..len]
+priv fn decode_and_exit(address: u64, len: u64, size: PictureSize, most: u64) needs { Native } {
+    let bytes: Vec<u8> = Vec.zeroed_u8(len)
     let _ = Native.read_bytes(mut bytes, address, len)
     let none: [u8; 1] = [0]
     // Never SVG, which can be small and take forever.
     if !(bytes.view_of().starts_with(b"\x89PNG\r\n\x1a\n") || bytes.view_of().starts_with(b"\xff\xd8\xff")) {
         Native.loader_done(none, 0, 0, 0)
     }
-    let p = bolts.pictures.decode(bytes, side) catch {
+    let p = try {
+        match size {
+            .Within { side } => bolts.pictures.decode(bytes, side)?
+            .Cover { width, height } => bolts.pictures.decode_to_cover(bytes, width, height, most)?
+        }
+    } catch {
         bolts.pictures.Error.Unsupported | bolts.pictures.Error.Damaged | bolts.pictures.Error.TooLarge => {
             Native.loader_done(none, 0, 0, 0)
             return
@@ -89,8 +109,11 @@ fn Loader.wake_at(l: Loader) -> u64 { if l.busy { l.until } else { std.u64.MAX }
 fn Loader.ask(mut l: Loader, r: PictureRequest, now: u64) -> bool needs { Native } {
     if !l.is_free() || r.path == "" || r.path.len() > LOADER_PATH || r.path.contains("\0") { return false }
     l.last = l.last.wrapping_add(1)
-    let side = std.num.clamp(r.side, 1, LOADER_SIDE)
-    if Native.loader_ask(l.socket, l.last, r.path, r.path.len(), side, r.max_file, r.limit_ms) != 1 {
+    let (width, height, cover, side) = match r.size {
+        .Within { side } => (side, side, 0u32, std.num.clamp(side, 1, LOADER_SIDE))
+        .Cover { width, height } => (width, height, 1u32, bolts.pictures.MAX_COVER_SIDE)
+    }
+    if Native.loader_ask(l.socket, l.last, r.path, r.path.len(), width, height, cover, r.max_file, r.limit_ms) != 1 {
         // It is dead, because one that lives and isn't busy takes this at once.
         l.stop()
         return false
@@ -109,7 +132,7 @@ fn Loader.answer(mut l: Loader, now: u64) -> LoaderNews needs { Native } {
     if got == 0 && now < l.until { return .Waiting }
     l.busy = false
     let (width, height) = (out[1], out[2])
-    if got != 1 || out[0] != l.last || width > l.side || height > l.side {
+    if got != 1 || out[0] != l.last || width > l.side || height > l.side || width.to_u64() * height.to_u64() > l.pixels {
         // It is dead, stopped or lying.
         l.stop()
         return .Failed

@@ -1,0 +1,101 @@
+/// A lock screen with a wallpaper, the user's picture, battery, keyboard layout and a player.
+/// tests/vm-lock-custom.nix clicks its buttons, so it knows where they are.
+namespace lock
+
+pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
+    let screen = bolts.lock.kit.LockRect.screen(state)
+    let bg = state.theme.bg()
+    v.fill(bg.red, bg.green, bg.blue, 255)
+    // A slot is 0 until its picture is there.
+    if state.background_image != 0 { v.image(screen, state.background_image) }
+    let (top, rest) = screen.inset(24.0).split_top(40.0)
+    draw_top(state, top, mut v)
+    let (middle, below) = rest.split_top(rest.h - 150.0)
+    draw_login(state, middle.center(360.0, 400.0), mut v)
+    if !state.players.is_empty() { draw_player(state, state.players[0], below.center(460.0, 112.0), mut v) }
+}
+
+/// A picture from the settings on the left, keyboard layout and battery on the right.
+priv fn draw_top(state: bolts.lock.kit.LockState, at: bolts.lock.kit.LockRect, mut v: bolts.lock.kit.LockView) {
+    for one in state.images { if one.name == "logo" { v.image(at.split_left(40.0).0, one.slot, .Contain) } }
+    let (right, left) = at.split_right(120.0)
+    if state.battery is .Some(b) {
+        let low = b.percent <= 10 && b.charge == .Discharging
+        let color = if low { state.theme.urgent() } else { state.theme.fg() }
+        card(state, right, 20.0, mut v)
+        let (icon, percent) = right.inset_xy(16.0, 0.0).split_left(28.0)
+        v.icon(icon.center(24.0, 24.0), if b.charge == .Charging { .BatteryCharging } else if low { .BatteryLow } else { .Battery }, color)
+        v.text_styled(percent, "${b.percent}%", bolts.lock.kit.TextStyle { size: 15.0, color, weight: .Bold })
+    }
+    if state.keyboard_layout_count > 1 {
+        let place = left.split_right(212.0).0.split_left(200.0).0
+        card(state, place, 20.0, mut v)
+        let (icon, name) = place.inset_xy(16.0, 0.0).split_left(28.0)
+        v.icon(icon.center(20.0, 20.0), .Keyboard, state.theme.fg())
+        v.text_styled(name, state.keyboard_layout, bolts.lock.kit.TextStyle { size: 14.0, color: state.theme.fg() })
+    }
+}
+
+/// The time, the user, and what was typed.
+priv fn draw_login(state: bolts.lock.kit.LockState, at: bolts.lock.kit.LockRect, mut v: bolts.lock.kit.LockView) {
+    card(state, at, 28.0, mut v)
+    let fg = state.theme.fg()
+    let (clock, rest) = at.inset(24.0).split_top(96.0)
+    v.text_styled(clock, state.clock_hm, bolts.lock.kit.TextStyle { size: 76.0, color: fg, weight: .Bold })
+    let (picture, rest) = rest.split_top(112.0)
+    let face = picture.center(96.0, 96.0)
+    if state.avatar_image != 0 { v.image(face, state.avatar_image, .Cover, 48.0) } else { v.icon(face, .User, fg) }
+    let (name, rest) = rest.split_top(36.0)
+    v.text_styled(name, state.user, bolts.lock.kit.TextStyle { size: 18.0, color: fg })
+    let (field, rest) = rest.split_top(48.0)
+    let edge = match state.auth {
+        .Denied | .Error => state.theme.urgent()
+        .Checking => state.theme.accent()
+        .Idle => state.theme.muted()
+    }
+    v.box_styled(field, bolts.lock.kit.BoxStyle { fill: state.theme.bg(), radius: 24.0, border_width: 2.0, border: edge })
+    let dots = std.text.repeat("•", state.entered_dots.to_u64())
+    v.text_styled(field, if dots.is_empty() { "Password" } else { dots }, bolts.lock.kit.TextStyle { size: 18.0, color: if dots.is_empty() { state.theme.muted() } else { fg } })
+    let hint = if !state.status.is_empty() { state.status } else if state.caps_lock { "Caps Lock is on" } else { "" }
+    let color = if state.auth == .Checking { state.theme.muted() } else { state.theme.urgent() }
+    v.text_styled(rest.split_top(40.0).0, hint, bolts.lock.kit.TextStyle { size: 14.0, color })
+}
+
+/// What plays, with three buttons.
+priv fn draw_player(state: bolts.lock.kit.LockState, player: bolts.lock.kit.LockPlayer, at: bolts.lock.kit.LockRect, mut v: bolts.lock.kit.LockView) {
+    card(state, at, 20.0, mut v)
+    let fg = state.theme.fg()
+    let (cover, rest) = at.inset(12.0).split_left(88.0)
+    if player.cover_image != 0 { v.image(cover, player.cover_image, .Cover, 12.0) } else { v.icon(cover.center(48.0, 48.0), .Music, fg) }
+    let (about, buttons) = rest.inset_xy(12.0, 0.0).split_left(rest.w - 24.0 - 144.0)
+    let (title, artist) = about.inset_xy(0.0, 16.0).split_top(28.0)
+    v.push_clip(about)
+    v.text_styled(title, player.title, bolts.lock.kit.TextStyle { size: 16.0, color: fg, align: .Left, weight: .Bold })
+    v.text_styled(artist, player.artist, bolts.lock.kit.TextStyle { size: 14.0, color: state.theme.muted(), align: .Left })
+    v.pop_clip()
+    if !state.media_controls { return }
+    let (previous, rest) = buttons.split_left(48.0)
+    let (play, next) = rest.split_left(48.0)
+    if player.can_previous { button(state, player, previous, .Previous, .Previous, mut v) }
+    if player.can_play { button(state, player, play, .PlayPause, if player.playback == .Playing { .Pause } else { .Play }, mut v) }
+    if player.can_next { button(state, player, next, .Next, .Next, mut v) }
+}
+
+priv fn button(
+    state: bolts.lock.kit.LockState, player: bolts.lock.kit.LockPlayer, at: bolts.lock.kit.LockRect
+    action: bolts.lock.kit.MediaAction, icon: bolts.lock.kit.LockIcon, mut v: bolts.lock.kit.LockView
+) {
+    let place = at.center(44.0, 44.0)
+    let hovered = if state.hover is .Some(h) { h.player_id == player.id && h.action == action } else { false }
+    if hovered { v.box_styled(place, bolts.lock.kit.BoxStyle { fill: state.theme.accent(), radius: 22.0 }) }
+    v.icon(place.center(24.0, 24.0), icon, if hovered { state.theme.bg() } else { state.theme.fg() })
+    v.media_zone(place, player.id, action)
+}
+
+/// Something to read text on, whatever the wallpaper is.
+priv fn card(state: bolts.lock.kit.LockState, at: bolts.lock.kit.LockRect, radius: f32, mut v: bolts.lock.kit.LockView) {
+    v.box_styled(at, bolts.lock.kit.BoxStyle {
+        fill: state.theme.bg(), alpha: 215, radius
+        border_width: 1.0, border: state.theme.muted(), border_alpha: 90, shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.4
+    })
+}

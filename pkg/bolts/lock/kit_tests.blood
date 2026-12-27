@@ -606,7 +606,7 @@ priv fn keys_of(v: std.json.Value) -> Vec<str> {
 }
 
 /// A `lock.blood` whose `draw` has this body.
-priv fn lock_source(body: str) -> str {
+fn lock_source(body: str) -> str {
     "namespace lock\n\npub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {\n    let all = bolts.lock.kit.LockRect.screen(state)\n$body\n}\n"
 }
 
@@ -618,7 +618,9 @@ priv fn draw_with(body: str) -> Option<Vec<kit.Cmd>> needs { Native, std.sys.Clo
     let c = open_custom(tmp.path(), lock_source(body))?
     defer c.close()
     assert c.phase() == .Ready
-    let cmds = c.draw(sample_state())
+    let state = sample_state()
+    state.players = [kit.LockPlayer { id: "p", name: "Player", playback: .Playing }]
+    let cmds: Option<Vec<kit.Cmd>> = if c.draw(state) is .Some(out) { .Some(out.cmds.clone()) } else { .None }
     // Refused once, it stays off.
     assert c.is_ready() == cmds.is_some()
     if cmds is .None { assert c.draw(sample_state()) is .None }
@@ -696,7 +698,7 @@ test "a full frame of a real lock.blood takes a small part of the watchdog" {
         let best: u64 = std.u64.MAX
         for _ in 0..3 {
             let before = std.sys.Clock.now()
-            let cmds = c.draw(sample_state()) ?? []
+            let cmds = (c.draw(sample_state()) ?? kit.LockOutput {}).cmds
             best = std.num.min(best, std.sys.Clock.now() - before)
             assert cmds.len() == 512
         }

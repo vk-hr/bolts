@@ -77,3 +77,39 @@ test "recolor changes the color and keeps the shape" {
     assert at(p, 0, 0) == [1, 2, 3, 255]
     assert at(p, 7, 0) == [1, 2, 3, 128]
 }
+
+test "a wallpaper covers the screen, and is never enlarged" {
+    let png = provide { std.sys.Host } { file("halves.png")? }
+    let whole = bolts.pictures.decode_to_cover(png, 3840, 2160, 8_294_400)?
+    assert (whole.width, whole.height, whole.rgba.len()) == (8, 4, 128)
+    assert at(whole, 0, 0) == [255, 0, 0, 255] && at(whole, 7, 3) == [0, 0, 255, 128]
+    for name in ["wide.jpg", "wide-progressive.jpg"] {
+        let bytes = provide { std.sys.Host } { file(name)? }
+        let full = bolts.pictures.decode_to_cover(bytes, 100_000, 1, std.u64.MAX)?
+        assert full.width == full.height * 2 && full.width > 256
+        // Also where the shape differs, and however it is asked.
+        for (w, h) in [(300u32, 40u32), (40, 150), (300, 150), (1, 1), (0, 0)] {
+            let p = bolts.pictures.decode_to_cover(bytes, w, h, std.u64.MAX)?
+            assert p.width == std.num.max(std.num.max(w, h * 2), 2) && p.height == p.width / 2
+            assert p.rgba.len() == p.width.to_u64() * p.height.to_u64() * 4
+        }
+        let p = bolts.pictures.decode_to_cover(bytes, 300, 150, std.u64.MAX)?
+        assert near(at(p, 40, 75), [200, 30, 30, 255], 4) && near(at(p, 260, 75), [30, 30, 200, 255], 4)
+        for most in [20_000u64, 19_999, 777, 2, 1] {
+            let few = bolts.pictures.decode_to_cover(bytes, 300, 150, most)?
+            assert few.width.to_u64() * few.height.to_u64() <= most
+        }
+    }
+}
+
+test "a wallpaper is a png or jpeg of a bounded size" {
+    for text in ["", "GIF89a", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"/>", "\u{89}PNG"] {
+        assert try { bolts.pictures.decode_to_cover(text, 100, 100, 10_000)? } is .Err(bolts.pictures.Error.Unsupported)
+    }
+    let claims = provide { std.sys.Host } { file("claims-20000.png")? }
+    assert try { bolts.pictures.decode_to_cover(claims, 100, 100, 10_000)? } is .Err(bolts.pictures.Error.TooLarge)
+    let whole = provide { std.sys.Host } { file("halves.png")? }
+    for end in 0..whole.len() {
+        assert try { bolts.pictures.decode_to_cover(whole[0..end], 100, 100, 10_000)? } is .Err(_)
+    }
+}

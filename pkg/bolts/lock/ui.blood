@@ -8,6 +8,9 @@ pub const THEME_FACE: u8 = ui.FACE_USER
 priv const THEME_BOLD_FACE: u8 = ui.FACE_USER + 1
 priv const THEME_MONO_FACE: u8 = ui.FACE_USER + 2
 
+/// Most bytes of a layout's name on the built-in screen, where it has to fit into one line.
+priv const HINT_LAYOUT: u64 = 32
+
 priv const ALIGN_LEFT: u8 = 0
 priv const ALIGN_CENTER: u8 = 1
 priv const ALIGN_RIGHT: u8 = 2
@@ -28,7 +31,9 @@ pub struct View {
     pub user: str
     pub bullet_count: u64
     pub status: Status = .Idle
-    pub has_background: bool = false
+    /// The size of the wallpaper in slot [[BG_IMAGE_ID]], if the renderer has one.
+    pub background: Option<bolts.gfx.Size> = .None
+    pub keyboard: Keyboard = Keyboard {}
 }
 
 /// Encoded GPU primitives and UTF-8 text buffer for one lock screen frame.
@@ -56,7 +61,7 @@ pub fn render_frame(view: View, theme: bolts.settings.Theme, size: bolts.gfx.Siz
     let zero_clip = ui.Rect.zero()
 
     let c_bg = color_of(theme.bg(), 1.0)
-    let c_card = color_of(theme.colors[1], if view.has_background { 0.92 } else { 0.98 })
+    let c_card = color_of(theme.colors[1], if view.background is .Some(_) { 0.92 } else { 0.98 })
     let c_border = color_of(theme.colors[2], 1.0)
     let c_input_bg = color_of(theme.colors[0], 1.0)
     let c_input_border = match view.status {
@@ -69,8 +74,11 @@ pub fn render_frame(view: View, theme: bolts.settings.Theme, size: bolts.gfx.Siz
     push_quad(mut b, full, 0.0, 0.0, c_bg, ui.Color.clear(), 0.0, 0.0, 0.0)
 
     // Optional background image with a subtle dark scrim for contrast.
-    if view.has_background {
-        b.images.push(ui.engine.image_inst(full, zero_clip, ui.ImageId { raw: BG_IMAGE_ID }, 0, 1.0))
+    if view.background is .Some(picture) {
+        let (rect, uv) = placed(full, picture, .Cover)
+        let one = ui.engine.image_inst(rect, zero_clip, ui.ImageId { raw: BG_IMAGE_ID }, 0, 1.0)
+        one.uv = std.simd.f32x4.from_array(uv)
+        b.images.push(one)
         push_quad(mut b, full, 0.0, 0.0, ui.Color.srgb(0, 0, 0, 0.35), ui.Color.clear(), 0.0, 0.0, 0.0)
     }
 
@@ -125,7 +133,24 @@ pub fn render_frame(view: View, theme: bolts.settings.Theme, size: bolts.gfx.Siz
         push_text(mut b, mut text, status_rect, card_rect, status_text, 14.0, face, ALIGN_CENTER, status_color)
     }
 
+    let hint = keyboard_hint(view.keyboard)
+    if hint != "" {
+        let hint_rect = ui.Rect.new(inner_x, pill_y + pill_h + 44.0, inner_w, 20.0)
+        push_text(mut b, mut text, hint_rect, card_rect, hint, 12.0, face, ALIGN_CENTER, if view.keyboard.caps_lock { theme.fg() } else { theme.muted() })
+    }
+
     Frame { buffers: move b, text: text.view_of().to_vec() }
+}
+
+/// Why the right password may come out wrong: the layout if there are several, and Caps Lock.
+fn keyboard_hint(k: Keyboard) -> str {
+    let parts: Vec<str> = []
+    if k.count > 1 && k.layout != "" {
+        let cut = k.layout.floor_char_boundary(std.num.min(k.layout.len(), HINT_LAYOUT))
+        parts.push(if cut < k.layout.len() { "${k.layout[0..cut]}…" } else { k.layout.clone() })
+    }
+    if k.caps_lock { parts.push("Caps Lock is on") }
+    std.text.join(parts, " · ")
 }
 
 /// The fonts for the text of a custom lock screen.

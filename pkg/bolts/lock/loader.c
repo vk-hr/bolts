@@ -35,8 +35,8 @@
 #include <unistd.h>
 
 #define LOADER_PATH_MAX 4096
-#define LOADER_SIDE_MAX 4096
-/* What decoding may allocate. The largest picture that bolts.pictures takes has 64 MiB of pixels. */
+#define LOADER_SIDE_MAX 8192
+/* What decoding may allocate. The most is a wallpaper of 7680 by 4320, see loader_tests.blood. */
 #define LOADER_MEMORY (320UL << 20)
 /* Children that don't even die from SIGKILL, because a file system hangs. */
 #define LOADER_STUCK_MAX 2
@@ -51,7 +51,10 @@
 
 struct loader_request {
     uint32_t id;
-    uint32_t side;
+    /* The result fits into this, or covers it if `cover` isn't 0. */
+    uint32_t width;
+    uint32_t height;
+    uint32_t cover;
     uint32_t limit_ms;
     uint32_t path_len;
     uint64_t max_file;
@@ -68,12 +71,14 @@ struct loader_answer {
 struct loader_shared {
     uint32_t width;
     uint32_t height;
-    uint64_t room;
-    uint8_t pixels[];
+    uint8_t pixels[] __attribute__((aligned(16)));
 };
 
 /* Only used in children. */
 static struct loader_shared *child_shared;
+/* How many bytes of pixels fit into the shared memory. Set before the first fork. It isn't in there,
+ * because a child may write anything into that. */
+static uint64_t loader_room;
 
 static int64_t loader_now_ms(void) {
     struct timespec t;
@@ -205,7 +210,10 @@ static void loader_child(const struct loader_request *req, struct loader_shared 
     child_shared = shared;
     job[0] = (uint64_t)(uintptr_t)bytes;
     job[1] = len;
-    job[2] = req->side;
+    job[2] = req->width;
+    job[3] = req->height;
+    job[4] = req->cover;
+    job[5] = loader_room / 4;
 }
 
 /* Waits for a child, at most until `until`. Returns whether it ended well, or -1 if it is still
@@ -278,7 +286,8 @@ static void loader_helper(int sock, struct loader_shared *shared, uint64_t *job)
         answer.id = req.id;
         int ended = pid > 0 ? loader_supervise(pid, sock, until) : 0;
         if (ended < 0) stuck++;
-        if (ended == 1 && shared->width > 0 && shared->height > 0 && shared->width <= req.side && shared->height <= req.side) {
+        uint32_t most_w = req.cover ? LOADER_SIDE_MAX : req.width, most_h = req.cover ? LOADER_SIDE_MAX : req.height;
+        if (ended == 1 && shared->width > 0 && shared->height > 0 && shared->width <= most_w && shared->height <= most_h) {
             answer.width = shared->width;
             answer.height = shared->height;
         }
@@ -294,8 +303,8 @@ static void loader_helper(int sock, struct loader_shared *shared, uint64_t *job)
 /* Starts the helper. Call it before anything secret is in memory and before other threads run.
  *
  * Returns 1 in the lock, with `out` = socket, process id, address and size of the shared memory.
- * Returns 0 in the child for a picture, with `out` = address and length of the file, and the
- * longest side wanted. That child must call bolts_lock_loader_done(). Returns -1 on failure. */
+ * Returns 0 in the child for a picture, with `out` = address and length of the file, width and
+ * height wanted, whether to cover them, and the most pixels. That child must call bolts_lock_loader_done(). Returns -1 on failure. */
 int32_t bolts_lock_loader_start(uint64_t room, uint64_t *out) {
     int pair[2];
     struct loader_shared *shared;
@@ -310,7 +319,7 @@ int32_t bolts_lock_loader_start(uint64_t room, uint64_t *out) {
         close(pair[1]);
         return -1;
     }
-    shared->room = room;
+    loader_room = room;
     pid = fork();
     if (pid == 0) {
         loader_helper(pair[1], shared, out);
@@ -333,7 +342,7 @@ int32_t bolts_lock_loader_start(uint64_t room, uint64_t *out) {
 void bolts_lock_loader_done(const uint8_t *pixels, uint64_t len, uint32_t width, uint32_t height) {
     struct loader_shared *to = child_shared;
     if (!to || !pixels || width == 0 || height == 0 || width > LOADER_SIDE_MAX || height > LOADER_SIDE_MAX ||
-        len != (uint64_t)width * height * 4 || len > to->room) _exit(1);
+        len != (uint64_t)width * height * 4 || len > loader_room) _exit(1);
     memcpy(to->pixels, pixels, len);
     to->width = width;
     to->height = height;
@@ -341,14 +350,16 @@ void bolts_lock_loader_done(const uint8_t *pixels, uint64_t len, uint32_t width,
 }
 
 /* Asks for a picture. Returns 1, or -1 if the helper is gone or busy. Never blocks. */
-int32_t bolts_lock_loader_ask(int32_t sock, uint32_t id, const uint8_t *path, uint64_t path_len, uint32_t side,
-                              uint64_t max_file, uint32_t limit_ms) {
+int32_t bolts_lock_loader_ask(int32_t sock, uint32_t id, const uint8_t *path, uint64_t path_len, uint32_t width,
+                              uint32_t height, uint32_t cover, uint64_t max_file, uint32_t limit_ms) {
     struct loader_request req;
     size_t size = offsetof(struct loader_request, path) + path_len;
     if (path_len == 0 || path_len >= LOADER_PATH_MAX || memchr(path, 0, path_len) != NULL) return -1;
     memset(&req, 0, offsetof(struct loader_request, path));
     req.id = id;
-    req.side = side;
+    req.width = width;
+    req.height = height;
+    req.cover = cover;
     req.limit_ms = limit_ms;
     req.path_len = (uint32_t)path_len;
     req.max_file = max_file;
@@ -369,11 +380,13 @@ int32_t bolts_lock_loader_answer(int32_t sock, uint32_t *out) {
     return 1;
 }
 
-/* Copies `len` bytes of pixels. */
+/* Copies `len` bytes of pixels, and gives the shared memory back to the system until the next
+ * picture. */
 int32_t bolts_lock_loader_pixels(uint64_t address, uint64_t size, uint8_t *to, uint64_t len) {
-    const struct loader_shared *shared = (const struct loader_shared *)(uintptr_t)address;
+    struct loader_shared *shared = (struct loader_shared *)(uintptr_t)address;
     if (!shared || !to || size < sizeof *shared || len > size - sizeof *shared) return -1;
     memcpy(to, shared->pixels, len);
+    (void)madvise(shared, size, MADV_REMOVE);
     return 1;
 }
 

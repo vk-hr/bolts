@@ -42,7 +42,7 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 | `bolts.supervisor` | Watches and builds the config, and keeps the shell running | `bolts.control` |
 | `bolts.control` | The messages between the supervisor and the shell. No I/O | None |
 | `bolts.cli` | The `bolts` program: `run`, `check`, `init`, `ctl` and `lock`. `run` is the supervisor, and starts the same program again as the shell; `lock` runs `bolts.lock` directly | `bolts.glue`, `bolts.host`, `bolts.lock`, `bolts.supervisor` |
-| `bolts.lock` | The lock screen. Does not depend on `bolts.host` | `bolts.gfx`, `wayland.libwayland`, `xkb`, `pam` |
+| `bolts.lock` | The lock screen, with the user's own if there is one, battery, players and pictures. Does not depend on `bolts.host` or `bolts.services` | `bolts.gfx`, `bolts.pictures`, `bolts.settings`, `dbus`, `wayland.libwayland`, `xkb`, `pam` |
 
 ## Pinned copy of `ui`
 

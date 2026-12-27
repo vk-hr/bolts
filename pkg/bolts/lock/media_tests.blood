@@ -1,0 +1,176 @@
+/// What a click and a media key do, and what the lock screen does with a custom lock that asks for
+/// something that isn't there.
+namespace bolts.lock
+
+priv fn spot(x: f32, y: f32, w: f32, h: f32, id: str, action: kit.MediaAction) -> kit.MediaZone {
+    kit.MediaZone { x, y, w, h, player_id: id.clone(), action }
+}
+
+test "a click finds the last zone that it is in" {
+    let zones = [spot(10.0, 10.0, 20.0, 20.0, ":1.1", .Next), spot(20.0, 20.0, 20.0, 20.0, ":1.2", .Previous)]
+    assert zone_at(zones, 10.0, 10.0) == .Some(kit.LockHover { player_id: ":1.1", action: .Next })
+    assert zone_at(zones, 25.0, 25.0) == .Some(kit.LockHover { player_id: ":1.2", action: .Previous })
+    // The right and bottom edges are outside, so that two side by side share no point.
+    for (x, y) in [(9.9f32, 15.0f32), (40.0, 30.0), (30.0, 15.0), (std.f32.NAN, 15.0)] { assert zone_at(zones, x, y) is .None }
+    assert zone_at([], 0.0, 0.0) is .None
+}
+
+test "media keys are for the first player, and no other key does anything" {
+    let players = [
+        kit.LockPlayer { id: ":1.1", name: "a", playback: .Playing }
+        kit.LockPlayer { id: ":1.2", name: "b", playback: .Paused }
+    ]
+    for (sym, action) in [(xkb.XF86_AUDIO_PLAY, kit.MediaAction.PlayPause), (xkb.XF86_AUDIO_PAUSE, .PlayPause), (xkb.XF86_AUDIO_NEXT, .Next), (xkb.XF86_AUDIO_PREV, .Previous)] {
+        assert media_key(sym, players) == .Some(kit.LockHover { player_id: ":1.1", action })
+        assert media_key(sym, []) is .None
+    }
+    // Pause never starts anything.
+    assert media_key(xkb.XF86_AUDIO_PAUSE, [players[1].clone()]) is .None
+    for sym in [xkb.RETURN, xkb.ESCAPE, xkb.SPACE, xkb.A, 0, 0x1008ff13] { assert media_key(sym, players) is .None }
+}
+
+/// Does what the user's name says.
+priv const MOODS: str = r#"    let top = bolts.lock.kit.LockRect { x: 0.0, y: 0.0, w: 100.0, h: 50.0 }
+    v.fill(0, 0, 255, 255)
+    if state.background_image != 0 { v.image(all, state.background_image) }
+    for p in state.players {
+        if p.cover_image != 0 { v.image(top, p.cover_image) }
+        v.media_zone(top, p.id, .Next)
+    }
+    if state.hover is .Some(_) { v.rect(0.0, 0.0, 1.0, 1.0, 0.0, 1, 2, 3, 255) }
+    if state.user == "unbound slot" { v.image(all, 9) }
+    if state.user == "wrong slot" { v.image(all, 65) }
+    if state.user == "nobody" { v.media_zone(all, "nobody", .Next) }
+    if state.user == "too much" { for _ in 0..600u64 { v.fill(0, 0, 0, 0) } }
+    if state.user == "clips" { v.push_clip(all) }
+    if state.user == "nan" { v.rect(0.0 / 0.0, 0.0, 1.0, 1.0, 0.0, 1, 2, 3, 255) }
+    if state.user == "trap" { assert state.width == 12345 }
+    if state.user == "hang" { let n: u64 = 0; while state.width != 12345 { n += 1 } }"#
+
+test "whatever a custom lock does wrong, the built-in screen shows the same dots" {
+    provide { Native, bolts.gfx.Native, TestEnv, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-moods-")?
+        defer { let _ = try { tmp.close()? } }
+        let theme = bolts.settings.Theme.default()
+        let size = bolts.gfx.Size { width: 640, height: 400 }
+        let r = open_test(size, bolts.gfx.Scale {})?
+        defer r.close()
+        let faces = Faces.system(theme)
+        let images = Images.new()
+        assert images.put(BG_IMAGE_ID, bolts.pictures.Pixels { width: 2, height: 2, rgba: Vec.zeroed_u8(16) })
+        let sent = SentImages.new()
+        assert sent.update(images, mut r)
+
+        for mood in ["fine", "unbound slot", "wrong slot", "nobody", "too much", "clips", "nan", "trap", "hang"] {
+            // It is built once, and comes from the cache after that.
+            let custom = open_custom(tmp.path(), lock_source(MOODS))?
+            defer custom.close()
+            assert custom.is_ready()
+            let view = View { time_text: "12:34", user: mood.clone(), bullet_count: 5, keyboard: Keyboard { layout: "German", index: 1, count: 2, caps_lock: true } }
+            let state = state_of(view, theme)
+            state.width = size.width
+            state.height = size.height
+            // Neither of these pictures is on this monitor.
+            state.avatar_image = AVATAR_SLOT
+            state.players = [kit.LockPlayer { id: ":1.1", name: "a", playback: .Playing, cover_image: FIRST_COVER_SLOT }]
+            state.background_image = BG_IMAGE_ID
+            state.media_controls = true
+            state.hover = .Some(kit.LockHover { player_id: ":1.1", action: .Next })
+            let (frame, zones) = draw_frame(view, state.clone(), bolts.gfx.Scale {}, faces, sent, mut custom)
+            assert custom.is_ready() == (mood == "fine")
+            if mood == "fine" {
+                assert zones == [spot(0.0, 0.0, 100.0, 50.0, ":1.1", .Next)]
+                assert frame.buffers.images.len() == 1 && frame.buffers.quads.len() == 3
+                // Without permission there is nothing to click, and nothing lights up.
+                state.media_controls = false
+                let (still, none) = draw_frame(view, state.clone(), bolts.gfx.Scale {}, faces, sent, mut custom)
+                assert none.is_empty() && still.buffers.quads.len() == 2
+                // A player that has gone can't be below the pointer.
+                state.media_controls = true
+                state.players = []
+                let (gone, _) = draw_frame(view, state, bolts.gfx.Scale {}, faces, sent, mut custom)
+                assert gone.buffers.quads.len() == 2
+                continue
+            }
+            let own = view.clone()
+            own.background = sent.size(BG_IMAGE_ID)
+            let expected = render_frame(own, theme, size)
+            assert zones.is_empty()
+            assert frame.text == expected.text && std.text.from_utf8_lossy(frame.text).contains("•••••")
+            assert shot(mut r, frame, size)?.pixels == shot(mut r, expected, size)?.pixels
+        }
+    }
+}
+
+test "the example of the documentation draws everything, and its buttons are where they are drawn" {
+    provide { Native, bolts.gfx.Native, TestEnv, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-example-")?
+        defer { let _ = try { tmp.close()? } }
+        let size = bolts.gfx.Size { width: 1280, height: 800 }
+        let r = open_test(size, bolts.gfx.Scale {})?
+        defer r.close()
+        let theme = bolts.settings.Theme { font: .Some("DejaVu Sans"), ..bolts.settings.Theme.default() }
+        let sent = SentImages.new()
+        assert sent.update(sample_images(), mut r)
+        let custom = open_custom(tmp.path(), std.sys.Fs.read("tests/lock/lock.blood")?.to_str()?)?
+        defer custom.close()
+        assert custom.is_ready()
+
+        let view = View { time_text: "12:34", user: "alice", bullet_count: 5, keyboard: Keyboard { layout: "German", index: 1, count: 2, caps_lock: true } }
+        let bare = state_of(view, theme)
+        bare.width = size.width
+        bare.height = size.height
+        let full = bare.clone()
+        full.battery = .Some(kit.LockBattery { percent: 7, charge: .Discharging })
+        full.background_image = BG_IMAGE_ID
+        full.avatar_image = AVATAR_SLOT
+        full.images = [kit.LockImage { name: "logo", slot: FIRST_SETTINGS_SLOT, width: 50, height: 100 }]
+        full.media_controls = true
+        full.players = [kit.LockPlayer {
+            id: ":1.1", name: "a", playback: .Playing, title: "Title", artist: "Artist", cover_image: FIRST_COVER_SLOT
+            can_play: true, can_next: true, can_previous: true
+        }]
+        full.hover = .Some(kit.LockHover { player_id: ":1.1", action: .Next })
+        for (state, images, buttons) in [(bare, 0u64, 0u64), (full, 4, 3)] {
+            let (frame, zones) = draw_frame(view, state.clone(), bolts.gfx.Scale {}, Faces.system(theme), sent, mut custom)
+            assert custom.is_ready() && frame.buffers.images.len() == images && zones.len() == buttons
+            std.sys.Fs.make_dir_all("out/lock")?
+            std.sys.Fs.write("out/lock/example-$buttons.png", image.png_encode(shot(mut r, frame, size)?)?)?
+            for z in zones { std.sys.Stdio.eprintln("${z.action}: ${z.x + z.w * 0.5}, ${z.y + z.h * 0.5}") }
+        }
+    }
+}
+
+extern service TestPrctl {
+    priv fn prctl(what: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl"
+}
+
+test "other programs can't look into the lock, and everything of ours still works" {
+    provide { Native, TestPrctl, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-closed-")?
+        defer { let _ = try { tmp.close()? } }
+        let before = Loader.start(LOADER_PIXELS)
+        defer before.close()
+        let look = "ls /proc/${Native.pid()}/fd"
+        assert test_shell(look)? != ""
+        Native.close_to_others()
+        // The sanitizer's search for leaks needs what this takes away. PR_SET_DUMPABLE is 4.
+        defer { let _ = TestPrctl.prctl(4, 1, 0, 0, 0) }
+        // PR_GET_DUMPABLE. The kernel writes no core dump without it.
+        assert TestPrctl.prctl(3, 0, 0, 0, 0) == 0
+        assert test_shell(look)? == ""
+        assert test_shell("cat /proc/${Native.pid()}/environ")? == ""
+        // Pictures, building, and loading the result by way of /proc/self/fd.
+        assert before.test_load(test_picture("$PICTURES/halves.png")) is .Loaded { .. }
+        let after = Loader.start(LOADER_PIXELS)
+        defer after.close()
+        assert after.test_load(test_picture("$PICTURES/halves.png")) is .Loaded { .. }
+        let custom = open_custom(tmp.path(), CRASH)?
+        defer custom.close()
+        assert custom.is_ready()
+        // The guard catches a crash as before.
+        assert custom.draw(sample_state()) is .None && !custom.is_ready()
+        // What we start can be looked into again, as pam's own helper has to work as always.
+        assert test_shell("ls /proc/self/fd")? != ""
+    }
+}

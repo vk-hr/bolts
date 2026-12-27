@@ -297,8 +297,9 @@ pub fn CustomLock.wait(mut c: CustomLock, max_ms: i64) needs { Native, std.sys.C
 }
 
 /// Runs the custom `draw` for `state`. `.None` if there is no custom lock, or it just failed, in
-/// which case it is off from now on and the caller must draw the built-in screen.
-pub fn CustomLock.draw(mut c: CustomLock, state: kit.LockState) -> Option<Vec<kit.Cmd>> needs { Native, std.sys.Stdio } {
+/// which case it is off from now on and the caller must draw the built-in screen. The zones of what
+/// it returns all name players in `state`. Whether its slots have pictures is for the caller to check.
+pub fn CustomLock.draw(mut c: CustomLock, state: kit.LockState) -> Option<kit.LockOutput> needs { Native, std.sys.Stdio } {
     if c.phase != .Ready { return .None }
     let input = std.json.encode(state)
     let out: Vec<u8> = [0 for _ in 0..kit.MAX_OUTPUT_BYTES]
@@ -323,7 +324,11 @@ pub fn CustomLock.draw(mut c: CustomLock, state: kit.LockState) -> Option<Vec<ki
         c.disable("a frame of the custom lock is malformed or breaks a limit of bolts.lock.kit")
         return .None
     }
-    .Some(std.mem.take(mut answer.cmds))
+    if answer.zones.any({ z => !state.players.any({ p => p.id == z.player_id }) }) {
+        c.disable("a frame of the custom lock has a media zone for a player that isn't there")
+        return .None
+    }
+    .Some(move answer)
 }
 
 /// Turns the custom lock off for good: closes the library, stops a build, and says why on stderr.

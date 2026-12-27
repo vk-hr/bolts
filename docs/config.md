@@ -309,7 +309,42 @@ $ bolts ctl --name left toggle launcher
 
 ## Custom lock screen (`lock/lock.blood`)
 
-Optionally place a `~/.config/bolts/lock/lock.blood` defining `pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView)` to customize `bolts lock`. User lock code receives only read-only, password-free `LockState` and runs under a 500 ms watchdog and signal guard; any build error, crash, stack overflow, or hang falls back permanently to the built-in lock screen for that session.
+`bolts lock` has a screen of its own. To design another one, put a `lock/lock.blood` into the config folder:
+
+```blood
+namespace lock
+
+pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
+    let screen = bolts.lock.kit.LockRect.screen(state)
+    v.fill(20, 20, 30, 255)
+    if state.background_image != 0 { v.image(screen, state.background_image) }
+    let style = bolts.lock.kit.TextStyle { size: 64.0, color: state.theme.fg() }
+    let (clock, rest) = screen.center(400.0, 200.0).split_top(120.0)
+    v.text_styled(clock, state.clock_hm, style)
+    v.text_styled(rest, std.text.repeat("•", state.entered_dots.to_u64()), style)
+}
+```
+
+[`tests/lock/lock.blood`](../tests/lock/lock.blood) is a complete one, with a wallpaper, a picture of the user, the battery, the keyboard's layout, and a player with its cover and buttons.
+
+`draw` gets what may be shown, and answers with what to draw. It never sees the password, only how many dots to show.
+
+| `state.` | |
+|---|---|
+| `user`, `clock_hm`, `theme` | |
+| `width`, `height`, `output` | The monitor, in logical pixels. `draw` is called for each one |
+| `entered_dots`, `auth`, `status` | At most 32 dots. `auth` is `.Idle`, `.Checking`, `.Denied` or `.Error`, and `status` says that in words |
+| `keyboard_layout`, `keyboard_layout_index`, `keyboard_layout_count`, `caps_lock` | Show them: they are why the right password can be wrong |
+| `battery` | `.None` without one, or `percent`, `charge` and `minutes` |
+| `players` | At most 8, those that play first: `id`, `title`, `artist`, `album`, `playback`, `cover_image` and what they can do |
+| `media_controls`, `hover` | Whether buttons may do anything, and which one is below the pointer |
+| `background_image`, `avatar_image`, `images` | The pictures of the settings, see [below](#settings) |
+
+Pictures are numbers of slots, for `v.image(place, slot)`. **A slot is 0 while there is no picture**, because it is still loading, is broken, or because the monitor has no room for it. Check for that before you draw it.
+
+`v.media_zone(place, player.id, .PlayPause)` makes a place a button. That can only ever control a player. Media keys work without one, and reach the first player.
+
+The lock screen doesn't trust this code. If it doesn't compile, crashes, takes longer than 500 ms for a frame, shows an empty slot, names a player that isn't there, or draws a picture, icon, clip or button without a size, the built-in screen takes over until you unlock. What you typed stays. `bolts lock` says why on stderr. The first time after a change, and after an update of Bolts, the built-in screen is there until yours is compiled.
 
 A surface's id is its identity. Keep it stable across redraws and reloads.
 
@@ -458,8 +493,15 @@ clipboard_history = false
 audio_peaks = false           # measure how loud the default output and input are
 
 [lock]
-background = "/path/to/image.png"
-pam_service = "bolts"         # default: "bolts" (falls back to "login" if unset)
+background = "wallpaper.png"  # PNG or JPEG, at most 64 MB and 8192 pixels wide and high
+avatar = "me.png"             # for a custom lock screen
+pam_service = "bolts"
+show_battery = true
+show_media = true             # title, artist and cover of what plays, for a custom lock screen
+media_controls = true         # false: nobody can pause or skip while the screen is locked
+
+[lock.images]                 # at most 8 more pictures for a custom lock screen
+logo = "logo.png"
 
 [idle]
 dim_seconds = 0               # 0 disables dimming
@@ -473,7 +515,9 @@ lock_on_lid = false           # lock when UPower reports the laptop lid closed
 - A scheme's path starts at the config folder.
 - A wrong value is reported on screen, and the previous value stays in use.
 - Colors use Base16 names: `base00` to `base0F`. Configs read roles, which map to them: `s.theme.fg()`, `bg()`, `muted()`, `accent()` and `urgent()`.
-- The lock screen (`bolts lock`) is a standalone process that reads only `settings.toml` (and its scheme/background) and never loads user config code.
+- The lock screen (`bolts lock`) is a program of its own. It reads `settings.toml` once, when it starts, and never loads your bar. Only a [custom lock screen](#custom-lock-screen-locklockblood) is code of yours that it runs.
+- The lock screen shows its color first, and the wallpaper as soon as that is loaded. Its pictures can't be SVG. All but the wallpaper are shown with at most 256 pixels on their longer side.
+- Whoever stands at the locked screen can read what plays and see its cover. `show_media = false` prevents that.
 
 ## Errors
 
