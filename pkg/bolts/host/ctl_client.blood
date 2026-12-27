@@ -1,0 +1,36 @@
+/// The other end of `ctl.blood`: how `bolts ctl` talks to a shell.
+namespace bolts.host
+
+/// More than any answer has.
+priv const MAX_REPLY: u64 = 8_388_608
+
+/// What came of a question to a shell.
+pub enum CtlAsked {
+    Reply(CtlReply)
+    /// Why there is no reply.
+    NoReply(str)
+}
+
+/// Sends one line of JSON to the shell that listens at `path`, and waits up to `patience_ms` for its
+/// reply. A shell that hangs can't hold up the one who asks.
+pub fn ask_shell(path: str, line: str, patience_ms: u64) -> CtlAsked needs { Native, std.os.Libc, std.sys.Clock } {
+    let fd = connect_socket(path) catch {
+        std.os.Errno { code } if code == 2 || code == 111 => return .NoReply("no shell listens on $path")
+        std.os.Errno { code } => return .NoReply("$path: ${std.sys.io_of(code, path).kind.message()}")
+    }
+    defer { let _ = Native.close(fd) }
+    let until = std.sys.Clock.now() + patience_ms * 1_000_000
+    let out = Outbox {}
+    let _ = out.push("$line\n")
+    let got = std.bytes.Bytes.new()
+    loop {
+        // If it hung up, it may have said why.
+        let _ = out.flush(fd, true)
+        let now = std.sys.Clock.now()
+        if now >= until { return .NoReply("the shell didn't answer in time") }
+        if !wait_any([Wait { fd, write: !out.is_empty() }], ((until - now + 999_999) / 1_000_000).to_i32())[0] { continue }
+        if !receive(fd, mut got) && !pipe_still_open(fd) || got.len() > MAX_REPLY || got.view_of().ends_with(b"\n") { break }
+    }
+    if got.is_empty() { return .NoReply("the shell ended before it answered") }
+    try { .Reply(std.json.decode_bytes<CtlReply>(got.view_of())?) } catch { bad => .NoReply("bad reply from the shell: $bad") }
+}

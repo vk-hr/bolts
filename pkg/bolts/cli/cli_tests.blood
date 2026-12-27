@@ -7,6 +7,15 @@ test "arguments" {
     assert parse(["run", "--config"]) == .None
     assert parse(["run", "x"]) == .None
     assert parse(["run", "--ready-fd", "4"]) == .None
+    assert parse(["run", "--name", "left", "--config", "x"]) == .Some(Args { command: "run", config: .Some("x"), name: "left" })
+    assert parse(["check", "--name", "left"]) == .Some(Args { command: "check", name: "left" })
+    assert parse(["run", "--name", "../x"]) == .None
+    assert parse(["run", "--name", ""]) == .None
+    assert parse(["run", "--name"]) == .None
+    assert parse(["run", "--name", "a", "--name", "b"]) == .None
+    // These have nothing to do with a shell.
+    assert parse(["lock", "--name", "a"]) == .None
+    assert parse(["init", "--name", "a"]) == .None
     assert parse(["lock"]) == .Some(Args { command: "lock" })
     assert parse(["lock", "--config", "x"]) == .Some(Args { command: "lock", config: .Some("x") })
     assert parse(["lock", "--ready-fd", "4"]) == .Some(Args { command: "lock", ready_fd: .Some(4) })
@@ -52,6 +61,10 @@ test "ctl argument parsing" {
     assert parse_ctl(["emit"]) is .Error(_)
     assert parse_ctl(["emit", ""]) is .Error(_)
     assert parse_ctl(["emit", "a", "b", "c"]) is .Error(_)
+    assert parse_ctl(["call", "music"]) == .Call { target: "music", payload: "", timeout_ms: 2000 }
+    assert parse_ctl(["call", "--timeout", "100", "music", "{}"]) == .Call { target: "music", payload: "{}", timeout_ms: 100 }
+    let wrong: Vec<Vec<str>> = [["call"], ["call", ""], ["call", "a", "b", "c"], ["call", "--timeout", "99", "a"], ["call", "--timeout", "10001", "a"], ["call", "--timeout", "x", "a"], ["call", "--timeout", "100"], ["call", "--timeout"]]
+    for bad in wrong { assert parse_ctl(bad) is .Error(_) }
     let raw = std.json.encode(bolts.Action.ClearClipboard)
     assert parse_ctl(["action", raw]) == .Action(.ClearClipboard)
     assert parse_ctl(["action", "not json"]) is .Error(_)

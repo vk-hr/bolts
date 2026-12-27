@@ -1,11 +1,35 @@
-/// Control socket (`$XDG_RUNTIME_DIR/bolts/ctl.sock`, mode `0600`, `SO_PEERCRED` UID check).
-/// Reads one JSON `bolts.Action` line per connection, enqueues it on the host action path, and
-/// replies `{"ok":true}\n` or `{"ok":false,"error":"..."}\n`.
+/// The control socket, `$XDG_RUNTIME_DIR/bolts/ctl.sock`, or `ctl-NAME.sock` for a shell with a name.
+/// Only this user can connect. A connection sends one line of JSON and gets one back: for a
+/// `bolts.Action` it is `{"ok":true}` or `{"ok":false,"error":"..."}`, at once. A [[CtlRequest]]
+/// waits until the config answered.
 namespace bolts.host
 
-priv const CTL_MAX_CLIENTS: u64 = 16
-priv const CTL_MAX_LINE: u64 = 65_536
+priv const CTL_MAX_CLIENTS: u64 = 64
+/// The longest line that a client can send.
+pub const CTL_MAX_LINE: u64 = 65_536
 priv const CTL_CLIENT_TIMEOUT: u64 = 5_000_000_000
+/// How long a call may wait, in milliseconds.
+pub const CALL_MIN_MS: u64 = 100
+pub const CALL_MAX_MS: u64 = 10_000
+priv const MAX_NAME: u64 = 64
+
+/// What a client can ask besides actions.
+@derive(Eq, Show, std.Json)
+pub enum CtlRequest {
+    /// Answered with a [[CtlReply]] that has a `result`.
+    Call { target: str, payload: str, timeout_ms: u64 }
+}
+
+/// What a client gets.
+@derive(Eq, Show, std.Json)
+pub struct CtlReply {
+    pub ok: bool
+    /// The JSON text that the config answered a call with.
+    pub result: Option<str> = .None
+    pub error: Option<str> = .None
+    /// Whether the error is from the config itself, and not because there was no answer.
+    pub answered: bool = false
+}
 
 @derive(Copy, std.Json)
 priv struct CtlOk { ok: bool }
@@ -13,72 +37,69 @@ priv struct CtlOk { ok: bool }
 @derive(std.Json)
 priv struct CtlErr { ok: bool, error: str }
 
+@derive(std.Json)
+priv struct CtlRefusal { ok: bool, error: str, answered: bool }
+
+@derive(std.Json)
+priv struct CtlAnswer { ok: bool, result: str }
+
 struct CtlClient {
     fd: i32
     buf: std.bytes.Bytes
     deadline: u64
+    /// The call that it waits for.
+    call: Option<u64> = .None
+    /// The answer, as far as it isn't sent yet. The connection ends after it.
+    out: Outbox = Outbox {}
+    answered: bool = false
 }
 
 struct CtlServer {
-    path: str = ""
+    socket: Option<SocketFile> = .None
     fd: i32 = -1
     clients: Vec<CtlClient> = []
+    /// Calls that the config hasn't heard of yet.
+    priv calls: Vec<bolts.IoEvent> = []
+    /// Keeps on counting when the config changes, so that a late answer can't reach another call.
+    priv next_call: u64 = 1
 }
 
-/// Default control socket path `$XDG_RUNTIME_DIR/bolts/ctl.sock`, or `.None` if unset.
-pub fn ctl_socket_path() -> Option<str> needs { std.sys.Env } {
+/// Whether a shell can be called that. It becomes a part of file names.
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME { return false }
+    let bytes: [u8] = name
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let plain = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+        if !plain && (i == 0 || b != '-' && b != '_') { return false }
+    }
+    true
+}
+
+/// The path of the control socket of the shell called `name`, which is empty for the one without a
+/// name. `.None` if `$XDG_RUNTIME_DIR` is unset.
+pub fn ctl_socket_path(name: str) -> Option<str> needs { std.sys.Env } {
     let dir = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR")?
-    .Some(std.path.join(std.path.join(dir, "bolts"), "ctl.sock"))
+    .Some(std.path.join(std.path.join(dir, "bolts"), if name == "" { "ctl.sock" } else { "ctl-$name.sock" }))
 }
 
 fn CtlServer.none() -> CtlServer { CtlServer {} }
 
-/// Opens the control socket at `path` (creating its parent dir with mode `0700`, removing any stale
-/// socket, and setting the socket mode to `0600`).
+/// Opens the control socket at `path`, and makes its folder if there is none.
 fn CtlServer.open(path: str) -> CtlServer needs { Native, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
-    let parent = std.path.parent(path) ?? ""
-    if !parent.is_empty() {
-        let exists = std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }
-        if !exists {
-            std.sys.Fs.create_dir_mode(parent, 0o700) catch {
-                std.sys.IoError { kind, .. } => {
-                    std.sys.Stdio.eprintln("can't create control socket folder $parent: ${kind.message()}")
-                    return CtlServer.none()
-                }
-            }
-        }
-        let _ = Native.chmod("$parent\0", 0o700)
+    make_private_folder(std.path.parent(path) ?? "/")
+    match listen_at(path) {
+        .Ok((fd, socket)) => CtlServer { socket: .Some(socket.clone()), fd }
+        .Err(why) => { std.sys.Stdio.eprintln("bolts ctl won't work: $why"); CtlServer.none() }
     }
-    std.sys.Fs.remove(path) ?? ()
-    let listener = std.os.unix_listen(path, 16) catch {
-        std.os.Errno { code } => {
-            std.sys.Stdio.eprintln("can't listen on $path: ${std.sys.io_of(code, path).kind.message()}")
-            return CtlServer.none()
-        }
-    }
-    if Native.chmod("$path\0", 0o600) != 0 {
-        std.os.close(move listener) ?? ()
-        std.sys.Fs.remove(path) ?? ()
-        std.sys.Stdio.eprintln("can't set permissions on $path")
-        return CtlServer.none()
-    }
-    std.os.set_nonblocking(listener) catch {
-        std.os.Errno { code } => {
-            std.os.close(move listener) ?? ()
-            std.sys.Stdio.eprintln("can't set non-blocking on $path: ${std.sys.io_of(code, path).kind.message()}")
-            return CtlServer.none()
-        }
-    }
-    CtlServer { path: path.clone(), fd: std.os.into_raw(move listener), clients: [] }
 }
 
-fn CtlServer.close(mut s: CtlServer) needs { Native, std.sys.Fs } {
+fn CtlServer.close(mut s: CtlServer) needs { Native, std.os.Libc, std.sys.Fs } {
+    s.fail_calls("the shell ended before it answered")
     for c in std.mem.take(mut s.clients) { let _ = Native.close(c.fd) }
-    if s.fd >= 0 {
-        let _ = Native.close(s.fd)
-        s.fd = -1
-        if !s.path.is_empty() { std.sys.Fs.remove(s.path) ?? () }
-    }
+    if s.fd >= 0 { let _ = Native.close(s.fd) }
+    s.fd = -1
+    if s.socket.take() is .Some(f) { f.remove() }
 }
 
 fn CtlServer.wake_at(s: CtlServer) -> Option<u64> {
@@ -87,115 +108,154 @@ fn CtlServer.wake_at(s: CtlServer) -> Option<u64> {
     first
 }
 
+/// Gives up on clients that say nothing or don't read, and on calls that got no answer in time.
 fn CtlServer.expire(mut s: CtlServer, now: u64) needs { Native } {
-    let i: u64 = 0
-    while i < s.clients.len() {
-        if s.clients[i].deadline <= now {
-            let c = s.clients.remove(i) catch { std.NotFound { .. } => break }
-            let _ = Native.close(c.fd)
-        } else {
-            i += 1
-        }
+    for i in 0..s.clients.len() {
+        if s.clients[i].deadline > now || s.clients[i].call is .None { continue }
+        s.clients[i].deadline = now + CTL_CLIENT_TIMEOUT
+        s.clients[i].fail_with("the config didn't answer in time", false)
     }
+    s.flush()
+    for c in s.clients { if c.deadline <= now { let _ = Native.close(c.fd) } }
+    s.clients.retain { c => c.deadline > now }
+    s.forget_calls()
 }
 
-/// Accepts pending connections, rejecting any peer whose UID (`SO_PEERCRED`) != `getuid()`.
+/// Accepts connections of this user, but not until nobody waits, because someone could connect again
+/// and again.
 fn CtlServer.accept_all(mut s: CtlServer, now: u64) needs { Native, std.os.Libc } {
     if s.fd < 0 { return }
-    let my_uid = std.os.current_euid()
-    loop {
-        let lfd = std.os.from_raw(s.fd)
-        let accepted = try { Option.Some(std.os.unix_accept(lfd)?) } catch { std.os.Errno { .. } => Option<std.os.Fd>.None }
-        let _ = std.os.into_raw(move lfd)
-        let .Some(cfd) = move accepted else { break }
-        let allowed = peer_uid_matches(cfd, my_uid)
-        if !allowed || s.clients.len() >= CTL_MAX_CLIENTS {
-            let _ = Native.close(std.os.into_raw(move cfd))
-            continue
-        }
-        std.os.set_nonblocking(cfd) catch {
-            std.os.Errno { .. } => {
-                let _ = Native.close(std.os.into_raw(move cfd))
-                continue
-            }
-        }
-        s.clients.push(CtlClient { fd: std.os.into_raw(move cfd), buf: std.bytes.Bytes.new(), deadline: now + CTL_CLIENT_TIMEOUT })
+    for _ in 0..16 {
+        let .Some(fd) = accept_one(s.fd) else { return }
+        if fd < 0 { continue }
+        if s.clients.len() >= CTL_MAX_CLIENTS { let _ = Native.close(fd); continue }
+        s.clients.push(CtlClient { fd, buf: std.bytes.Bytes.new(), deadline: now + CTL_CLIENT_TIMEOUT })
     }
 }
 
-priv fn peer_uid_matches(fd: std.os.Fd, expected_uid: Option<u32>) -> bool needs { std.os.Libc } {
+fn peer_uid_matches(fd: std.os.Fd, expected_uid: Option<u32>) -> bool needs { std.os.Libc } {
     let .Some(uid) = expected_uid else { return false }
     let peer = std.os.unix_peer(fd) catch { std.os.Errno { .. } => return false }
     peer.uid() == uid
 }
 
-/// Reads from ready clients, decodes JSON `bolts.Action` lines, pushes valid actions into `actions`,
-/// and writes the JSON reply before closing each handled client.
-fn CtlServer.hear_clients(mut s: CtlServer, ready: [bool], mut actions: std.VecDeque<bolts.Action>) needs { Native, std.os.Libc } {
-    let i: u64 = 0
-    let idx: u64 = 0
-    while i < s.clients.len() && idx < ready.len() {
-        let is_ready = ready[idx]
-        idx += 1
-        if !is_ready { i += 1; continue }
-        let chunk: Vec<u8> = [0 for _ in 0..8192]
-        let ofd = std.os.from_raw(s.clients[i].fd)
-        let res = try { Result<u64, i32>.Ok(std.os.read(ofd, mut chunk)?) } catch {
-            std.os.Errno { code } => Result<u64, i32>.Err(code)
-        }
-        let _ = std.os.into_raw(move ofd)
-        let open = match res {
-            .Ok(n) if n > 0 => {
-                s.clients[i].buf.push_bytes(chunk.view_of()[0..n])
-                true
-            }
-            .Err(code) if code == 4 || code == 11 => true
-            _ => false
-        }
-        if s.clients[i].buf.len() > CTL_MAX_LINE {
-            let c = s.clients.remove(i) catch { std.NotFound { .. } => break }
-            ctl_reply_err(c.fd, "request too large")
-            let _ = Native.close(c.fd)
-            continue
-        }
-        let nl = find_newline(s.clients[i].buf.view_of())
-        if nl is .Some(pos) {
-            let c = s.clients.remove(i) catch { std.NotFound { .. } => break }
-            handle_ctl_line(c.fd, c.buf.view_of()[0..pos], mut actions)
-            let _ = Native.close(c.fd)
-            continue
-        }
-        if !open {
-            let c = s.clients.remove(i) catch { std.NotFound { .. } => break }
-            if !c.buf.is_empty() {
-                handle_ctl_line(c.fd, c.buf.view_of(), mut actions)
-            }
-            let _ = Native.close(c.fd)
-            continue
-        }
-        i += 1
-    }
+/// Appends a descriptor for each client. [[CtlServer.hear_clients]] takes the answers.
+fn CtlServer.poll_fds(s: CtlServer, mut fds: Vec<Wait>) {
+    for c in s.clients { fds.push(Wait { fd: c.fd, write: !c.out.is_empty() }) }
 }
 
-priv fn handle_ctl_line(fd: i32, line: [u8], mut actions: std.VecDeque<bolts.Action>) needs { Native } {
-    let decoded = try { Result<bolts.Action, str>.Ok(std.json.decode_bytes<bolts.Action>(line)?) }
+/// Reads from ready clients. Actions go to `actions`, and calls wait for [[CtlServer.next_call]].
+fn CtlServer.hear_clients(mut s: CtlServer, ready: [bool], mut actions: std.VecDeque<bolts.Action>, now: u64) needs { Native } {
+    let gone: Vec<i32> = []
+    for i in 0..s.clients.len() {
+        if !ready[i] { continue }
+        let chunk: Vec<u8> = [0 for _ in 0..8192]
+        // MSG_DONTWAIT
+        let n = Native.recv(s.clients[i].fd, mut chunk, 0x40)
+        if n < 0 && pipe_still_open(s.clients[i].fd) { continue }
+        // After its line, a client has nothing to say. It can only go away.
+        if s.clients[i].call is .Some(_) || s.clients[i].answered {
+            if n <= 0 { gone.push(s.clients[i].fd) }
+            continue
+        }
+        if n > 0 { s.clients[i].buf.push_bytes(chunk.view_of()[0..n.to_u64()]) }
+        let end = find_newline(s.clients[i].buf.view_of())
+        if end is .None && n <= 0 {
+            if s.clients[i].buf.is_empty() { gone.push(s.clients[i].fd); continue }
+            end = .Some(s.clients[i].buf.len())
+        }
+        if (end ?? s.clients[i].buf.len()) > CTL_MAX_LINE { s.clients[i].fail_with("request too large", false); continue }
+        if end is .Some(e) { s.handle(i, e, mut actions, now) }
+    }
+    for fd in gone { let _ = Native.close(fd) }
+    s.clients.retain { c => !gone.contains(c.fd) }
+    s.forget_calls()
+    s.flush()
+}
+
+/// Handles the line of a client, which has so many bytes.
+priv fn CtlServer.handle(mut s: CtlServer, i: u64, end: u64, mut actions: std.VecDeque<bolts.Action>, now: u64) {
+    let line = std.bytes.Bytes.new()
+    line.push_bytes(s.clients[i].buf.view_of()[0..end])
+    s.clients[i].buf.clear()
+    let call = try { Option.Some(std.json.decode_bytes<CtlRequest>(line.view_of())?) } catch { _ => Option<CtlRequest>.None }
+    if call is .Some(.Call { target, payload, timeout_ms }) {
+        if timeout_ms < CALL_MIN_MS || timeout_ms > CALL_MAX_MS { s.clients[i].fail_with("the timeout has to be from $CALL_MIN_MS to $CALL_MAX_MS ms", false); return }
+        let id = s.next_call
+        s.next_call += 1
+        s.clients[i].call = .Some(id)
+        s.clients[i].deadline = now + timeout_ms * 1_000_000
+        s.calls.push(.IpcCall { id, target: target.clone(), payload: payload.clone() })
+        return
+    }
+    let decoded = try { Result<bolts.Action, str>.Ok(std.json.decode_bytes<bolts.Action>(line.view_of())?) }
         catch { bad => Result<bolts.Action, str>.Err("$bad") }
     match decoded {
         .Ok(.RespondPolkit { .. }) | .Ok(.ConnectWifi { password: .Some(_), .. }) | .Ok(.StartHotspot { password: .Some(_), .. }) => {
-            ctl_reply_err(fd, "credential actions are not accepted on ctl.sock")
+            s.clients[i].fail_with("credential actions are not accepted on ctl.sock", false)
         }
         .Ok(action) => {
             actions.push_back(move action)
-            let resp = "${std.json.encode(CtlOk { ok: true })}\n"
-            let _ = send_all(fd, resp)
+            s.clients[i].finish(std.json.encode(CtlOk { ok: true }))
         }
-        .Err(reason) => ctl_reply_err(fd, reason)
+        .Err(reason) => s.clients[i].fail_with(reason, false)
     }
 }
 
-priv fn ctl_reply_err(fd: i32, error: str) needs { Native } {
-    let resp = "${std.json.encode(CtlErr { ok: false, error: error.clone() })}\n"
-    let _ = send_all(fd, resp)
+/// The next call for the config to hear of.
+fn CtlServer.next_call(mut s: CtlServer) -> Option<bolts.IoEvent> {
+    let first = s.calls.remove(0) ?? { return .None }
+    .Some(first)
+}
+
+/// Answers a call, unless its client is gone or got another answer already.
+fn CtlServer.reply(mut s: CtlServer, id: u64, ok: bool, data: str) needs { Native } {
+    let .Some(i) = s.clients.find_index({ c => c.call == .Some(id) }) else { return }
+    if !ok { s.clients[i].fail_with(data, true) }
+    else if data.trim() != "" && !is_json(data) { s.clients[i].fail_with("the config's answer isn't JSON", true) }
+    else { s.clients[i].finish(std.json.encode(CtlAnswer { ok, result: data.trim().clone() })) }
+    s.flush()
+}
+
+/// Tells everyone who waits for the config that there won't be an answer.
+fn CtlServer.fail_calls(mut s: CtlServer, why: str) needs { Native } {
+    s.calls.clear()
+    for i in 0..s.clients.len() { if s.clients[i].call is .Some(_) { s.clients[i].fail_with(why, false) } }
+    s.flush()
+}
+
+/// The config needn't hear of calls that nobody waits for any more.
+priv fn CtlServer.forget_calls(mut s: CtlServer) {
+    let waiting = [c.call ?? 0 for c in s.clients]
+    s.calls.retain { e => if e is .IpcCall { id, .. } { waiting.contains(id) } else { false } }
+}
+
+/// Sends answers as far as there is room, and ends the connections that got all of theirs.
+fn CtlServer.flush(mut s: CtlServer) needs { Native } {
+    let done: Vec<i32> = []
+    for i in 0..s.clients.len() {
+        if !s.clients[i].answered { continue }
+        if !s.clients[i].out.flush(s.clients[i].fd, true) || s.clients[i].out.is_empty() { done.push(s.clients[i].fd) }
+    }
+    for fd in done { let _ = Native.close(fd) }
+    s.clients.retain { c => !done.contains(c.fd) }
+}
+
+/// Queues the only answer that the client gets.
+priv fn CtlClient.finish(mut c: CtlClient, reply: str) {
+    c.call = .None
+    c.answered = true
+    if !c.out.push("$reply\n") { c.fail_with("the answer is too large", true) }
+}
+
+priv fn CtlClient.fail_with(mut c: CtlClient, error: str, answered: bool) {
+    // Cut, so that it always fits.
+    let short = if error.len() > 4096 { std.text.from_utf8_lossy(std.bytes.of_str(error)[0..4096]) } else { error.clone() }
+    c.finish(if answered { std.json.encode(CtlRefusal { ok: false, error: short, answered }) } else { std.json.encode(CtlErr { ok: false, error: short }) })
+}
+
+priv fn is_json(text: str) -> bool {
+    try { let _ = std.json.decode_value_bytes(std.bytes.of_str(text), 64)?; true } catch { _ => false }
 }
 
 priv fn find_newline(bytes: [u8]) -> Option<u64> {

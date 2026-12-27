@@ -5,17 +5,19 @@
 /// no compiler, `blood` from `$PATH` is used.
 namespace bolts.cli
 
-const USAGE: str = "usage: bolts COMMAND [--config DIR]
+const USAGE: str = "usage: bolts COMMAND [--config DIR] [--name NAME]
 
   run     shows the desktop that the config describes, and follows its changes
   check   builds the config once and prints what is wrong with it
   init    writes an example config, unless there is one
   lock    locks the session with the standalone ext_session_lock_v1 screen
-  ctl     sends a control action to the running shell (volume, mute, brightness, toggle, inhibit, lock, emit, action)
+  greeter shows the login screen. greetd starts it.
+  ctl     sends a control action to the running shell, or asks its config something: see bolts ctl --help
 
-The config is in $$XDG_CONFIG_HOME/bolts unless you name another folder."
+The config is in $$XDG_CONFIG_HOME/bolts unless you name another folder. For the greeter it is /etc/bolts.
+With --name, `run` and `check` are for a shell of its own, which can run beside others. Each needs another name."
 
-const CTL_USAGE: str = "usage: bolts ctl SUBCOMMAND
+const CTL_USAGE: str = "usage: bolts ctl [--name NAME] SUBCOMMAND
 
   volume [+|-]N%      set or step default audio volume (0..150%)
   mute                toggle default audio mute
@@ -24,11 +26,21 @@ const CTL_USAGE: str = "usage: bolts ctl SUBCOMMAND
   inhibit [on|off|toggle]  inhibit compositor idle timers (default: toggle)
   lock                lock the session (starts bolts lock)
   emit TARGET [PAYLOAD]  send a custom IPC event to the running config
-  action JSON         send a raw JSON bolts.Action"
+  call [--timeout MS] TARGET [PAYLOAD]  ask the running config, and print the JSON it answers
+                      (from 100 to 10000 ms, default 2000)
+  action JSON         send a raw JSON bolts.Action
+
+`call` ends with 3 if the config answered with an error, and with 4 if there was no answer."
+
+/// How `bolts ctl call` ends if the config answered with an error, and if it didn't answer.
+priv const REFUSED: u8 = 3
+priv const NO_ANSWER: u8 = 4
+
+const BAD_NAME: str = "bolts: a name has 1 to 64 letters, digits, - and _, and starts with a letter or digit"
 
 /// What the arguments ask for.
 @derive(Eq, Show)
-struct Args { command: str, config: Option<str> = .None, ready_fd: Option<i32> = .None }
+struct Args { command: str, config: Option<str> = .None, name: str = "", ready_fd: Option<i32> = .None }
 
 fn parse(args: [str]) -> Option<Args> {
     if args.len() == 0 { return .None }
@@ -37,6 +49,10 @@ fn parse(args: [str]) -> Option<Args> {
     while i < args.len() {
         if args[i] == "--config" && i + 1 < args.len() && out.config is .None {
             out.config = .Some(args[i + 1].clone())
+            i += 2
+        } else if args[i] == "--name" && (out.command == "run" || out.command == "check" || out.command == "shell") && i + 1 < args.len() && out.name == "" {
+            if !bolts.host.valid_name(args[i + 1]) { return .None }
+            out.name = args[i + 1].clone()
             i += 2
         } else if args[i] == "--ready-fd" && out.command == "lock" && i + 1 < args.len() && out.ready_fd is .None {
             let fd = std.num.parse_u64(args[i + 1]) catch {
@@ -55,6 +71,7 @@ fn parse(args: [str]) -> Option<Args> {
 @derive(Eq, Show)
 enum CtlParse {
     Action(bolts.Action)
+    Call { target: str, payload: str, timeout_ms: u64 }
     Help
     Error(str)
 }
@@ -111,6 +128,19 @@ fn parse_ctl(args: [str]) -> CtlParse {
             let payload = if args.len() == 3 { args[2].clone() } else { "" }
             .Action(.Emit { target: args[1].clone(), payload })
         }
+        "call" => {
+            let rest = args[1..args.len()]
+            let timeout_ms: u64 = 2000
+            if rest.len() >= 2 && rest[0] == "--timeout" {
+                timeout_ms = std.num.parse_u64(rest[1]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+                rest = rest[2..rest.len()]
+            }
+            if timeout_ms < bolts.host.CALL_MIN_MS || timeout_ms > bolts.host.CALL_MAX_MS {
+                return .Error("call: the timeout has to be from ${bolts.host.CALL_MIN_MS} to ${bolts.host.CALL_MAX_MS} ms")
+            }
+            if rest.is_empty() || rest.len() > 2 || rest[0].is_empty() || rest[0].starts_with("--") { return .Error("call expects a target and optional payload") }
+            .Call { target: rest[0].clone(), payload: if rest.len() == 2 { rest[1].clone() } else { "" }, timeout_ms }
+        }
         "action" => {
             if args.len() != 2 { return .Error("action expects one JSON argument") }
             let decoded = try { Result<bolts.Action, str>.Ok(std.json.decode<bolts.Action>(args[1])?) }
@@ -148,12 +178,6 @@ priv fn parse_percent_arg(raw: str, max: u32) -> PercentArg {
     .Set(val.to_u32())
 }
 
-@derive(std.Json)
-priv struct CtlReply {
-    ok: bool
-    error: Option<str> = .None
-}
-
 pub fn main() -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Unix
 } {
@@ -178,12 +202,12 @@ priv fn start() -> u8 needs {
     try {
         let config = folder(asked.config ?? std.path.join(home("XDG_CONFIG_HOME", ".config")?, "bolts"))?
         match asked.command {
-            "run" => run(config)?
-            "check" => return check(config)?
+            "run" => return run(config, asked.name)?
+            "check" => return check(config, asked.name)?
             "init" => return init(config)?
             "lock" => return bolts.lock.run(config, asked.ready_fd)
             // What `run` starts. It only works with the supervisor on standard input.
-            "shell" => shell(config)?
+            "shell" => bolts.host.run(config, asked.name)?
             _ => { std.sys.Stdio.eprintln(USAGE); return 2 }
         }
         0
@@ -202,29 +226,39 @@ priv fn start() -> u8 needs {
     }
 }
 
-priv fn ctl(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio, std.sys.Unix } {
-    let action = match parse_ctl(args) {
+priv fn ctl(all: [str]) -> u8 needs { bolts.host.Native, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let args = all
+    let name = ""
+    if !args.is_empty() && args[0] == "--name" {
+        if args.len() < 2 || !bolts.host.valid_name(args[1]) { std.sys.Stdio.eprintln(BAD_NAME); return 2 }
+        name = args[1].clone()
+        args = args[2..args.len()]
+    }
+    let call = false
+    // The shell gives up on a call by itself. This is for one that hangs.
+    let patience: u64 = 5000
+    let line = match parse_ctl(args) {
         .Help => { std.sys.Stdio.eprintln(CTL_USAGE); return 0 }
         .Error(msg) => { std.sys.Stdio.eprintln("bolts ctl: $msg"); return 2 }
-        .Action(a) => move a
-    }
-    let .Some(path) = bolts.host.ctl_socket_path() else { return failed("XDG_RUNTIME_DIR is not set") }
-    try {
-        let fd = std.sys.Unix.connect(path)?
-        defer std.sys.Net.close_quiet(move fd)
-        let payload = "${std.json.encode(action)}\n"
-        std.sys.Net.send(fd, std.bytes.of_str(payload))?
-        let reply = std.bytes.Bytes.new()
-        while reply.len() < 65_536 {
-            let n = std.sys.Net.recv_upto(fd, mut reply, 4096)?
-            if n == 0 { break }
-            if reply.view_of().any({ b => b == '\n' }) { break }
+        .Action(a) => std.json.encode(a)
+        .Call { target, payload, timeout_ms } => {
+            call = true
+            patience = timeout_ms + 1000
+            std.json.encode(bolts.host.CtlRequest.Call { target, payload, timeout_ms })
         }
-        let parsed = std.json.decode_bytes<CtlReply>(reply.view_of()) catch { bad => return failed("bad reply from shell: $bad") }
-        if !parsed.ok { return failed(parsed.error ?? "action rejected") }
-        0
-    } catch {
-        std.sys.IoError { kind, path: p } => failed("$p: ${kind.message()}")
+    }
+    if line.len() > bolts.host.CTL_MAX_LINE { std.sys.Stdio.eprintln("bolts ctl: that is too long to send"); return 2 }
+    let .Some(path) = bolts.host.ctl_socket_path(name) else { return failed("XDG_RUNTIME_DIR is not set") }
+    match bolts.host.ask_shell(path, line, patience) {
+        .Reply(bolts.host.CtlReply { ok: true, result, .. }) => {
+            if result is .Some(text) && text != "" { std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return failed("can't write the answer") } }
+            0
+        }
+        .Reply(bolts.host.CtlReply { error, answered, .. }) => {
+            let _ = failed(error ?? "action rejected")
+            if !call { 1 } else if answered { REFUSED } else { NO_ANSWER }
+        }
+        .NoReply(why) => { let _ = failed(why); if call { NO_ANSWER } else { 1 } }
     }
 }
 
@@ -250,33 +284,46 @@ priv fn root() -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoE
     std.path.join(std.path.parent(bin) ?? "/", "share/bolts")
 }
 
-priv fn options(config: str, cache: str, root: str) -> bolts.supervisor.Options needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn options(config: str, name: str, cache: str, root: str) -> bolts.supervisor.Options needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let own = std.path.join(root, "blood")
     let compiler = if std.sys.Fs.exists(own)? { own } else { "blood" }
+    let shell: Vec<str> = [std.sys.Process.self_path()?, "shell", "--config", config.clone()]
+    if name != "" { shell.push("--name"); shell.push(name.clone()) }
     bolts.supervisor.Options {
         config: config.clone(), cache: cache.clone()
         build: [compiler, "build", "--dev", "--emit", "cdylib", bolts.glue.ENTRY.clone()]
-        shell: [std.sys.Process.self_path()?, "shell", "--config", config.clone()]
+        shell
     }
 }
 
-priv fn cache() -> str needs { std.sys.Env } fails { std.sys.IoError } { std.path.join(home("XDG_CACHE_HOME", ".cache")?, "bolts") }
+/// The folder of the shell called `name`, which is empty for the one without a name.
+priv fn cache(name: str) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    let all = std.path.join(home("XDG_CACHE_HOME", ".cache")?, "bolts")
+    if name == "" { all } else { std.path.join(std.path.join(all, "instances"), name) }
+}
 
-priv fn run(config: str) needs {
+priv fn run(config: str, name: str) -> u8 needs {
     bolts.supervisor.Native
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio
 } fails { std.sys.IoError, bolts.supervisor.GaveUp } {
+    let path = bolts.host.ctl_socket_path(name) ?? ""
+    if path.len() >= std.os.UNIX_PATH_MAX { return failed("$path is too long for a socket. Use a shorter name.") }
     let from = root()?
-    bolts.supervisor.run(options(config, cache()?, from)?, Sources.read(from)?)?
+    let cache = cache(name)?
+    bolts.supervisor.run(options(config, name, cache, from)?, Sources.read(from)?) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return failed(if name == "" { "a shell without a name is already running. `--name NAME` starts one beside it." } else { "a shell called $name is already running" })
+        e => fail e
+    }
+    0
 }
 
-priv fn check(config: str) -> u8 needs {
+priv fn check(config: str, name: str) -> u8 needs {
     bolts.supervisor.Native
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio
 } fails { std.sys.IoError } {
     let from = root()?
     // A folder of its own, because `run` may be using the other one.
-    let options = options(config, std.path.join(cache()?, "check"), from)?
+    let options = options(config, name, std.path.join(cache(name)?, "check"), from)?
     let problems = bolts.host.check_settings(config)
     if bolts.supervisor.check(options, Sources.read(from)?)? is .Some(output) { problems.push(output) }
     if problems.is_empty() { std.sys.Stdio.eprintln("The config is fine."); return 0 }
@@ -325,11 +372,4 @@ priv fn init(config: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
     if !std.sys.Fs.exists(settings)? { std.sys.Fs.write(settings, std.bytes.of_str(SETTINGS))? }
     std.sys.Stdio.eprintln("Wrote an example to $config. `bolts run` shows it.")
     0
-}
-
-priv fn shell(config: str) needs {
-    bolts.host.Native, bolts.library.Native, bolts.gfx.Native, bolts.windows.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
-} fails { wayland.Error, bolts.windows.Missing, bolts.gfx.Error } {
-    bolts.host.run(config)?
 }

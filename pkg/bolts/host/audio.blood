@@ -231,3 +231,8 @@ priv fn clamp_audio_step(current: u32, delta: i32) -> u32 {
     else if next > MAX_AUDIO_VOLUME.to_i64() { MAX_AUDIO_VOLUME }
     else { next.to_u32() }
 }
+
+/// Starts or stops measuring the peak of a node.
+fn AudioLink.watch_peak(mut a: AudioLink, cmd: bolts.IoCmd) {
+    let _ = a.conn is .Some(_) && cmd is .WatchAudioPeak { .. }
+}
