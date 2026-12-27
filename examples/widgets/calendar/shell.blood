@@ -1,0 +1,63 @@
+/// A calendar: the days of a month as a grid, with today marked. The arrows go to other months, and a
+/// double click on the month's name comes back. Copy it to `~/.config/bolts/shell/`.
+namespace shell
+
+/// `ahead` is how many months after this one it shows.
+@derive(std.Json)
+pub struct State { ahead: i64 = 0 }
+
+pub enum Msg { Go(i64), Today }
+
+pub fn update(mut my: State, move msg: Msg, mut _cmds: bolts.Cmds<Msg>) {
+    match msg {
+        .Go(months) => my.ahead = std.num.clamp(my.ahead + months, -1200, 1200)
+        .Today => my.ahead = 0
+    }
+}
+
+pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
+    v.bar(s.primary(), .Top, 32) { mut b =>
+        b.spacer()
+        b.popup("calendar", bolts.Label { text: s.clock.format("%H:%M"), tooltip: s.clock.format("%A, %d %B %Y") }) { mut p =>
+            calendar(s, my, mut p)
+        }
+    }
+}
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+fn calendar(s: bolts.State, my: State, mut p: bolts.Panel<Msg>) {
+    let today = std.num.parse_i64(s.clock.format("%d")) ?? 1
+    let this = (std.num.parse_i64(s.clock.format("%Y")) ?? 1970) * 12 + (std.num.parse_i64(s.clock.format("%m")) ?? 1) - 1
+    let shown = this + my.ahead
+    let (year, month) = (shown / 12, shown % 12)
+    p.width(280)
+    p.row { mut b =>
+        b.send("◀", .Go(-1))
+        b.spacer()
+        b.on("month", bolts.On { double: .Send(.Today), tooltip: "Double click for today" }) { mut b =>
+            b.text(bolts.Label { text: "${MONTHS[month.to_u64()]} $year", style: bolts.Style { font_weight: .Some(.Bold) } })
+        }
+        b.spacer()
+        b.send("▶", .Go(1))
+    }
+    let middle = bolts.Style { align: .Some(.Center) }
+    let marked = bolts.Style { bg: .Some(s.theme.accent()), fg: .Some(s.theme.bg()), radius: .Some(14.0), font_weight: .Some(.Bold), ..middle.clone() }
+    p.grid([bolts.Track.Fill for _ in 0..7]) { mut p =>
+        for name in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] { p.text(bolts.Label { text: name.clone(), tone: .Muted, style: middle.clone() }) }
+        let first = days_before(year, month)
+        // 1 January 1970 was a Thursday.
+        for _ in 0..(first + 3) % 7 { p.text("") }
+        for day in 1..days_before(year + (month + 1) / 12, (month + 1) % 12) - first + 1 {
+            let now = my.ahead == 0 && day == today
+            p.text(bolts.Label { text: "$day", style: if now { marked.clone() } else { middle.clone() } })
+        }
+    }
+}
+
+/// The days from 1 January 1970 to the first of a month, which counts from 0. For years from 1 on.
+fn days_before(year: i64, month: i64) -> i64 {
+    // Years start in March here, so that a leap day comes last.
+    let (y, m) = if month < 2 { (year - 1, month + 10) } else { (year, month - 2) }
+    y * 365 + y / 4 - y / 100 + y / 400 + (m * 306 + 5) / 10 - 719_468
+}

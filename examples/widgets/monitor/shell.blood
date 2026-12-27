@@ -1,0 +1,99 @@
+/// A system monitor: the bar has a line for the last minutes, and its popup a ring for the processor
+/// and one for the memory. A click on the rings shows every core. Copy it to `~/.config/bolts/shell/`.
+namespace shell
+
+@derive(std.Json)
+pub struct State {
+    /// How busy the processor was, from 0 to 1, with the last time at the end.
+    cpu: Vec<f32> = []
+    cores: Vec<f32> = []
+    memory: f32 = 0.0
+    show_cores: bool = false
+    /// What Linux had counted the last time: first for all cores together, then for each.
+    counted: Vec<Ticks> = []
+}
+
+@derive(Copy, std.Json)
+struct Ticks { all: u64 = 0, idle: u64 = 0 }
+
+pub enum Msg { ToggleCores }
+
+pub fn update(mut my: State, move msg: Msg, mut _cmds: bolts.Cmds<Msg>) {
+    match msg { .ToggleCores => my.show_cores = !my.show_cores }
+}
+
+pub fn on_io(mut my: State, move event: bolts.IoEvent, mut cmds: bolts.Cmds<Msg>) {
+    match event {
+        .Started => cmds.every("look", 2000)
+        .Timer { .. } => {
+            cmds.read_file("stat", "/proc/stat")
+            cmds.read_file("meminfo", "/proc/meminfo")
+        }
+        .FileRead { id, content, .. } => if id == "stat" { my.read_cpu(content) } else { my.memory = memory(content) }
+        _ => ()
+    }
+}
+
+pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
+    let now = if my.cpu.is_empty() { 0.0 } else { my.cpu[my.cpu.len() - 1] }
+    v.bar(s.primary(), .Top, 32) { mut b =>
+        b.spacer()
+        b.sparkline(my.cpu, 60, 18, .Accent)
+        b.popup("monitor", bolts.Label { text: percent(now), tooltip: "Memory: ${percent(my.memory)}" }) { mut p =>
+            p.width(280)
+            p.on("rings", bolts.On { click: .Send(.ToggleCores), tooltip: "Click for every core" }) { mut p =>
+                p.grid([.Fill, .Fill]) { mut p =>
+                    gauge("Processor", now, mut p)
+                    gauge("Memory", my.memory, mut p)
+                }
+            }
+            if my.show_cores { p.bars(my.cores, 260, 48, .Accent) }
+        }
+        b.text(s.clock.format("%H:%M"))
+    }
+}
+
+fn gauge(name: str, share: f32, mut p: bolts.Panel<Msg>) {
+    p.styled(name, bolts.Style { align: .Some(.Center) }) { mut p =>
+        p.stack { mut p =>
+            p.ring(share, 84, if share > 0.9 { .Urgent } else { .Accent })
+            p.text(bolts.Label { text: percent(share), style: bolts.Style { font_size: .Some(18.0), font_weight: .Some(.Bold) } })
+        }
+        p.text(bolts.Label { text: name.clone(), tone: .Muted })
+    }
+}
+
+fn percent(share: f32) -> str { "${std.f32.round(share * 100.0).to_u32()}%" }
+
+/// Each line for a core is `cpu3 user nice system idle iowait ...`, in time since the start.
+fn State.read_cpu(mut my: State, stat: str) {
+    let (busy, counted): (Vec<f32>, Vec<Ticks>) = ([], [])
+    for line in stat.lines() {
+        if !line.starts_with("cpu") { break }
+        let fields = [std.num.parse_u64(f) ?? 0 for f in line.split(" ") if f != ""]
+        let t = Ticks { all: fields.fold(0u64, { a, b => a + b }), idle: if fields.len() > 5 { fields[4] + fields[5] } else { 0 } }
+        let old = if counted.len() < my.counted.len() { my.counted[counted.len()] } else { t }
+        let all = t.all.saturating_sub(old.all)
+        busy.push(if all == 0 { 0.0 } else { 1.0 - t.idle.saturating_sub(old.idle).to_f32() / all.to_f32() })
+        counted.push(t)
+    }
+    let first = my.counted.is_empty()
+    my.counted = counted
+    if busy.is_empty() || first { return }
+    my.cores = busy[1..].to_vec()
+    my.cpu.push(busy[0])
+    if my.cpu.len() > 60 { let _ = my.cpu.remove(0) catch { NotFound => 0.0 } }
+}
+
+/// The share of the memory that programs can't get.
+fn memory(meminfo: str) -> f32 {
+    let (total, available) = (1.0f32, 1.0f32)
+    for line in meminfo.lines() {
+        let words = [w.clone() for w in line.split(" ") if w != ""]
+        if words.len() < 2 { continue }
+        let kb = (std.num.parse_u64(words[1]) ?? 0).to_f32()
+        if words[0] == "MemTotal:" { total = std.f32.max(kb, 1.0) }
+        if words[0] == "MemAvailable:" { available = kb }
+    }
+    1.0 - available / total
+}

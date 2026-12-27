@@ -344,6 +344,7 @@ test "configs are built, used and replaced" {
         m6_io(fonts)?
         m10_remote(fonts)?
         m9_dsl(fonts)?
+        rich(fonts)?
         replacing(fonts)?
     } }
 }

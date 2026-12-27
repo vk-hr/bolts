@@ -1,0 +1,242 @@
+/// The widgets in `examples/widgets`, as part of the test in `library_tests.blood`. How they look is
+/// compared with `images/`, at scale 1 and 1.5.
+namespace bolts.library
+
+priv const BIG: bolts.gfx.Scale = bolts.gfx.Scale { in_120ths: 180 }
+priv const MS: u64 = 1_000_000
+
+/// With a font that is a file, so that it looks the same everywhere. A file only has its own weight.
+priv fn rich_state() -> bolts.State needs { std.sys.Env } {
+    let s = state()
+    s.theme.font = .Some(std.sys.Env.var("BOLTS_TEST_FONT") ?? "")
+    // Sunday 27 December 2026, 13:05.
+    s.clock = bolts.Clock { unix: 1_798_376_700, offset: 0 }
+    s
+}
+
+priv fn widget(name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, bolts.glue.Error } {
+    build(name, file(std.sys.Fs.read_text("examples/widgets/$name/shell.blood")?))?
+}
+
+fn rich(fonts: bolts.gfx.Fonts) needs { Native, DriverEnv, bolts.gfx.Native, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, std.Malformed, bolts.glue.Error, bolts.gfx.Error, image.Error } {
+    // All pictures are drawn, also if the first one differs.
+    let same = [calendar(fonts)?, monitor(fonts)?, media(fonts)?]
+    assert !same.any({ x => !x })
+    fallbacks(fonts)?
+}
+
+/// Moves to the middle of a text at a time in milliseconds.
+priv fn Library.go_to(mut l: Library, surface: str, word: str, at: u64) -> bolts.boundary.Reply needs { Native } fails { Error } {
+    let (x, y) = l.middle(surface, word)?
+    l.input_at(surface, .Motion { x, y }, at * MS)?
+}
+
+priv fn Library.middle(mut l: Library, surface: str, word: str) -> (f32, f32) needs { Native } fails { Error } {
+    let f = l.draw(surface)?
+    let i = f.words().find_index({ w => w == word }) ?? { assert word == "is there"; return (0.0, 0.0) }
+    let r = f.buffers.runs[i].rect.to_array()
+    (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)
+}
+
+priv fn Library.click_at(mut l: Library, surface: str, button: bolts.boundary.MouseButton, at: u64) -> bolts.boundary.Reply needs { Native } fails { Error } {
+    let down = l.input_at(surface, .Press { button }, at * MS)?
+    let up = l.input_at(surface, .Release { button }, at * MS)?
+    let actions = down.actions.clone()
+    for a in up.actions { actions.push(a.clone()) }
+    bolts.boundary.Reply { actions, ..up }
+}
+
+/// Draws the popup with the software driver at both scales.
+priv fn Library.looks(mut l: Library, name: str, id: str, icon: Option<u32>, fonts: bolts.gfx.Fonts) -> bool needs { Native, DriverEnv, bolts.gfx.Native, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError, bolts.gfx.Error, image.Error } {
+    let ok = true
+    for (scale, suffix) in [(BIG, "-1.5"), (NORMAL, "")] {
+        let r = l.input(id, .Resize { width: 1, height: 1, fonts: fonts.handle(scale) })?
+        let (width, height) = r.size_of(id)
+        let r = l.input(id, .Resize { width, height, fonts: fonts.handle(scale) })?
+        if !look("$name$suffix", l.draw(id)?, bolts.gfx.Size { width, height }, icon, scale, r.fonts)? { ok = false }
+    }
+    ok
+}
+
+priv fn bolts.boundary.Reply.size_of(r: bolts.boundary.Reply, id: str) -> (u32, u32) {
+    for s in r.surfaces {
+        if s.id == id && s.place is .Popup { width, height, .. } { return (width, height) }
+    }
+    (1, 1)
+}
+
+/// A grid, a weight, tooltips and double clicks.
+priv fn calendar(fonts: bolts.gfx.Fonts) -> bool needs { Native, DriverEnv, bolts.gfx.Native, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, std.Malformed, bolts.glue.Error, bolts.gfx.Error, image.Error } {
+    let l = load(widget("calendar")?, fonts.handle(NORMAL))?
+    let first = l.open([], [], rich_state())?
+    assert first.wake_at == 0 && first.problems == []
+
+    // The tooltip of the clock waits for half a second, and nothing happens until then.
+    let on = l.go_to(BAR, "13:05", 1000)?
+    assert on.wake_at == 1500 * MS && on.surfaces.len() == 1
+    let moved = l.input_at(BAR, .Motion { x: 975.0, y: 12.0 }, 1300 * MS)?
+    assert moved.wake_at == 1500 * MS
+    assert l.tick("", 1499 * MS)?.surfaces.len() == 1
+    let shown = l.tick("", 1500 * MS)?
+    assert shown.wake_at == 0 && shown.surfaces.len() == 2
+    let tip = shown.surfaces[1].clone()
+    assert l.draw(tip.id)?.words() == ["Sunday, 27 December 2026"]
+    // It takes no clicks and no keyboard, and ends at the edge of the monitor.
+    assert tip.options.pass_through && tip.keyboard == .None
+    let .Panel { corner: .TopLeft, width, .. } = tip.place else { assert false; return false }
+    let .Some(at) = tip.options.margins else { assert false; return false }
+    assert at.left + width.to_i32() == 1000 && at.top > 0 && at.top < 10
+    // It goes with a press and comes back when the pointer does.
+    let pressed = l.click_at(BAR, .Left, 1600)?
+    let popup = "$BAR/=calendar"
+    assert [s.id.clone() for s in pressed.surfaces] == [BAR, popup.clone()] && pressed.wake_at == 0
+    assert l.input_at(BAR, .Motion { x: 976.0, y: 12.0 }, 1700 * MS)?.wake_at == 0
+    let _ = l.input_at(BAR, .Leave, 1800 * MS)?
+
+    // 1 December 2026 is a Tuesday, so there is one empty place before it.
+    let words = l.draw(popup)?.words()
+    assert words[..10] == ["◀", "December 2026", "▶", "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+    assert words[words.len() - 1] == "31"
+    let (tuesday, first_day) = (l.middle(popup, "Tu")?, l.middle(popup, "1")?)
+    assert std.f32.abs(tuesday.0 - first_day.0) < 1.5 && first_day.1 > tuesday.1
+    assert l.middle(popup, "7")?.1 > first_day.1
+    let ok = l.looks("calendar", popup, .None, fonts)?
+
+    let _ = l.click(popup, "▶")?
+    let _ = l.click(popup, "▶")?
+    assert l.draw(popup)?.words()[1] == "February 2027"
+    assert l.draw(popup)?.words().contains("28") && !l.draw(popup)?.words().contains("29")
+    // Two clicks that are too far apart, and then two that aren't.
+    let _ = l.go_to(popup, "February 2027", 5000)?
+    for t in [5000u64, 5500] { let _ = l.click_at(popup, .Left, t)? }
+    assert l.draw(popup)?.words()[1] == "February 2027"
+    let _ = l.click_at(popup, .Left, 5800)?
+    assert l.draw(popup)?.words()[1] == "December 2026"
+    l.close()
+    ok
+}
+
+/// Drawings, a stack, and values that come from a file.
+priv fn monitor(fonts: bolts.gfx.Fonts) -> bool needs { Native, DriverEnv, bolts.gfx.Native, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, std.Malformed, bolts.glue.Error, bolts.gfx.Error, image.Error } {
+    let l = load(widget("monitor")?, fonts.handle(NORMAL))?
+    let _ = l.open([], [], rich_state())?
+    assert l.input("", .Io { event: .Started })?.io == [.Every { id: "look", ms: 2000 }]
+    assert l.input("", .Io { event: .Timer { id: "look" } })?.io.len() == 2
+    let busy: u64 = 0
+    for i in 0..40u64 {
+        busy += i * 2
+        let idle = i * 100 - busy
+        let stat = "cpu  $busy 0 0 $idle 0 0\ncpu0 ${i * 90} 0 0 ${i * 10} 0 0\ncpu1 ${i * 20} 0 0 ${i * 80} 0 0\nintr 5\n"
+        let _ = l.input("", .Io { event: .FileRead { id: "stat", ok: true, content: stat } })?
+    }
+    let _ = l.input("", .Io { event: .FileRead { id: "meminfo", ok: true, content: "MemTotal:  1000 kB\nMemFree: 5 kB\nMemAvailable:  50 kB\n" } })?
+    let popup = "$BAR/=monitor"
+    assert l.click(BAR, "78%")?.surfaces.len() == 2
+    assert l.draw(popup)?.words() == ["78%", "Processor", "95%", "Memory"]
+    // The number is in front of its ring, and the ring in the middle of its half.
+    let number = l.middle(popup, "78%")?
+    let name = l.middle(popup, "Processor")?
+    assert std.f32.abs(number.0 - name.0) < 1.5 && number.1 < name.1
+    let (_, low) = l.click(popup, "Memory")?.size_of(popup)
+    let ok = l.looks("monitor", popup, .None, fonts)?
+    let (_, less) = l.click(popup, "95%")?.size_of(popup)
+    assert low > less + 40
+    l.close()
+    ok
+}
+
+/// The pointer, all buttons, and a picture with round corners.
+priv fn media(fonts: bolts.gfx.Fonts) -> bool needs { Native, DriverEnv, bolts.gfx.Native, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, std.Malformed, bolts.glue.Error, bolts.gfx.Error, image.Error } {
+    let l = load(widget("media")?, fonts.handle(NORMAL))?
+    let s = rich_state()
+    s.players = [bolts.Player { id: "mpv", name: "mpv", playback: .Playing, title: "A song", artist: "Someone", cover: bolts.Picture { id: 7 }, position: 75, length: .Some(200), can_next: true }]
+    let _ = l.open([], [], s)?
+    let _ = l.go_to(BAR, "A song", 1000)?
+    assert l.click_at(BAR, .Middle, 1100)?.actions == [.PlayPause { player: "mpv" }]
+    let skipped = l.click_at(BAR, .Right, 1200)?
+    assert skipped.actions == [.NextTrack { player: "mpv" }] && skipped.surfaces.len() == 1
+    // A release somewhere else isn't a click.
+    let _ = l.input_at(BAR, .Press { button: .Middle }, 1300 * MS)?
+    let _ = l.input_at(BAR, .Motion { x: 500.0, y: 10.0 }, 1300 * MS)?
+    assert l.input_at(BAR, .Release { button: .Middle }, 1300 * MS)?.actions == []
+
+    let popup = "$BAR/=quick mpv.=mpv"
+    assert [x.id.clone() for x in l.click(BAR, "A song")?.surfaces] == [BAR, popup.clone()]
+    assert l.draw(popup)?.words() == ["A song", "Someone", "1:15", "3:20"]
+    let ok = l.looks("media", popup, .Some(7), fonts)?
+
+    // On the cover its controls show, also while the pointer goes from one of them to the next.
+    let _ = l.input_at(popup, .Enter { x: 60.0, y: 60.0 }, 2000 * MS)?
+    assert l.draw(popup)?.words()[..3] == ["◀◀", "❚❚", "▶▶"]
+    ok = l.looks("media-hover", popup, .Some(7), fonts)? && ok
+    let _ = l.go_to(popup, "▶▶", 2100)?
+    assert l.draw(popup)?.words().len() == 7
+    // Two fast clicks on a button are two clicks. On the cover they are a double click.
+    assert l.click_at(popup, .Left, 2200)?.actions == [.NextTrack { player: "mpv" }]
+    assert l.click_at(popup, .Left, 2300)?.actions == [.NextTrack { player: "mpv" }]
+    let _ = l.input_at(popup, .Motion { x: 60.0, y: 60.0 }, 2400 * MS)?
+    assert l.click_at(popup, .Left, 2500)?.actions == []
+    let twice = l.click_at(popup, .Left, 2600)?
+    assert twice.actions == [.RaisePlayer { player: "mpv" }]
+    // That closed the popup under the pointer, which counts as leaving.
+    assert twice.surfaces.len() == 1 && std.text.from_utf8_lossy(l.save()) == "{\"on_cover\":false}"
+    let _ = l.click(BAR, "A song")?
+    let _ = l.input_at(popup, .Enter { x: 60.0, y: 60.0 }, 3000 * MS)?
+    let _ = l.input_at(popup, .Leave, 3100 * MS)?
+    assert l.draw(popup)?.words().len() == 4
+    l.close()
+    ok
+}
+
+/// What goes wrong: fonts that aren't there, too many of them, odd numbers, and endless loops.
+priv fn fallbacks(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, std.Malformed, bolts.glue.Error } {
+    let l = load(build("fallbacks", file(FALLBACKS))?, fonts.handle(NORMAL))?
+    let s = rich_state()
+    let ids: Vec<str> = ["fonts", "numbers", "endless", "deep"]
+    let r = l.open([], [], s)?
+    assert r.problems[0] == "There is no font called no such font. Its texts have the theme's."
+    assert r.problems.any({ p => p.contains("more than 16 fonts") }) && r.problems.any({ p => p.contains("more than 10000 widgets") })
+    // Only what is there gets to the renderer. The theme's own font in bold is one of them.
+    assert r.fonts.len() == 1 && r.fonts[0].face > bolts.boundary.THEME_FACE && r.fonts[0].weight == ui.FACE_BOLD
+    let f = l.draw("eDP-1:panel:fonts")?
+    let widths = [x.rect.to_array()[2] for x in f.buffers.runs]
+    // As wide as with the theme's font, which bold isn't.
+    assert widths[0] == widths[1] && widths[2] != widths[0]
+    assert f.buffers.runs[2].rect.to_array()[3] > f.buffers.runs[0].rect.to_array()[3] * 1.5
+    for id in ids { let _ = l.draw("eDP-1:panel:$id")? }
+    let odd = l.draw("eDP-1:panel:numbers")?
+    for stroke in odd.buffers.strokes { for x in stroke.ctrl.to_array() { assert std.f32.is_finite(x) } }
+    for quad in odd.buffers.quads { for x in quad.rect.to_array() { assert std.f32.is_finite(x) } }
+    // The same again changes nothing, although a number that isn't one is never equal to itself.
+    let again = l.set_state(s)?
+    assert !again.surfaces.any({ x => x.redraw })
+    l.close()
+}
+
+priv const FALLBACKS: str = r#"namespace shell
+
+pub fn shell(s: bolts.State, mut v: bolts.Shell) {
+    let nan = 0.0f32 / 0.0
+    v.panel("fonts", s.primary(), .TopRight, 300) { mut p =>
+        p.text("Some words")
+        p.text(bolts.Label { text: "Some words", style: bolts.Style { font: .Some("no such font") } })
+        p.text(bolts.Label { text: "Some words", style: bolts.Style { font_size: .Some(24.0), font_weight: .Some(.Bold) } })
+        for i in 0..20 { p.text(bolts.Label { text: "x", style: bolts.Style { font: .Some("missing $i") } }) }
+    }
+    v.panel("numbers", s.primary(), .TopLeft, 300) { mut p =>
+        p.ring(nan, 0, .Accent)
+        p.ring(-1.0, 4_000_000_000, .Accent)
+        p.sparkline([nan, 1.0 / 0.0, -5.0, 0.5], 100, 20, .Normal)
+        p.sparkline([], 100, 20, .Normal)
+        p.bars([0.5 for _ in 0..5000], 100, 20, .Normal)
+        p.progress(nan, .Normal)
+        p.grid([]) { mut p => p.text("no columns") }
+        p.grid([bolts.Track.Auto for _ in 0..100]) { mut p => p.text("many") }
+        p.styled("odd", bolts.Style { pad: .Some(nan), margin: .Some(-3.0), width: .Some(1.0 / 0.0), opacity: .Some(nan), radius: .Some(nan), gap: .Some(nan), font_size: .Some(nan) }) { mut p => p.text("odd") }
+    }
+    v.panel("endless", s.primary(), .BottomLeft, 300) { mut p => for i in 0..20_000 { p.text("$i") } }
+    v.panel("deep", s.primary(), .BottomRight, 300) { mut p => deeper(300, mut p) }
+}
+
+fn deeper(n: u32, mut p: bolts.Panel) { if n > 0 { p.stack { mut p => deeper(n - 1, mut p) } } }
+"#
