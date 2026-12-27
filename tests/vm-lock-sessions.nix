@@ -280,7 +280,7 @@ pkgs.testers.runNixOSTest {
     )
 
     # 5c2. A lock that refuses to start is reported, and the inhibitor is still held. The next lock works.
-    as_alice(f"cp {cfg2}/settings.toml {rt2}/good.toml && printf '\n[lock]\npam_service = \"missing\"\n' >> {cfg2}/settings.toml")
+    as_alice(f"cp {cfg2}/settings.toml {rt2}/good.toml && sed -i 's/^# pam_service = .*/pam_service = \"missing\"/' {cfg2}/settings.toml && grep -q '^pam_service' {cfg2}/settings.toml")
     as_alice(f"{env2} bolts ctl lock")
     refused = "The screen could not be locked: PAM service 'missing' not found"
     wait_until(
