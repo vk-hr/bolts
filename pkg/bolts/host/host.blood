@@ -55,7 +55,7 @@ struct Host {
 
 /// Runs until the supervisor closes standard input. `config` is the folder with `settings.toml`.
 pub fn run(config: str) needs {
-    Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
+    Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, pwmeter.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
 } fails { wayland.Error, bolts.windows.Missing, bolts.gfx.Error } {
     die_with_parent()
@@ -80,7 +80,7 @@ pub fn run(config: str) needs {
     while h.step(mut fonts, mut windows, mut keyboard)? {}
 }
 
-priv fn Host.close(mut h: Host, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, bolts.windows.Native, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } {
+priv fn Host.close(mut h: Host, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, bolts.windows.Native, pwmeter.Native, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } {
     let _ = h.previews.clear(mut h.services.pictures, mut h.state, mut windows)
     h.io.close()
     h.sleep.close()
@@ -95,7 +95,7 @@ priv fn outputs(windows: bolts.windows.Windows) -> Vec<bolts.Output> { [bolts.Ou
 
 /// Handles everything that has happened, draws, and waits for more. Returns whether to go on.
 priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows, mut keyboard: bolts.windows.Keyboard) -> bool needs {
-    Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
+    Native, bolts.gfx.Native, bolts.library.Native, bolts.windows.Native, pwmeter.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
 } fails { wayland.Error, bolts.gfx.Error } {
     while windows.next() is .Some(event) {
@@ -130,7 +130,7 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     while windows.next_idle() is .Some(iev) { h.handle_idle(iev, now) }
     while h.services.next_session_event() is .Some(sev) { h.handle_session(sev, now) }
     let wall = std.sys.Clock.wall()
-    if bolts.services.set_clock(mut h.state, wall, std.sys.Clock.zone_offset(wall) ?? h.state.clock.offset) { h.news = true }
+    if bolts.services.set_clock(mut h.state, wall, std.sys.Clock.zone_offset(wall) ?? h.state.clock.offset) { h.services.tick(now, mut h.state); h.news = true }
     if h.wm.connect(now, mut h.state) { h.changed() }
     if h.wm.sync_wayland(mut windows, mut h.state) { h.changed() }
     h.services.wake(now)
@@ -164,7 +164,8 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
         else if h.path != "" && h.retry.due(std.sys.Clock.now()) { h.start_again(fonts, mut windows) }
     }
     while h.actions.pop_front() is .Some(action) { h.act(action, fonts, mut windows) }
-    while h.io_cmds.pop_front() is .Some(cmd) { h.io.run(cmd, now) }
+    while h.io_cmds.pop_front() is .Some(cmd) { h.services.audio.run(cmd); h.io.run(cmd, now) }
+    if h.services.audio.measure(h.alive, now, mut h.state) { h.news = true }
 
     if h.previews.sync(h.wanted_previews, now, mut h.services.pictures, mut h.state, mut windows) { h.news = true }
     h.previews.tick(now, h.state.toplevels, mut windows)
@@ -199,6 +200,7 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
         Wait { fd: h.ctl.fd }
         Wait { fd: h.polkit_helper.poll_fd() }
         Wait { fd: h.sleep.poll_fd() }
+        Wait { fd: h.services.audio.levels_fd() }
     ]
     let asked_start = fds.len()
     h.wm.asked_fds(mut fds)
@@ -220,6 +222,7 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
         if h.polkit_helper.hear(now) is .Some(done) { h.services.finish_polkit_helper(done.cookie, done.ok) }
     }
     if ready[8] { h.sleep.hear() }
+    if ready[9] && h.services.audio.hear_levels(now, mut h.state) { h.news = true }
     if h.wm.hear_answers(ready[asked_start..ctl_start], mut h.state) { h.changed() }
     h.ctl.hear_clients(ready[ctl_start..clip_start], mut h.actions)
     if ready[6] { h.ctl.accept_all(now) }
@@ -406,6 +409,7 @@ priv fn Host.crashed(mut h: Host, e: bolts.library.Error, fonts: bolts.gfx.Fonts
     h.wanted_previews = []
     if h.previews.clear(mut h.services.pictures, mut h.state, mut windows) { h.news = true }
     h.io.reset()
+    h.services.audio.reset()
     h.io_cmds.clear()
     // Nothing could close them. If the crash was in one, the next try would crash in it again.
     h.surfaces.retain { s => !(s.place is .Popup { .. }) }
@@ -440,6 +444,7 @@ priv fn Host.replace(mut h: Host, path: str, fonts: bolts.gfx.Fonts, mut windows
     let s = bolts.library.switch(mut h.library, path, fonts.handle(bolts.gfx.Scale {}), h.state)?
     let cleared = h.previews.clear(mut h.services.pictures, mut h.state, mut windows)
     h.io.reset()
+    h.services.audio.reset()
     h.io_cmds.clear()
     h.path = path.clone()
     h.alive = true

@@ -85,7 +85,7 @@ priv fn scan_brightness(mut b: bolts.services.Brightness) -> bool needs { std.sy
 }
 
 /// Closes open service connections cleanly on shutdown.
-fn Services.close(mut s: Services) needs { Native } {
+fn Services.close(mut s: Services) needs { Native, pwmeter.Native } {
     if s.polkit.take() is .Some(pk) {
         pk.close(mut s.system.connection)
         s.system.send()
@@ -165,6 +165,7 @@ fn Services.wake_at(s: Services) -> Option<u64> {
 /// Switches services on and off.
 fn Services.use(mut s: Services, enabled: bolts.settings.Services) needs { std.sys.Stdio } {
     s.enabled = enabled
+    s.audio.use_peaks(enabled.audio_peaks)
     if !enabled.notifications && s.notifications.take() is .Some(n) { n.close(mut s.session.connection); s.stale = true }
     if !enabled.tray_watcher && s.tray.take() is .Some(t) { t.close(mut s.session.connection); s.stale = true }
     if !enabled.polkit_agent && s.polkit.take() is .Some(pk) { pk.close(mut s.system.connection); s.stale = true }
@@ -275,6 +276,11 @@ fn Services.hear_session(mut s: Services, now: u64) needs { Native, std.sys.Stdi
         s.tray = .None
         s.stale = true
     }
+}
+
+/// The clock went on.
+fn Services.tick(mut s: Services, now: u64, mut state: bolts.State) {
+    if s.media.take() is .Some(m) { m.tick(now, mut state); s.media = .Some(m) }
 }
 
 /// Reads what arrived on the PipeWire socket.
