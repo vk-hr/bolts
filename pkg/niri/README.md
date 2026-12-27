@@ -25,7 +25,7 @@ while reader.next() is .Some(message) {
 
 ## What it covers
 
-Workspaces, windows, their focus and their urgency, and focusing a workspace. Outputs, keyboard layouts, window positions, the overview and screencasts aren't covered yet.
+Workspaces, windows, their focus and their urgency, window sizes, keyboard layouts, and focusing a workspace. Outputs, window positions, the overview and screencasts aren't covered yet.
 
 Types follow the 26.04 release. Tested against one build that reports 26.04 (`c8c137d`), on Blood 0.0.19 and a later `dev` commit.
 

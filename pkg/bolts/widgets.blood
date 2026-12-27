@@ -242,7 +242,8 @@ pub fn Panel.blur_region<Msg>(mut p: Panel<Msg>, regions: Vec<Rect>) {
 /// Overrides root background alpha (`0.0..=1.0`; defaults to `0.75` with `blur`, else `1.0`).
 pub fn Panel.bg_alpha<Msg>(mut p: Panel<Msg>, alpha: f32) { p.sheet.set_bg_alpha(alpha) }
 
-/// Keeps the focus on this surface, and closes it when the user clicks outside, where the compositor can.
+/// Keeps the keyboard on this surface until the user clicks outside, which also closes an overlay or a
+/// popup. Only Hyprland can do that.
 pub fn Panel.focus_grab<Msg>(mut p: Panel<Msg>, enabled: bool) { p.sheet.options.focus_grab = enabled }
 
 /// Text that continues on the next line where it doesn't fit.

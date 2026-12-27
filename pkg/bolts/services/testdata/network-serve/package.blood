@@ -1,0 +1,12 @@
+/// `network-serve`: the network service without a shell, for tests/vm-network.nix.
+Package {
+    name: "network_serve"
+    entry: "network_serve.main"
+    caps: [.Clock, .Env, .Net, .Stdio]
+    deps: [
+        Dep { name: "bolts", allow_ffi: true }
+        Dep { name: "bolts.services", allow_ffi: true }
+        Dep { name: "bolts.settings" }
+        Dep { name: "dbus" }
+    ]
+}

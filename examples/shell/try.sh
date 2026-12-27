@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Runs `bolts` in compositors that nobody can see, and uses it only from outside: it edits files, clicks, and looks at
 # the screen. Usage, from the repository root:
-#   nix shell nixpkgs#{cage,sway-unwrapped,labwc,foot,wlrctl,wtype,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
+#   nix shell nixpkgs#{cage,sway-unwrapped,labwc,hyprland,foot,wlrctl,wtype,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
 #
-# Parts: use, crashes, popups, popups_away, ends, monitors, controls, talk, named, greeter, services, switches, wayland, previews, previews_old, wayland_niri, wayland_labwc, rich (without
-# arguments all of them, four at a time), how much CPU time rests take, at the same time: rest_bare, rest_moved, rest_still, rest_hidden, rest_busy, rich_rest, and on an idle
-# machine, one at a time: harm, speed, idle. The parts services, switches, rich, harm and idle download programs the first time.
+# Parts: use, crashes, popups, popups_away, ends, monitors, controls, talk, named, greeter, services, switches, quiet, network, wayland, previews, previews_old, wayland_niri,
+# wayland_labwc, layouts, hyprland, rich (without arguments all of them, four at a time), how much CPU time rests take, at the same time: rest_bare, rest_moved, rest_still, rest_hidden,
+# rest_busy, rich_rest, and on an idle machine, one at a time: harm, speed, idle. The parts services, switches, quiet, network, rich, harm and idle download programs the first time.
 # Set BOLTS to a finished program to try that one, such as `result/bin/bolts`.
 # Set SHOTS to a folder to keep screenshots, and LOGS to one to keep what Bolts and the compositors said.
 set -u
@@ -22,7 +22,7 @@ else
   blood build bolts.cli.main $mode -o "$bolts" || exit 1
   export BOLTS_ROOT=$PWD
 fi
-unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY NIRI_SOCKET SWAYSOCK
+unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY NIRI_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE
 export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1
 
 fail() { echo "FAIL  $1"; [ -z "${SHOTS:-}" ] || grim "$SHOTS/failed-$(basename "$here").png"; echo "bolts said:"; grep -vE '^\[ *[0-9]+\.[0-9]+\]' "$here/log" | tail -n 40; exit 1; }
@@ -687,12 +687,14 @@ K
 }
 
 . examples/shell/wayland.sh
+. examples/shell/compositors.sh
+. examples/shell/quiet.sh
 . examples/shell/talk.sh
 . examples/shell/rich.sh
 
 parts=("$@")
-[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors controls talk named greeter services switches wayland previews previews_old wayland_niri wayland_labwc rich)
-if [[ " ${parts[*]} " =~ \ (services|switches|rich|harm|idle)\  ]]; then
+[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors controls talk named greeter services switches quiet network wayland previews previews_old wayland_niri wayland_labwc layouts hyprland rich)
+if [[ " ${parts[*]} " =~ \ (services|switches|quiet|network|rich|harm|idle)\  ]]; then
   programs=$(nix build --no-link --print-out-paths --impure --expr "import $PWD/examples/shell/programs.nix") || exit 1
 fi
 pids=()

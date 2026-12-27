@@ -194,6 +194,13 @@ fn Keyboard.process(mut kb: Keyboard, raw: RawKeyboard, now: u64, mut out: Vec<K
     }
 }
 
+/// The active layout, such as `English (US)`, while one of our surfaces has the focus. Without the focus
+/// nobody tells us, so `.None`.
+pub fn Keyboard.layout(kb: Keyboard) -> Option<str> needs { xkb.Native } {
+    if kb.focus is .None || kb.xkb.len_linear() == 0 { return .None }
+    kb.xkb[0].active_layout_name()
+}
+
 /// The next monotonic timestamp (in nanoseconds) when a held key should repeat, if any.
 pub fn Keyboard.next_repeat_at(kb: Keyboard) -> Option<u64> {
     if kb.focus is .None { return .None }

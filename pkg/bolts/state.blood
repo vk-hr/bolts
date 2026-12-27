@@ -637,7 +637,8 @@ pub enum Action {
     SetToplevelFullscreen { id: str, fullscreen: bool }
     /// Moves a toplevel window to the workspace identified by [[Workspace.id]].
     MoveToplevelToWorkspace { id: str, workspace: u64 }
-    /// Runs one of Hyprland's dispatchers, such as `togglefloating`. Does nothing elsewhere.
+    /// Runs one of Hyprland's dispatchers, such as `window.float` with `{ action = 'toggle' }`, or in older
+    /// versions `togglefloating`. Does nothing elsewhere.
     HyprDispatch { dispatcher: str, args: str = "" }
     /// Creates or removes a PipeWire graph link between nodes.
     CreateAudioLink { output_node: u32, input_node: u32 }

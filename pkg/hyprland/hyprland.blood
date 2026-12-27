@@ -8,12 +8,24 @@ pub const MAX_LINE_LEN: u64 = 65_536
 /// A Hyprland workspace.
 @derive(std.Json, Eq, Show)
 pub struct Workspace {
-    pub id: i64
+    /// Its number, or 0 if it only has a name. Older versions give those a number below 0.
+    pub id: i64 = 0
+    /// Identifies it, also in events: its number as text, or its name. Older versions don't send it, so
+    /// [[decode_workspaces]] fills it in.
+    pub address: str = ""
     pub name: str
     pub monitor: str = ""
+    /// Shown on its monitor. Like the next two, not from Hyprland itself but from [[State]].
+    pub visible: bool = false
     pub focused: bool = false
     pub urgent: bool = false
 }
+
+/// Opens over the others when asked to, such as a scratchpad.
+pub fn Workspace.is_special(w: Workspace) -> bool { w.name.starts_with("special:") }
+
+/// How other things refer to it.
+pub fn Workspace.reference(w: Workspace) -> WorkspaceRef { WorkspaceRef { id: w.id, address: w.address.clone(), name: w.name.clone() } }
 
 /// An active Hyprland window (client).
 @derive(std.Json, Eq, Show)
@@ -23,12 +35,18 @@ pub struct Window {
     pub class: str = ""
 }
 
-/// Active workspace reference inside a Hyprland `j/monitors` or `j/clients` entry.
+/// Which workspace a monitor shows or a window is on. The fields are those of [[Workspace]].
 @derive(std.Json, Eq, Show, Default)
-pub struct MonitorWorkspace {
+pub struct WorkspaceRef {
     pub id: i64 = 0
+    pub address: str = ""
     pub name: str = ""
 }
+
+pub fn WorkspaceRef.is_special(w: WorkspaceRef) -> bool { w.name.starts_with("special:") }
+
+/// What identifies a workspace in events.
+priv fn address_of(id: i64, address: str) -> str { if address.is_empty() && id != 0 { "$id" } else { address.clone() } }
 
 /// A Hyprland client (window) entry from `j/clients`.
 @derive(std.Json, Eq, Show)
@@ -38,7 +56,7 @@ pub struct Client {
     pub hidden: bool = false
     pub at: Vec<i64> = []
     pub size: Vec<i64> = []
-    pub workspace: MonitorWorkspace = MonitorWorkspace {}
+    pub workspace: WorkspaceRef = WorkspaceRef {}
     pub floating: bool = false
     pub pseudo: bool = false
     pub monitor: i64 = -1
@@ -49,6 +67,7 @@ pub struct Client {
     pub pid: i64 = 0
     pub xwayland: bool = false
     pub pinned: bool = false
+    /// 1 is maximized, 2 is fullscreen, and 3 is both.
     pub fullscreen: i64 = 0
     @std.Json(rename: "fullscreenClient") pub fullscreen_client: i64 = 0
     pub grouped: Vec<str> = []
@@ -61,33 +80,61 @@ pub struct Monitor {
     pub id: i64
     pub name: str
     pub focused: bool = false
-    @std.Json(rename: "activeWorkspace") pub active_workspace: Option<MonitorWorkspace>
+    @std.Json(rename: "activeWorkspace") pub active_workspace: Option<WorkspaceRef>
 }
 
 /// A parsed socket2 event (`event>>data\n`).
 @derive(Eq, Show)
 pub enum Event {
     Workspace { name: str }
-    WorkspaceV2 { id: i64, name: str }
+    WorkspaceV2 { address: str, name: str }
     FocusedMon { monitor: str, workspace: str }
-    FocusedMonV2 { monitor: str, workspace_id: i64 }
+    FocusedMonV2 { monitor: str, workspace: str }
     ActiveWindow { class: str, title: str }
     ActiveWindowV2 { address: str }
     CreateWorkspace { name: str }
-    CreateWorkspaceV2 { id: i64, name: str }
+    CreateWorkspaceV2 { address: str, name: str }
     DestroyWorkspace { name: str }
-    DestroyWorkspaceV2 { id: i64, name: str }
+    DestroyWorkspaceV2 { address: str, name: str }
+    MoveWorkspaceV2 { address: str, name: str, monitor: str }
+    RenameWorkspace { address: str, name: str }
     Urgent { address: str }
     MonitorAdded { name: str }
     MonitorRemoved { name: str }
     OpenWindow { address: str, workspace_name: str, class: str, title: str }
     CloseWindow { address: str }
-    MoveWindowV2 { address: str, workspace_id: i64, workspace_name: str }
+    MoveWindowV2 { address: str, workspace: str, workspace_name: str }
     WindowTitleV2 { address: str, title: str }
     ChangeFloatingMode { address: str, floating: bool }
+    /// Something is fullscreen or maximized now, or nothing is. It doesn't say which window, or which of
+    /// the two: ask for the clients.
     Fullscreen { active: bool }
+    /// Another layout on one keyboard, which needn't be the one in use: ask for the devices.
     ActiveLayout { keyboard: str, layout: str }
     Pin { address: str, pinned: bool }
+    /// The config was read again, so everything may be different.
+    ConfigReloaded
+}
+
+/// What to ask Hyprland for again.
+@derive(Copy, Eq, Show, Default)
+pub struct Stale {
+    pub workspaces: bool = false
+    pub clients: bool = false
+    pub layout: bool = false
+}
+
+/// What this event says too little about. Hyprland reports neither where windows are nor what else a
+/// change moved.
+pub fn Event.leaves_stale(e: Event) -> Stale {
+    match e {
+        .ConfigReloaded => Stale { workspaces: true, clients: true, layout: true }
+        .ActiveLayout { .. } => Stale { layout: true }
+        .FocusedMon { .. } | .WorkspaceV2 { .. } | .FocusedMonV2 { .. } | .CreateWorkspaceV2 { .. } | .DestroyWorkspaceV2 { .. } => Stale { workspaces: true }
+        .MoveWorkspaceV2 { .. } | .RenameWorkspace { .. } | .MonitorAdded { .. } | .MonitorRemoved { .. } => Stale { workspaces: true, clients: true }
+        .OpenWindow { .. } | .CloseWindow { .. } | .MoveWindowV2 { .. } | .ChangeFloatingMode { .. } | .Fullscreen { .. } | .Pin { .. } | .ActiveWindowV2 { .. } => Stale { clients: true }
+        _ => Stale {}
+    }
 }
 
 /// One line decoded from the socket2 event stream.
@@ -138,66 +185,18 @@ pub fn is_valid_address(address: str) -> bool {
     true
 }
 
-priv fn has_forbidden_dispatch_chars(text: str) -> bool {
-    for b in std.bytes.of_str(text) {
-        if b == ';' || b == '\n' || b == '\r' || b == 0 { return true }
-    }
-    false
-}
-
-/// Validated socket1 dispatcher encoder. Rejects empty dispatchers, whitespace in `dispatcher`,
-/// and any `;`, `\n`, `\r`, or `\0` in `dispatcher` or `args`.
-pub fn encode_dispatch(dispatcher: str, args: str) -> Option<str> {
-    if dispatcher.is_empty() || has_forbidden_dispatch_chars(dispatcher) || has_forbidden_dispatch_chars(args) {
-        return .None
-    }
-    for b in std.bytes.of_str(dispatcher) {
-        if b == ' ' || b == '\t' { return .None }
-    }
-    if args.is_empty() {
-        .Some("dispatch $dispatcher")
-    } else {
-        .Some("dispatch $dispatcher $args")
-    }
-}
-
-/// Socket1 command encoder for `dispatch workspace <id>`.
-pub fn encode_dispatch_workspace(id: i64) -> str {
-    "dispatch workspace $id"
-}
-
-/// Validated socket1 command encoder for `dispatch focuswindow address:<addr>`.
-pub fn encode_focus_window(address: str) -> Option<str> {
-    if !is_valid_address(address) { return .None }
-    encode_dispatch("focuswindow", "address:$address")
-}
-
-/// Validated socket1 command encoder for `dispatch closewindow address:<addr>`.
-pub fn encode_close_window(address: str) -> Option<str> {
-    if !is_valid_address(address) { return .None }
-    encode_dispatch("closewindow", "address:$address")
-}
-
-/// Validated socket1 command encoder for `dispatch movetoworkspacesilent <workspace_id>,address:<addr>`.
-pub fn encode_move_window_to_workspace_silent(address: str, workspace_id: i64) -> Option<str> {
-    if !is_valid_address(address) { return .None }
-    encode_dispatch("movetoworkspacesilent", "$workspace_id,address:$address")
-}
-
-/// Validated socket1 command encoder for `dispatch fullscreen <mode>` (`0` = fullscreen, `1` = maximize).
-pub fn encode_fullscreen(mode: i64) -> Option<str> {
-    if mode != 0 && mode != 1 { return .None }
-    encode_dispatch("fullscreen", "$mode")
-}
-
 /// Decodes a `j/workspaces` JSON reply.
 pub fn decode_workspaces(bytes: [u8]) -> Vec<Workspace> fails { std.json.Bad } {
-    std.json.decode_bytes<Vec<Workspace>>(bytes)?
+    let all = std.json.decode_bytes<Vec<Workspace>>(bytes)?
+    for w in mut all { w.address = address_of(w.id, w.address) }
+    all
 }
 
 /// Decodes a `j/clients` JSON reply.
 pub fn decode_clients(bytes: [u8]) -> Vec<Client> fails { std.json.Bad } {
-    std.json.decode_bytes<Vec<Client>>(bytes)?
+    let all = std.json.decode_bytes<Vec<Client>>(bytes)?
+    for c in mut all { c.workspace.address = address_of(c.workspace.id, c.workspace.address) }
+    all
 }
 
 @derive(std.Json)
@@ -214,7 +213,9 @@ priv struct DevicesWire {
 /// Decodes a `j/devices` JSON reply and returns the active keyboard layout name (`active_keymap`)
 /// of the main keyboard (or the first keyboard with a non-empty keymap).
 pub fn decode_active_keymap(bytes: [u8]) -> Option<str> fails { std.json.Bad } {
-    let devs = std.json.decode_bytes<DevicesWire>(bytes)?
+    // Hyprland writes a bare `none` where it doesn't know the number of the layout.
+    let text = std.text.from_utf8_lossy(bytes).replace("\"active_layout_index\": none", "\"active_layout_index\": null")
+    let devs = std.json.decode<DevicesWire>(text)?
     for kb in devs.keyboards {
         if kb.main && !kb.active_keymap.is_empty() {
             return .Some(kb.active_keymap.clone())
@@ -307,18 +308,12 @@ pub fn Reader.next(mut r: Reader) -> Option<Message> {
     }
 
     let raw_end = if line_len > 0 && bytes[end - 1] == '\r' { end - 1 } else { end }
+    // Hyprland cuts long lines after 1024 bytes, which can be inside a character.
     let raw = bytes[r.at..raw_end]
-    let msg = parse_line_bytes(raw)
+    let msg = parse_line(std.text.from_utf8_lossy(raw))
     r.at = end + 1
     r.searched = r.at
     .Some(msg)
-}
-
-priv fn parse_line_bytes(raw: [u8]) -> Message {
-    let line = std.bytes.to_str(raw) catch {
-        std.Malformed { .. } => return .Invalid { line: std.text.from_utf8_lossy(raw), reason: "invalid utf-8" }
-    }
-    parse_line(line)
 }
 
 /// Parses a single socket2 event line (without trailing `\n`).
@@ -332,11 +327,11 @@ pub fn parse_line(line: str) -> Message {
     if name == "workspace" {
         .Event { event: .Workspace { name: move data } }
     } else if name == "workspacev2" {
-        parse_id_name(line, data) { id, move ws_name => .WorkspaceV2 { id, name: move ws_name } }
+        parse_workspace(line, data) { move address, move ws_name => .WorkspaceV2 { address: move address, name: move ws_name } }
     } else if name == "focusedmon" {
         parse_pair(line, data) { move monitor, move workspace => .FocusedMon { monitor: move monitor, workspace: move workspace } }
     } else if name == "focusedmonv2" {
-        parse_mon_id(line, data)
+        parse_pair(line, data) { move monitor, move workspace => .FocusedMonV2 { monitor: move monitor, workspace: move workspace } }
     } else if name == "activewindow" {
         parse_pair(line, data) { move class, move title => .ActiveWindow { class: move class, title: move title } }
     } else if name == "activewindowv2" {
@@ -344,11 +339,15 @@ pub fn parse_line(line: str) -> Message {
     } else if name == "createworkspace" {
         .Event { event: .CreateWorkspace { name: move data } }
     } else if name == "createworkspacev2" {
-        parse_id_name(line, data) { id, move ws_name => .CreateWorkspaceV2 { id, name: move ws_name } }
+        parse_workspace(line, data) { move address, move ws_name => .CreateWorkspaceV2 { address: move address, name: move ws_name } }
     } else if name == "destroyworkspace" {
         .Event { event: .DestroyWorkspace { name: move data } }
     } else if name == "destroyworkspacev2" {
-        parse_id_name(line, data) { id, move ws_name => .DestroyWorkspaceV2 { id, name: move ws_name } }
+        parse_workspace(line, data) { move address, move ws_name => .DestroyWorkspaceV2 { address: move address, name: move ws_name } }
+    } else if name == "moveworkspacev2" {
+        parse_move_workspace(line, data)
+    } else if name == "renameworkspace" {
+        parse_pair(line, data) { move address, move ws_name => .RenameWorkspace { address: move address, name: move ws_name } }
     } else if name == "urgent" {
         .Event { event: .Urgent { address: move data } }
     } else if name == "monitoradded" {
@@ -377,6 +376,8 @@ pub fn parse_line(line: str) -> Message {
         parse_pair(line, data) { move keyboard, move layout => .ActiveLayout { keyboard: move keyboard, layout: move layout } }
     } else if name == "pin" {
         parse_addr_bool(line, data) { move address, pinned => .Pin { address: move address, pinned } }
+    } else if name == "configreloaded" {
+        .Event { event: .ConfigReloaded }
     } else if name.is_empty() {
         .Invalid { line: line.clone(), reason: "empty event name" }
     } else {
@@ -393,26 +394,29 @@ priv fn parse_pair(line: str, data: str, build: (move str, move str) -> Event) -
     .Event { event: build(move first, move second) }
 }
 
-priv fn parse_id_name(line: str, data: str, build: (i64, move str) -> Event) -> Message {
-    let comma = data.find(",") catch {
-        std.NotFound => return .Invalid { line: line.clone(), reason: "missing ',' separator" }
+/// Splits the address and the name of a workspace. A workspace without a number has its name for an
+/// address, and there can be commas in that.
+priv fn split_workspace(text: str) -> Option<(str, str)> {
+    let half = text.len() / 2
+    let bytes = std.bytes.of_str(text)
+    if text.len() % 2 == 1 && bytes[half] == ',' && text[0..half] == text[half + 1..] {
+        return .Some((text[0..half].clone(), text[0..half].clone()))
     }
-    let id = std.num.parse_i64(data[0..comma]) catch {
-        std.Malformed { .. } | std.Overflow { .. } => return .Invalid { line: line.clone(), reason: "invalid workspace id" }
-    }
-    let name = data[comma + 1..].clone()
-    .Event { event: build(id, move name) }
+    let comma = text.find(",") catch { std.NotFound => return .None }
+    .Some((text[0..comma].clone(), text[comma + 1..].clone()))
 }
 
-priv fn parse_mon_id(line: str, data: str) -> Message {
-    let comma = data.find(",") catch {
+priv fn parse_workspace(line: str, data: str, build: (move str, move str) -> Event) -> Message {
+    if split_workspace(data) is .Some((address, name)) { .Event { event: build(address, name) } }
+    else { .Invalid { line: line.clone(), reason: "missing ',' separator" } }
+}
+
+priv fn parse_move_workspace(line: str, data: str) -> Message {
+    let last = data.rfind(",") catch {
         std.NotFound => return .Invalid { line: line.clone(), reason: "missing ',' separator" }
     }
-    let monitor = data[0..comma].clone()
-    let id = std.num.parse_i64(data[comma + 1..]) catch {
-        std.Malformed { .. } | std.Overflow { .. } => return .Invalid { line: line.clone(), reason: "invalid workspace id" }
-    }
-    .Event { event: .FocusedMonV2 { monitor: move monitor, workspace_id: id } }
+    let monitor = data[last + 1..].clone()
+    parse_workspace(line, data[0..last]) { move address, move name => .MoveWorkspaceV2 { address: move address, name: move name, monitor: monitor.clone() } }
 }
 
 priv fn parse_open_window(line: str, data: str) -> Message {
@@ -438,22 +442,12 @@ priv fn parse_open_window(line: str, data: str) -> Message {
 }
 
 priv fn parse_move_window_v2(line: str, data: str) -> Message {
-    let c1 = data.find(",") catch {
+    let comma = data.find(",") catch {
         std.NotFound => return .Invalid { line: line.clone(), reason: "missing ',' separator" }
     }
-    let rest1 = data[c1 + 1..]
-    let c2 = rest1.find(",") catch {
-        std.NotFound => return .Invalid { line: line.clone(), reason: "missing ',' separator" }
-    }
-    let ws_id = std.num.parse_i64(rest1[0..c2]) catch {
-        std.Malformed { .. } | std.Overflow { .. } => return .Invalid { line: line.clone(), reason: "invalid workspace id" }
-    }
-    .Event {
-        event: .MoveWindowV2 {
-            address: data[0..c1].clone()
-            workspace_id: ws_id
-            workspace_name: rest1[c2 + 1..].clone()
-        }
+    let window = data[0..comma].clone()
+    parse_workspace(line, data[comma + 1..]) { move workspace, move workspace_name =>
+        .MoveWindowV2 { address: window.clone(), workspace: move workspace, workspace_name: move workspace_name }
     }
 }
 
@@ -495,13 +489,31 @@ pub struct State {
     pub focused_monitor: Option<str> = .None
     pub urgent_window: Option<str> = .None
     pub clients: Vec<Client> = []
+    /// Of the main keyboard, such as `English (US)`.
     pub active_layout: Option<str> = .None
 }
 
-/// Replaces workspaces from a `j/workspaces` reply, sorted by `id`.
+/// Replaces workspaces from a `j/workspaces` reply: numbered ones first. Which are shown stays until
+/// [[State.apply_monitors]].
 pub fn State.apply_workspaces(mut s: State, move workspaces: Vec<Workspace>) {
-    s.workspaces = move workspaces
-    s.workspaces.sort_by({ a, b => a.id.cmp(b.id) })
+    let old = std.mem.replace(mut s.workspaces, move workspaces)
+    for w in mut s.workspaces {
+        if old.find_index({ o => o.address == w.address }) is .Some(i) {
+            w.visible = old[i].visible
+            w.focused = old[i].focused
+            w.urgent = old[i].urgent
+        }
+    }
+    s.sort_workspaces()
+}
+
+priv fn State.sort_workspaces(mut s: State) {
+    s.workspaces.sort_by { a, b => match (a.id > 0, b.id > 0) {
+        (true, false) => .Less
+        (false, true) => .Greater
+        (true, true) => a.id.cmp(b.id)
+        _ => a.name.cmp(b.name)
+    } }
 }
 
 /// Replaces `clients` from a `j/clients` reply.
@@ -514,17 +526,29 @@ pub fn State.apply_active_layout(mut s: State, move layout: Option<str>) {
     s.active_layout = move layout
 }
 
-/// Updates focused monitor and focused workspace from a `j/monitors` reply.
+/// Updates which workspaces are shown, and which of them has the focus, from a `j/monitors` reply.
 pub fn State.apply_monitors(mut s: State, monitors: [Monitor]) {
+    for w in mut s.workspaces { w.visible = false; w.focused = false }
     for m in monitors {
-        if m.focused {
-            s.focused_monitor = .Some(m.name.clone())
-            if m.active_workspace is .Some(aw) {
-                for w in mut s.workspaces {
-                    w.focused = w.id == aw.id
-                }
-            }
+        if m.focused { s.focused_monitor = .Some(m.name.clone()) }
+        let .Some(shown) = m.active_workspace else { continue }
+        let address = address_of(shown.id, shown.address)
+        for w in mut s.workspaces {
+            if w.address == address { w.visible = true; w.focused = m.focused; if m.focused { w.urgent = false } }
         }
+    }
+}
+
+/// The workspace in `event` is shown now, on the monitor that has the focus.
+priv fn State.show_workspace(mut s: State, monitor: Option<str>, address: str) {
+    if s.workspaces.find_index({ w => w.address == address }) is .None { return }
+    for w in mut s.workspaces {
+        w.focused = w.address == address
+        if w.focused {
+            w.visible = true
+            w.urgent = false
+            if monitor is .Some(m) { w.monitor = m.clone() }
+        } else if monitor == .Some(w.monitor.clone()) { w.visible = false }
     }
 }
 
@@ -536,58 +560,15 @@ pub fn State.apply_active_window(mut s: State, move window: Option<Window>) {
 /// Applies one socket2 [[Event]] to state.
 pub fn State.apply(mut s: State, move event: Event) {
     match move event {
-        .Workspace { name } => {
-            for w in mut s.workspaces {
-                if w.name == name {
-                    w.focused = true
-                    w.urgent = false
-                } else {
-                    w.focused = false
-                }
-            }
+        // Each has a second event with an address.
+        .Workspace { .. } | .FocusedMon { .. } | .CreateWorkspace { .. } | .DestroyWorkspace { .. } => ()
+        .WorkspaceV2 { address, name } => {
+            s.add_workspace(address, name)
+            s.show_workspace(s.focused_monitor.clone(), address)
         }
-        .WorkspaceV2 { id, name } => {
-            let found = false
-            for w in mut s.workspaces {
-                if w.id == id || (w.id == 0 && w.name == name) {
-                    w.id = id
-                    w.name = name.clone()
-                    w.focused = true
-                    w.urgent = false
-                    found = true
-                } else {
-                    w.focused = false
-                }
-            }
-            if !found {
-                let monitor = s.focused_monitor.clone() ?? ""
-                s.workspaces.push(Workspace { id, name: move name, monitor, focused: true, urgent: false })
-                s.workspaces.sort_by({ a, b => a.id.cmp(b.id) })
-            }
-        }
-        .FocusedMon { monitor, workspace } => {
+        .FocusedMonV2 { monitor, workspace } => {
             s.focused_monitor = .Some(monitor.clone())
-            for w in mut s.workspaces {
-                if w.name == workspace {
-                    w.focused = true
-                    w.monitor = monitor.clone()
-                    w.urgent = false
-                } else {
-                    w.focused = false
-                }
-            }
-        }
-        .FocusedMonV2 { monitor, workspace_id } => {
-            s.focused_monitor = .Some(monitor.clone())
-            for w in mut s.workspaces {
-                if w.id == workspace_id {
-                    w.focused = true
-                    w.monitor = monitor.clone()
-                    w.urgent = false
-                } else {
-                    w.focused = false
-                }
-            }
+            s.show_workspace(.Some(move monitor), workspace)
         }
         .ActiveWindow { class, title } => {
             if class.is_empty() && title.is_empty() {
@@ -611,29 +592,19 @@ pub fn State.apply(mut s: State, move event: Event) {
                 s.active_window = .Some(Window { address: move address, title: move title, class: move class })
             }
         }
-        .CreateWorkspace { name } => {
-            if s.workspaces.find_index({ w => w.name == name }) is .None {
-                let monitor = s.focused_monitor.clone() ?? ""
-                s.workspaces.push(Workspace { id: 0, name: move name, monitor, focused: false, urgent: false })
-            }
+        .CreateWorkspaceV2 { address, name } => s.add_workspace(address, name)
+        .DestroyWorkspaceV2 { address, .. } => s.workspaces.retain { w => w.address != address }
+        .MoveWorkspaceV2 { address, monitor, .. } => {
+            for w in mut s.workspaces { if w.address == address { w.monitor = monitor.clone() } }
         }
-        .CreateWorkspaceV2 { id, name } => {
-            if s.workspaces.find_index({ w => w.id == id || (w.id == 0 && w.name == name) }) is .Some(i) {
-                s.workspaces[i].id = id
-                s.workspaces[i].name = move name
-            } else {
-                let monitor = s.focused_monitor.clone() ?? ""
-                s.workspaces.push(Workspace { id, name: move name, monitor, focused: false, urgent: false })
-                s.workspaces.sort_by({ a, b => a.id.cmp(b.id) })
-            }
-        }
-        .DestroyWorkspace { name } => {
-            s.workspaces.retain { w => w.name != name }
-        }
-        .DestroyWorkspaceV2 { id, name } => {
-            s.workspaces.retain { w => w.id != id && !(w.id == 0 && w.name == name) }
+        .RenameWorkspace { address, name } => {
+            for w in mut s.workspaces { if w.address == address { w.name = name.clone() } }
         }
         .Urgent { address } => {
+            for c in s.clients {
+                if !same_address(c.address, address) { continue }
+                for w in mut s.workspaces { if w.address == c.workspace.address && !w.focused { w.urgent = true } }
+            }
             s.urgent_window = .Some(move address)
         }
         .MonitorAdded { .. } => ()
@@ -642,14 +613,9 @@ pub fn State.apply(mut s: State, move event: Event) {
         }
         .OpenWindow { address, workspace_name, class, title } => {
             let norm = normalize_address(address)
-            let ws_id: i64 = if s.workspaces.find_index({ w => w.name == workspace_name }) is .Some(wi) {
-                s.workspaces[wi].id
-            } else {
-                std.num.parse_i64(workspace_name) catch {
-                    std.Malformed { .. } | std.Overflow { .. } => 0
-                }
-            }
-            let ws = MonitorWorkspace { id: ws_id, name: move workspace_name }
+            let ws = if s.workspaces.find_index({ w => w.name == workspace_name }) is .Some(wi) {
+                s.workspaces[wi].reference()
+            } else { reference_of(workspace_name, workspace_name) }
             if s.clients.find_index({ c => same_address(c.address, norm) }) is .Some(i) {
                 s.clients[i].mapped = true
                 s.clients[i].workspace = move ws
@@ -671,10 +637,10 @@ pub fn State.apply(mut s: State, move event: Event) {
                 s.active_window = .None
             }
         }
-        .MoveWindowV2 { address, workspace_id, workspace_name } => {
+        .MoveWindowV2 { address, workspace, workspace_name } => {
             for c in mut s.clients {
                 if same_address(c.address, address) {
-                    c.workspace = MonitorWorkspace { id: workspace_id, name: workspace_name.clone() }
+                    c.workspace = reference_of(workspace, workspace_name)
                 }
             }
         }
@@ -695,23 +661,23 @@ pub fn State.apply(mut s: State, move event: Event) {
                 if same_address(c.address, address) { c.floating = floating }
             }
         }
-        .Fullscreen { active } => {
-            if s.active_window is .Some(w) {
-                let target = w.address.clone()
-                for c in mut s.clients {
-                    if same_address(c.address, target) {
-                        c.fullscreen = if active { 1 } else { 0 }
-                    }
-                }
-            }
-        }
-        .ActiveLayout { layout, .. } => {
-            s.active_layout = if layout.is_empty() { .None } else { .Some(move layout) }
-        }
+        .Fullscreen { .. } | .ActiveLayout { .. } | .ConfigReloaded => ()
         .Pin { address, pinned } => {
             for c in mut s.clients {
                 if same_address(c.address, address) { c.pinned = pinned }
             }
         }
     }
+}
+
+priv fn reference_of(address: str, name: str) -> WorkspaceRef {
+    let id = std.num.parse_i64(address) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    WorkspaceRef { id, address: address.clone(), name: name.clone() }
+}
+
+priv fn State.add_workspace(mut s: State, address: str, name: str) {
+    if s.workspaces.any({ w => w.address == address }) { return }
+    let WorkspaceRef { id, .. } = reference_of(address, name)
+    s.workspaces.push(Workspace { id, address: address.clone(), name: name.clone(), monitor: s.focused_monitor.clone() ?? "" })
+    s.sort_workspaces()
 }

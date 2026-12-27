@@ -1,0 +1,81 @@
+namespace hyprland.dispatch_tests
+
+const LUA: hyprland.Syntax = .Lua
+const WORDS: hyprland.Syntax = .Words
+
+fn lua(dispatcher: str, args: str) -> Option<str> { hyprland.encode_dispatch(LUA, dispatcher, args) }
+fn words(dispatcher: str, args: str) -> Option<str> { hyprland.encode_dispatch(WORDS, dispatcher, args) }
+
+fn mail() -> hyprland.WorkspaceRef { hyprland.WorkspaceRef { address: "it's, mail", name: "it's, mail" } }
+fn third() -> hyprland.WorkspaceRef { hyprland.WorkspaceRef { id: 3, address: "3", name: "3" } }
+
+test "which syntax" {
+    assert hyprland.decode_syntax(r#"{"configProvider": "lua", "backend": "wayland"}"#) == .Lua
+    assert hyprland.decode_syntax(r#"{"configProvider": "hyprlang"}"#) == .Words
+    assert hyprland.decode_syntax("unknown request") == .Words
+    assert hyprland.decode_syntax("") == .Words
+}
+
+test "one Lua call with literals" {
+    assert lua("window.float", "{ action = 'toggle' }") == .Some("dispatch hl.dsp.window.float({ action = 'toggle' })")
+    for args in [
+        "", " ", "1", "-1.5", "true", "nil", "'a'", "\"a\"", "'a', 2", "{}", "{ 1, 2 }", "{ x = 10, y = -3, relative = true, }"
+        "{ a = { b = { 'c' } } }", "'it\\'s; ) hl.exec_cmd'", "'\\\\'", "'Ünïcode'", "{ workspace = 'name:-- x' }"
+    ] { assert lua("focus", args) is .Some }
+}
+
+test "nothing else fits into a Lua call" {
+    for args in [
+        ") hl.dispatch(hl.dsp.exit()", "'a') os.execute('b'", "os.execute('b')", "{ x = os.execute('b') }", "(function() end)()"
+        "'a' .. x", "x", "{ x }", "{ x = y }", "{ [1] = 2 }", "[[a]]", "'a", "'a\\'", "\"a'", "{", "{ 1", "}", "{ 1 2 }", "1 -- a", "--a"
+        "1, ", ",", "1;2", "{ 1; 2 }", "'a\nb'", "1\n2", "'a\\\nb'", "- 1", "1.", "{ 2x = 1 }", "'a'{ 'b' }", "f'a'", "f{ }", "{ f'a' }", "# {}", "not 1"
+    ] { assert lua("focus", args) is .None }
+    assert lua("focus", "{".repeat(100)) is .None
+    assert lua("focus", "${"{".repeat(9)}${"}".repeat(9)}") is .None
+    assert lua("focus", "'${"a".repeat(5000)}'") is .None
+    for name in ["", ".", "a.", ".a", "a..b", "a b", "a()", "a;b", "a\n", "2a", "a:b", "exit() hl.dsp.focus"] { assert lua(name, "") is .None }
+}
+
+test "one line of words" {
+    assert words("togglefloating", "") == .Some("dispatch togglefloating")
+    assert words("resizeactive", "10 -5") == .Some("dispatch resizeactive 10 -5")
+    assert words("hyprexpo:expo", "toggle") is .Some
+    for args in ["1;exec x", "1\nexec x", "1\rexec x", "1\0x"] { assert words("workspace", args) is .None }
+    for name in ["", "a b", "a;b", "a\n", "[[BATCH]]", "a/b"] { assert words(name, "") is .None }
+}
+
+test "workspaces and windows in both" {
+    assert hyprland.encode_focus_workspace(LUA, third()) == .Some("dispatch hl.dsp.focus({ workspace = 3 })")
+    assert hyprland.encode_focus_workspace(LUA, mail()) == .Some("dispatch hl.dsp.focus({ workspace = 'name:it\\'s, mail' })")
+    assert hyprland.encode_focus_workspace(WORDS, third()) == .Some("dispatch workspace 3")
+    assert hyprland.encode_focus_workspace(WORDS, hyprland.WorkspaceRef { id: -1337, name: "mail" }) == .Some("dispatch workspace name:mail")
+    assert hyprland.encode_focus_workspace(LUA, hyprland.WorkspaceRef { name: "a\nb" }) is .None
+    assert hyprland.encode_focus_workspace(LUA, hyprland.WorkspaceRef {}) is .None
+
+    assert hyprland.encode_focus_window(LUA, "0xab") == .Some("dispatch hl.dsp.focus({ window = 'address:0xab' })")
+    assert hyprland.encode_close_window(LUA, "0xab") == .Some("dispatch hl.dsp.window.close({ window = 'address:0xab' })")
+    assert hyprland.encode_move_window(LUA, "0xab", third())
+        == .Some("dispatch hl.dsp.window.move({ workspace = 3, follow = false, window = 'address:0xab' })")
+    assert hyprland.encode_fullscreen(LUA, "0xab", .Maximized, false)
+        == .Some("dispatch hl.dsp.window.fullscreen({ mode = 'maximized', action = 'unset', window = 'address:0xab' })")
+
+    assert hyprland.encode_focus_window(WORDS, "0xab") == .Some("dispatch focuswindow address:0xab")
+    assert hyprland.encode_close_window(WORDS, "0xab") == .Some("dispatch closewindow address:0xab")
+    assert hyprland.encode_move_window(WORDS, "0xab", third()) == .Some("dispatch movetoworkspacesilent 3,address:0xab")
+    // The comma would end the name.
+    assert hyprland.encode_move_window(WORDS, "0xab", mail()) is .None
+    assert hyprland.encode_fullscreen(WORDS, "0xab", .Fullscreen, true) == .Some("dispatch fullscreen 0")
+}
+
+test "only addresses" {
+    for good in ["0x0", "0x55a1Bc0DeF123456"] { assert hyprland.is_valid_address(good) }
+    for bad in ["", "0x", "55a1bc0", "0X55", "0x1234567890abcdef0", "0x1;exec x", "0x55g1", "0x1' }) x({ y = '"] {
+        assert !hyprland.is_valid_address(bad)
+        for s in [LUA, WORDS] {
+            assert hyprland.encode_focus_window(s, bad) is .None
+            assert hyprland.encode_close_window(s, bad) is .None
+            assert hyprland.encode_move_window(s, bad, third()) is .None
+            assert hyprland.encode_fullscreen(s, bad, .Fullscreen, true) is .None
+        }
+    }
+}

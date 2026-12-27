@@ -258,6 +258,7 @@ pub fn Shell.toasts<Msg>(mut v: Shell<Msg>, output: Output, corner: Corner) {
 
 /// Keys that work while another program has the focus: `on_io` gets [[IoEvent.GlobalShortcut]]. It is
 /// there while the config describes it. Only Hyprland has these, and its config chooses the keys, as in
+/// `hl.bind("SUPER + D", hl.dsp.global("bolts:launcher"))`, or in older versions
 /// `bind = SUPER, D, global, bolts:launcher`. A second one with the same `id` is left out.
 pub fn Shell.global_shortcut<Msg>(mut v: Shell<Msg>, shortcut: GlobalShortcut) {
     if v.shortcuts.any({ s => s.id == shortcut.id }) { return }

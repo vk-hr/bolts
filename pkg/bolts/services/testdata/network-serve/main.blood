@@ -1,0 +1,75 @@
+/// Prints what the network service knows whenever a shell would redraw, or does one thing. Only for
+/// a machine whose network may change: see tests/vm-network.nix.
+///
+///     network-serve
+///     network-serve ACTION      as JSON, for example {"ScanWifi":null}
+namespace network_serve
+
+const SECOND: u64 = 1_000_000_000
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, dbus.Invalid, dbus.Ended } {
+    let args = std.os.args()
+    // Not the bus of the system unless someone says so.
+    let paths = dbus.socket_paths(std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") ?? "")?
+    if paths.is_empty() || args.len() > 1 {
+        std.sys.Stdio.eprintln("usage: DBUS_SYSTEM_BUS_ADDRESS=... network-serve [ACTION]")
+        return 2
+    }
+    let action: Option<bolts.Action> = .None
+    if args.len() == 1 {
+        let decoded = std.json.decode<bolts.Action>(args[0]) catch {
+            bad => { std.sys.Stdio.eprintln("bad action: $bad"); return 2 }
+        }
+        action = .Some(decoded)
+    }
+    let link = Link { socket: std.sys.Unix.connect(paths[0])?, bus: dbus.Connection.new(), poller: std.sys.Poll.open()? }
+    defer { std.sys.Net.close(move link.socket) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not close the socket") } }
+    std.sys.Poll.register_fd(mut link.poller, link.socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    serve(mut link, action)?
+    0
+}
+
+struct Link { socket: std.os.Fd, bus: dbus.Connection, poller: std.sys.Poller, ready: Vec<std.sys.PollEvent> = [] }
+
+/// Sends everything, waits for something to arrive until `at`, and returns whether the bus is there.
+fn Link.wait(mut l: Link, at: Option<u64>) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    while !l.bus.output().is_empty() { l.bus.sent(std.sys.Net.send_from(l.socket, l.bus.output(), 0)?) }
+    let left: Option<u64> = if at is .Some(t) { .Some(t.saturating_sub(std.sys.Clock.now())) } else { .None }
+    if std.sys.Poll.wait(mut l.poller, mut l.ready, left)? == 0 { return true }
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(l.socket, mut bytes, 65536)? == 0 { return false }
+    l.bus.feed(bytes.view_of())
+    true
+}
+
+/// Acts one second after the last news, and leaves three seconds after that.
+fn serve(mut l: Link, action: Option<bolts.Action>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, dbus.Invalid, dbus.Ended } {
+    let n = bolts.services.Network.new(mut l.bus)?
+    let state = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    let next: Option<u64> = if action.is_some() { .Some(std.sys.Clock.now() + SECOND) } else { .None }
+    let acted = false
+    while l.wait(if n.wake_at() is .Some(w) { .Some(std.num.min(w, next ?? w)) } else { next })? {
+        let now = std.sys.Clock.now()
+        let news = false
+        while l.bus.next()? is .Some(event) {
+            // The service itself ignores most of these.
+            if acted && event is .Reply { result: .Err(f), .. } { std.sys.Stdio.eprintln("refused: ${f.name}: ${f.message}") }
+            if n.handle(mut l.bus, event, now) { news = true }
+        }
+        if n.wake_at() is .Some(at) && at <= now && n.wake(mut l.bus, now) { news = true }
+        if action is .None {
+            if !news { continue }
+            let pictures = bolts.services.Pictures.new()
+            n.fill(mut pictures, mut state)
+            std.sys.Stdio.write_out("${std.json.encode(state.network)}\n")?
+            continue
+        }
+        if news && !acted { next = .Some(now + SECOND) }
+        if next is .Some(at) && at <= now {
+            if acted { return }
+            if action is .Some(a) { let _ = n.act(mut l.bus, a, now) }
+            acted = true
+            next = .Some(now + 3 * SECOND)
+        }
+    }
+}

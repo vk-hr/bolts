@@ -80,8 +80,9 @@ Off unless `services.tray_watcher` is on. The library is `sni`, which doesn't de
 Off unless `services.notifications` is on. Bolts is then `org.freedesktop.Notifications`, version 1.2 of the [specification](https://specifications.freedesktop.org/notification-spec/latest/).
 
 - It never takes the name from another program. If the name is taken, it says so on screen once and waits for it in the queue. The message goes when the name is ours, when the setting is off, or with a click.
-- Capabilities: `actions`, `body`, `icon-static`, `persistence`. Not `body-markup`: tags are removed and entities decoded.
+- Capabilities: `actions`, `body`, `icon-static`, `inline-reply` (KDE's addition, for written answers), `persistence`. Not `body-markup`: tags are removed and entities decoded.
 - `toast` is true while the notification should be on screen: 5 seconds, unless the sender says otherwise. Five show at once. The others wait, and their time starts when they show. After a flood only the last ten wait. Critical ones, and those without an end, stay until they are closed. They don't count among the five, and there are at most five of them on screen too. After that the notification stays in the state, unless it is `transient`.
+- Do not disturb ends every toast at once, critical ones too, and lets no new one come. All stay in the list, except transient ones with a time. When it goes off, only new ones become toasts.
 - The state holds 100. The oldest go first.
 - `replaces_id` changes the notification in place. Numbers are never used twice and never 0.
 - Anyone may replace or close a notification, because `notify-send -r` does so from a new connection. Signals go to the one that sent it last. A sender may choose its number, and ours go on after it.
