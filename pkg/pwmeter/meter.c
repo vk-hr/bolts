@@ -314,6 +314,7 @@ int32_t bolts_pwmeter_watch(void *ctx, uint32_t node_id, int32_t is_sink, int32_
     }
 
     struct pw_properties *props = pw_properties_new(
+        PW_KEY_NODE_NAME, "bolts-peak-meter",
         PW_KEY_MEDIA_TYPE, "Audio",
         PW_KEY_MEDIA_CATEGORY, "Capture",
         PW_KEY_MEDIA_ROLE, "Monitor",

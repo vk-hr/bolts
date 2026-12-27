@@ -9,11 +9,14 @@ in_sound() {
   in_niri
   trap 'kill -9 ${supervisor:-} 2>/dev/null; pkill -P $compositor; sleep 0.5; kill $(jobs -p) 2>/dev/null' EXIT
   "${CC:-cc}" -O1 -o "$here/fake-card" examples/shell/fake-card.c -lpipewire-0.3 -lm || fail "can't build fake-card"
-  python3 -I - "$here/tone.wav" <<'K'
+  python3 -I - "$here" <<'K'
 import math, struct, sys, wave
-w = wave.open(sys.argv[1], "wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000)
-second = b"".join(struct.pack("<h", int(16384 * math.sin(math.tau * 440 * i / 48000))) for i in range(48000))
-w.writeframes(second * 60)
+def write(name, loud):
+    w = wave.open(f"{sys.argv[1]}/{name}.wav", "wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000)
+    w.writeframes(b"".join(struct.pack("<h", int(loud(i) * math.sin(math.tau * 440 * i / 48000))) for i in range(48000)) * 60)
+write("tone", lambda i: 16384)
+# Every 20 ms, another one of 50 levels.
+write("music", lambda i: 600 * (i // 960 * 7 % 50 + 1))
 K
   pipewire_starts; "$here/fake-card" > "$here/card" 2>&1 &
 }
@@ -23,12 +26,12 @@ pipewire_starts() {
   until_true 5 test -S "$here/pipewire-0" || fail "no PipeWire: $(tail -n 5 "$here/pipewire.log")"
   "$programs/bin/wireplumber" -p policy > "$here/wireplumber.log" 2>&1 &
 }
-# tone NODE: half of full volume. Kill `tone` to end it.
-tone() { pw-cat -p --target "$1" "$here/tone.wav" > "$here/tone.log" 2>&1 & tone=$!; }
+# tone NODE [music]: half of full volume, or always another one. Kill `tone` to end it.
+tone() { pw-cat -p --target "$1" "$here/${2:-tone}.wav" > "$here/tone.log" 2>&1 & tone=$!; }
 # The streams of the shell that measure.
 meters() { pw-dump | grep -c '"node.name": "bolts-peak-meter"'; }
 has_meters() { [ "$(meters)" = "$1" ]; }
-measures() { until_true 5 has_meters "$2" && ok "$1" || fail "$1: $(meters) streams"; }
+measures() { until_true 5 has_meters "$2" && ok "$1" || fail "$1: $(meters) streams, $(niri msg --json windows)"; }
 do_it() { "$bolts" ctl action "$1" > "$here/ctl" 2>&1 || fail "ctl $1: $(cat "$here/ctl")"; }
 # What the config sees, which it puts in the title of a window.
 seen() { niri msg --json windows | grep -o '"title":"[^"]*"' | grep -qE -- "$1"; }
@@ -126,7 +129,7 @@ sound() {
   peaks true; measures "the setting measures two" 2
   sees "the output has a level" 'out fake.output [^;]* level 0\.(4[5-9]|5)'
   sees "the microphone sleeps, because nobody uses it" 'in fake.input [^;]* level 0\.0'
-  mic=$(node fake.input); "$bolts" ctl emit watch "$mic"; sees "until the config asks for it" 'in fake.input [^;]* level 0\.[1-9]'
+  mic=$(node fake.input); "$bolts" ctl emit watch "$mic"; sees "until the config asks for it" 'in fake.input [^;]* level (0\.[1-9]|1\.0)'
   "$bolts" ctl emit unwatch "$mic"; sees "and then sleeps again" 'in fake.input [^;]* level 0\.0'
   "$bolts" ctl emit watch "$(node pw-cat)"; sees "a program's own level" 'stream pw-cat level 0\.(4[5-9]|5)'
   kill $tone; sees "silence when it ends" 'out fake.output [^;]* level 0\.0'; measures "and its stream ends" 2
@@ -139,6 +142,45 @@ sound() {
   mark; edit 's/"hello"/"again"/'; expect "a reload" 'building' ; measures "ends what the config asked for" 2
   "$bolts" ctl emit watch "$(echo "$sinks" | head -n 1)"; measures "it asks again" 3
   mark; "$bolts" ctl emit crash 0; expect "a crash" 'The config crashed'; measures "ends what the config asked for too" 2
+  kill -9 $pipewire; sees "PipeWire ends" '"title":" player demo'
+  pipewire_starts; sees "and comes back" '"title":"out quiet' 10; measures "and so do the levels" 1
   peaks false; measures "switched off, nothing is measured" 0
   [ "$(ls "/proc/$(shell_pid)/task" | wc -l)" -ge 1 ] && ! grep -qh bolts-pwmeter "/proc/$(shell_pid)/task/"*/comm && ok "and the thread is gone" || fail "the thread stays"
+}
+
+# cost NAME: what the shell and PipeWire need for 6 s, and how often the shell shows something new
+cost() {
+  local shell a b c; shell=$(shell_pid)
+  a=$(cpu "$shell") b=$(cpu "$pipewire") c=$(grep -c 'wl_surface#.*commit' "$here/log"); sleep 6
+  printf '      %-16s shell %4d ms, PipeWire %4d ms, %3d frames in 6 s\n' "$1" $(($(cpu "$shell") - a)) $(($(cpu "$pipewire") - b)) $(($(grep -c 'wl_surface#.*commit' "$here/log") - c))
+}
+# What the levels cost, in CPU time of the shell with all its threads. Best on an idle machine, but not more than a
+# minute. A line for each: the levels are off, silent because nothing plays, silent although something plays, and loud.
+levels() {
+  debug=1
+  local tone pipewire shows; in_sound
+  config=$here/config; "$bolts" init --config "$config" 2>> "$here/log" || fail "init"
+  for shows in no yes; do
+    cat > "$config/shell/shell.blood" <<K
+namespace shell
+pub fn shell(s: bolts.State, mut v: bolts.Shell) {
+    for out in s.outputs {
+        v.bar(out, .Top, 32) { mut b =>
+            b.workspaces(out)
+            b.title()
+            b.spacer()
+            $([ $shows = yes ] && echo 'if s.audio.sink is .Some(n) { b.text("Level ${(n.peak * 100.0).to_u32()}%") }')
+            b.text(s.clock.format("%H:%M"))
+        }
+    }
+}
+K
+    peaks false
+    if [ $shows = no ]; then start; bar "a bar without levels"; else mark; until_true 60 eval 'said "building" && [ -z "$(pgrep -P "$supervisor" -x blood)" ]'; sleep 3; echo "      a bar that shows a level"; fi
+    cost "off"
+    peaks true; measures "it measures" 2 > /dev/null; sleep 1; cost "nothing plays"
+    pw-cat -p --target fake.output --raw --rate 48000 --channels 1 --format s16 /dev/zero > /dev/null 2>&1 & tone=$!; sleep 1; cost "silence plays"
+    kill $tone; tone fake.output music; sleep 1; cost "music plays"; kill $tone; sleep 1
+  done
+  echo "      load average: $(cut -d' ' -f1-3 /proc/loadavg)"
 }
