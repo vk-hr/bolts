@@ -218,7 +218,8 @@ priv fn CustomLock.start(mut c: CustomLock, source: str, env: BuildEnv) needs { 
     let tmp_name = "lock-$key-$nonce.so.building"
     let tmp = std.path.join(env.cache, tmp_name)
     let log = std.path.join(work, "build.log")
-    let argv = "${env.blood}\0build\0--dev\0--emit\0cdylib\0bolts_lock_glue.abi\0-o\0$tmp\0\0"
+    // Blood's own cache is in there too, about 80 MB, so that it goes away with the folder.
+    let argv = "${env.blood}\0build\0--db\0$work/.store\0--dev\0--emit\0cdylib\0bolts_lock_glue.abi\0-o\0$tmp\0\0"
     let pid = Native.spawn(argv, "$work\0", "$log\0")
     if pid <= 0 { fail Reason { text: "could not start ${env.blood}" } }
     c.phase = .Building
