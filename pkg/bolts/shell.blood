@@ -300,6 +300,8 @@ fn Shell.new_with<Msg>(state: State, open: Vec<str>, overlays: Vec<str>, fields:
     }
     Shell<Msg> { known, surfaces: [] }
 }
+/// Whether there was more than [[MAX_WIDGETS]] and [[MAX_DEPTH]] allow.
+fn Shell.left_out<Msg>(v: Shell<Msg>) -> bool { v.known.left_out }
 fn Shell.into_surfaces<Msg>(move v: Shell<Msg>) -> Vec<bolts.boundary.Drawn<Msg>> { move v.surfaces }
 fn Cmds.new<Msg>() -> Cmds<Msg> { Cmds<Msg> { actions: [], io: [], messages: [] } }
 fn Cmds.into_parts<Msg>(move c: Cmds<Msg>) -> (Vec<Action>, Vec<IoCmd>) { (move c.actions, move c.io) }

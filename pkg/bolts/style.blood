@@ -1,0 +1,71 @@
+/// How widgets look, and what they react to.
+namespace bolts
+
+/// How something looks, for [[Panel.styled]] and [[Label.style]]. What isn't set stays as it is
+/// elsewhere. Sizes are in logical pixels.
+@derive(Eq, Show, std.Json)
+pub struct Style {
+    /// Between its edge and what is in it.
+    pub pad: Option<f32> = .None
+    /// Around it.
+    pub margin: Option<f32> = .None
+    pub width: Option<f32> = .None
+    pub height: Option<f32> = .None
+    /// Between the widgets in it.
+    pub gap: Option<f32> = .None
+    /// Where a text, or what is in a container, is if there is more room.
+    pub align: Option<Align> = .None
+    pub radius: Option<f32> = .None
+    pub bg: Option<bolts.settings.Color> = .None
+    /// The background while the pointer is on it, if a click on it does something.
+    pub hover_bg: Option<bolts.settings.Color> = .None
+    pub fg: Option<bolts.settings.Color> = .None
+    pub border: Option<bolts.settings.Color> = .None
+    /// From 0 to 1, with everything that is in it.
+    pub opacity: Option<f32> = .None
+    /// Cuts off what goes over its edge, also at round corners.
+    pub clip: bool = false
+    /// The name of a font, or the path of its file. Like the next two, it also counts for what is in it.
+    pub font: Option<str> = .None
+    pub font_size: Option<f32> = .None
+    pub font_weight: Option<Weight> = .None
+    /// How long a change of the style takes in milliseconds, or 0 for at once.
+    pub animate_ms: u32 = 0
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum Align { Start, Center, End }
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum Weight { Regular, Medium, Semibold, Bold }
+
+/// How wide a column of a [[Panel.grid]] is.
+@derive(Eq, Show, Copy)
+pub enum Track {
+    /// It shares the room that is left with the others like it.
+    Fill
+    /// As wide as the widest thing in it.
+    Auto
+}
+
+/// What happens when the user does something with what is in [[Panel.on]].
+pub struct On<Msg = ()> {
+    pub click: Reaction<Msg> = .Nothing
+    pub middle: Reaction<Msg> = .Nothing
+    pub right: Reaction<Msg> = .Nothing
+    /// Two clicks at the same place within 0.4 seconds. The first one also counts for `click`.
+    pub double: Reaction<Msg> = .Nothing
+    /// The pointer comes, and goes.
+    pub enter: Reaction<Msg> = .Nothing
+    pub leave: Reaction<Msg> = .Nothing
+    /// Shows up beside it when the pointer rests on it.
+    pub tooltip: str = ""
+}
+
+pub enum Reaction<Msg = ()> {
+    Nothing
+    /// Has the action done, like [[Bar.button]].
+    Run(Action)
+    /// Goes to the config's `update`, like [[Bar.send]].
+    Send(Msg)
+}

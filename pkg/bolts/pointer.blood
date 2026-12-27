@@ -1,0 +1,63 @@
+/// What the pointer is on. `ui` only knows about clicks with the left button.
+namespace bolts.boundary
+
+/// A widget under the pointer that reacts to it in some way.
+struct Spot { id: ui.Id, target: Option<u32>, on: Reacts }
+
+/// Where `ui` has a widget that is in `inside`. In a stack and with a margin, it is in a box of its own.
+fn Item.id(item: Item, inside: ui.Id, stacked: bool) -> ui.Id {
+    if stacked || item.margin() > 0.0 { inside.child(item.box_key()).child(item.key) } else { inside.child(item.key) }
+}
+
+fn Item.box_key(item: Item) -> str { "around ${item.key}" }
+fn Item.margin(item: Item) -> f32 { if item.style is .Some(s) { points(s.margin) ?? 0.0 } else { 0.0 } }
+
+/// What it reacts to, with the tooltip of its label.
+priv fn Item.reacts(item: Item) -> Option<Reacts> {
+    if item.on is .Some(on) { return .Some(on.clone()) }
+    if item.target is .None && item.label.tooltip == "" { return .None }
+    .Some(Reacts { tooltip: item.label.tooltip.clone() })
+}
+
+/// The widgets at the pointer that react to it, each in the one before.
+fn Canvas.spots(c: Canvas) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let _ = c.look_under(c.items(), ui.key(ROOT), false, mut out)
+    out
+}
+
+priv fn Canvas.look_under(c: Canvas, items: Vec<Item>, inside: ui.Id, stacked: bool, mut out: Vec<Spot>) -> bool {
+    for i in 0..items.len() {
+        // The last one in a stack is in front.
+        let item = items[if stacked { items.len() - 1 - i } else { i }]
+        let id = item.id(inside, stacked)
+        if item.cuts() && !c.is_on(id) { continue }
+        let before = out.len()
+        if item.reacts() is .Some(on) && c.is_on(id) { out.push(Spot { id, target: item.target, on }) }
+        if c.look_under(item.items, id, item.kind is .Stack, mut out) || out.len() > before { return true }
+    }
+    false
+}
+
+/// Whether what is in it ends at its edge.
+priv fn Item.cuts(item: Item) -> bool { item.kind is .Scroll { .. } || item.style is .Some(s) && s.clip }
+
+/// What the widget with this `id` reacts to.
+fn reacts_of(items: Vec<Item>, id: ui.Id) -> Option<Reacts> { reacts_in(items, ui.key(ROOT), false, id) }
+
+priv fn reacts_in(items: Vec<Item>, inside: ui.Id, stacked: bool, wanted: ui.Id) -> Option<Reacts> {
+    for item in items {
+        let id = item.id(inside, stacked)
+        if id == wanted { return item.reacts() }
+        if reacts_in(item.items, id, item.kind is .Stack, wanted) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// A press of the left button, to find out whether the next one makes it a double click.
+struct Pressed { at: u64, x: f32, y: f32, on: ui.Id }
+
+fn Pressed.is_doubled_by(first: Pressed, second: Pressed) -> bool {
+    first.on == second.on && first.at != 0 && second.at - first.at <= DOUBLE_WITHIN
+        && std.f32.abs(first.x - second.x) <= DOUBLE_NEAR && std.f32.abs(first.y - second.y) <= DOUBLE_NEAR
+}

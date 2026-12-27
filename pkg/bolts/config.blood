@@ -32,6 +32,13 @@ struct Config<My, Msg> {
     canvases: Vec<Canvas>
     /// What the config described with `global_shortcut`.
     shortcuts: Vec<bolts.GlobalShortcut> = []
+    /// The surface that the pointer is on, and what it is on there that reacts to it.
+    over: Option<(str, Vec<ui.Id>)> = .None
+    tooltip: Option<Tooltip> = .None
+    /// The fonts that the config names.
+    faces: Vec<Face> = []
+    /// What is wrong with what the config describes.
+    problems: Vec<str> = []
     /// Latest monotonic timestamp (ns) received from the host, to seed newly opened canvases.
     last_now_ns: u64 = 0
 }
@@ -46,8 +53,8 @@ pub fn open<My: std.Json + std.Clone + std.Storable, Msg: std.Clone + std.Storab
     host: [u64], ctx: u64, saved: [u8], popups: [u8], state: [u8], move fresh: My
     draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()
 ) -> u64 needs { Calls, ui.WindowHost } {
-    assert host.len() == 5
-    let h = Host { reply: host[0], frame: host[1], measure: host[2], metrics: host[3], first_fonts: host[4], fonts: host[4] }
+    assert host.len() == 6
+    let h = Host { reply: host[0], frame: host[1], measure: host[2], metrics: host[3], first_fonts: host[4], fonts: host[4], use_font: host[5] }
     let measuring = std.hot.box_new<Host>(h)
     let reset: Vec<str> = []
     let my = if saved.is_empty() { move fresh } else { restore(saved, move fresh, mut reset) }
@@ -87,6 +94,11 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
         } else if c.drawn.find_index({ d => d.id == e.surface }) is .Some(i) {
             let _ = c.canvases[i].tick(at.host, t)
         }
+        if c.tooltip is .Some(tip) && tip.at != 0 && tip.at <= t {
+            c.tooltip = .Some(Tooltip { shows: true, at: 0, ..tip.clone() })
+            c.show_tooltip()
+            c.settle(at.host)
+        }
         c.answer(host_of(at), ctx, [], [], [])
         std.hot.box_put<Config<My, Msg>>(at.config, move c)
         return
@@ -97,6 +109,8 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
     let cmds = bolts.Cmds.new<Msg>()
     let sent = false
     let dirty = false
+    // What moving the pointer sets off: surfaces and targets.
+    let fired: Vec<(u64, u32)> = []
     let before = c.open.clone()
     let before_overlays = c.overlays.clone()
     let before_fields = c.fields.len()
@@ -113,11 +127,14 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
             if c.drawn.find_index({ d => d.id == e.surface }) is .Some(i) && c.drawn[i].shape is .Overlay { overlay_id, .. } {
                 c.close_overlay(overlay_id)
                 dirty = true
+            } else if e.surface == TOOLTIP {
+                c.hide_tooltip()
             } else {
                 dismiss(mut c.open, e.surface)
             }
         }
         .Key { sym, text, shift, ctrl, alt } => {
+            c.hide_tooltip()
             if sym == KEY_ESCAPE {
                 if !c.open.is_empty() {
                     c.open.truncate(c.open.len() - 1)
@@ -220,6 +237,10 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
             // The surface may have closed while this was on its way.
             if c.drawn.find_index({ d => d.id == e.surface }) is .Some(i) {
                 let clicks = c.canvases[i].input(at.host, e.input.clone())
+                if e.input is .Press { .. } | .Scroll { .. } { c.hide_tooltip() }
+                if e.input is .Enter { .. } | .Motion { .. } | .Leave {
+                    fired = c.point(i, e.now_ns)
+                }
                 match e.input {
                     .Press { button } => {
                         let under: Option<str> = .None
@@ -278,6 +299,18 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
             }
         }
     }
+    // The pointer also leaves what closes under it, and then there is nothing more.
+    for _ in 0..2 {
+        for (i, target) in fired {
+            if c.drawn[i].targets[target.to_u64()] is .Send(msg) {
+                update(mut c.my, msg.clone(), mut cmds)
+                sent = true
+            } else {
+                c.activate_non_send(i, target, false, mut cmds)
+            }
+        }
+        fired = c.point_away()
+    }
     if c.open != before { c.clear_closed_popup_fields(before) }
     if sent || dirty || c.open != before || c.overlays != before_overlays || c.fields.len() != before_fields { c.refresh(at.host, draw) } else { c.settle(at.host) }
     let (actions, io) = cmds.into_parts()
@@ -325,7 +358,7 @@ priv fn broken<T>() -> T {
 }
 
 /// Runs the user's `shell`, and matches the result with what is open.
-priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) needs { ui.WindowHost } {
+priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) needs { Calls, ui.WindowHost } {
     let all = c.build_surfaces(draw)
     // Auto-focus a text field in an open overlay/popup/panel if none is focused yet.
     if c.focused_field is .Some(fid) && !any_has_field(all, fid) { c.focused_field = .None }
@@ -335,6 +368,8 @@ priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, dr
             all = c.build_surfaces(draw)
         }
     }
+    c.find_fonts(all, host)
+    if c.describe_tooltip(all) is .Some(d) { all.push(move d) } else if c.tooltip is .Some(tip) && tip.shows { c.tooltip = .None }
     let old = std.mem.take(mut c.canvases)
     let ids = [d.id.clone() for d in c.drawn]
     for d in all {
@@ -345,6 +380,7 @@ priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, dr
             .Panel { width, .. } => (Way.Sheet, width, 1u32)
             .Popup { .. } => (Way.Sheet, 1u32, 1u32)
             .Overlay { width, .. } => (Way.Sheet, width, 1u32)
+            .Tooltip { .. } => (Way.Sheet, 1u32, 1u32)
             .Background { width, height } => (Way.Sheet, width, height)
             .Window { width, height, .. } => (Way.Sheet, width, height)
         }
@@ -355,6 +391,7 @@ priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, dr
                 canvas.show(d.items, c.state.theme)
                 canvas.set_options(d.options)
                 canvas.set_previews(c.state.previews)
+                canvas.set_faces(c.faces)
                 if way != .Sheet || d.shape is .Background { .. } { canvas.suggest(width, height) }
                 c.canvases.push(move canvas)
             }
@@ -362,6 +399,7 @@ priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, dr
                 let canvas = Canvas.open(d.items, c.state.theme, way, width, height)
                 canvas.set_options(d.options)
                 canvas.set_previews(c.state.previews)
+                canvas.set_faces(c.faces)
                 if c.last_now_ns > 0 { canvas.sync_clock(c.last_now_ns) }
                 c.canvases.push(move canvas)
             }
@@ -382,6 +420,7 @@ fn Config.build_surfaces<My: std.Clone, Msg>(mut c: Config<My, Msg>, draw: |move
     // Copies, because Blood would take what comes back for a view of what it was given.
     draw(c.state.clone(), c.my.clone(), mut shell)
     c.shortcuts = std.mem.take(mut shell.shortcuts)
+    c.problems = if shell.left_out() { ["The config shows more than ${bolts.MAX_WIDGETS} widgets, or has them more than ${bolts.MAX_DEPTH} deep. The rest is left out."] } else { [] }
     let all = shell.into_surfaces()
     let popups: Vec<(str, str)> = []
     for d in all { if d.shape is .Popup { parent, .. } { popups.push((d.id.clone(), parent.clone())) } }
@@ -598,6 +637,120 @@ priv fn first_auto_focus_field<Msg>(surfaces: Vec<Drawn<Msg>>) -> Option<str> {
     .None
 }
 
+/// The surface of the tooltip. There is only one at a time.
+priv const TOOLTIP: str = "tooltip"
+
+/// The pointer has moved on the surface at `i`. Returns what that sets off: surfaces and targets.
+priv fn Config.point<My, Msg>(mut c: Config<My, Msg>, i: u64, now: u64) -> Vec<(u64, u32)> {
+    let id = c.drawn[i].id.clone()
+    let spots = c.canvases[i].spots()
+    // One that opened over this one gets the pointer without this one hearing of it first.
+    let out: Vec<(u64, u32)> = c.left(id, spots)
+    let before: Vec<ui.Id> = if c.over is .Some((on, ids)) && on == id { ids.clone() } else { [] }
+    for s in spots { if s.on.enter is .Some(t) && !before.any({ b => b == s.id }) { out.push((i, t)) } }
+    c.over = if spots.is_empty() { .None } else { .Some((id.clone(), [s.id for s in spots])) }
+    let wanted: Option<Tooltip> = .None
+    // Beside an open popup, the rest is out of reach.
+    if now > 0 && (c.open.is_empty() || c.open[c.open.len() - 1] == id) {
+        for s in spots { if s.on.tooltip != "" { wanted = .Some(Tooltip { surface: id.clone(), about: s.id, text: s.on.tooltip.clone(), at: now + TOOLTIP_AFTER }) } }
+    }
+    let same = if wanted is .Some(w) && c.tooltip is .Some(tip) { tip.surface == w.surface && tip.about == w.about } else { false }
+    if !same {
+        c.hide_tooltip()
+        c.tooltip = wanted
+    }
+    out
+}
+
+/// What it sets off that the pointer isn't on something any more. It still is on `spots` of `surface`.
+priv fn Config.left<My, Msg>(c: Config<My, Msg>, surface: str, spots: Vec<Spot>) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    if c.over is .Some((on, ids)) && c.place(on) is .Some(i) {
+        for k in 0..ids.len() {
+            let about = ids[ids.len() - 1 - k]
+            if on == surface && spots.any({ s => s.id == about }) { continue }
+            if reacts_of(c.canvases[i].items(), about) is .Some(r) && r.leave is .Some(t) { out.push((i, t)) }
+        }
+    }
+    out
+}
+
+/// The same for a popup or overlay that is about to close.
+priv fn Config.point_away<My, Msg>(mut c: Config<My, Msg>) -> Vec<(u64, u32)> {
+    let closes = if c.over is .Some((on, _)) && c.place(on) is .Some(i) {
+        match c.drawn[i].shape {
+            .Popup { .. } => !c.open.contains(on)
+            .Overlay { overlay_id, .. } => !c.overlays.contains(overlay_id)
+            _ => false
+        }
+    } else { false }
+    if !closes { return [] }
+    let out = c.left("", [])
+    c.over = .None
+    c.hide_tooltip()
+    out
+}
+
+/// It stays away until the pointer comes to something else.
+priv fn Config.hide_tooltip<My, Msg>(mut c: Config<My, Msg>) {
+    if c.tooltip is .Some(tip) { c.tooltip = .Some(Tooltip { shows: false, at: 0, ..tip.clone() }) }
+    c.show_tooltip()
+}
+
+/// Opens or closes its surface.
+priv fn Config.show_tooltip<My, Msg>(mut c: Config<My, Msg>) {
+    let there = c.place(TOOLTIP)
+    let wanted = c.describe_tooltip(c.drawn)
+    if there is .Some(i) && wanted is .None {
+        // It is always the last one.
+        c.drawn.truncate(i)
+        c.canvases.truncate(i)
+    }
+    if there is .None && move wanted is .Some(d) {
+        let canvas = Canvas.open(d.items, c.state.theme, .Sheet, 1, 1)
+        if c.last_now_ns > 0 { canvas.sync_clock(c.last_now_ns) }
+        c.canvases.push(move canvas)
+        c.drawn.push(move d)
+    }
+}
+
+/// The surface for the tooltip, if it shows and what it is for is still on one of `all`.
+priv fn Config.describe_tooltip<My, Msg>(c: Config<My, Msg>, all: Vec<Drawn<Msg>>) -> Option<Drawn<Msg>> {
+    let .Some(tip) = c.tooltip else { return .None }
+    if !tip.shows { return .None }
+    for d in all {
+        if d.id != tip.surface { continue }
+        let text = if reacts_of(d.items, tip.about) is .Some(r) { r.tooltip.clone() } else { "" }
+        if text == "" { return .None }
+        let item = Item { key: "0", label: bolts.Label { text }, kind: .Text, target: .None }
+        return .Some(Drawn<Msg> { id: TOOLTIP.clone(), output: d.output.clone(), shape: .Tooltip { parent: d.id.clone() }, items: [item], targets: [] })
+    }
+    .None
+}
+
+priv fn Config.tooltip_place<My, Msg>(c: Config<My, Msg>, parent: str, size: Extent) -> (Place, bolts.SurfaceOptions) {
+    let nowhere = Area { x: 0, y: 0, width: 1, height: 1 }
+    let .Some(p) = c.place(parent) else { return (.Popup { parent: parent.clone(), button: nowhere, side: .Bottom, width: size.width, height: size.height }, bolts.SurfaceOptions {}) }
+    let (width, height) = c.canvases[p].size()
+    let about = if c.tooltip is .Some(tip) && c.canvases[p].rect(tip.about) is .Some(r) { area(r, width, height) } else { nowhere }
+    let output = bolts.Output { name: "", width: 1, height: 1 }
+    for o in c.state.outputs { if o.name == c.drawn[p].output { output = o.clone() } }
+    place_tooltip(c.drawn[p].shape, parent, c.drawn[p].options, about, size, Extent { width: width.to_u32(), height: height.to_u32() }, output)
+}
+
+/// Gives numbers to the fonts that the config names, and finds out which ones there are.
+priv fn Config.find_fonts<My, Msg>(mut c: Config<My, Msg>, all: Vec<Drawn<Msg>>, host: u64) needs { Calls } {
+    let faces: Vec<Face> = []
+    let over = false
+    for d in all { if add_faces(d.items, Lettering.of(c.state.theme), c.state.theme, c.faces, mut faces) { over = true } }
+    for f in mut faces {
+        if !c.faces.any({ old => old.face == f.face }) { f.found = use_font(host, f.face, f.name, f.weight) }
+        if !f.found { c.problems.push("There is no font called ${f.name}. Its texts have the theme's.") }
+    }
+    if over { c.problems.push("The config uses more than $MAX_FONTS fonts, counting each weight. The rest have the theme's.") }
+    c.faces = move faces
+}
+
 /// Lays out everything, and finds the sizes that depend on what is in a surface.
 priv fn Config.settle<My, Msg>(mut c: Config<My, Msg>, host: u64) needs { ui.WindowHost } {
     for i in 0..c.drawn.len() {
@@ -608,6 +761,14 @@ priv fn Config.settle<My, Msg>(mut c: Config<My, Msg>, host: u64) needs { ui.Win
             .Panel { width, .. } | .Overlay { width, .. } => {
                 let most = largest(output, 0)
                 c.canvases[i].fit(host, .Some(std.num.max(std.num.min(width, most.width), 1)), most)
+            }
+            .Tooltip { parent } => {
+                if c.place(parent) is .Some(p) {
+                    let fonts = c.canvases[p].fonts()
+                    c.canvases[i].use_fonts(fonts)
+                }
+                let most = largest(output, 0)
+                c.canvases[i].fit(host, .None, Extent { width: std.num.min(TOOLTIP_WIDTH, most.width), height: most.height })
             }
             .Popup { parent, width, .. } => {
                 let bar: u32 = 0
@@ -643,6 +804,7 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
     let has_animations = false
     for i in 0..c.drawn.len() {
         let Extent { width, height } = c.canvases[i].wanted()
+        let options = c.drawn[i].options.clone()
         let place: Place = match c.drawn[i].shape {
             .Bar { edge, size, .. } => .Bar { edge, size }
             .Panel { corner, .. } => .Panel { corner, width, height }
@@ -653,11 +815,16 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
             .Overlay { .. } => .Overlay { width, height }
             .Background { .. } => .Background
             .Window { title, width: w, height: h } => .Window { title: title.clone(), width: w, height: h }
+            .Tooltip { parent } => {
+                let (place, own) = c.tooltip_place(parent, Extent { width, height })
+                options = own
+                place
+            }
         }
         let keyboard: KeyboardFocus = match c.drawn[i].shape {
             .Bar { .. } => if !c.open.is_empty() && c.has_open_popup_child(c.drawn[i].id) { .Exclusive } else { .None }
             .Overlay { .. } => .Exclusive
-            .Background { .. } => .None
+            .Background { .. } | .Tooltip { .. } => .None
             .Window { .. } => .OnDemand
             .Panel { .. } | .Popup { .. } => if has_text_field(c.drawn[i].targets) { .OnDemand } else { .None }
         }
@@ -667,13 +834,14 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
         surfaces.push(Surface {
             id: c.drawn[i].id.clone(), output: c.drawn[i].output.clone(), place
             redraw: c.canvases[i].needs_drawing(), keyboard
-            options: c.drawn[i].options.clone(), animating
+            options, animating
         })
     }
     let text_input = if c.focused_field is .Some(fid) { any_has_field(c.drawn, fid) } else { false }
     Calls.reply(host.reply, ctx, std.json.encode(Reply {
         surfaces, actions: move actions, menus: c.menus(), reset: move reset, text_input, io: move io, previews, has_animations
-        shortcuts: c.shortcuts.clone()
+        shortcuts: c.shortcuts.clone(), wake_at: if c.tooltip is .Some(tip) { tip.at } else { 0 }
+        fonts: [f.clone() for f in c.faces if f.found], problems: c.problems.clone()
     }))
 }
 

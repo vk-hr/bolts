@@ -5,10 +5,12 @@ priv const GAP: f32 = 8.0
 priv const SIDE: f32 = 8.0
 /// Beside the text of buttons and workspaces.
 priv const INSIDE: f32 = 8.0
+/// The same in a grid, where little room is left.
+priv const CELL: f32 = 4.0
 /// Between the edge of a popup or panel and what is in it.
 priv const FRAME: f32 = 6.0
 /// The key of what holds everything on a surface.
-priv const ROOT: str = "bar"
+const ROOT: str = "bar"
 /// How round the corners of a popup or panel are.
 pub const CORNER: u32 = 10
 /// Upper bound on opt-in transition duration (`Style.animate_ms`), in milliseconds.
@@ -38,15 +40,29 @@ priv struct Look {
     bg_alpha: f32 = 1.0
     /// How large the pictures of live previews are, which keep their shape.
     previews: Vec<bolts.Preview> = []
+    letters: Lettering
+    faces: Vec<Face> = []
+    /// Beside a text that is directly in a popup, panel or grid.
+    beside: f32 = INSIDE
     hits: Vec<u32> = []
+}
+
+/// How what is in `item` looks: as that says, and otherwise like the rest.
+priv fn Look.inside(l: Look, item: Item, way: Way) -> Look {
+    let fg: Option<bolts.settings.Color> = if item.style is .Some(s) && s.fg is .Some(c) { .Some(c) } else { l.fg_override }
+    Look {
+        items: [], theme: l.theme.clone(), way, width: l.width, highlighted: l.highlighted, fg_override: fg
+        previews: l.previews.clone(), letters: l.letters.with(item.style), faces: l.faces.clone()
+    }
 }
 
 /// A size in whole logical pixels.
 @derive(Eq, Show, Copy)
 struct Extent { width: u32, height: u32 }
 
-/// A click on something, with the left or the right button.
-@derive(Copy)
+/// A click on something, with the left button or with the right one. What [[Reacts]] names counts as
+/// clicked with the left one.
+@derive(Eq, Copy)
 struct Click { target: u32, right: bool }
 
 /// Encodes a finished frame into flat arrays, as the renderer reads them.
@@ -79,7 +95,13 @@ struct Canvas {
     /// Changed since the last time it was drawn.
     priv changed: bool = true
     /// What the right button went down on.
-    priv right: Option<u32> = .None
+    priv right: Option<Click> = .None
+    /// The same for the middle button.
+    priv middle: Option<Click> = .None
+    /// The last press of the left button, unless it was the second of a double click.
+    priv pressed: Option<Pressed> = .None
+    /// The next click belongs to a double click.
+    priv doubled: bool = false
     /// The size that `fit` found, and what it was found for.
     priv found: Extent = Extent { width: 1, height: 1 }
     priv found_for: Option<(Option<u32>, Extent)> = .None
@@ -107,7 +129,7 @@ fn Canvas.open(items: Vec<Item>, theme: bolts.settings.Theme, way: Way, width: u
     let motion: ui.MotionPref = if has_animation(items) { .Full } else { .Instant }
     // Without `.Instant`, everything that moves would ask for more frames; opt in per item via `animate_ms > 0`.
     scene.prefer(motion)
-    Canvas { scene, encoder: Encoder { frame: ui.engine.FrameBuffers.empty() }, look: Look { items: items.clone(), theme: theme.clone(), way, width: w }, width: w, height: h, motion }
+    Canvas { scene, encoder: Encoder { frame: ui.engine.FrameBuffers.empty() }, look: Look { items: items.clone(), theme: theme.clone(), way, width: w, letters: Lettering.of(theme) }, width: w, height: h, motion }
 }
 
 fn Canvas.motion_pref(c: Canvas) -> ui.MotionPref { c.motion }
@@ -117,8 +139,16 @@ fn Canvas.rect_of_key(c: Canvas, key: str) -> Option<ui.Rect> { c.scene.rect_of(
 fn Canvas.update_headless(mut c: Canvas) {
     if !c.scene.wants_frame_now() { return }
     c.changed = true
-    let look = Look { items: c.look.items.clone(), theme: c.look.theme.clone(), way: c.look.way, width: c.width, highlighted: c.highlighted, scrolls: c.look.scrolls, bg_alpha: c.bg_alpha, previews: c.look.previews.clone() }
+    let look = c.current(c.look.items.clone())
     let _ = c.scene.step_with(look, mut c.encoder, ui.TestText.default_fractional(), lay_out)
+}
+
+/// What it shows now, with these items.
+priv fn Canvas.current(c: Canvas, move items: Vec<Item>) -> Look {
+    Look {
+        items, theme: c.look.theme.clone(), way: c.look.way, width: c.width, highlighted: c.highlighted, scrolls: c.look.scrolls
+        bg_alpha: c.bg_alpha, previews: c.look.previews.clone(), letters: Lettering.of(c.look.theme), faces: c.look.faces.clone()
+    }
 }
 
 fn Canvas.tick_headless(mut c: Canvas, now_ns: u64) -> bool {
@@ -162,6 +192,14 @@ fn Canvas.set_previews(mut c: Canvas, previews: Vec<bolts.Preview>) {
 }
 
 priv fn any_preview(items: Vec<Item>) -> bool { items.any({ i => i.kind is .Preview { .. } || any_preview(i.items) }) }
+
+/// Has the numbers of the fonts that the config names.
+fn Canvas.set_faces(mut c: Canvas, faces: Vec<Face>) {
+    if c.look.faces == faces { return }
+    c.look.faces = faces.clone()
+    c.fonts_changed += 1
+    c.lay_out_again()
+}
 
 /// The largest size with the shape of the picture `id` that fits in `room`.
 fn fitted(previews: Vec<bolts.Preview>, id: u32, room: ui.Size) -> ui.Size {
@@ -240,6 +278,7 @@ fn Canvas.show(mut c: Canvas, items: Vec<Item>, theme: bolts.settings.Theme) {
     if c.look.theme != theme { c.fonts_changed += 1 }
     c.look.items = items.clone()
     c.look.theme = theme.clone()
+    c.look.letters = Lettering.of(theme)
     let motion: ui.MotionPref = if has_animation(items) { .Full } else { .Instant }
     if c.motion != motion {
         c.motion = motion
@@ -273,7 +312,7 @@ fn Canvas.fit(mut c: Canvas, host: u64, width: Option<u32>, most: Extent) needs 
     if c.found_for == .Some((width, most)) { return }
     let scene = ui.Scene.open<u32>(64, most.width.to_f32(), ENDLESS)
     scene.prefer(.Instant)
-    let look = Look { items: c.look.items.clone(), theme: c.look.theme.clone(), way: c.look.way, width: (width ?? most.width).to_f32(), highlighted: c.highlighted, measuring: .Some(width), bg_alpha: c.bg_alpha, previews: c.look.previews.clone() }
+    let look = Look { width: (width ?? most.width).to_f32(), measuring: .Some(width), scrolls: false, ..c.current(c.look.items.clone()) }
     let nowhere = Encoder { frame: ui.engine.FrameBuffers.empty() }
     let _ = scene.step_host_text_with(look, mut nowhere, c.text(host), lay_out)
     let size = scene.rect_of(ui.key("room").child(ROOT)) ?? ui.Rect.zero()
@@ -318,7 +357,7 @@ fn Canvas.update(mut c: Canvas, host: u64) needs { ui.WindowHost } {
     if !c.scene.wants_frame_now() { return }
     c.changed = true
     let text = c.text(host)
-    let cut = Look { items: if c.look.way is .Sheet { c.look.items.clone() } else { cut_titles(c.look, host, c.width) }, theme: c.look.theme.clone(), way: c.look.way, width: c.width, highlighted: c.highlighted, scrolls: c.look.scrolls, bg_alpha: c.bg_alpha, previews: c.look.previews.clone() }
+    let cut = c.current(if c.look.way is .Sheet { c.look.items.clone() } else { cut_titles(c.look, host, c.width) })
     let _ = c.scene.step_host_text_with(cut, mut c.encoder, text, lay_out)
 }
 
@@ -341,19 +380,32 @@ fn Canvas.input(mut c: Canvas, host: u64, input: Input) -> Vec<Click> needs { ui
             c.y = y
             c.send(.Move { x, y })
         }
-        .Leave => c.send(.Cancel)
-        .Press { button: .Left } => c.send(.Down { x: c.x, y: c.y })
-        .Release { button: .Left } => c.send(.Up { x: c.x, y: c.y })
+        .Leave => {
+            c.x = -1.0
+            c.y = -1.0
+            c.send(.Cancel)
+        }
+        .Press { button: .Left } => {
+            let out = c.send(.Down { x: c.x, y: c.y })
+            if c.double_click() is .Some(target) { out.push(Click { target, right: false }) }
+            out
+        }
+        .Release { button: .Left } => {
+            let out = c.send(.Up { x: c.x, y: c.y })
+            if std.mem.replace(mut c.doubled, false) { [] } else { out }
+        }
         // `ui` only knows the left button.
-        .Press { button: .Right } => {
-            c.right = c.under_pointer()
-            []
-        }
+        .Press { button: .Right } => { c.right = c.right_click(); [] }
+        .Press { button: .Middle } => { c.middle = c.middle_click(); [] }
         .Release { button: .Right } => {
-            let target = std.mem.take(mut c.right) ?? { return [] }
-            if c.under_pointer() == .Some(target) { [Click { target, right: true }] } else { [] }
+            let click = std.mem.replace(mut c.right, .None)
+            if click is .Some(at) && c.right_click() == click { [at] } else { [] }
         }
-        .Press { .. } | .Release { .. } | .Dismissed | .Key { .. } | .TextCommit { .. } | .TextPreedit { .. } | .ToggleOverlay { .. } => []
+        .Release { button: .Middle } => {
+            let click = std.mem.replace(mut c.middle, .None)
+            if click is .Some(at) && c.middle_click() == click { [at] } else { [] }
+        }
+        .Dismissed | .Key { .. } | .TextCommit { .. } | .TextPreedit { .. } | .ToggleOverlay { .. } => []
         .Scroll { dx, dy } => c.send(.Wheel { x: c.x, y: c.y, dx, dy })
         .Resize { width, height, fonts } => {
             c.sized = true
@@ -369,33 +421,64 @@ fn Canvas.input(mut c: Canvas, host: u64, input: Input) -> Vec<Click> needs { ui
     }
 }
 
+/// What a click with the right button would do here. What was made for it goes first.
+priv fn Canvas.right_click(c: Canvas) -> Option<Click> {
+    let spots = c.spots()
+    for i in 0..spots.len() { if spots[spots.len() - 1 - i].on.right is .Some(target) { return .Some(Click { target, right: false }) } }
+    if c.under_pointer() is .Some(target) { .Some(Click { target, right: true }) } else { .None }
+}
+
+priv fn Canvas.middle_click(c: Canvas) -> Option<Click> {
+    let spots = c.spots()
+    for i in 0..spots.len() { if spots[spots.len() - 1 - i].on.middle is .Some(target) { return .Some(Click { target, right: false }) } }
+    .None
+}
+
+/// Notes a press of the left button. Returns what a double click does here, if it is the second one.
+/// On a button in the widget it is two clicks on that instead.
+priv fn Canvas.double_click(mut c: Canvas) -> Option<u32> {
+    let spots = c.spots()
+    c.doubled = false
+    if spots.is_empty() { c.pressed = .None; return .None }
+    let top = spots[spots.len() - 1]
+    let now = Pressed { at: c.clock_ns, x: c.x, y: c.y, on: top.id }
+    let first = std.mem.replace(mut c.pressed, .None)
+    if top.on.double is .Some(target) && first is .Some(p) && p.is_doubled_by(now) {
+        c.doubled = true
+        return .Some(target)
+    }
+    c.pressed = .Some(now)
+    .None
+}
+
 priv fn Canvas.send(mut c: Canvas, e: ui.Input) -> Vec<Click> {
     c.scene.input_with(mut c.look, e, lay_out, on_hit)
     [Click { target, right: false } for target in std.mem.take(mut c.look.hits)]
 }
 
 /// Where the widget for a target was laid out.
-fn Canvas.place_of(c: Canvas, target: u32) -> Option<ui.Rect> { c.scene.rect_of(find(c.look.items, ui.key(ROOT), target)?) }
+fn Canvas.place_of(c: Canvas, target: u32) -> Option<ui.Rect> { c.scene.rect_of(find(c.look.items, ui.key(ROOT), false, target)?) }
 
-priv fn find(items: Vec<Item>, inside: ui.Id, target: u32) -> Option<ui.Id> {
+priv fn find(items: Vec<Item>, inside: ui.Id, stacked: bool, target: u32) -> Option<ui.Id> {
     for item in items {
-        let id = inside.child(item.key)
+        let id = item.id(inside, stacked)
         if item.target == .Some(target) { return .Some(id) }
-        if find(item.items, id, target) is .Some(found) { return .Some(found) }
+        if find(item.items, id, item.kind is .Stack, target) is .Some(found) { return .Some(found) }
     }
     .None
 }
 
-/// The target of what the pointer is over.
-fn Canvas.under_pointer(c: Canvas) -> Option<u32> { c.target_at(c.look.items) }
+fn Canvas.items(c: Canvas) -> view Vec<Item> from { c } { c.look.items }
+fn Canvas.rect(c: Canvas, id: ui.Id) -> Option<ui.Rect> { c.scene.rect_of(id) }
 
-priv fn Canvas.target_at(c: Canvas, items: Vec<Item>) -> Option<u32> {
-    for item in items {
-        // What is in a card goes before the card.
-        if c.target_at(item.items) is .Some(t) { return .Some(t) }
-        if item.target is .Some(t) && c.place_of(t) is .Some(r) && c.x >= r.x && c.x < r.x + r.w && c.y >= r.y && c.y < r.y + r.h { return .Some(t) }
-    }
-    .None
+/// Whether the pointer is on the widget with this `id`.
+fn Canvas.is_on(c: Canvas, id: ui.Id) -> bool { c.scene.rect_of(id) is .Some(r) && c.x >= r.x && c.x < r.x + r.w && c.y >= r.y && c.y < r.y + r.h }
+
+/// The target of what the pointer is over. What is in a card goes before the card.
+fn Canvas.under_pointer(c: Canvas) -> Option<u32> {
+    let out: Option<u32> = .None
+    for s in c.spots() { if s.target is .Some(t) { out = .Some(t) } }
+    out
 }
 
 priv fn on_hit(mut l: Look, move target: u32, move cmds: ui.Cmds<u32>) -> ui.Cmds<u32> {
@@ -410,19 +493,16 @@ priv fn tone_color(tone: bolts.Tone, theme: bolts.settings.Theme) -> ui.Color {
     color(match tone { .Normal => theme.fg(), .Muted => theme.muted(), .Accent => theme.accent(), .Urgent => theme.urgent() })
 }
 
-priv fn font(theme: bolts.settings.Theme) -> ui.Font {
-    ui.Font.sized(theme.font_size.to_f32(), if theme.font is .Some(_) { THEME_FACE } else { ui.FACE_REGULAR })
-}
-
-priv fn style(kind: Kind, theme: bolts.settings.Theme) -> ui.Style {
-    let plain = ui.Style { font: font(theme), color: .Some(color(theme.fg())) }
+priv fn style(kind: Kind, theme: bolts.settings.Theme, font: ui.Font) -> ui.Style {
+    let plain = ui.Style { font, color: .Some(color(theme.fg())) }
     let button = ui.Style {
         pad: ui.Insets.xy(INSIDE, 2.0), radius: 6.0
         bg: .Some(ui.Color.clear()), hover_bg: .Some(color(theme.colors[2])), pressed_bg: .Some(color(theme.colors[3]))
         ..plain
     }
     match kind {
-        .Text | .Title | .Spacer | .Separator | .Picture | .Row | .Column | .Scroll { .. } | .Preview { .. } | .Card { .. } | .Slider { .. } | .Progress { .. } | .TextField { .. } => plain
+        .Text | .Title | .Spacer | .Separator | .Picture | .Row | .Column | .Scroll { .. } | .Preview { .. } | .Card { .. } | .Slider { .. } | .Progress { .. } | .TextField { .. }
+        | .Group | .Grid { .. } | .Stack | .Ring { .. } | .Bars { .. } | .Sparkline { .. } => plain
         .Button | .Popup { open: false } => button
         .Popup { .. } => ui.Style { bg: .Some(color(theme.colors[2])), hover_bg: .None, ..button }
         .Workspace { urgent: true, .. } => ui.Style { bg: .Some(color(theme.urgent())), color: .Some(color(theme.bg())), ..button }
@@ -437,7 +517,7 @@ priv fn lay_out(l: Look, mut v: ui.View<u32>) {
     let pad = if l.way is .Upright { ui.Insets.xy(0.0, SIDE) } else { ui.Insets.xy(SIDE, 0.0) }
     let bar = v.style(ui.Style { bg: .Some(color_alpha(l.theme.bg(), l.bg_alpha)), pad })
     let box = ui.Box { style: bar, w: .Fill, h: .Fill, align: .Center, gap: GAP }
-    if l.way is .Upright { v.col(ROOT, box) { mut v => put(l.items, l, mut v) } } else { v.row(ROOT, box) { mut v => put(l.items, l, mut v) } }
+    if l.way is .Upright { v.col(ROOT, box) { mut v => put(l.items, l, false, mut v) } } else { v.row(ROOT, box) { mut v => put(l.items, l, false, mut v) } }
 }
 
 /// A popup or panel: a frame with round corners.
@@ -450,39 +530,87 @@ priv fn lay_out_sheet(l: Look, mut v: ui.View<u32>) {
     if l.measuring is .Some(width) {
         // `ui` always gives the outermost box all the room.
         let small = ui.Box { w: if width is .Some(w) { .Fixed { pt: w.to_f32() } } else { .Hug }, h: .Hug, ..box }
-        return v.col("room", ui.Box { w: .Fill, h: .Fill }) { mut v => v.col(ROOT, small) { mut v => put(l.items, l, mut v) } }
+        return v.col("room", ui.Box { w: .Fill, h: .Fill }) { mut v => v.col(ROOT, small) { mut v => put(l.items, l, false, mut v) } }
     }
-    if l.scrolls { v.scroll(ROOT, box) { mut v => put(l.items, l, mut v) } } else { v.col(ROOT, box) { mut v => put(l.items, l, mut v) } }
+    if l.scrolls { v.scroll(ROOT, box) { mut v => put(l.items, l, false, mut v) } } else { v.col(ROOT, box) { mut v => put(l.items, l, false, mut v) } }
 }
 
-priv fn put(items: Vec<Item>, l: Look, mut v: ui.View<u32>) {
+priv fn put(items: Vec<Item>, l: Look, stacked: bool, mut v: ui.View<u32>) {
     // Entries stay in line if any of them has a check mark.
     let marks = l.way is .Sheet && items.any { i => i.label.checked is .Some(_) }
-    for item in items { put_one(item, l, marks, mut v) }
+    for item in items {
+        let around = item.margin()
+        if !stacked && around == 0.0 { put_one(item, l, marks, mut v); continue }
+        let (w, h): (ui.Sizing, ui.Sizing) = if stacked { (.Fill, .Fill) } else if item.takes_the_row(l.way) { (.Fill, .Hug) } else { (.Hug, .Hug) }
+        v.col(item.box_key(), ui.Box { w, h, align: .Center, justify: .Center, pad: ui.Insets.all(around) }) { mut v => put_one(item, l, marks, mut v) }
+    }
+}
+
+/// The largest size of anything that a style sets, in logical pixels.
+priv const MAX_POINTS: f32 = 16_384.0
+
+/// A size from the config. What isn't a number doesn't count.
+fn points(x: Option<f32>) -> Option<f32> { if x is .Some(pt) && std.f32.is_finite(pt) { .Some(std.f32.min(std.f32.max(pt, 0.0), MAX_POINTS)) } else { .None } }
+
+priv fn Item.width(item: Item, otherwise: ui.Sizing) -> ui.Sizing { if item.style is .Some(s) && points(s.width) is .Some(pt) { .Fixed { pt } } else { otherwise } }
+priv fn Item.height(item: Item, otherwise: ui.Sizing) -> ui.Sizing { if item.style is .Some(s) && points(s.height) is .Some(pt) { .Fixed { pt } } else { otherwise } }
+priv fn Item.align(item: Item) -> Option<bolts.Align> { if item.style is .Some(s) { s.align } else { .None } }
+
+/// Whether it is as wide as what it is in.
+priv fn Item.takes_the_row(item: Item, way: Way) -> bool {
+    if item.style is .Some(s) && s.width is .Some(_) { return false }
+    match item.kind {
+        .Row | .Column | .Scroll { .. } | .Card { .. } | .Grid { .. } | .Stack | .Separator | .Slider { .. } | .Progress { .. } | .TextField { .. } => true
+        .Button | .Popup { .. } | .Workspace { .. } => way is .Sheet
+        .Text | .Title => way is .Sheet && item.align() is .Some(_)
+        _ => false
+    }
+}
+
+/// The box of a container.
+priv fn Item.box(item: Item, style: ui.StyleId, gap: f32, w: ui.Sizing) -> ui.Box {
+    let own: Option<f32> = if item.style is .Some(s) { points(s.gap) } else { .None }
+    let align: ui.Align = match item.align() ?? .Start { .Start => .Start, .Center => .Center, .End => .End }
+    ui.Box { style, w: item.width(w), h: item.height(.Hug), gap: own ?? gap, align }
+}
+
+/// The same for one whose widgets are beside each other.
+priv fn Item.row_box(item: Item, style: ui.StyleId, w: ui.Sizing) -> ui.Box {
+    let justify: ui.Justify = match item.align() ?? .Start { .Start => .Start, .Center => .Center, .End => .End }
+    ui.Box { align: .Center, justify, ..item.box(style, GAP, w) }
+}
+
+/// The style of a container that has none of its own.
+priv fn container(item: Item, mut v: ui.View<u32>) -> ui.StyleId {
+    if item.style is .None { ui.StyleId.none() } else { v.style(apply_style(ui.Style {}, item.style)) }
 }
 
 priv fn apply_style(base: ui.Style, over: Option<bolts.Style>) -> ui.Style {
     let .Some(st) = over else { return base }
-    let pad = if st.pad is .Some(pt) { ui.Insets.all(pt) } else { base.pad }
-    let radius = st.radius ?? base.radius
+    let pad = if points(st.pad) is .Some(pt) { ui.Insets.all(pt) } else { base.pad }
     let bg: Option<ui.Color> = if st.bg is .Some(c) { .Some(color(c)) } else { base.bg }
+    // A background of its own stays under the pointer, unless the style has one for that too.
+    let hover_bg: Option<ui.Color> = if st.hover_bg is .Some(c) { .Some(color(c)) } else if st.bg is .Some(_) { .None } else { base.hover_bg }
     let fg: Option<ui.Color> = if st.fg is .Some(c) { .Some(color(c)) } else { base.color }
+    let (border, border_w): (Option<ui.Color>, f32) = if st.border is .Some(c) { (.Some(color(c)), 1.0) } else { (base.border, base.border_w) }
     let (animate, transition) = if st.animate_ms > 0 {
         let ms = std.num.min(st.animate_ms, MAX_ANIMATE_MS)
         (true, ui.Transition.Curve(ui.motion.Spring { duration: ms.to_f32() / 1000.0, bounce: 0.0 }))
     } else {
         (base.animate, base.transition)
     }
-    ui.Style { pad, radius, bg, color: fg, animate, transition, ..base }
-}
-
-priv fn next_fg(over: Option<bolts.Style>, inherited: Option<bolts.settings.Color>) -> Option<bolts.settings.Color> {
-    if over is .Some(st) && st.fg is .Some(c) { .Some(c) } else { inherited }
+    ui.Style {
+        pad, radius: points(st.radius) ?? base.radius, bg, hover_bg, color: fg, border, border_w
+        opacity: if st.opacity is .Some(x) && std.f32.is_finite(x) { share(x) } else { base.opacity }
+        clip_children: st.clip || base.clip_children, animate, transition, ..base
+    }
 }
 
 priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
     let label = item.label
-    let plain = style(item.kind, l.theme)
+    let letters = l.letters.with(item.style).font(l.theme, l.faces)
+    if item.align() is .Some(a) { letters = ui.Font.aligned(letters.size_pt, letters.face, match a { .Start => .Left, .Center => .Center, .End => .Right }) }
+    let plain = style(item.kind, l.theme, letters)
     if l.fg_override is .Some(c) && !(item.kind is .Workspace { urgent: true, .. } | .Workspace { focused: true, .. }) {
         plain.color = .Some(color(c))
     }
@@ -495,18 +623,20 @@ priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
             if item.target is .Some(t) && l.highlighted == .Some(t) {
                 s = ui.Style { bg: .Some(color(l.theme.colors[2])), border: .Some(color(l.theme.accent())), border_w: 1.0, ..s }
             }
-            if !sheet && !shows(label.picture) && label.checked is .None && item.target is .Some(t) {
+            let sized = item.style is .Some(st) && (st.width is .Some(_) || st.height is .Some(_))
+            if !sheet && !sized && !shows(label.picture) && label.checked is .None && item.target is .Some(t) {
                 let own = v.style(apply_style(s, item.style))
                 return v.button_styled(item.key, label.text, own, t)
             }
             let s2 = apply_style(if sheet { ui.Style { pad: ui.Insets.xy(INSIDE, 4.0), ..s } } else { s }, item.style)
             let own = v.style(s2)
             let words = v.style(ui.Style { font: s2.font, color: s2.color })
-            v.row(item.key, ui.Box { style: own, w: if sheet { .Fill } else { .Hug }, h: .Hug, align: .Center, gap: GAP }) { mut v =>
+            let fills = sheet || sized
+            v.row(item.key, ui.Box { style: own, w: item.width(if sheet { .Fill } else { .Hug }), h: item.height(.Hug), align: .Center, gap: GAP }) { mut v =>
                 if item.target is .Some(t) { v.on_click(t) }
                 if marks || label.checked is .Some(_) { v.text_box("mark", if label.checked == .Some(true) { "✓" } else { "" }, .Fixed { pt: l.theme.font_size.to_f32() }, .Hug, words) }
                 if shows(label.picture) { picture("picture", label, mut v) }
-                if label.text != "" { v.text_box("text", label.text, if sheet { .Fill } else { .Hug }, .Hug, words) }
+                if label.text != "" { v.text_box("text", label.text, if fills { .Fill } else { .Hug }, .Hug, words) }
                 if sheet && item.kind is .Popup { .. } {
                     if label.text == "" { v.spacer("room", .Fill, .Hug) }
                     v.text("more", "▸", words)
@@ -528,21 +658,35 @@ priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
             }
         }
         .Row => {
-            let row_st = apply_style(ui.Style { pad: ui.Insets.xy(INSIDE, 2.0) }, item.style)
-            let inside = Look { items: [], theme: l.theme.clone(), way: .Along, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override), previews: l.previews.clone() }
-            v.row(item.key, ui.Box { style: v.style(row_st), w: .Fill, h: .Hug, align: .Center, gap: GAP }) { mut v => put(item.items, inside, mut v) }
+            let own = v.style(apply_style(ui.Style { pad: ui.Insets.xy(INSIDE, 2.0) }, item.style))
+            let inside = l.inside(item, .Along)
+            v.row(item.key, item.row_box(own, .Fill)) { mut v => put(item.items, inside, false, mut v) }
+        }
+        .Group => {
+            let (own, inside) = (container(item, mut v), l.inside(item, l.way))
+            if l.way is .Along {
+                v.row(item.key, item.row_box(own, .Hug)) { mut v => put_group(item, inside, mut v) }
+            } else {
+                v.col(item.key, ui.Box { align: .Center, ..item.box(own, GAP, .Hug) }) { mut v => put_group(item, inside, mut v) }
+            }
         }
         .Column => {
-            let col_st = apply_style(ui.Style {}, item.style)
-            let style_id = if item.style is .Some(_) { v.style(col_st) } else { ui.StyleId.none() }
-            let inside = Look { items: [], theme: l.theme.clone(), way: .Sheet, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override), previews: l.previews.clone() }
-            v.col(item.key, ui.Box { style: style_id, w: .Fill, h: .Hug, gap: 2.0 }) { mut v => put(item.items, inside, mut v) }
+            let (own, inside) = (container(item, mut v), l.inside(item, .Sheet))
+            v.col(item.key, item.box(own, 2.0, .Fill)) { mut v => put_group(item, inside, mut v) }
+        }
+        .Grid { columns, auto } => {
+            let own = container(item, mut v)
+            let inside = Look { beside: CELL, ..l.inside(item, .Sheet) }
+            let tracks: Vec<ui.GridTrack> = [if auto >> i & 1 == 1 { ui.GridTrack.Auto } else { ui.GridTrack.Fr { n: 1.0 } } for i in 0..std.num.max(columns, 1)]
+            v.grid(item.key, ui.Box { align: .Center, ..item.box(own, 2.0, .Fill) }, tracks) { mut v => put(item.items, inside, false, mut v) }
+        }
+        .Stack => {
+            let (own, inside) = (container(item, mut v), l.inside(item, .Sheet))
+            v.stack(item.key, item.box(own, 0.0, .Fill)) { mut v => put(item.items, inside, true, mut v) }
         }
         .Scroll { max_height } => {
-            let scroll_st = apply_style(ui.Style {}, item.style)
-            let style_id = if item.style is .Some(_) { v.style(scroll_st) } else { ui.StyleId.none() }
-            let inside = Look { items: [], theme: l.theme.clone(), way: .Sheet, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override), previews: l.previews.clone() }
-            v.scroll(item.key, ui.Box { style: style_id, w: .Fill, h: .Hug, max_h: max_height, gap: 2.0 }) { mut v => put(item.items, inside, mut v) }
+            let (own, inside) = (container(item, mut v), l.inside(item, .Sheet))
+            v.scroll(item.key, ui.Box { max_h: max_height, ..item.box(own, 2.0, .Fill) }) { mut v => put(item.items, inside, false, mut v) }
         }
         .Preview { width, height } => {
             let size = ui.Size { w: width.to_f32(), h: height.to_f32() }
@@ -563,18 +707,44 @@ priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
         .Card { tone } => {
             let edge = if tone == .Normal { color(l.theme.colors[3]) } else { tone_color(tone, l.theme) }
             let frame = v.style(apply_style(ui.Style { bg: .Some(color(l.theme.colors[1])), pad: ui.Insets.all(4.0), radius: 8.0, border: .Some(edge), border_w: 1.0 }, item.style))
-            let inside = Look { items: [], theme: l.theme.clone(), way: l.way, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override), previews: l.previews.clone() }
-            v.col(item.key, ui.Box { style: frame, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                if item.target is .Some(t) { v.on_click(t) }
-                put(item.items, inside, mut v)
-            }
+            let inside = l.inside(item, l.way)
+            v.col(item.key, item.box(frame, 2.0, .Fill)) { mut v => put_group(item, inside, mut v) }
         }
         .Text | .Title => {
-            let base = if sheet { ui.Style { pad: ui.Insets.xy(INSIDE, 2.0), ..plain } } else { plain }
-            v.text(item.key, label.text, v.style(apply_style(base, item.style)))
+            let base = if sheet { ui.Style { pad: ui.Insets.xy(l.beside, 2.0), ..plain } } else { plain }
+            let look = apply_style(base, item.style)
+            let (w, h) = (item.width(if item.takes_the_row(l.way) { .Fill } else { .Hug }), item.height(.Hug))
+            if item.style is .Some(s) && (s.bg is .Some(_) || s.border is .Some(_) || h is .Fixed { .. }) {
+                // `ui` draws nothing behind a text, and has it at the top of its box.
+                let words = v.style(ui.Style { font: look.font, color: look.color })
+                v.col(item.key, ui.Box { style: v.style(look), w, h, justify: .Center }) { mut v => v.text_box("text", label.text, if w is .Hug { .Hug } else { .Fill }, .Hug, words) }
+            } else {
+                v.text_box(item.key, label.text, w, h, v.style(look))
+            }
         }
-        .Slider { value, max } => put_bar(item.key, value, max, false, item.target, l, mut v)
-        .Progress { value, max, muted } => put_bar(item.key, value, max, muted, .None, l, mut v)
+        .Slider { value, max } => put_bar(item.key, value, max, color(l.theme.accent()), item.target, l, mut v)
+        .Progress { value, max, muted } => {
+            let ink = if muted { color(l.theme.muted()) } else { drawing_color(label.tone, l.theme) }
+            put_bar(item.key, value, max, ink, .None, l, mut v)
+        }
+        .Ring { size } => {
+            let side = side_of(size)
+            let (ink, track) = (drawing_color(label.tone, l.theme), color(l.theme.colors[2]))
+            let own = container(item, mut v)
+            v.canvas_static_styled(item.key, ui.Size { w: side, h: side }, own) { mut c => paint_ring(mut c, side, item.samples[0], ink, track) }
+        }
+        .Bars { width, height } => {
+            let size = ui.Size { w: side_of(width), h: side_of(height) }
+            let (ink, track) = (drawing_color(label.tone, l.theme), color(l.theme.colors[2]))
+            let own = container(item, mut v)
+            v.canvas_static_styled(item.key, size, own) { mut c => paint_bars(mut c, size, item.samples, ink, track) }
+        }
+        .Sparkline { width, height } => {
+            let size = ui.Size { w: side_of(width), h: side_of(height) }
+            let ink = drawing_color(label.tone, l.theme)
+            let own = container(item, mut v)
+            v.canvas_static_styled(item.key, size, own) { mut c => paint_sparkline(mut c, size, item.samples, ink) }
+        }
         .TextField { focused, .. } => {
             let border_col = if focused { color(l.theme.accent()) } else { color(l.theme.colors[3]) }
             let frame = v.style(apply_style(ui.Style {
@@ -587,7 +757,7 @@ priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
                 else if item.style is .Some(st) && st.fg is .Some(c) { color(c) }
                 else if l.fg_override is .Some(c) { color(c) }
                 else { color(l.theme.fg()) }
-            let words = v.style(ui.Style { font: font(l.theme), color: .Some(text_col) })
+            let words = v.style(ui.Style { font: letters, color: .Some(text_col) })
             v.row(item.key, ui.Box { style: frame, w: .Fill, h: .Hug, align: .Center }) { mut v =>
                 if item.target is .Some(t) { v.on_click(t) }
                 v.text_box("input", shown_text, .Fill, .Hug, words)
@@ -596,17 +766,27 @@ priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
     }
 }
 
-priv fn put_bar(key: str, value: u32, max: u32, muted: bool, target: Option<u32>, l: Look, mut v: ui.View<u32>) {
-    let track_w = std.f32.max(l.width - FRAME * 2.0 - INSIDE * 2.0 - 2.0, 40.0)
-    let ratio = if max == 0 { 0.0 } else { std.f32.min(std.f32.max(value.to_f32() / max.to_f32(), 0.0), 1.0) }
-    let fill_w = ratio * track_w
+/// What is in a container that can be clicked as a whole.
+priv fn put_group(item: Item, inside: Look, mut v: ui.View<u32>) {
+    if item.target is .Some(t) { v.on_click(t) }
+    put(item.items, inside, false, mut v)
+}
+
+priv fn side_of(size: u32) -> f32 { std.num.clamp(size, 1, MAX_SIDE).to_f32() }
+
+/// Drawings stand out unless they have another tone.
+priv fn drawing_color(tone: bolts.Tone, theme: bolts.settings.Theme) -> ui.Color { tone_color(if tone == .Normal { .Accent } else { tone }, theme) }
+
+/// The columns share the track, because only the layout knows how wide it is.
+priv fn put_bar(key: str, value: u32, max: u32, ink: ui.Color, target: Option<u32>, l: Look, mut v: ui.View<u32>) {
+    let full = if max == 0 { 0.0 } else { share(value.to_f32() / max.to_f32()) }
     let track_style = v.style(ui.Style { bg: .Some(color(l.theme.colors[2])), radius: 3.0 })
-    let fill_col = if muted { color(l.theme.muted()) } else { color(l.theme.accent()) }
-    let fill_style = v.style(ui.Style { bg: .Some(fill_col), radius: 3.0 })
+    let fill_style = v.style(ui.Style { bg: .Some(ink), radius: 3.0 })
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, align: .Center, pad: ui.Insets.xy(INSIDE, 0.0) }) { mut v =>
         if target is .Some(t) { v.on_click(t) }
-        v.row("track", ui.Box { style: track_style, w: .Fill, h: .Fixed { pt: 6.0 } }) { mut v =>
-            if fill_w > 0.5 { v.rect("fill", ui.Box { style: fill_style, w: .Fixed { pt: fill_w }, h: .Fill }) }
+        let parts: Vec<ui.GridTrack> = if full > 0.0 && full < 1.0 { [.Fr { n: full }, .Fr { n: 1.0 - full }] } else { [.Fr { n: 1.0 }] }
+        v.grid("track", ui.Box { style: track_style, w: .Fill, h: .Fixed { pt: 6.0 } }, parts) { mut v =>
+            if full > 0.0 { v.rect("fill", ui.Box { style: fill_style, w: .Fill, h: .Fixed { pt: 6.0 } }) }
         }
     }
 }
@@ -621,46 +801,61 @@ priv fn picture(key: str, label: bolts.Label, mut v: ui.View<u32>) {
 /// The items of a bar, with titles cut to the room that the others leave. `ui` would wrap them.
 priv fn cut_titles(l: Look, host: u64, width: f32) -> Vec<Item> needs { ui.WindowHost } {
     let items = l.items.clone()
-    if l.way is .Upright {
-        for item in mut items { if item.kind is .Title { item.label.text = cut(item.label.text, width, l.theme, host) } }
-        return items
-    }
+    let letters = Lettering.of(l.theme)
+    if l.way is .Upright { cut_in(mut items, width, letters, l, host); return items }
     let titles: u64 = 0
-    let room = width - SIDE * 2.0 + GAP
+    let used = width_of(items, GAP, letters, l, host, mut titles)
+    if titles > 0 { cut_in(mut items, (width - SIDE * 2.0 - used) / titles.to_f32(), letters, l, host) }
+    items
+}
+
+priv fn cut_in(mut items: Vec<Item>, room: f32, letters: Lettering, l: Look, host: u64) needs { ui.WindowHost } {
+    for item in mut items {
+        let own = letters.with(item.style)
+        if item.kind is .Title { item.label.text = cut(item.label.text, room, own.font(l.theme, l.faces), host) }
+        if item.kind is .Group { cut_in(mut item.items, room, own, l, host) }
+    }
+}
+
+/// How much room widgets beside each other need, without that of titles, which it counts.
+priv fn width_of(items: Vec<Item>, gap: f32, letters: Lettering, l: Look, host: u64, mut titles: u64) -> f32 needs { ui.WindowHost } {
+    let all = -gap
     for item in items {
         if item.kind is .Picture && !shows(item.label.picture) { continue }
-        room -= GAP
-        match item.kind {
-            .Title => titles += 1
-            .Spacer | .Separator | .Row | .Column | .Scroll { .. } | .Card { .. } | .Slider { .. } | .Progress { .. } | .TextField { .. } => ()
-            .Picture => room -= item.label.size.to_f32()
-            .Preview { width: pw, .. } => room -= pw.to_f32()
-            .Text => room -= text_width(item.label.text, l.theme, host)
+        let own = letters.with(item.style)
+        let font = own.font(l.theme, l.faces)
+        let st = item.style ?? bolts.Style {}
+        let inside: f32 = match item.kind {
+            .Title => { titles += 1; 0.0 }
+            .Spacer | .Separator | .Row | .Column | .Scroll { .. } | .Card { .. } | .Grid { .. } | .Stack | .Slider { .. } | .Progress { .. } | .TextField { .. } => 0.0
+            .Picture => item.label.size.to_f32()
+            .Preview { width, .. } | .Bars { width, .. } | .Sparkline { width, .. } | .Ring { size: width } => width.to_f32()
+            .Text => text_width(item.label.text, font, host)
+            .Group => std.f32.max(width_of(item.items, points(st.gap) ?? GAP, own, l, host, mut titles), 0.0)
             _ => {
                 let parts: Vec<f32> = []
                 if item.label.checked is .Some(_) { parts.push(l.theme.font_size.to_f32()) }
                 if shows(item.label.picture) { parts.push(item.label.size.to_f32()) }
-                if item.label.text != "" { parts.push(text_width(item.label.text, l.theme, host)) }
-                room -= INSIDE * 2.0 - GAP
-                for p in parts { room -= p + GAP }
+                if item.label.text != "" { parts.push(text_width(item.label.text, font, host)) }
+                let sum = if parts.is_empty() { 0.0 } else { -GAP }
+                for p in parts { sum += p + GAP }
+                sum
             }
         }
+        let pad = points(st.pad) ?? if item.kind is .Button | .Popup { .. } | .Workspace { .. } { INSIDE } else { 0.0 }
+        all += gap + (points(st.width) ?? inside + pad * 2.0) + item.margin() * 2.0
     }
-    for item in mut items {
-        if item.kind is .Title { item.label.text = cut(item.label.text, room / titles.to_f32(), l.theme, host) }
-    }
-    items
+    all
 }
 
-priv fn text_width(text: str, theme: bolts.settings.Theme, host: u64) -> f32 needs { ui.WindowHost } {
+priv fn text_width(text: str, f: ui.Font, host: u64) -> f32 needs { ui.WindowHost } {
     if text.is_empty() { return 0.0 }
-    let f = font(theme)
     ui.WindowHost.measure_text(host, text, f.effective_pt(), f.face.to_u64(), "")
 }
 
 /// The longest start of `text` that fits with `…` after it.
-priv fn cut(text: str, room: f32, theme: bolts.settings.Theme, host: u64) -> str needs { ui.WindowHost } {
-    if text_width(text, theme, host) <= room { return text.clone() }
+priv fn cut(text: str, room: f32, font: ui.Font, host: u64) -> str needs { ui.WindowHost } {
+    if text_width(text, font, host) <= room { return text.clone() }
     // Between characters as people see them, not in the middle of an emoji.
     let ends: Vec<u64> = [0]
     let bytes: [u8] = text
@@ -669,7 +864,7 @@ priv fn cut(text: str, room: f32, theme: bolts.settings.Theme, host: u64) -> str
     let high = ends.len() - 1
     while low < high {
         let middle = (low + high + 1) / 2
-        if text_width("${text[0..ends[middle]].trim()}…", theme, host) <= room { low = middle } else { high = middle - 1 }
+        if text_width("${text[0..ends[middle]].trim()}…", font, host) <= room { low = middle } else { high = middle - 1 }
     }
     if low == 0 { "" } else { "${text[0..ends[low]].trim()}…" }
 }

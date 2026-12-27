@@ -1,0 +1,81 @@
+/// Which font a text has. Measuring and drawing go by the number of a face, and every font that a
+/// config names gets one of its own.
+namespace bolts.boundary
+
+/// How many fonts a config can use, counting each weight. Others look like the theme's.
+pub const MAX_FONTS: u64 = 16
+/// The largest text, in logical pixels.
+priv const MAX_LETTERS: f32 = 256.0
+
+/// A font that the config uses. The renderer needs to know it by the same number.
+@derive(Eq, Show, std.Json)
+pub struct Face {
+    pub face: u8
+    /// A family, or the path of a file.
+    pub name: str
+    /// One of `ui.FACE_REGULAR` to `ui.FACE_BOLD`.
+    pub weight: u8
+    /// If not, texts use the theme's font instead.
+    pub found: bool = true
+}
+
+/// How texts look at some place in the config.
+@derive(Eq, Show)
+struct Lettering { font: Option<str>, size: f32, weight: bolts.Weight = .Regular }
+
+fn Lettering.of(theme: bolts.settings.Theme) -> Lettering { Lettering { font: theme.font.clone(), size: theme.font_size.to_f32() } }
+
+/// With what `style` sets.
+fn Lettering.with(l: Lettering, style: Option<bolts.Style>) -> Lettering {
+    let .Some(s) = style else { return l.clone() }
+    let size = if s.font_size is .Some(pt) && std.f32.is_finite(pt) { std.f32.min(std.f32.max(pt, 1.0), MAX_LETTERS) } else { l.size }
+    Lettering { font: if s.font is .Some(_) { s.font.clone() } else { l.font.clone() }, size, weight: s.font_weight ?? l.weight }
+}
+
+priv fn weight_of(w: bolts.Weight) -> u8 {
+    match w { .Regular => ui.FACE_REGULAR, .Medium => ui.FACE_MEDIUM, .Semibold => ui.FACE_SEMIBOLD, .Bold => ui.FACE_BOLD }
+}
+
+/// The font for `ui`.
+fn Lettering.font(l: Lettering, theme: bolts.settings.Theme, faces: Vec<Face>) -> ui.Font { ui.Font.sized(l.size, l.face(theme, faces)) }
+
+fn Lettering.face(l: Lettering, theme: bolts.settings.Theme, faces: Vec<Face>) -> u8 {
+    let weight = weight_of(l.weight)
+    let .Some(name) = l.font else { return weight }
+    if weight == ui.FACE_REGULAR && theme.font == l.font { return THEME_FACE }
+    for f in faces { if f.found && f.weight == weight && f.name == name { return f.face } }
+    if theme.font is .Some(_) { THEME_FACE } else { weight }
+}
+
+/// Adds the fonts that `items` name to `faces`, with what is known about them from `old`. New ones
+/// have `found` false. Returns whether there were too many.
+fn add_faces(items: Vec<Item>, inherited: Lettering, theme: bolts.settings.Theme, old: Vec<Face>, mut faces: Vec<Face>) -> bool {
+    let over = false
+    for item in items {
+        let l = inherited.with(item.style)
+        let weight = weight_of(l.weight)
+        if l.font is .Some(name) && !(weight == ui.FACE_REGULAR && theme.font == l.font) && !faces.any({ f => f.name == name && f.weight == weight }) {
+            if faces.len() == MAX_FONTS { over = true } else if old.find_index({ f => f.name == name && f.weight == weight }) is .Some(i) {
+                faces.push(old[i].clone())
+            } else {
+                let face = number(name, weight, old, faces)
+                faces.push(Face { face, name: name.clone(), weight, found: false })
+            }
+        }
+        if add_faces(item.items, l, theme, old, mut faces) { over = true }
+    }
+    over
+}
+
+/// The first number after the theme's.
+priv const FIRST: u64 = 17
+
+/// Made from the name, so that a font keeps its number when the config is built again. The shell
+/// process then has nothing to load, and a config that fails leaves the numbers of the last one alone.
+priv fn number(name: str, weight: u8, old: Vec<Face>, faces: Vec<Face>) -> u8 {
+    let hash: u64 = 0xCBF2_9CE4_8422_2325
+    for b in std.bytes.of_str("$weight $name") { hash = (hash ^ b.to_u64()).wrapping_mul(0x0000_0100_0000_01B3) }
+    let at = hash % (256 - FIRST)
+    while old.any({ f => f.face.to_u64() == FIRST + at }) || faces.any({ f => f.face.to_u64() == FIRST + at }) { at = (at + 1) % (256 - FIRST) }
+    (FIRST + at).to_u8()
+}

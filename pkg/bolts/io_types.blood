@@ -1,4 +1,4 @@
-/// Host-managed I/O commands and events (`bolts.io`, Milestone 6) and rich UI styling/preview types
+/// Host-managed I/O commands and events (`bolts.io`, Milestone 6) and preview types
 /// (Milestone 7) shared across `bolts`, `bolts.boundary`, `bolts.library`, and `bolts.host`.
 namespace bolts
 
@@ -56,6 +56,8 @@ pub enum IoCmd {
 /// An asynchronous I/O result or custom IPC message delivered back to the config's `on_io` handler.
 @derive(Eq, Show, std.Json)
 pub enum IoEvent {
+    /// The config has just started, also after a change to it or a crash. The place to start timers.
+    Started
     ExecDone { id: str, code: i32, stdout: str, stderr: str }
     StreamLine { id: str, line: str, stderr: bool }
     StreamEnded { id: str, code: i32 }
@@ -89,17 +91,6 @@ pub struct GlobalShortcut {
     pub description: str
     /// The keys it is meant for, such as `SUPER+D`. Only a hint: the compositor's config decides.
     pub trigger: str = ""
-}
-
-/// Optional per-widget style overrides (Milestone 7).
-@derive(Eq, Show, Copy, std.Json)
-pub struct Style {
-    pub pad: Option<f32> = .None
-    pub radius: Option<f32> = .None
-    pub bg: Option<bolts.settings.Color> = .None
-    pub fg: Option<bolts.settings.Color> = .None
-    /// Opt-in transition duration in milliseconds (0 = instant, zero idle CPU).
-    pub animate_ms: u32 = 0
 }
 
 /// Target for a live compositor preview (`ext_image_copy_capture_v1` / `zwlr_screencopy_manager_v1`).
