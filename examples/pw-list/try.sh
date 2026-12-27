@@ -62,7 +62,8 @@ start_stack() {
   for _ in $(seq 60); do [ -S "$dir/pipewire-0" ] && break; sleep 0.1; done
   [ -S "$dir/pipewire-0" ] || { echo "FAIL  pipewire socket did not appear"; cat "$dir/pw.log"; exit 1; }
 
-  wireplumber >"$dir/wp.log" 2>&1 &
+  # Only the policy: the default profile would open the sound card of this machine.
+  wireplumber -p policy >"$dir/wp.log" 2>&1 &
   wp_pid=$!
   # Wait for WirePlumber to register the 'default' metadata object
   for _ in $(seq 60); do
