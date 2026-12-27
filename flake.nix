@@ -120,6 +120,7 @@
           inherit pkgs bolts;
           nixosModule = self.nixosModules.default;
         };
+        vm-greeter-test = import ./tests/vm-greeter.nix { inherit pkgs bolts; };
       };
 
       devShells.${system}.default = bloodLib.mkDevShell {

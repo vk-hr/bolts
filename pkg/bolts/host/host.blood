@@ -474,6 +474,7 @@ priv fn Host.replace(mut h: Host, path: str, fonts: bolts.gfx.Fonts, mut windows
     let cleared = h.previews.clear(mut h.services.pictures, mut h.state, mut windows)
     h.io.reset()
     h.io_cmds.clear()
+    h.io.events.push_back(.Started)
     h.ctl.fail_calls("the config was loaded again before it answered")
     h.path = path.clone()
     h.alive = true
