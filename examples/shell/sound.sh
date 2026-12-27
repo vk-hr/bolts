@@ -40,7 +40,7 @@ node() { pw-dump | python3 -I -c 'import json,sys; [print(o["id"]) for o in json
 at_second() { niri msg --json windows | grep -oE 'demo First song at [0-9]+'; }
 peaks() { printf '[theme]\n[services]\naudio_peaks = %s\n' "$1" > "$config/settings.toml"; }
 
-telling() {
+telling_sound() {
   remembering; cat > "$config/shell/shell.blood" <<'K'
 /// Tells what it sees in the title of a window.
 namespace shell
@@ -88,7 +88,7 @@ K
 
 sound() {
   debug=${DEBUG_WAYLAND:-}
-  local tone pipewire card sink mic i sinks; in_sound; telling; peaks false
+  local tone pipewire card sink mic i sinks; in_sound; telling_sound; peaks false
   start; sees "the config sees the card" "card fake_card [0-9]+: Analog Stereo Duplex, .*Speakers 1/4 on, Headphones 2/4" 100
   sees "the default output, with channels" 'out fake.output 100% \[100, 100\] bal 0\.0'
   card=$(node fake_card device.name) sink=$(node fake.output) mic=$(node fake.input)
