@@ -2,6 +2,7 @@
 Package {
     name: "pwmeter"
     caps: []
+    test_caps: [.Clock, .Env, .Fs, .Process]
     deps: []
     ffi: Ffi {
         symbols: ["bolts_pwmeter_*"]

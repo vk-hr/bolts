@@ -567,3 +567,109 @@ test "device tracking, profiles, routes, and setters" {
     assert conn.next()? == .Some(.DeviceRemoved { id: 40 })
     assert conn.devices().is_empty()
 }
+
+/// The messages of a server that announces a sound card (id 40) and its output (id 50, on part 7 of the
+/// card), as proxies 3 and 4.
+priv fn card_and_node(mut srv: std.bytes.Bytes) {
+    pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL, 1, .Struct([
+        .Int(40), .Int(0x1f8), .String(pipewire.INTERFACE_DEVICE.clone()), .Int(3)
+        pipewire.encode_dict([("media.class", "Audio/Device"), ("device.name", "card")])
+    ]), mut srv)
+    pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL, 2, .Struct([
+        .Int(50), .Int(0x1f8), .String(pipewire.INTERFACE_NODE.clone()), .Int(3)
+        pipewire.encode_dict([("media.class", "Audio/Sink"), ("node.name", "out"), ("device.id", "40"), ("card.profile.device", "7")])
+    ]), mut srv)
+}
+
+/// A `Route` or `EnumRoute` with this index, on part 7.
+priv fn route(param: u32, index: i32, mut srv: std.bytes.Bytes) {
+    pipewire.encode_frame(3, pipewire.DEVICE_EVENT_PARAM, 3, .Struct([
+        .Int(0), .Id(param), .Int(0), .Int(1)
+        pipewire.Pod.Object {
+            object_type: pipewire.SPA_TYPE_OBJECT_PARAM_ROUTE, object_id: param
+            props: [
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_INDEX, flags: 0, value: .Int(index) }
+                pipewire.PodProp { key: pipewire.SPA_PARAM_ROUTE_DEVICE, flags: 0, value: .Int(7) }
+            ]
+        }
+    ]), mut srv)
+}
+
+/// The device says which parameters it has. The flags change when their contents do.
+priv fn params(flags: i32, mut srv: std.bytes.Bytes) {
+    let list = pipewire.Pod.Struct([.Int(2), .Id(pipewire.SPA_PARAM_ENUM_ROUTE), .Int(flags), .Id(pipewire.SPA_PARAM_ROUTE), .Int(flags)])
+    pipewire.encode_frame(3, pipewire.DEVICE_EVENT_INFO, 4, .Struct([.Int(40), .Long(2), pipewire.encode_dict([]), list]), mut srv)
+}
+
+priv fn hear(mut conn: pipewire.Connection, srv: std.bytes.Bytes) fails { pipewire.Invalid } {
+    conn.feed(srv.view_of())
+    while conn.next()? is .Some(_) {}
+    conn.sent(conn.output().len())
+}
+
+/// The next request: to which proxy, for which parameter, and with which keys.
+priv fn request(mut conn: pipewire.Connection) -> (u32, Option<u32>, Vec<u32>) fails { pipewire.Invalid } {
+    let r = pipewire.FrameReader.new()
+    r.feed(conn.output().view_of())
+    conn.sent(conn.output().len())
+    let .Some(f) = r.next()? else { return (0, .None, []) }
+    let items = pipewire.decode_frame_struct(f.payload.view_of())?
+    let .Object { props, .. } = items[2].clone() else { return (f.id, .None, []) }
+    (f.id, items[0].as_u32(), [p.key for p in props])
+}
+
+test "the volume of a sound card goes to its route, and to the node without one" {
+    let conn = pipewire.Connection.new("test")
+    let srv = std.bytes.Bytes.new()
+    card_and_node(mut srv)
+    hear(mut conn, srv)?
+    assert conn.node(50) is .Some(n) && n.card_device == .Some(7) && n.device_id == .Some(40)
+    assert conn.set_mute(50, true)
+    assert request(mut conn)? == (4, .Some(pipewire.SPA_PARAM_PROPS), [pipewire.SPA_PROP_MUTE])
+
+    srv.clear()
+    route(pipewire.SPA_PARAM_ROUTE, 2, mut srv)
+    hear(mut conn, srv)?
+    let on_route = [pipewire.SPA_PARAM_ROUTE_INDEX, pipewire.SPA_PARAM_ROUTE_DEVICE, pipewire.SPA_PARAM_ROUTE_PROPS, pipewire.SPA_PARAM_ROUTE_SAVE]
+    assert conn.set_mute(50, true)
+    assert request(mut conn)? == (3, .Some(pipewire.SPA_PARAM_ROUTE), on_route.to_vec())
+    assert conn.set_volume(50, 40)
+    assert request(mut conn)? == (3, .Some(pipewire.SPA_PARAM_ROUTE), on_route.to_vec())
+    assert conn.set_balance(50, 0.5)
+    assert request(mut conn)? == (3, .Some(pipewire.SPA_PARAM_ROUTE), on_route.to_vec())
+}
+
+test "routes that a device doesn't have any more go away" {
+    let conn = pipewire.Connection.new("test")
+    let srv = std.bytes.Bytes.new()
+    card_and_node(mut srv)
+    params(6, mut srv)
+    for i in 1..=2 { route(pipewire.SPA_PARAM_ENUM_ROUTE, i.to_i32(), mut srv) }
+    route(pipewire.SPA_PARAM_ROUTE, 1, mut srv)
+    // The same again changes nothing.
+    params(6, mut srv)
+    hear(mut conn, srv)?
+    assert conn.device(40) is .Some(d) && [r.index for r in d.routes] == [1, 2] && d.active_routes.len() == 1
+
+    srv.clear()
+    params(7, mut srv)
+    route(pipewire.SPA_PARAM_ENUM_ROUTE, 3, mut srv)
+    hear(mut conn, srv)?
+    assert conn.device(40) is .Some(d) && [r.index for r in d.routes] == [3] && d.active_routes.is_empty()
+}
+
+test "more channels than PipeWire has are left out" {
+    let conn = pipewire.Connection.new("test")
+    let srv = std.bytes.Bytes.new()
+    card_and_node(mut srv)
+    let many: Vec<f32> = [1.0 for _ in 0..5000]
+    pipewire.encode_frame(4, pipewire.NODE_EVENT_PARAM, 5, .Struct([
+        .Int(0), .Id(pipewire.SPA_PARAM_PROPS), .Int(0), .Int(1)
+        pipewire.Pod.Object {
+            object_type: pipewire.SPA_TYPE_OBJECT_PROPS, object_id: pipewire.SPA_PARAM_PROPS
+            props: [pipewire.PodProp { key: pipewire.SPA_PROP_CHANNEL_VOLUMES, flags: 0, value: pipewire.Pod.float_array(many) }]
+        }
+    ]), mut srv)
+    hear(mut conn, srv)?
+    assert conn.node(50) is .Some(n) && n.channel_volumes.len() == 128 && n.balance == 0.0
+}
