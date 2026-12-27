@@ -7,7 +7,7 @@ namespace bolts.lock
 priv const BUS_MESSAGE: u64 = 262_144
 /// Most values in a message, or names on the bus. Each takes some 400 bytes of memory.
 priv const BUS_VALUES: u64 = 1024
-/// Most bytes read in one [[LockBus.step]].
+/// Most bytes read in one [[Bus.step]].
 priv const BUS_READ: u64 = 16_384
 /// Most bytes read in one [[BUS_WINDOW]].
 const BUS_WINDOW_BYTES: u64 = 262_144
@@ -25,7 +25,7 @@ const BUS_RETRY_MAX: u64 = 60_000
 priv const BUS_PATHS: u64 = 4
 
 /// All times are in milliseconds of a clock that never goes back.
-struct LockBus {
+struct Bus {
     priv paths: Vec<str>
     priv fd: i32 = -1
     connection: dbus.Connection
@@ -43,7 +43,7 @@ struct LockBus {
     priv quiet_until: u64 = 0
 }
 
-/// What [[LockBus.step]] found.
+/// What [[Bus.step]] found.
 struct BusNews {
     events: Vec<dbus.Event> = []
     /// The bus let us in. `events` came after that.
@@ -53,23 +53,23 @@ struct BusNews {
 }
 
 /// Doesn't connect yet. An address without a usable socket is a bus that is never there.
-fn LockBus.new(address: str) -> LockBus {
+fn Bus.new(address: str) -> Bus {
     let paths = dbus.socket_paths(address) catch { dbus.Invalid { .. } => [] }
     let usable: Vec<str> = []
     for p in paths { if p.starts_with("/") && usable.len() < BUS_PATHS { usable.push(p.clone()) } }
-    LockBus { paths: move usable, connection: dbus.Connection.new() }
+    Bus { paths: move usable, connection: dbus.Connection.new() }
 }
 
-fn LockBus.is_joined(b: LockBus) -> bool { b.joined }
+fn Bus.is_joined(b: Bus) -> bool { b.joined }
 
 /// What to wait for. Its descriptor is negative while there is nothing.
-fn LockBus.wait(b: LockBus, now: u64) -> PollWait {
+fn Bus.wait(b: Bus, now: u64) -> PollWait {
     if b.fd < 0 || now < b.quiet_until { return PollWait { fd: -1 } }
     PollWait { fd: b.fd, write: !b.connection.output().is_empty() }
 }
 
-/// When it needs [[LockBus.step]] even if nothing arrives.
-fn LockBus.wake_at(b: LockBus) -> u64 {
+/// When it needs [[Bus.step]] even if nothing arrives.
+fn Bus.wake_at(b: Bus) -> u64 {
     if b.paths.is_empty() { return std.u64.MAX }
     if b.fd < 0 { return b.retry_at }
     let at = std.u64.MAX
@@ -80,7 +80,7 @@ fn LockBus.wake_at(b: LockBus) -> u64 {
 }
 
 /// Connects if it is time to, and reads some of what has arrived.
-fn LockBus.step(mut b: LockBus, now: u64) -> BusNews needs { Native } {
+fn Bus.step(mut b: Bus, now: u64) -> BusNews needs { Native } {
     let news = BusNews {}
     if b.paths.is_empty() { return news }
     if b.fd < 0 {
@@ -126,7 +126,7 @@ fn LockBus.step(mut b: LockBus, now: u64) -> BusNews needs { Native } {
 }
 
 /// Sends what waits, as far as the bus takes it. Returns false if that ended the connection.
-fn LockBus.flush(mut b: LockBus, now: u64) -> bool needs { Native } {
+fn Bus.flush(mut b: Bus, now: u64) -> bool needs { Native } {
     if b.fd < 0 { return true }
     let waiting = b.connection.output().len()
     if waiting == 0 { b.stalled = 0; return true }
@@ -143,7 +143,7 @@ fn LockBus.flush(mut b: LockBus, now: u64) -> bool needs { Native } {
 }
 
 /// Ends the connection, and tries again after a pause.
-fn LockBus.drop(mut b: LockBus, now: u64) needs { Native } {
+fn Bus.drop(mut b: Bus, now: u64) needs { Native } {
     close_fd(b.fd)
     b.fd = -1
     b.connection = dbus.Connection.new()
@@ -157,13 +157,13 @@ fn LockBus.drop(mut b: LockBus, now: u64) needs { Native } {
     b.pause = std.num.min(b.pause * 2, BUS_RETRY_MAX)
 }
 
-fn LockBus.close(mut b: LockBus) needs { Native } {
+fn Bus.close(mut b: Bus) needs { Native } {
     close_fd(b.fd)
     b.fd = -1
     b.paths = []
 }
 
-priv fn LockBus.connect(mut b: LockBus, now: u64) needs { Native } {
+priv fn Bus.connect(mut b: Bus, now: u64) needs { Native } {
     for path in b.paths {
         b.fd = Native.bus_connect("$path\0")
         if b.fd >= 0 { break }

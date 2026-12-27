@@ -35,17 +35,18 @@ priv struct Asked { serial: u32 = 0, until: u64 = 0 }
 priv fn Asked.is_late(a: Asked, now: u64) -> bool { a.serial != 0 && now >= a.until }
 priv fn Asked.wake_at(a: Asked) -> u64 { if a.serial == 0 { std.u64.MAX } else { a.until } }
 
-/// Asks a running program. This never starts one.
-priv fn ask(mut c: dbus.Connection, now: u64, to: str, path: str, interface: str, member: str, move body: Vec<dbus.Value>) -> Asked {
-    let call = dbus.Call { to: to.clone(), path: path.clone(), interface: interface.clone(), member: member.clone(), body, start: false }
+/// Asks a running program. This never starts one, whatever `call` says.
+priv fn ask(mut c: dbus.Connection, now: u64, move call: dbus.Call) -> Asked {
+    call.start = false
     Asked { serial: c.call(move call) catch { dbus.Invalid { .. } => 0 }, until: now + FOLLOW_TIMEOUT }
 }
 
 priv fn ask_bus(mut c: dbus.Connection, now: u64, member: str, move body: Vec<dbus.Value>) -> Asked {
-    ask(mut c, now, BUS_NAME, BUS_OBJECT, BUS_NAME, member, move body)
+    ask(mut c, now, dbus.Call { to: BUS_NAME, path: BUS_OBJECT, interface: BUS_NAME, member: member.clone(), body })
 }
 
-priv fn add_rule(mut c: dbus.Connection, rule: dbus.Match) { c.add_match(rule) catch { dbus.Invalid { .. } => () } }
+/// Asks for signals. The rules are all valid, because they only have checked names in them.
+priv fn add_rule(mut c: dbus.Connection, rule: dbus.Match) { c.add_match(rule) ?? () }
 
 /// The owner of a name after a `NameOwnerChanged` from the bus itself, or `.None` for other events.
 priv fn new_owner(e: dbus.Event) -> Option<(str, str)> {
@@ -91,7 +92,7 @@ priv fn Watch.new(mut c: dbus.Connection, now: u64, owner: str, path: str, inter
 
 priv fn Watch.end(move w: Watch, mut c: dbus.Connection) {
     c.forget(w.loading.serial)
-    c.remove_match(w.rule()) catch { dbus.Invalid { .. } => () }
+    c.remove_match(w.rule()) ?? ()
 }
 
 priv fn Watch.rule(w: Watch) -> dbus.Match {
@@ -99,7 +100,9 @@ priv fn Watch.rule(w: Watch) -> dbus.Match {
 }
 
 priv fn Watch.load(mut w: Watch, mut c: dbus.Connection, now: u64) {
-    w.loading = ask(mut c, now, w.owner, w.path, PROPERTIES_NAME, "GetAll", [.Str(w.interface.clone())])
+    w.loading = ask(mut c, now, dbus.Call {
+        to: w.owner.clone(), path: w.path.clone(), interface: PROPERTIES_NAME, member: "GetAll", body: [.Str(w.interface.clone())]
+    })
     w.asked_at = now
     w.refresh_at = now + FOLLOW_REFRESH
 }
@@ -201,7 +204,7 @@ priv fn BatteryWatch.follow(mut b: BatteryWatch, mut c: dbus.Connection, now: u6
     if b.device is .Some(w) && w.owner == owner { return }
     if std.mem.take(mut b.device) is .Some(old) { old.end(mut c) }
     b.known = BatteryFacts {}
-    if owner.starts_with(":") { b.device = .Some(Watch.new(mut c, now, owner, UPOWER_BATTERY, UPOWER_DEVICE_NAME)) }
+    if is_unique(owner) { b.device = .Some(Watch.new(mut c, now, owner, UPOWER_BATTERY, UPOWER_DEVICE_NAME)) }
 }
 
 fn BatteryFacts.learn(mut k: BatteryFacts, of: dbus.Value) {
@@ -360,11 +363,14 @@ fn PlayerWatch.handle(mut p: PlayerWatch, mut c: dbus.Connection, e: dbus.Event,
 
 priv fn is_player_name(name: str) -> bool {
     // `playerctld` only repeats one of the others.
-    name.len() > MPRIS_NAME.len() + 1 && name.starts_with("$MPRIS_NAME.") && name != "$MPRIS_NAME.playerctld"
+    name.starts_with("$MPRIS_NAME.") && name != "$MPRIS_NAME.playerctld" && dbus.is_bus_name(name)
 }
 
+/// Whether this is a unique name of normal length.
+priv fn is_unique(name: str) -> bool { name.starts_with(":") && name.len() <= kit.MAX_PLAYER_ID_BYTES && dbus.is_bus_name(name) }
+
 /// Takes in the names on the bus.
-priv fn PlayerWatch.listed(mut p: PlayerWatch, mut c: dbus.Connection, now: u64, names: dbus.Value) {
+fn PlayerWatch.listed(mut p: PlayerWatch, mut c: dbus.Connection, now: u64, names: dbus.Value) {
     let there: Vec<str> = []
     for v in names.items() ?? [] { if v.str() is .Some(name) && is_player_name(name) { there.push(name.to_owned()) } }
     let i: u64 = 0
@@ -384,15 +390,18 @@ priv fn PlayerWatch.listed(mut p: PlayerWatch, mut c: dbus.Connection, now: u64,
 }
 
 /// Follows a program, unless it is followed already or there is no place.
-priv fn PlayerWatch.found(mut p: PlayerWatch, mut c: dbus.Connection, now: u64, name: str, owner: str) {
-    if !owner.starts_with(":") || p.tracked.any({ t => t.watch.owner == owner }) { return }
+fn PlayerWatch.found(mut p: PlayerWatch, mut c: dbus.Connection, now: u64, name: str, owner: str) {
+    // It becomes the player's id, so it has to be one that bolts.lock.kit takes.
+    if !is_unique(owner) || p.tracked.any({ t => t.watch.owner == owner }) { return }
     let place: u32 = 0
     while p.tracked.any({ t => t.place == place }) { place += 1 }
     if place.to_u64() >= FOLLOW_PLAYERS { return }
     p.tracked.push(Tracked {
         alias: name[MPRIS_NAME.len() + 1..].clone()
         watch: Watch.new(mut c, now, owner, MPRIS_OBJECT, MPRIS_PLAYER_NAME)
-        naming: ask(mut c, now, owner, MPRIS_OBJECT, PROPERTIES_NAME, "Get", [.Str(MPRIS_NAME), .Str("Identity")])
+        naming: ask(mut c, now, dbus.Call {
+            to: owner.clone(), path: MPRIS_OBJECT, interface: PROPERTIES_NAME, member: "Get", body: [.Str(MPRIS_NAME), .Str("Identity")]
+        })
         place
     })
 }
@@ -457,7 +466,7 @@ fn PlayerWatch.act(p: PlayerWatch, mut c: dbus.Connection, id: str, action: kit.
         .Previous => (k.can_previous, "Previous")
     }
     if !can { return false }
-    let asked = ask(mut c, 0, id, MPRIS_OBJECT, MPRIS_PLAYER_NAME, member, [])
+    let asked = ask(mut c, 0, dbus.Call { to: id.clone(), path: MPRIS_OBJECT, interface: MPRIS_PLAYER_NAME, member: member.clone() })
     // The player's properties say what became of it.
     c.forget(asked.serial)
     asked.serial != 0

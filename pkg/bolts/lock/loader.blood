@@ -29,7 +29,7 @@ enum LoaderNews {
 }
 
 /// The other process. It loads one picture at a time.
-struct Loader {
+linear struct Loader {
     /// Negative once there is no other process. Then every picture fails.
     priv socket: i32 = -1
     priv pid: i64 = 0
@@ -121,8 +121,13 @@ fn Loader.answer(mut l: Loader, now: u64) -> LoaderNews needs { Native } {
     .Loaded(bolts.pictures.Pixels { width, height, rgba: move rgba })
 }
 
-/// Ends the other process.
-fn Loader.stop(mut l: Loader) needs { Native } {
+/// Ends the other process. It can't be started again, because by now we hold secrets.
+fn Loader.close(move l: Loader) needs { Native } {
+    l.stop()
+    let Loader { .. } = move l
+}
+
+priv fn Loader.stop(mut l: Loader) needs { Native } {
     if l.socket >= 0 { Native.loader_stop(l.socket, l.pid, l.address, l.size) }
     l.socket = -1
     l.busy = false

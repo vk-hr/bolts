@@ -3,14 +3,14 @@
 /// Nothing in here may delay the lock or weaken it. No function blocks or fails: a bus or a file
 /// that misbehaves only makes its information disappear. How to use it in the main loop:
 ///
-/// 1. [[LockContext.open]] first of all, before connecting to Wayland and before PAM. It starts a
+/// 1. [[Context.open]] first of all, before connecting to Wayland and before PAM. It starts a
 ///    process that gets a copy of our memory, so no password may be in there yet.
 /// 2. Nothing more until the lock is confirmed and drawn.
-/// 3. From then on, once in each round, after PAM, drawing and all Wayland events: [[LockContext.step]].
-///    If it returns true, put [[LockContext.take_pictures]] where the renderer finds them, and draw.
-/// 4. When filling in a `LockState`: [[LockContext.fill]] and [[LockKeyboard.fill]].
-/// 5. Wait for [[LockContext.waits]] too, and no longer than [[LockContext.wait_ms]].
-/// 6. [[LockContext.close]] after unlocking.
+/// 3. From then on, once in each round, after PAM, drawing and all Wayland events: [[Context.step]].
+///    If it returns true, put [[Context.take_pictures]] where the renderer finds them, and draw.
+/// 4. When filling in a `LockState`: [[Context.fill]] and [[Keyboard.fill]].
+/// 5. Wait for [[Context.waits]] too, and no longer than [[Context.wait_ms]].
+/// 6. [[Context.close]] after unlocking.
 ///
 /// Times are in milliseconds of a clock that never goes back.
 namespace bolts.lock
@@ -34,7 +34,7 @@ priv const COVER_REST: u64 = 4
 priv const OWN_FILE: u64 = 16_777_216
 priv const OWN_LIMIT: u32 = 3000
 
-/// The least time between two changes that [[LockContext.step]] reports. Otherwise a player could
+/// The least time between two changes that [[Context.step]] reports. Otherwise a player could
 /// make the lock screen draw all the time.
 const CONTEXT_CHANGE_GAP: u64 = 100
 
@@ -79,9 +79,9 @@ priv struct CoverPlace {
 priv enum Loading { Nothing, Own { index: u64 }, Cover { place: u64, since: u64 } }
 
 /// See the top of this file.
-pub linear struct LockContext {
-    priv system: LockBus
-    priv session: LockBus
+pub linear struct Context {
+    priv system: Bus
+    priv session: Bus
     priv battery: BatteryWatch
     priv players: PlayerWatch
     priv loader: Loader
@@ -96,7 +96,7 @@ pub linear struct LockContext {
     priv controls: bool
     priv shown_battery: Option<kit.LockBattery>
     priv shown_players: Vec<kit.LockPlayer>
-    /// Something changed that [[LockContext.step]] hasn't reported yet.
+    /// Something changed that [[Context.step]] hasn't reported yet.
     priv changed: bool
     priv changed_at: u64
     priv actions: Vec<u64>
@@ -106,15 +106,15 @@ pub linear struct LockContext {
 /// pictures. Takes about a millisecond, connects to nothing and opens none of the files.
 ///
 /// Relative paths in the settings start in `config_dir`.
-pub fn LockContext.open(config_dir: str, config: bolts.settings.LockConfig) -> LockContext needs { Native, std.sys.Env } {
+pub fn Context.open(config_dir: str, config: bolts.settings.LockConfig) -> Context needs { Native, std.sys.Env } {
     let session = std.sys.Env.var_non_empty("DBUS_SESSION_BUS_ADDRESS")
         ?? (if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(dir) { "unix:path=$dir/bus" } else { "" })
     let system = std.sys.Env.var_non_empty("DBUS_SYSTEM_BUS_ADDRESS") ?? dbus.SYSTEM_BUS
-    LockContext.open_with(config_dir, config, BusAddresses { system, session })
+    Context.open_with(config_dir, config, BusAddresses { system, session })
 }
 
-/// As [[LockContext.open]], with other buses.
-pub fn LockContext.open_with(config_dir: str, config: bolts.settings.LockConfig, addresses: BusAddresses) -> LockContext needs { Native } {
+/// As [[Context.open]], with other buses.
+pub fn Context.open_with(config_dir: str, config: bolts.settings.LockConfig, addresses: BusAddresses) -> Context needs { Native } {
     let own: Vec<OwnPicture> = []
     if config.background is .Some(path) { own.push(OwnPicture { slot: PLACE_BACKGROUND, name: "", path: in_folder(config_dir, path) }) }
     if config.avatar is .Some(path) { own.push(OwnPicture { slot: PLACE_AVATAR, name: "", path: in_folder(config_dir, path) }) }
@@ -123,9 +123,9 @@ pub fn LockContext.open_with(config_dir: str, config: bolts.settings.LockConfig,
         own.push(OwnPicture { slot: PLACE_IMAGES + i.to_u32(), name, path: in_folder(config_dir, path) })
     }
     let needs_loader = config.show_media || !own.is_empty()
-    LockContext {
-        system: LockBus.new(if config.show_battery { addresses.system } else { "" })
-        session: LockBus.new(if config.show_media { addresses.session } else { "" })
+    Context {
+        system: Bus.new(if config.show_battery { addresses.system } else { "" })
+        session: Bus.new(if config.show_media { addresses.session } else { "" })
         battery: BatteryWatch {}, players: PlayerWatch {}
         loader: if needs_loader { Loader.start() } else { Loader {} }
         own: move own, covers: [CoverPlace {} for _ in 0..FOLLOW_PLAYERS]
@@ -139,13 +139,13 @@ priv fn in_folder(folder: str, path: str) -> str { if path.starts_with("/") { pa
 
 /// Descriptors to wait for. Those that are negative count for nothing. There is no need to look
 /// which of them is ready.
-fn LockContext.waits(c: LockContext, now: u64) -> [PollWait; 3] {
+fn Context.waits(c: Context, now: u64) -> [PollWait; 3] {
     [c.system.wait(now), c.session.wait(now), c.loader.wait()]
 }
 
-/// After how many milliseconds [[LockContext.step]] is needed even if nothing arrives. At most
+/// After how many milliseconds [[Context.step]] is needed even if nothing arrives. At most
 /// `most`.
-pub fn LockContext.wait_ms(c: LockContext, now: u64, most: u32) -> u32 {
+pub fn Context.wait_ms(c: Context, now: u64, most: u32) -> u32 {
     let at = std.num.min(c.system.wake_at(), std.num.min(c.session.wake_at(), c.loader.wake_at()))
     if c.system.is_joined() { at = std.num.min(at, c.battery.wake_at()) }
     if c.session.is_joined() { at = std.num.min(at, c.players.wake_at()) }
@@ -159,7 +159,7 @@ pub fn LockContext.wait_ms(c: LockContext, now: u64, most: u32) -> u32 {
 
 /// Reads what has arrived, within limits, and asks for what is missing. Returns whether there is
 /// something new to draw, at most ten times a second.
-pub fn LockContext.step(mut c: LockContext, now: u64) -> bool needs { Native } {
+pub fn Context.step(mut c: Context, now: u64) -> bool needs { Native } {
     c.step_battery(now)
     c.step_players(now)
     c.step_pictures(now)
@@ -169,7 +169,7 @@ pub fn LockContext.step(mut c: LockContext, now: u64) -> bool needs { Native } {
     true
 }
 
-priv fn LockContext.step_battery(mut c: LockContext, now: u64) needs { Native } {
+priv fn Context.step_battery(mut c: Context, now: u64) needs { Native } {
     let news = c.system.step(now)
     if news.joined { c.battery.start(mut c.system.connection, now) }
     if c.system.is_joined() {
@@ -182,7 +182,7 @@ priv fn LockContext.step_battery(mut c: LockContext, now: u64) needs { Native } 
     if shown != c.shown_battery { c.shown_battery = shown; c.changed = true }
 }
 
-priv fn LockContext.step_players(mut c: LockContext, now: u64) needs { Native } {
+priv fn Context.step_players(mut c: Context, now: u64) needs { Native } {
     let news = c.session.step(now)
     if news.joined { c.players.start(mut c.session.connection, now) }
     if c.session.is_joined() {
@@ -195,7 +195,7 @@ priv fn LockContext.step_players(mut c: LockContext, now: u64) needs { Native } 
 }
 
 /// Brings the shown players and the wishes for covers up to date.
-priv fn LockContext.show_players(mut c: LockContext) {
+priv fn Context.show_players(mut c: Context) {
     let views = c.players.shown()
     for place in 0..c.covers.len() {
         let view = views.find_index({ v => v.place.to_u64() == place })
@@ -226,7 +226,7 @@ priv fn LockContext.show_players(mut c: LockContext) {
     if players != c.shown_players { c.shown_players = move players; c.changed = true }
 }
 
-priv fn LockContext.step_pictures(mut c: LockContext, now: u64) needs { Native } {
+priv fn Context.step_pictures(mut c: Context, now: u64) needs { Native } {
     let news = c.loader.answer(now)
     if !(news is .Waiting) {
         let pixels: Option<bolts.pictures.Pixels> = match move news { .Loaded { pixels } => .Some(pixels), _ => .None }
@@ -277,11 +277,11 @@ priv fn LockContext.step_pictures(mut c: LockContext, now: u64) needs { Native }
 }
 
 /// The pictures that changed since the last call, in order. No side is longer than 256.
-/// [[LockContext.fill]] counts on them being in their slots.
-pub fn LockContext.take_pictures(mut c: LockContext) -> Vec<SlotPicture> { std.mem.take(mut c.fresh) }
+/// [[Context.fill]] counts on them being in their slots.
+pub fn Context.take_pictures(mut c: Context) -> Vec<SlotPicture> { std.mem.take(mut c.fresh) }
 
 /// Fills in the battery, the players, whether they can be controlled, and the slots of all pictures.
-pub fn LockContext.fill(c: LockContext, mut state: kit.LockState) {
+pub fn Context.fill(c: Context, mut state: kit.LockState) {
     state.battery = c.shown_battery
     state.players = c.shown_players.clone()
     state.media_controls = c.controls
@@ -296,7 +296,7 @@ pub fn LockContext.fill(c: LockContext, mut state: kit.LockState) {
 }
 
 /// `slot` if there is a picture in it, and 0 if not.
-priv fn LockContext.own_slot(c: LockContext, slot: u32) -> u32 {
+priv fn Context.own_slot(c: Context, slot: u32) -> u32 {
     if c.own.any({ o => o.slot == slot && o.size.is_some() }) { slot } else { 0 }
 }
 
@@ -305,7 +305,7 @@ priv fn LockContext.own_slot(c: LockContext, slot: u32) -> u32 {
 ///
 /// Returns false, and does nothing, if the settings don't allow it, that player isn't there or
 /// can't, or it was too soon after the last one.
-pub fn LockContext.media(mut c: LockContext, player_id: str, action: kit.MediaAction, now: u64) -> bool needs { Native } {
+pub fn Context.media(mut c: Context, player_id: str, action: kit.MediaAction, now: u64) -> bool needs { Native } {
     if !c.controls || !c.session.is_joined() { return false }
     // The bus doesn't read. This would happen much later.
     if !c.session.connection.output().is_empty() { return false }
@@ -319,18 +319,18 @@ pub fn LockContext.media(mut c: LockContext, player_id: str, action: kit.MediaAc
 }
 
 /// Closes the connections and ends the process that loads pictures. Takes 100 ms at most.
-pub fn LockContext.close(move c: LockContext) needs { Native } {
-    let LockContext { system, session, loader, .. } = move c
+pub fn Context.close(move c: Context) needs { Native } {
+    let Context { system, session, loader, .. } = move c
     system.close()
     session.close()
-    loader.stop()
+    loader.close()
 }
 
 // --- Keyboard ---
 
 /// The keyboard layout and Caps Lock.
 @derive(Eq, Show)
-pub struct LockKeyboard {
+pub struct Keyboard {
     /// Its name, such as `German`, or empty.
     pub layout: str = ""
     pub index: u32 = 0
@@ -339,15 +339,15 @@ pub struct LockKeyboard {
 }
 
 /// Reads them. They only change with a `keymap` or `modifiers` event of the keyboard.
-pub fn LockKeyboard.read(s: xkb.State) -> LockKeyboard needs { xkb.Native } {
-    LockKeyboard {
+pub fn Keyboard.read(s: xkb.State) -> Keyboard needs { xkb.Native } {
+    Keyboard {
         layout: plain_text(s.active_layout_name() ?? "", 64)
         index: s.layout_index(), count: s.layout_count(), caps_lock: s.caps_lock()
     }
 }
 
 /// Fills in the fields about the keyboard.
-pub fn LockKeyboard.fill(k: LockKeyboard, mut state: kit.LockState) {
+pub fn Keyboard.fill(k: Keyboard, mut state: kit.LockState) {
     state.keyboard_layout = k.layout.clone()
     state.keyboard_layout_index = k.index
     state.keyboard_layout_count = k.count

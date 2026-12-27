@@ -39,7 +39,7 @@ priv fn TestDaemon.signal(d: TestDaemon, name: str) needs { std.sys.Process } fa
 
 priv fn TestDaemon.stop(move d: TestDaemon) needs { std.sys.Fs, std.sys.Process } {
     let TestDaemon { folder, child, pid, .. } = move d
-    let _ = test_shell("kill -KILL $pid") catch { std.sys.IoError { .. } => "" }
+    let _ = try { test_shell("kill -KILL $pid")? }
     child.abort()
     folder.close_quiet()
 }
@@ -129,7 +129,7 @@ priv struct TestLock {
 
 priv fn TestLock.now(t: TestLock) -> u64 needs { std.sys.Clock } { test_now() + t.skip }
 
-priv fn TestLock.step(mut t: TestLock, mut c: LockContext) needs { Native, TestTime, std.sys.Clock } {
+priv fn TestLock.step(mut t: TestLock, mut c: Context) needs { Native, TestTime, std.sys.Clock } {
     let now = t.now()
     let started = std.sys.Clock.now()
     let computed = computed_us()
@@ -149,14 +149,14 @@ priv fn computed_us() -> u64 needs { TestTime } {
 
 priv fn TestLock.is_quick(t: TestLock) -> bool { t.dearest < STEP_CPU && t.slowest < STEP_WALL }
 
-priv fn seen(c: LockContext) -> kit.LockState {
+priv fn seen(c: Context) -> kit.LockState {
     let s = kit.LockState { user: "", clock_hm: "", entered_dots: 0, width: 1, height: 1, theme: bolts.settings.Theme.default() }
     c.fill(mut s)
     s
 }
 
 /// Runs everything for `ms`, or until `done`.
-priv fn TestLock.run(mut t: TestLock, mut c: LockContext, mut peers: Vec<TestPeer>, ms: u64, done: |kit.LockState| -> bool) -> bool needs { Native, TestTime, std.sys.Clock } {
+priv fn TestLock.run(mut t: TestLock, mut c: Context, mut peers: Vec<TestPeer>, ms: u64, done: |kit.LockState| -> bool) -> bool needs { Native, TestTime, std.sys.Clock } {
     let until = test_now() + ms
     loop {
         for p in mut peers { p.turn() }
@@ -170,8 +170,8 @@ priv fn TestLock.run(mut t: TestLock, mut c: LockContext, mut peers: Vec<TestPee
 
 priv fn both(d: TestDaemon) -> BusAddresses { BusAddresses { system: "unix:path=${d.path}", session: "unix:path=${d.path}" } }
 
-priv fn context(a: BusAddresses, move config: bolts.settings.LockConfig = bolts.settings.LockConfig {}) -> LockContext needs { Native } {
-    LockContext.open_with("/", config, a)
+priv fn context(a: BusAddresses, move config: bolts.settings.LockConfig = bolts.settings.LockConfig {}) -> Context needs { Native } {
+    Context.open_with("/", config, a)
 }
 
 test "battery and player come, change and go" {
@@ -223,7 +223,7 @@ test "nothing is asked of a bus that the settings leave out, and no program is s
         connection.feed("OK 1234\r\n")
         let _ = connection.next()?
         connection.sent(connection.output().len())
-        let _ = ask(mut connection, 0, UPOWER_NAME, "/", UPOWER_NAME, "Hi", [])
+        let _ = ask(mut connection, 0, dbus.Call { to: UPOWER_NAME, path: "/", interface: UPOWER_NAME, member: "Hi" })
         let sent = dbus.Message.decode(connection.output().view_of())? ?? { fail std.NotFound {} }
         assert sent.no_start
     }
@@ -431,16 +431,21 @@ test "a flood is slowed down, then cut off, and memory stays small" {
         std.sys.Stdio.eprintln("flood: a step computes at most ${t.dearest} us, 99% under ${times[times.len() * 99 / 100]} us, half under ${times[times.len() / 2]} us, all of them ${busy / 1000} ms of ${test_now() - started + t.skip} ms, ${t.changes} changes, memory +$grown KB")
         assert t.is_quick()
         assert t.changes <= (test_now() - started + t.skip) / CONTEXT_CHANGE_GAP + 2
-        // The test's own buffers are in there too.
-        assert grown < 65_536
+        // Each of these messages had another cover.
+        assert c.loader.last.to_u64() <= (test_now() - started + t.skip) / COVER_PAUSE + 2
+        // The test's own buffers are in there too. ASan, which reserves terabytes, keeps what was freed.
+        assert grown < 65_536 || reserved_kb()? > 1_000_000_000
         // It isn't tried again for a minute.
         assert c.session.wake_at() > t.now() + BUS_RETRY_MAX - 2000
     }
 }
 
+priv fn reserved_kb() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    std.num.parse_u64(std.sys.Fs.read_text("/proc/self/statm")?.split(" ")[0])? * 4
+}
+
 priv fn resident_kb() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    let words = std.sys.Fs.read_text("/proc/self/statm")?.split(" ")
-    std.num.parse_u64(words[1])? * 4
+    std.num.parse_u64(std.sys.Fs.read_text("/proc/self/statm")?.split(" ")[1])? * 4
 }
 
 test "many useless names can't hide the player for long" {
@@ -466,12 +471,12 @@ test "many useless names can't hide the player for long" {
 // --- Sockets that only pretend to be a bus ---
 
 /// Connects a bus to a socket of the test, lets it answer, and says how long the connection lived.
-priv fn pretend(answers: Vec<Vec<u8>>, skip: u64) -> (LockBus, u64) needs { Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+priv fn pretend(answers: Vec<Vec<u8>>, skip: u64) -> (Bus, u64) needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
     let folder = std.r#test.TempDir.new_in("/tmp", "fake")?
     defer folder.close_quiet()
     let listener = std.sys.Unix.listen("${folder.path()}/bus", 4)?
     defer std.sys.Net.close_quiet(move listener)
-    let b = LockBus.new("unix:path=${folder.path()}/bus")
+    let b = Bus.new("unix:path=${folder.path()}/bus")
     let slowest: u64 = 0
     let now: u64 = 1000
     let _ = b.step(now)
@@ -515,18 +520,47 @@ test "what isn't a bus is dropped" {
             ([ok.clone(), zeros.clone()], 0)
             ([ok.clone(), std.bytes.of_str("GET / HTTP/1.1\r\n\r\n....")], 0)
             // Lets us in, and never says our name.
-            ([ok.clone(), huge.clone()], BUS_TIMEOUT)
+            ([ok.clone(), huge], BUS_TIMEOUT)
             // Talks all the time, but never to the point.
             ([lines.clone(), lines.clone(), lines.clone(), lines.clone()], BUS_TIMEOUT / 4)
         ]
         for i in 0..cases.len() {
-            let (answers, skip) = cases[i]
-            let (b, slowest) = pretend(answers, skip)?
+            let (b, slowest) = pretend(cases[i].0, cases[i].1)?
             if b.fd >= 0 { std.sys.Stdio.eprintln("case $i stays connected") }
             assert b.fd < 0 && !b.is_joined()
             assert b.connection.output().len() < 1000
             assert slowest < STEP_WALL
             b.close()
+        }
+    }
+}
+
+test "a bus that doesn't read what we send is dropped" {
+    provide { Native, std.sys.Host } {
+        // Once with more than may wait, and once with little that waits for long.
+        for (len, first) in [(100_000u64, true), (1000, false)] {
+            let folder = std.r#test.TempDir.new_in("/tmp", "fake")?
+            defer folder.close_quiet()
+            let listener = std.sys.Unix.listen("${folder.path()}/bus", 4)?
+            defer std.sys.Net.close_quiet(move listener)
+            let b = Bus.new("unix:path=${folder.path()}/bus")
+            defer b.close()
+            let _ = b.step(1000)
+            let them = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move them)
+            let ok = std.bytes.Bytes.new()
+            ok.push_str("OK 1234\r\n")
+            let _ = std.sys.Net.send_from(them, ok, 0)?
+            let _ = b.step(1000)
+            // More than a socket holds.
+            for _ in 0..2000 {
+                let _ = b.connection.call(dbus.Call { to: "a.b", path: "/", interface: "a.b", member: "C", body: [.Str(std.text.repeat("x", len))] })?
+                let _ = b.flush(1000)
+                if b.fd < 0 || !first && !b.connection.output().is_empty() { break }
+            }
+            assert (b.fd < 0) == first
+            let _ = b.flush(1000 + BUS_TIMEOUT)
+            assert b.fd < 0
         }
     }
 }
@@ -537,7 +571,7 @@ test "a bus that isn't there is tried less and less often" {
             "", "unix:path=/tmp/bolts-nothing-here", "unix:abstract=/tmp/x", "tcp:host=localhost,port=1", "unix:path=relative", "nonsense", "unix:path=/dev/null"
             "unix:path=/${std.text.repeat("x", 200)}"
         ] {
-            let b = LockBus.new(address)
+            let b = Bus.new(address)
             let now: u64 = 0
             let tries: u64 = 0
             while now < 600_000 && b.wake_at() < 600_000 {
@@ -549,5 +583,83 @@ test "a bus that isn't there is tried less and less often" {
             assert tries <= 16
             b.close()
         }
+    }
+}
+
+test "waiting costs next to nothing" {
+    provide { Native, TestTime, std.sys.Host } {
+        let d = TestDaemon.start()?
+        defer d.stop()
+        let c = context(both(d))
+        defer c.close()
+        let t = TestLock {}
+        let peers: Vec<TestPeer> = [d.join()?, d.join()?]
+        peers[0].power(50.0)?
+        peers[1].play(TEST_PLAYER, "x")?
+        assert t.run(mut c, mut peers, 5000, { s => s.battery is .Some(_) && s.players.len() == 1 && s.players[0].name == "Test Player" })
+        let _ = t.run(mut c, mut peers, 200, { _s => false })
+        let rounds: u64 = 0
+        let until = test_now() + 1000
+        while test_now() < until {
+            let wait = c.wait_ms(t.now(), 1000)
+            let _ = poll_fds(c.waits(t.now()), std.num.min(wait, 1000).to_i32())
+            t.step(mut c)
+            rounds += 1
+        }
+        assert rounds <= 3
+    }
+}
+
+test "a bus that lies about names" {
+    provide { Native, std.sys.Host } {
+        let c = dbus.Connection.new()
+        let p = PlayerWatch {}
+        p.start(mut c, 0)
+        let long = std.text.repeat("1", 200)
+        for owner in ["", ":", "x", ":1", ":1.2\n", ":1.$long", "org.a.b", ":1.2\"}"] {
+            p.found(mut c, 0, TEST_PLAYER, owner)
+            assert p.tracked.is_empty()
+        }
+        let names = dbus.strs(["$MPRIS_NAME.", "$MPRIS_NAME.a\n", "$MPRIS_NAME.playerctld", MPRIS_NAME, "$MPRIS_NAME.${std.text.repeat("a", 100_000)}", "$MPRIS_NAME.."])
+        p.listed(mut c, 0, names)
+        assert p.finding.is_empty()
+        p.listed(mut c, 0, .Int32(1))
+        p.found(mut c, 0, TEST_PLAYER, ":1.2")
+        assert p.tracked.len() == 1
+    }
+}
+
+priv const TWO_LAYOUTS: str = """
+xkb_keymap {
+    xkb_keycodes { minimum = 8; maximum = 255; <AC01> = 38; <CAPS> = 66; };
+    xkb_types {
+        type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+    };
+    xkb_compatibility { interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods,clearLocks); }; };
+    xkb_symbols {
+        name[group1] = "English (US)";
+        name[group2] = "German";
+        key <AC01> { symbols[Group1] = [ a ], symbols[Group2] = [ b ] };
+        key <CAPS> { [ Caps_Lock ] };
+        modifier_map Lock { <CAPS> };
+    };
+};
+"""
+
+test "keyboard layout and caps lock" {
+    provide { xkb.Native } {
+        let k = xkb.State.from_string(TWO_LAYOUTS)?
+        defer k.close()
+        assert Keyboard.read(k) == Keyboard { layout: "English (US)", index: 0, count: 2 }
+        // Lock is modifier 2.
+        k.update_mask(0, 0, 2, 1)
+        let now = Keyboard.read(k)
+        assert now == Keyboard { layout: "German", index: 1, count: 2, caps_lock: true }
+        // Whatever number the compositor says, it is a layout that exists.
+        k.update_mask(0, 0, 0, 4_000_000_000)
+        assert Keyboard.read(k).index < 2
+        let s = kit.LockState { user: "", clock_hm: "", entered_dots: 0, width: 1, height: 1, theme: bolts.settings.Theme.default() }
+        now.fill(mut s)
+        assert (s.keyboard_layout, s.keyboard_layout_index, s.keyboard_layout_count, s.caps_lock) == ("German", 1, 2, true)
     }
 }

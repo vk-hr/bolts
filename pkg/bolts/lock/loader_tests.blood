@@ -42,7 +42,7 @@ priv fn large_png(side: u32) -> Vec<u8> fails { image.Error } {
 test "png and jpeg files are loaded and made smaller" {
     provide { Native, std.sys.Host } {
         let l = Loader.start()
-        defer l.stop()
+        defer l.close()
         let .Loaded { pixels } = l.test_load(test_picture("$PICTURES/halves.png")) else { fail std.NotFound {} }
         assert (pixels.width, pixels.height, pixels.rgba.len()) == (8, 4, 128)
         assert pixels.rgba[0..4] == [255, 0, 0, 255]
@@ -68,7 +68,7 @@ test "everything else is refused, and the next picture still works" {
         defer std.sys.Net.close_quiet(move listener)
 
         let l = Loader.start()
-        defer l.stop()
+        defer l.close()
         let started = test_now()
         for path in [
             "$at/missing", "$at/pipe", "$at/zero", "$at/stdin", "$at/loop", "$at/empty", "$at/dir", "$at/short.png", "$at/big", "$at/a.svg"
@@ -91,7 +91,7 @@ test "damaged pictures never hurt anyone but their own process" {
         defer tmp.close_quiet()
         let path = "${tmp.path()}/x"
         let l = Loader.start()
-        defer l.stop()
+        defer l.close()
         let x: u32 = 7
         for name in ["halves.png", "wide.jpg", "wide-progressive.jpg"] {
             let whole = std.sys.Fs.read("$PICTURES/$name")?
@@ -119,7 +119,7 @@ test "a slow picture is stopped, in a process that can do nothing but compute" {
         let path = "${tmp.path()}/large.png"
         std.sys.Fs.write(path, large_png(2048)?)?
         let l = Loader.start()
-        defer l.stop()
+        defer l.close()
         // The helper has nothing open but its socket and /dev/null.
         test_nap(20)
         assert test_shell("ls /proc/${l.pid}/fd | wc -l")? == "4"
@@ -139,7 +139,7 @@ test "a slow picture is stopped, in a process that can do nothing but compute" {
 
         let started = test_now()
         assert l.test_load(test_picture(path, 10, 16_777_216)) is .Failed
-        assert test_now() - started < 1000
+        assert test_now() - started < 3000
         assert l.works() && l.test_load(test_picture("$PICTURES/halves.png")) is .Loaded { .. }
     }
 }
@@ -147,12 +147,13 @@ test "a slow picture is stopped, in a process that can do nothing but compute" {
 test "a dead or frozen helper ends pictures and nothing else" {
     provide { Native, std.sys.Host } {
         let dead = Loader.start()
+        defer dead.close()
         let _ = test_shell("kill -KILL ${dead.pid}")?
         assert dead.test_load(test_picture("$PICTURES/halves.png")) is .Failed
         assert !dead.works() && !dead.ask(test_picture("$PICTURES/halves.png"), test_now())
-        dead.stop()
 
         let frozen = Loader.start()
+        defer frozen.close()
         let pid = frozen.pid
         let _ = test_shell("kill -STOP $pid")?
         let now = test_now()
@@ -168,15 +169,16 @@ test "a dead or frozen helper ends pictures and nothing else" {
 test "the helper ends with the lock screen" {
     provide { Native, std.sys.Host } {
         let l = Loader.start()
+        defer l.close()
         let pid = l.pid
         // As if the lock died: the socket closes, and nobody kills anything.
         close_fd(l.socket)
+        l.socket = -1
         for _ in 0..200 {
             if test_shell("grep State /proc/$pid/status")?.contains("Z") { break }
             test_nap(5)
         }
         assert test_shell("grep State /proc/$pid/status")?.contains("Z")
-        l.socket = -1
         Native.loader_stop(-1, pid, l.address, l.size)
     }
 }

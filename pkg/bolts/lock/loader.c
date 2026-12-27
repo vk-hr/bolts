@@ -108,6 +108,8 @@ static int loader_seccomp(void) {
         ALLOW(gettid),
         ALLOW(getpid),
         ALLOW(sched_yield),
+        /* Harmless, and AddressSanitizer needs it. */
+        ALLOW(sigaltstack),
         ALLOW(rt_sigprocmask),
         ALLOW(rt_sigreturn),
         ALLOW(exit),
