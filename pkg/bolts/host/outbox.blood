@@ -1,0 +1,33 @@
+/// Text on its way to a program or a socket that may not take all of it at once.
+namespace bolts.host
+
+/// What may wait for one reader.
+const MAX_UNSENT: u64 = 1_048_576
+
+struct Outbox { priv bytes: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+fn Outbox.is_empty(o: Outbox) -> bool { o.bytes.is_empty() }
+
+/// Adds text to send. Returns false, and adds nothing, if too much waits already.
+fn Outbox.push(mut o: Outbox, text: str) -> bool {
+    if text.len() > MAX_UNSENT - o.bytes.len() { return false }
+    o.bytes.push_str(text)
+    true
+}
+
+/// Sends as much as there is room for, without waiting. The descriptor has to be non-blocking if it
+/// isn't a socket. Returns false if nobody will read it any more, and then nothing waits either.
+fn Outbox.flush(mut o: Outbox, fd: i32, socket: bool) -> bool needs { Native } {
+    let sent: u64 = 0
+    let open = true
+    while sent < o.bytes.len() {
+        let rest = o.bytes.view_of()[sent..o.bytes.len()]
+        // MSG_NOSIGNAL | MSG_DONTWAIT
+        let n = if socket { Native.send(fd, rest, 0x4040) } else { Native.write(fd, rest) }
+        if n > 0 { sent += n.to_u64(); continue }
+        open = pipe_still_open(fd)
+        break
+    }
+    if open { o.bytes.consume(sent) } else { o.bytes.clear() }
+    open
+}

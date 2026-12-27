@@ -3,7 +3,7 @@
 # the screen. Usage, from the repository root:
 #   nix shell nixpkgs#{cage,sway-unwrapped,labwc,hyprland,foot,wlrctl,wtype,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
 #
-# Parts: use, crashes, popups, popups_away, ends, monitors, controls, services, switches, wayland, previews, previews_old, wayland_niri, wayland_labwc, layouts,
+# Parts: use, crashes, popups, popups_away, ends, monitors, controls, talk, named, greeter, services, switches, wayland, previews, previews_old, wayland_niri, wayland_labwc, layouts,
 # hyprland (without arguments all of them, four at a time), how much CPU time rests take, at the same time: rest_bare, rest_moved, rest_still, rest_hidden, rest_busy, and on an idle
 # machine, one at a time: harm, speed, idle. The parts services, switches, harm and idle download programs the first time.
 # Set BOLTS to a finished program to try that one, such as `result/bin/bolts`.
@@ -688,9 +688,10 @@ K
 
 . examples/shell/wayland.sh
 . examples/shell/compositors.sh
+. examples/shell/talk.sh
 
 parts=("$@")
-[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors controls services switches wayland previews previews_old wayland_niri wayland_labwc layouts hyprland)
+[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors controls talk named greeter services switches wayland previews previews_old wayland_niri wayland_labwc layouts hyprland)
 if [[ " ${parts[*]} " =~ \ (services|switches|harm|idle)\  ]]; then
   programs=$(nix build --no-link --print-out-paths --impure --expr "import $PWD/examples/shell/programs.nix") || exit 1
 fi

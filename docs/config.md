@@ -200,7 +200,73 @@ The arguments can only be texts, numbers, `true`, `false`, `nil` and tables of t
 
 ## User-defined I/O (`Cmds` & `on_io`)
 
-Configs with `State`/`Msg`/`update` can also define `pub fn on_io(mut my: State, move ev: bolts.IoEvent, mut cmds: bolts.Cmds<Msg>)` and issue host-managed I/O commands from `cmds`: `exec`, `stream`, `kill`, `read_file`, `write_file`, `watch_file`, `unwatch_file`, `after`, `every`, `cancel_timer`, `socket_connect`, `socket_send`, `socket_close`. External scripts can send events via `bolts ctl emit <target> [payload]`. Every host-owned process, file watcher, timer, and socket is torn down automatically when the config reloads or crashes.
+Configs with `State`/`Msg`/`update` can also define `on_io`. It hears what programs, files, timers and sockets have to say:
+
+```blood
+pub fn on_io(mut my: State, move ev: bolts.IoEvent, mut cmds: bolts.Cmds<Msg>) {
+    match ev {
+        .Started => cmds.stream("notes", ["my-program", "--follow"])
+        .StreamLine { id: "notes", line, .. } => my.note = line
+        .IpcCall { id, target: "note", .. } => cmds.reply_ipc(id, std.json.encode(my.note))
+        .IpcCall { id, target, .. } => cmds.fail_ipc(id, "nobody knows $target")
+        _ => ()
+    }
+}
+```
+
+`update` and `on_io` ask for things with `cmds`. The `id` is yours, and comes back in the events:
+
+| Call | Then `on_io` gets |
+|---|---|
+| `exec(id, command)` | `.ExecDone` with the output and the exit code |
+| `stream(id, command)` | `.StreamLine` for each line, then `.StreamEnded` |
+| `write_stdin(id, data)`, `close_stdin(id)` | Nothing. They write to a running `stream`, and end its input |
+| `kill(id)` | Nothing |
+| `read_file(id, path)`, `write_file(id, path, content)` | `.FileRead`, `.FileWritten` |
+| `watch_file(id, path)`, `unwatch_file(id)` | `.FileChanged` each time |
+| `after(id, ms)`, `every(id, ms)`, `cancel_timer(id)` | `.Timer` |
+| `connect_socket(id, path)`, `send_socket(id, data)`, `close_socket(id)` | `.SocketLine` for each line, then `.SocketClosed` |
+| `listen_socket(id, path)`, `close_listener(id)` | `.SocketListening`, then `.SocketAccepted`, `.SocketClientLine` and `.SocketClientClosed` with the number of the client |
+| `send_socket_client(id, client, data)`, `close_socket_client(id, client)` | Nothing |
+| `reply_ipc(id, json)`, `fail_ipc(id, message)` | Nothing. They answer an `.IpcCall` |
+
+- Everything ends when the config reloads or crashes. `.Started` comes after every start, so ask for what you always need there.
+- `data` goes out as it is, so end lines with `\n`.
+- The input of a `stream` stays open until `close_stdin`. A program that would wait for its end needs that call.
+- Nothing waits for a slow reader. If more than 1 MiB waits for one, Bolts gives up on it: a client or socket is disconnected, and a program is ended with the code -1.
+- `listen_socket` makes a socket that only your user can use. A path that isn't absolute starts in `$XDG_RUNTIME_DIR/bolts`, and `.SocketListening` says where it is. A path where another program listens, or that isn't a socket, is left alone, and `ok` is false. A config can have 8 listeners, and 64 clients in all of them.
+
+### Asking a config from scripts
+
+`bolts ctl emit TARGET [PAYLOAD]` sends an event and doesn't wait. `bolts ctl call [--timeout MS] TARGET [PAYLOAD]` waits for `reply_ipc` and prints the JSON:
+
+```console
+$ bolts ctl call note
+"buy milk"
+```
+
+It waits up to 2000 ms, or from 100 to 10000 with `--timeout`. Errors go to standard error, and the exit code says what happened:
+
+| Code | Means |
+|---|---|
+| 0 | The config answered. An empty answer prints nothing |
+| 2 | Wrong arguments |
+| 3 | The config answered with `fail_ipc`, or with something that isn't JSON |
+| 4 | No answer: too late, a reload or crash in between, or no shell |
+
+## Several shells at once
+
+`bolts run --name NAME` runs a shell beside others. Each has its own config if you name one with `--config`, its own state, socket and cache. The name has up to 64 letters, digits, `-` and `_`. `bolts check` takes it too, and `bolts ctl` before the subcommand:
+
+```console
+$ bolts run --name left --config ~/.config/bolts-left
+$ bolts ctl --name left toggle launcher
+```
+
+- A second shell with the same name is refused, and so is a second one without a name.
+- Its surfaces have the namespace `bolts-NAME` instead of `bolts`, for rules in the compositor's config.
+- A button in a shell with a name that starts `bolts ctl` has to pass `--name` as well.
+- Only one program can show notifications and own the tray. If two shells have them turned on, the second waits until the first ends. Turn on `[services]` and `[idle]` in only one: two shells that dim the screen can bring back the wrong brightness, and both would start the lock screen.
 
 ## Custom lock screen (`lock/lock.blood`)
 

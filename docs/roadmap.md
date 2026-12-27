@@ -171,7 +171,7 @@ Match Quickshell's depth across compositors, system services, and `bolts.io`.
 - [ ] MPRIS depth: track `position`/`length`, `Seek`/`SetPosition`, player `volume`, `Shuffle`, `LoopStatus`, `Raise`/`Quit`
 - [ ] PipeWire depth: real-time audio peak/level monitoring (`AudioNode.peak`), per-channel volume/balance, and card/device profile & port switching (e.g., Bluetooth A2DP vs HFP)
 - [ ] Notifications & Network depth: Do-Not-Disturb (`s.dnd` + `SetDnd`/`ToggleDnd`), inline reply, `resident`/`transient`/`expireTimeout` metadata; wired/VPN/IP/frequency details and saved-profile/hotspot controls in NetworkManager
-- [ ] `bolts.io` depth: listening Unix socket servers (`Cmds.listen_socket`), writing to running `Cmds.stream` child stdin (`Cmds.write_stdin`), and synchronous request/reply IPC (`bolts ctl call <target> [payload]` returning JSON from the config)
+- [x] `bolts.io` depth: listening Unix socket servers (`Cmds.listen_socket`), writing to running `Cmds.stream` child stdin (`Cmds.write_stdin`), and synchronous request/reply IPC (`bolts ctl call <target> [payload]` returning JSON from the config)
 
 **Done when:**
 
@@ -182,8 +182,8 @@ Match Quickshell's depth across compositors, system services, and `bolts.io`.
 Close remaining UI expressiveness, multi-instance, and login greeter gaps.
 
 - [ ] Richer UI primitives: `grid` and `stack` (overlay) layout containers, `clip` (rounded clipping container), explicit sizing/margins/alignment, per-widget interaction handlers (hover state, middle/right click, double-click, tooltips), per-widget font family/weight, and lightweight vector/canvas primitives (progress rings, bar/sparkline meters for audio visualizers and system stats)
-- [ ] Multi-instance shells: named concurrent shell instances (`bolts run --name <id>`, `bolts ctl --name <id> ...`, per-instance `ctl-<name>.sock` with `0600` + `SO_PEERCRED`)
-- [ ] Standalone `bolts greeter` mode backed by `pkg/greetd` (isolated from `bolts.host`, sharing the same fail-safe boundary principles as `bolts lock`)
+- [x] Multi-instance shells: named concurrent shell instances (`bolts run --name <id>`, `bolts ctl --name <id> ...`, per-instance `ctl-<name>.sock` with `0600` + `SO_PEERCRED`)
+- [x] Standalone `bolts greeter` mode backed by `pkg/greetd` (isolated from `bolts.host`, sharing the same fail-safe boundary principles as `bolts lock`)
 
 **Done when:**
 

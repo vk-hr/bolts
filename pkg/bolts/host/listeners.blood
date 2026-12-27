@@ -1,0 +1,220 @@
+/// Unix sockets that a config listens on, and the files that belong to them.
+namespace bolts.host
+
+const IO_MAX_LISTENERS: u64 = 8
+/// Of all listeners together.
+const IO_MAX_CLIENTS: u64 = 64
+
+struct IoClient {
+    number: u64
+    fd: i32
+    buf: std.bytes.Bytes
+    overflow: bool = false
+    out: Outbox = Outbox {}
+}
+
+struct IoListener {
+    id: str
+    socket: SocketFile
+    fd: i32
+    clients: Vec<IoClient> = []
+}
+
+/// A socket's file. The numbers tell it from another file that took its place.
+@derive(Eq, Show, std.Json)
+struct SocketFile { path: str, dev: u64, inode: u64 }
+
+/// The folder for this user's Bolts sockets, `$XDG_RUNTIME_DIR/bolts`. Only the user can enter it.
+fn runtime_folder() -> Option<str> needs { Native, std.sys.Env, std.sys.Fs } {
+    let dir = std.path.join(std.sys.Env.var_non_empty("XDG_RUNTIME_DIR")?, "bolts")
+    ensure_private_folder(dir)
+    .Some(dir)
+}
+
+/// If this fails, nobody can listen in there, and that has a message.
+fn ensure_private_folder(dir: str) needs { Native, std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir) ?? false) { std.sys.Fs.create_dir_mode(dir, 0o700) ?? () }
+    let _ = Native.chmod("$dir\0", 0o700)
+}
+
+/// Listens on a socket that only this user can connect to. It takes the place of one that nobody
+/// listens on any more, and of nothing else. Fails with the reason.
+fn listen_at(path: str) -> Result<(i32, SocketFile), str> needs { Native, std.os.Libc, std.sys.Fs } {
+    if own_socket(path) is .Some(old) {
+        if someone_listens(path) { return .Err("another program listens on $path") }
+        old.remove()
+    } else if std.sys.Fs.exists(path) ?? true { return .Err("$path is there already, and isn't a socket of yours") }
+    let listener = std.os.unix_listen(path, 16) catch { std.os.Errno { code } => return .Err("can't listen on $path: ${std.sys.io_of(code, path).kind.message()}") }
+    let fd = std.os.into_raw(move listener)
+    let .Some(file) = own_socket(path) else {
+        let _ = Native.close(fd)
+        return .Err("$path went away")
+    }
+    // Until here others may have been able to connect, but whoever does has to be this user as well.
+    let ready = Native.chmod("$path\0", 0o600) == 0 && (try std.os.fcntl_nonblocking(fd, true)).is_ok()
+    if ready { return .Ok((fd, file)) }
+    let _ = Native.close(fd)
+    file.remove()
+    .Err("can't set up $path")
+}
+
+/// The socket at `path`, if there is one and it belongs to this user. It doesn't follow links.
+priv fn own_socket(path: str) -> Option<SocketFile> needs { std.os.Libc, std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) ?? { return .None }
+    let raw = std.os.lstat(path) ?? { return .None }
+    // In the `struct stat` of x86-64, st_uid is the upper half of this word. S_IFSOCK is 0o140000.
+    let owner = (raw.words[3] >> 32 & 0xffffffff).to_u32()
+    if s.mode & 0o170000 != 0o140000 || std.os.current_euid() != .Some(owner) { return .None }
+    .Some(SocketFile { path: path.clone(), dev: s.dev, inode: s.inode })
+}
+
+/// Whether a program answers there. If it is too busy to answer, that counts too.
+priv fn someone_listens(path: str) -> bool needs { std.os.Libc } {
+    let fd = std.os.unix_connect_nonblocking(path) catch { std.os.Errno { code } => return code != 111 && code != 2 }
+    std.os.close_quiet(move fd)
+    true
+}
+
+/// Removes the file, unless something else is there by now.
+fn SocketFile.remove(f: SocketFile) needs { std.os.Libc, std.sys.Fs } {
+    if own_socket(f.path) == .Some(f.clone()) { std.sys.Fs.remove(f.path) ?? () }
+}
+
+/// Whether the program at the other end runs as this user.
+fn same_user(fd: std.os.Fd) -> bool needs { std.os.Libc } { peer_uid_matches(fd, std.os.current_euid()) }
+
+/// Accepts one connection of this user. `.None` if nobody waits any more, and -1 for someone else.
+fn accept_one(listener: i32) -> Option<i32> needs { Native, std.os.Libc } {
+    let l = std.os.from_raw(listener)
+    let got = try { Option.Some(std.os.unix_accept(l)?) } catch { std.os.Errno { .. } => Option<std.os.Fd>.None }
+    let _ = std.os.into_raw(move l)
+    let .Some(fd) = move got else { return .None }
+    let ok = same_user(fd) && (try std.os.set_nonblocking(fd)).is_ok()
+    let raw = std.os.into_raw(move fd)
+    if ok { return .Some(raw) }
+    let _ = Native.close(raw)
+    .Some(-1)
+}
+
+// --- The config's listeners ---
+
+/// A runtime for the shell called `name`, which is empty for the one without a name. It removes the
+/// socket files that a shell of that name left behind when it was killed.
+fn IoRuntime.open(name: str) -> IoRuntime needs { Native, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    if runtime_folder() is .Some(folder) { IoRuntime.open_in(folder, name) } else { IoRuntime.new() }
+}
+
+fn IoRuntime.open_in(folder: str, name: str) -> IoRuntime needs { Native, std.os.Libc, std.sys.Fs } {
+    let rt = IoRuntime.new()
+    rt.record = std.path.join(folder, if name == "" { "listeners.json" } else { "listeners-$name.json" })
+    rt.folder = folder.clone()
+    let text = std.sys.Fs.read_regular_bounded(rt.record, 65_536) ?? { return rt }
+    let left = std.json.decode_bytes<Vec<SocketFile>>(text.view_of()) ?? []
+    for f in left { if !someone_listens(f.path) { f.remove() } }
+    rt.remember()
+    rt
+}
+
+/// Writes down which files there are, for a shell that comes after one that was killed.
+fn IoRuntime.remember(rt: IoRuntime) needs { std.sys.Fs } {
+    if rt.record == "" { return }
+    let files = [l.socket.clone() for l in rt.listeners]
+    if files.is_empty() { std.sys.Fs.remove(rt.record) ?? (); return }
+    std.sys.Fs.write_atomic(rt.record, std.json.encode(files)) ?? ()
+}
+
+fn IoRuntime.active_clients(rt: IoRuntime) -> u64 {
+    let n: u64 = 0
+    for l in rt.listeners { n += l.clients.len() }
+    n
+}
+
+fn IoRuntime.listen(mut rt: IoRuntime, id: str, path: str) needs { Native, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    rt.close_listener(id)
+    let full = if path.starts_with("/") || rt.folder == "" { path.clone() } else { std.path.join(rt.folder, path) }
+    let opened = if !full.starts_with("/") { Result<(i32, SocketFile), str>.Err("$path isn't an absolute path") }
+        else if rt.listeners.len() >= IO_MAX_LISTENERS { Result<(i32, SocketFile), str>.Err("a config can listen on at most $IO_MAX_LISTENERS sockets") }
+        else { listen_at(full) }
+    let ok = opened.is_ok()
+    match opened {
+        .Ok((fd, socket)) => {
+            rt.listeners.push(IoListener { id: id.clone(), socket: socket.clone(), fd })
+            rt.remember()
+        }
+        .Err(why) => std.sys.Stdio.eprintln("listen_socket $id: $why")
+    }
+    rt.events.push_back(.SocketListening { id: id.clone(), ok, path: full })
+}
+
+fn IoRuntime.close_listener(mut rt: IoRuntime, id: str) needs { Native, std.os.Libc, std.sys.Fs } {
+    let .Some(i) = rt.listeners.find_index({ l => l.id == id }) else { return }
+    let l = rt.listeners.remove(i) ?? { return }
+    l.close()
+    rt.remember()
+}
+
+fn IoListener.close(l: IoListener) needs { Native, std.os.Libc, std.sys.Fs } {
+    for c in l.clients { let _ = Native.close(c.fd) }
+    let _ = Native.close(l.fd)
+    l.socket.remove()
+}
+
+/// Queues text for a client. One that never reads it is disconnected.
+fn IoRuntime.send_client(mut rt: IoRuntime, id: str, client: u64, data: str) needs { Native } {
+    let .Some((i, k)) = rt.client(id, client) else { return }
+    if rt.listeners[i].clients[k].out.push(data) { rt.flush(); return }
+    let _ = Native.close(rt.listeners[i].clients[k].fd)
+    let _ = rt.listeners[i].clients.remove(k) ?? { return }
+    rt.events.push_back(.SocketClientClosed { id: id.clone(), client })
+}
+
+/// Disconnects a client after it got what was sent to it before, as far as it reads that at once.
+fn IoRuntime.close_client(mut rt: IoRuntime, id: str, client: u64) needs { Native } {
+    let .Some((i, k)) = rt.client(id, client) else { return }
+    let _ = Native.close(rt.listeners[i].clients[k].fd)
+    let _ = rt.listeners[i].clients.remove(k) ?? { return }
+}
+
+priv fn IoRuntime.client(rt: IoRuntime, id: str, client: u64) -> Option<(u64, u64)> {
+    let i = rt.listeners.find_index({ l => l.id == id })?
+    let k = rt.listeners[i].clients.find_index({ c => c.number == client })?
+    .Some((i, k))
+}
+
+/// `ready` has a listener, then its clients, then the next listener.
+fn IoRuntime.hear_listeners(mut rt: IoRuntime, ready: [bool]) needs { Native, std.os.Libc } {
+    let at: u64 = 0
+    for i in 0..rt.listeners.len() {
+        let id = rt.listeners[i].id.clone()
+        let knocks = ready[at]
+        at += 1
+        let gone: Vec<u64> = []
+        for k in 0..rt.listeners[i].clients.len() {
+            if !ready[at + k] { continue }
+            let client = rt.listeners[i].clients[k].number
+            let lines: Vec<str> = []
+            let open = read_lines(rt.listeners[i].clients[k].fd, mut rt.listeners[i].clients[k].buf, mut rt.listeners[i].clients[k].overflow, mut lines)
+            for line in move lines { rt.events.push_back(.SocketClientLine { id: id.clone(), client, line }) }
+            if open { continue }
+            let _ = Native.close(rt.listeners[i].clients[k].fd)
+            rt.events.push_back(.SocketClientClosed { id: id.clone(), client })
+            gone.push(client)
+        }
+        at += rt.listeners[i].clients.len()
+        rt.listeners[i].clients.retain { c => !gone.contains(c.number) }
+        if knocks { rt.accept(i, id) }
+    }
+}
+
+priv fn IoRuntime.accept(mut rt: IoRuntime, i: u64, id: str) needs { Native, std.os.Libc } {
+    // Not until nobody waits, because someone could connect again and again.
+    for _ in 0..16 {
+        let .Some(fd) = accept_one(rt.listeners[i].fd) else { return }
+        if fd < 0 { continue }
+        if rt.active_clients() >= IO_MAX_CLIENTS { let _ = Native.close(fd); continue }
+        let client = rt.next_client
+        rt.next_client += 1
+        rt.listeners[i].clients.push(IoClient { number: client, fd, buf: std.bytes.Bytes.new() })
+        rt.events.push_back(.SocketAccepted { id: id.clone(), client })
+    }
+}

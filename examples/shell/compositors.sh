@@ -158,7 +158,6 @@ spawn-at-startup \"Hyprland\" \"-c\" \"$here/hyprland.lua\""
   trap 'kill ${keyboard:-} ${pointer:-} 2>/dev/null; kill -9 ${supervisor:-} $hyprland_pid 2>/dev/null; pkill -P $compositor; sleep 0.5; kill -9 $compositor 2>/dev/null' EXIT
   until_true 5 eval 'hyprctl -j monitors | grep -q WAYLAND-1' || fail "Hyprland has no monitor"
 }
-act() { "$bolts" ctl action "$1" || fail "bolts ctl action $1"; }
 hyprland() {
   # The path of its socket is so long that it only just fits.
   mkdir -m 700 "$work/h"; here=$work/h; export XDG_RUNTIME_DIR=$here; : > "$here/log"

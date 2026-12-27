@@ -7,8 +7,8 @@ Standalone Wayland login greeter backed by [`greetd`](https://sr.ht/~kennylevins
 `pkg/bolts/greeter` follows the same isolation principles as `pkg/bolts/lock`:
 
 - **Zero shell/host dependencies**: never imports `bolts`, `bolts.host`, `bolts.supervisor`, `bolts.services`, `bolts.library`, `bolts.glue`, `bolts.control`, `bolts.windows`, `bolts.lock`, `pam`, `dbus`, `pipewire`, `niri`, `sway`, or `hyprland`.
-- **Fail-closed pre-check**: validates and connects to `Options.socket` / `$GREETD_SOCK` (requiring an absolute path `< 108` bytes with no NUL or control characters) *before* opening a Wayland connection. If the socket is missing, invalid, or unreachable, the greeter exits non-zero immediately.
-- **Secret memory hygiene**: PAM responses are stored in a bounded 4096-byte `SecretBuf` (rejecting NUL and ASCII control bytes). Both `SecretBuf` and the encoded `PostAuthMessageResponse` wire buffer are wiped with `explicit_bzero` immediately after `send()`, on UTF-8 backspace, on `Escape` / `Ctrl+U`, on errors, and on teardown. Secret bytes are never written into rendered text buffers or logs.
+- **Fail-closed pre-check**: validates and connects to `$GREETD_SOCK` (requiring an absolute path `< 108` bytes with no NUL or control characters) *before* opening a Wayland connection. If the socket is missing, invalid, or unreachable, the greeter exits non-zero immediately.
+- **Secret memory hygiene**: PAM responses are stored in a bounded 4096-byte `SecretBuf` (rejecting NUL and ASCII control bytes). Both `SecretBuf` and the encoded `PostAuthMessageResponse` wire buffer are wiped with `explicit_bzero` immediately after `send()`, on UTF-8 backspace, on `Escape` / `Ctrl+U`, on errors, and on teardown. Secret bytes are never written into rendered text buffers or logs. Each key also passes through libxkbcommon and short strings that are not wiped, so the process is not dumpable (`PR_SET_DUMPABLE`): it leaves no core dump, and other programs of its user cannot read its memory.
 - **Bounded file reads**: session `.desktop` files are read via `read_regular_bounded` (`<= 262_144` bytes) and optional background images via `bolts.pictures` (`<= bolts.pictures.MAX_BYTES`).
 
 ## Dual Wayland Shell Support
@@ -22,7 +22,7 @@ Standalone Wayland login greeter backed by [`greetd`](https://sr.ht/~kennylevins
 
 Wayland sessions are discovered from:
 
-1. `Options.sessions_dir` (if provided — skips system search paths), or
+1. `greeter.sessions_dir` from the settings (then nowhere else), or
 2. In priority order (first `.desktop` filename wins, shadowing lower-priority entries even when `Hidden=true` or `NoDisplay=true`):
    - `/run/current-system/sw/share/wayland-sessions`
    - `/usr/local/share/wayland-sessions`
@@ -35,7 +35,7 @@ Each `.desktop` entry is parsed with `xdg.apps.parse`, `Exec=` is expanded via `
 - `XDG_SESSION_DESKTOP` (first entry in `DesktopNames=`, or the `.desktop` file stem if omitted)
 - `XDG_CURRENT_DESKTOP` (colon-joined `DesktopNames=`, when present)
 
-If `Options.cmd` is specified, it is prepended as a custom session entry and selected by default.
+An entry whose `TryExec=` is an absolute path that doesn't exist is left out. greetd gives the command to a shell, so the greeter quotes each part of it.
 
 ## Controls
 
@@ -47,9 +47,22 @@ If `Options.cmd` is specified, it is prepended as a custom session entry and sel
 | `Ctrl+U` | Clear and wipe current input buffer |
 | `Escape` | Clear input, or wipe secret and cancel active `greetd` session (`CancelSession`) |
 
-## Theme & Background
+After a wrong password it asks for the password of the same user again. `Escape` goes back to the name.
 
-`bolts.greeter.run(config_dir, opts)` reads `[theme]` (and any referenced Base16 scheme) from `<config_dir>/settings.toml`, falling back to the default Base16 Dark palette when no config file is present. Pass `Options.background` to render an optional wallpaper behind a dark scrim.
+## Settings
+
+`bolts greeter` reads `/etc/bolts/settings.toml`, or `settings.toml` in the folder after `--config`. The user that greetd runs it as has to be able to read it. Problems go to standard error and never keep the greeter from starting.
+
+```toml
+[theme]                          # as for the shell
+scheme = "colors.toml"
+
+[greeter]
+background = "login.png"         # with a path that starts at this folder
+default_user = "ada"             # asks for this user's password at once
+default_session = "niri"         # the name of a session, or of its file
+sessions_dir = "/etc/sessions"   # the only folder to look for sessions in
+```
 
 ## `greetd` Deployment
 

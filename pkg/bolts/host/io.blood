@@ -1,8 +1,12 @@
 /// Host-managed asynchronous I/O runtime for user configs (`bolts.io`, Milestone 6).
 ///
 /// Manages bounded child processes (`Exec` / `Stream`), regular file reads/writes, stat-based file
-/// watchers, monotonic timers, and non-blocking Unix domain sockets. All active resources are torn
-/// down on [[IoRuntime.reset]] (config reload/crash) and [[IoRuntime.close]] (shutdown).
+/// watchers, monotonic timers, and non-blocking Unix domain sockets. Listening sockets are in
+/// `listeners.blood`. All active resources are torn down on [[IoRuntime.reset]] (config reload/crash)
+/// and [[IoRuntime.close]] (shutdown).
+///
+/// Nothing here waits. What a program or a socket doesn't take yet stays in an [[Outbox]], and each
+/// one is read a little at a time, so that one that never stops talking can't hold up the others.
 namespace bolts.host
 
 const IO_MAX_CHILDREN: u64 = 16
@@ -13,7 +17,6 @@ const IO_MAX_TIMERS: u64 = 32
 const IO_MAX_SOCKETS: u64 = 16
 const IO_MAX_FILE_BYTES: u64 = 1_048_576
 const IO_WATCH_INTERVAL_NS: u64 = 250_000_000
-priv const IO_REAP_INTERVAL_NS: u64 = 10_000_000
 
 @derive(Copy)
 priv enum ChildKind {
@@ -25,13 +28,20 @@ priv struct IoChild {
     id: str
     kind: ChildKind
     pid: i32
+    /// Can be read once the program has ended.
+    ended_fd: i32
+    /// Only a `Stream` has one. -1 after it was closed.
+    stdin_fd: i32
+    stdin: Outbox = Outbox {}
+    /// Close `stdin_fd` when `stdin` is empty.
+    stdin_ends: bool = false
     stdout_fd: i32
     stderr_fd: i32
     stdout_buf: std.bytes.Bytes
     stderr_buf: std.bytes.Bytes
     stdout_overflow: bool = false
     stderr_overflow: bool = false
-    reap_at: u64 = 0
+    exit: Option<i32> = .None
 }
 
 priv struct IoWatcher {
@@ -52,6 +62,7 @@ priv struct IoSocket {
     fd: i32
     buf: std.bytes.Bytes
     overflow: bool = false
+    out: Outbox = Outbox {}
 }
 
 /// Host-side I/O runtime serving [[bolts.IoCmd]] requests and producing [[bolts.IoEvent]] results.
@@ -60,7 +71,14 @@ struct IoRuntime {
     priv watchers: Vec<IoWatcher> = []
     priv timers: Vec<IoTimer> = []
     priv sockets: Vec<IoSocket> = []
-    priv events: std.VecDeque<bolts.IoEvent>
+    listeners: Vec<IoListener> = []
+    /// Keeps on counting, so that a number never means another client.
+    next_client: u64 = 1
+    /// The folder of the shell's own sockets. Paths that aren't absolute start there.
+    folder: str = ""
+    /// The file that remembers the listeners. Empty for none.
+    record: str = ""
+    events: std.VecDeque<bolts.IoEvent>
     priv next_watch_at: u64 = 0
 }
 
@@ -73,9 +91,10 @@ fn IoRuntime.active_watchers(rt: IoRuntime) -> u64 { rt.watchers.len() }
 fn IoRuntime.active_timers(rt: IoRuntime) -> u64 { rt.timers.len() }
 fn IoRuntime.active_sockets(rt: IoRuntime) -> u64 { rt.sockets.len() }
 
-/// Executes a single [[bolts.IoCmd]] from the active config.
-fn IoRuntime.run(mut rt: IoRuntime, cmd: bolts.IoCmd, now: u64) needs {
-    Native, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys
+/// Executes a single [[bolts.IoCmd]] from the active config. Returns it if it is for another part of
+/// the host.
+fn IoRuntime.run(mut rt: IoRuntime, cmd: bolts.IoCmd, now: u64) -> Option<bolts.IoCmd> needs {
+    Native, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio
 } {
     match cmd {
         .Exec { id, command } => rt.start_child(id, command, .Exec)
@@ -91,63 +110,100 @@ fn IoRuntime.run(mut rt: IoRuntime, cmd: bolts.IoCmd, now: u64) needs {
         .ConnectSocket { id, path } => rt.connect_unix(id, path)
         .SendSocket { id, data } => rt.send_unix(id, data)
         .CloseSocket { id } => rt.close_unix(id)
-        _ => ()
+        .WriteStdin { id, data } => rt.write_stdin(id, data)
+        .CloseStdin { id } => rt.close_stdin(id)
+        .ListenSocket { id, path } => rt.listen(id, path)
+        .SendSocketClient { id, client, data } => rt.send_client(id, client, data)
+        .CloseSocketClient { id, client } => rt.close_client(id, client)
+        .CloseListener { id } => rt.close_listener(id)
+        .ReplyIpc { .. } | .WatchAudioPeak { .. } | .UnwatchAudioPeak { .. } => return .Some(cmd.clone())
     }
+    .None
 }
 
-/// Appends active child pipe and Unix socket descriptors to `fds`, returning how many were added.
+/// Appends the descriptors to wait for, returning how many were added. Call [[IoRuntime.hear]] with
+/// the answers before anything else changes.
 fn IoRuntime.poll_fds(rt: IoRuntime, mut fds: Vec<Wait>) -> u64 {
-    let added: u64 = 0
+    let before = fds.len()
     for c in rt.children {
-        if c.stdout_fd >= 0 { fds.push(Wait { fd: c.stdout_fd }); added += 1 }
-        if c.stderr_fd >= 0 { fds.push(Wait { fd: c.stderr_fd }); added += 1 }
+        fds.push(Wait { fd: c.stdout_fd })
+        fds.push(Wait { fd: c.stderr_fd })
+        // Without anything to write, a program that closed its input would wake us all the time.
+        fds.push(Wait { fd: if c.stdin.is_empty() { -1 } else { c.stdin_fd }, write: true })
+        // Its last words come first.
+        fds.push(Wait { fd: if c.stdout_fd < 0 && c.stderr_fd < 0 && c.exit is .None { c.ended_fd } else { -1 } })
     }
-    for s in rt.sockets {
-        if s.fd >= 0 { fds.push(Wait { fd: s.fd }); added += 1 }
+    for s in rt.sockets { fds.push(Wait { fd: s.fd, write: !s.out.is_empty() }) }
+    for l in rt.listeners {
+        fds.push(Wait { fd: l.fd })
+        for c in l.clients { fds.push(Wait { fd: c.fd, write: !c.out.is_empty() }) }
     }
-    added
+    fds.len() - before
 }
 
-/// Drains ready child pipes and Unix sockets, and reaps exited children non-blockingly.
+/// Writes what still waits, as far as there is room, and closes what takes nothing any more.
+fn IoRuntime.flush(mut rt: IoRuntime) needs { Native } {
+    for i in 0..rt.children.len() {
+        if rt.children[i].stdin_fd < 0 { continue }
+        let open = rt.children[i].stdin.flush(rt.children[i].stdin_fd, false)
+        if !open || (rt.children[i].stdin_ends && rt.children[i].stdin.is_empty()) { rt.children[i].drop_stdin() }
+    }
+    // A socket that is gone says so when it is read, after its last lines.
+    for s in mut rt.sockets { let _ = s.out.flush(s.fd, true) }
+    for i in 0..rt.listeners.len() {
+        for k in 0..rt.listeners[i].clients.len() { let _ = rt.listeners[i].clients[k].out.flush(rt.listeners[i].clients[k].fd, true) }
+    }
+}
+
+/// Reads from what is ready. `ready` answers [[IoRuntime.poll_fds]].
 fn IoRuntime.hear(mut rt: IoRuntime, ready: [bool]) needs { Native, std.os.Libc, std.sys.ProcSys } {
-    let idx: u64 = 0
+    let at: u64 = 0
+    let children = rt.children.len()
+    for i in 0..children {
+        if ready[at] { rt.drain_child_pipe(i, false) }
+        if ready[at + 1] { rt.drain_child_pipe(i, true) }
+        if ready[at + 3] { rt.children[i].reap() }
+        at += 4
+    }
+    rt.finish_children()
+    let gone: Vec<str> = []
+    for j in 0..rt.sockets.len() {
+        if ready[at + j] && !rt.drain_socket(j) { gone.push(rt.sockets[j].id.clone()) }
+    }
+    at += rt.sockets.len()
+    rt.sockets.retain { s => !gone.contains(s.id) }
+    rt.hear_listeners(ready[at..ready.len()])
+}
+
+/// Collects programs that ended. The kernel would forget how they ended if it did this for us, so
+/// this also has to be done for the ones that the shell started for other reasons.
+fn IoRuntime.reap_all(mut rt: IoRuntime) needs { std.sys.ProcSys } {
+    loop {
+        let status = std.sys.SpawnStatus { value: 0 }
+        let pid = std.sys.ProcSys.wait(-1, mut status, std.sys.WNOHANG) catch { std.os.Errno { .. } => return }
+        if pid <= 0 { return }
+        if rt.children.find_index({ c => c.pid == pid }) is .Some(i) { rt.children[i].exit = .Some(exit_code_of(std.sys.wait_exit(status.value))) }
+    }
+}
+
+priv fn IoRuntime.finish_children(mut rt: IoRuntime) needs { Native } {
     let i: u64 = 0
     while i < rt.children.len() {
-        let has_out = rt.children[i].stdout_fd >= 0
-        let has_err = rt.children[i].stderr_fd >= 0
-        let out_ready = if has_out && idx < ready.len() { let r = ready[idx]; idx += 1; r } else { false }
-        let err_ready = if has_err && idx < ready.len() { let r = ready[idx]; idx += 1; r } else { false }
-
-        if out_ready { rt.drain_child_pipe(i, false) }
-        if err_ready { rt.drain_child_pipe(i, true) }
-
-        if rt.children[i].stdout_fd < 0 && rt.children[i].stderr_fd < 0 {
-            if rt.try_finish_child(i) { continue }
-        }
-        i += 1
-    }
-
-    let j: u64 = 0
-    while j < rt.sockets.len() {
-        let has_fd = rt.sockets[j].fd >= 0
-        let sock_ready = if has_fd && idx < ready.len() { let r = ready[idx]; idx += 1; r } else { false }
-        if !sock_ready { j += 1; continue }
-        if !rt.drain_socket(j) { continue }
-        j += 1
+        let done = rt.children[i].stdout_fd < 0 && rt.children[i].stderr_fd < 0
+        let .Some(code) = rt.children[i].exit else { i += 1; continue }
+        if !done { i += 1; continue }
+        let c = rt.children.remove(i) ?? { return }
+        c.close_all()
+        rt.events.push_back(match c.kind {
+            .Exec => .ExecDone { id: c.id, code, stdout: std.text.from_utf8_lossy(c.stdout_buf.view_of()), stderr: std.text.from_utf8_lossy(c.stderr_buf.view_of()) }
+            .Stream => .StreamEnded { id: c.id, code }
+        })
     }
 }
 
-/// Advances timers, checks watched files when due, and reaps any children waiting to exit.
-fn IoRuntime.tick(mut rt: IoRuntime, now: u64) needs { Native, std.sys.Fs, std.sys.ProcSys } {
-    // Reap children whose pipes already hit EOF.
-    let ci: u64 = 0
-    while ci < rt.children.len() {
-        if rt.children[ci].stdout_fd < 0 && rt.children[ci].stderr_fd < 0 {
-            if rt.try_finish_child(ci) { continue }
-            rt.children[ci].reap_at = now.saturating_add(IO_REAP_INTERVAL_NS)
-        }
-        ci += 1
-    }
+/// Advances timers, and checks watched files when due.
+fn IoRuntime.tick(mut rt: IoRuntime, now: u64) needs { Native, std.sys.Fs } {
+    rt.finish_children()
 
     // Fire due timers.
     let ti: u64 = 0
@@ -191,12 +247,6 @@ fn IoRuntime.wake_at(rt: IoRuntime) -> Option<u64> {
     if !rt.watchers.is_empty() && rt.next_watch_at > 0 {
         first = .Some(std.num.min(first ?? rt.next_watch_at, rt.next_watch_at))
     }
-    for c in rt.children {
-        if c.stdout_fd < 0 && c.stderr_fd < 0 {
-            let at = if c.reap_at > 0 { c.reap_at } else { 1 }
-            first = .Some(std.num.min(first ?? at, at))
-        }
-    }
     first
 }
 
@@ -205,16 +255,14 @@ fn IoRuntime.next_event(mut rt: IoRuntime) -> Option<bolts.IoEvent> {
     rt.events.pop_front()
 }
 
-/// Kills all active children, closes all pipes and sockets, and clears all watchers, timers, and
-/// queued events. Called on config reload, crash, or host shutdown.
-fn IoRuntime.reset(mut rt: IoRuntime) needs { Native, std.sys.ProcSys } {
-    for c in std.mem.take(mut rt.children) {
-        if c.stdout_fd >= 0 { let _ = Native.close(c.stdout_fd) }
-        if c.stderr_fd >= 0 { let _ = Native.close(c.stderr_fd) }
-        kill_child_group(c.pid)
-    }
-    for s in std.mem.take(mut rt.sockets) {
-        if s.fd >= 0 { let _ = Native.close(s.fd) }
+/// Kills all active children, closes all pipes and sockets, removes the files of listeners, and
+/// clears all watchers, timers, and queued events. Called on config reload, crash, or shutdown.
+fn IoRuntime.reset(mut rt: IoRuntime) needs { Native, std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
+    for c in std.mem.take(mut rt.children) { c.end() }
+    for s in std.mem.take(mut rt.sockets) { let _ = Native.close(s.fd) }
+    if !rt.listeners.is_empty() {
+        for l in std.mem.take(mut rt.listeners) { l.close() }
+        rt.remember()
     }
     rt.watchers.clear()
     rt.timers.clear()
@@ -223,52 +271,92 @@ fn IoRuntime.reset(mut rt: IoRuntime) needs { Native, std.sys.ProcSys } {
 }
 
 /// Tears down all resources owned by the runtime.
-fn IoRuntime.close(mut rt: IoRuntime) needs { Native, std.sys.ProcSys } {
+fn IoRuntime.close(mut rt: IoRuntime) needs { Native, std.os.Libc, std.sys.Fs, std.sys.ProcSys } {
     rt.reset()
 }
 
+priv fn IoChild.drop_stdin(mut c: IoChild) needs { Native } {
+    if c.stdin_fd >= 0 { let _ = Native.close(c.stdin_fd) }
+    c.stdin_fd = -1
+    c.stdin = Outbox {}
+}
+
+priv fn IoChild.close_all(c: IoChild) needs { Native } {
+    for fd in [c.ended_fd, c.stdin_fd, c.stdout_fd, c.stderr_fd] { if fd >= 0 { let _ = Native.close(fd) } }
+}
+
+/// Ends the program and everything it started that is still in its process group.
+priv fn IoChild.end(c: IoChild) needs { Native, std.sys.ProcSys } {
+    c.close_all()
+    let _ = std.sys.ProcSys.kill(-c.pid, std.sys.SIGKILL)
+    // Usually it isn't gone yet, and [[IoRuntime.reap_all]] collects it.
+    if c.exit is .None {
+        let status = std.sys.SpawnStatus { value: 0 }
+        let _ = std.sys.ProcSys.wait(c.pid, mut status, std.sys.WNOHANG) catch { std.os.Errno { .. } => 0 }
+    }
+}
+
+/// Notes how it ended, once `ended_fd` can be read.
+priv fn IoChild.reap(mut c: IoChild) needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let got = std.sys.ProcSys.wait(c.pid, mut status, std.sys.WNOHANG) catch { std.os.Errno { .. } => -1 }
+    if got == 0 { return }
+    c.exit = .Some(if got == c.pid { exit_code_of(std.sys.wait_exit(status.value)) } else { -1 })
+}
+
 priv fn IoRuntime.start_child(mut rt: IoRuntime, id: str, command: Vec<str>, kind: ChildKind) needs {
-    Native, std.sys.Env, std.sys.ProcSys
+    Native, std.os.Libc, std.sys.Env, std.sys.ProcSys
 } {
     rt.kill_child(id)
     if command.is_empty() || rt.children.len() >= IO_MAX_CHILDREN {
         rt.emit_child_failed(id, kind)
         return
     }
-
-    let out_fds: [i32; 2] = [-1, -1]
-    if Native.pipe2(mut out_fds, O_CLOEXEC | O_NONBLOCK) != 0 {
-        rt.emit_child_failed(id, kind)
-        return
+    // The program's ends of the pipes, and ours.
+    let theirs: Vec<i32> = []
+    let ours: Vec<i32> = []
+    let ok = true
+    for i in 0..3 {
+        if i == 0 && kind is .Exec { theirs.push(-1); ours.push(-1); continue }
+        let pair: [i32; 2] = [-1, -1]
+        if Native.pipe2(mut pair, O_CLOEXEC) != 0 { ok = false }
+        theirs.push(if i == 0 { pair[0] } else { pair[1] })
+        ours.push(if i == 0 { pair[1] } else { pair[0] })
+        // Only our end. Programs don't expect that of theirs.
+        if ok { std.os.fcntl_nonblocking(ours[i], true) catch { std.os.Errno { .. } => ok = false } }
     }
-    let err_fds: [i32; 2] = [-1, -1]
-    if Native.pipe2(mut err_fds, O_CLOEXEC | O_NONBLOCK) != 0 {
-        let _ = Native.close(out_fds[0])
-        let _ = Native.close(out_fds[1])
-        rt.emit_child_failed(id, kind)
-        return
-    }
-
-    let spawn_res = spawn_io_child(command, out_fds[1], err_fds[1])
-    let _ = Native.close(out_fds[1])
-    let _ = Native.close(err_fds[1])
-
-    let .Some(pid) = spawn_res else {
-        let _ = Native.close(out_fds[0])
-        let _ = Native.close(err_fds[0])
-        rt.emit_child_failed(id, kind)
-        return
-    }
-
+    let pid: Option<i32> = if ok { spawn_io_child(command, theirs) } else { .None }
+    for fd in theirs { if fd >= 0 { let _ = Native.close(fd) } }
+    let ended_fd = if pid is .Some(p) { Native.pidfd_open(p, 0) } else { -1 }
+    if pid is .Some(p) && ended_fd < 0 { let _ = std.sys.ProcSys.kill(-p, std.sys.SIGKILL) }
+    let .Some(pid) = pid else { rt.close_failed(id, kind, ours); return }
+    if ended_fd < 0 { rt.close_failed(id, kind, ours); return }
     rt.children.push(IoChild {
-        id: id.clone()
-        kind
-        pid
-        stdout_fd: out_fds[0]
-        stderr_fd: err_fds[0]
-        stdout_buf: std.bytes.Bytes.new()
-        stderr_buf: std.bytes.Bytes.new()
+        id: id.clone(), kind, pid, ended_fd, stdin_fd: ours[0], stdout_fd: ours[1], stderr_fd: ours[2]
+        stdout_buf: std.bytes.Bytes.new(), stderr_buf: std.bytes.Bytes.new()
     })
+}
+
+priv fn IoRuntime.close_failed(mut rt: IoRuntime, id: str, kind: ChildKind, fds: Vec<i32>) needs { Native } {
+    for fd in fds { if fd >= 0 { let _ = Native.close(fd) } }
+    rt.emit_child_failed(id, kind)
+}
+
+/// Queues text for a program. One that never reads it is ended, because the config couldn't know
+/// what is missing.
+priv fn IoRuntime.write_stdin(mut rt: IoRuntime, id: str, data: str) needs { Native, std.sys.ProcSys } {
+    let .Some(i) = rt.children.find_index({ c => c.id == id }) else { return }
+    if rt.children[i].stdin_fd < 0 || rt.children[i].stdin_ends { return }
+    if !rt.children[i].stdin.push(data) {
+        rt.kill_child(id)
+        rt.emit_child_failed(id, .Stream)
+        return
+    }
+    rt.flush()
+}
+
+priv fn IoRuntime.close_stdin(mut rt: IoRuntime, id: str) needs { Native } {
+    if rt.children.find_index({ c => c.id == id }) is .Some(i) { rt.children[i].stdin_ends = true; rt.flush() }
 }
 
 priv fn IoRuntime.emit_child_failed(mut rt: IoRuntime, id: str, kind: ChildKind) {
@@ -279,16 +367,9 @@ priv fn IoRuntime.emit_child_failed(mut rt: IoRuntime, id: str, kind: ChildKind)
 }
 
 priv fn IoRuntime.kill_child(mut rt: IoRuntime, id: str) needs { Native, std.sys.ProcSys } {
-    let i: u64 = 0
-    while i < rt.children.len() {
-        if rt.children[i].id == id {
-            let c = rt.children.remove(i) catch { std.NotFound { .. } => break }
-            if c.stdout_fd >= 0 { let _ = Native.close(c.stdout_fd) }
-            if c.stderr_fd >= 0 { let _ = Native.close(c.stderr_fd) }
-            kill_child_group(c.pid)
-        } else {
-            i += 1
-        }
+    if rt.children.find_index({ c => c.id == id }) is .Some(i) {
+        let c = rt.children.remove(i) ?? { return }
+        c.end()
     }
 }
 
@@ -297,7 +378,9 @@ priv fn IoRuntime.drain_child_pipe(mut rt: IoRuntime, i: u64, is_stderr: bool) n
     if fd < 0 { return }
     let chunk: Vec<u8> = [0 for _ in 0..4096]
     let eof = false
-    loop {
+    // Lines become events, which take the config time. Output that is only kept doesn't.
+    let rounds: u64 = if rt.children[i].kind is .Stream { 1 } else { 16 }
+    for _ in 0..rounds {
         let ofd = std.os.from_raw(fd)
         let res = try { Result<u64, i32>.Ok(std.os.read(ofd, mut chunk)?) } catch {
             std.os.Errno { code } => Result<u64, i32>.Err(code)
@@ -315,12 +398,13 @@ priv fn IoRuntime.drain_child_pipe(mut rt: IoRuntime, i: u64, is_stderr: bool) n
                         }
                     }
                     .Stream => {
-                        let id = rt.children[i].id.clone()
+                        let lines: Vec<str> = []
                         if is_stderr {
-                            push_stream_bytes(id, true, slice, mut rt.children[i].stderr_buf, mut rt.children[i].stderr_overflow, mut rt.events)
+                            take_lines(slice, mut rt.children[i].stderr_buf, mut rt.children[i].stderr_overflow, mut lines)
                         } else {
-                            push_stream_bytes(id, false, slice, mut rt.children[i].stdout_buf, mut rt.children[i].stdout_overflow, mut rt.events)
+                            take_lines(slice, mut rt.children[i].stdout_buf, mut rt.children[i].stdout_overflow, mut lines)
                         }
+                        for line in move lines { rt.events.push_back(.StreamLine { id: rt.children[i].id.clone(), line, stderr: is_stderr }) }
                     }
                 }
             }
@@ -347,37 +431,6 @@ priv fn IoRuntime.drain_child_pipe(mut rt: IoRuntime, i: u64, is_stderr: bool) n
             }
         }
     }
-}
-
-/// Attempts non-blocking reap of child `i` (whose pipes are both closed). Returns true if removed.
-priv fn IoRuntime.try_finish_child(mut rt: IoRuntime, i: u64) -> bool needs { std.sys.ProcSys } {
-    let status = std.sys.SpawnStatus { value: 0 }
-    let pid = rt.children[i].pid
-    let waited = try { Result<i32, i32>.Ok(std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)?) } catch {
-        std.os.Errno { code } => Result<i32, i32>.Err(code)
-    }
-    let exit_code: Option<i32> = match waited {
-        .Ok(got) if got == pid => .Some(exit_code_of(std.sys.wait_exit(status.value)))
-        .Ok(_) => .None
-        // ECHILD (10): kernel already reaped child (e.g. SIGCHLD ignored).
-        .Err(_) => .Some(0)
-    }
-    let .Some(code) = exit_code else { return false }
-    let c = rt.children.remove(i) catch { std.NotFound { .. } => return true }
-    match c.kind {
-        .Exec => {
-            rt.events.push_back(.ExecDone {
-                id: c.id
-                code
-                stdout: std.text.from_utf8_lossy(c.stdout_buf.view_of())
-                stderr: std.text.from_utf8_lossy(c.stderr_buf.view_of())
-            })
-        }
-        .Stream => {
-            rt.events.push_back(.StreamEnded { id: c.id, code })
-        }
-    }
-    true
 }
 
 priv fn IoRuntime.read_file(mut rt: IoRuntime, id: str, path: str) needs { std.sys.Fs } {
@@ -475,13 +528,10 @@ priv fn IoRuntime.send_unix(mut rt: IoRuntime, id: str, data: str) needs { Nativ
     let i: u64 = 0
     while i < rt.sockets.len() {
         if rt.sockets[i].id == id {
-            if data.len() > IO_MAX_FILE_BYTES { return }
-            let ok = send_all(rt.sockets[i].fd, std.bytes.of_str(data))
-            if !ok {
-                let s = rt.sockets.remove(i) catch { std.NotFound { .. } => return }
-                if s.fd >= 0 { let _ = Native.close(s.fd) }
-                rt.events.push_back(.SocketClosed { id: s.id })
-            }
+            if rt.sockets[i].out.push(data) { rt.flush(); return }
+            let s = rt.sockets.remove(i) ?? { return }
+            let _ = Native.close(s.fd)
+            rt.events.push_back(.SocketClosed { id: s.id })
             return
         }
         i += 1
@@ -500,41 +550,32 @@ priv fn IoRuntime.close_unix(mut rt: IoRuntime, id: str) needs { Native } {
     }
 }
 
-/// Drains a ready Unix socket. Returns `true` if still open, `false` if closed and removed.
+/// Reads from a ready socket. Returns whether it is still open. If not, it is to be removed.
 priv fn IoRuntime.drain_socket(mut rt: IoRuntime, j: u64) -> bool needs { Native, std.os.Libc } {
-    let fd = rt.sockets[j].fd
-    let chunk: Vec<u8> = [0 for _ in 0..4096]
-    let closed = false
-    loop {
-        let ofd = std.os.from_raw(fd)
-        let res = try { Result<u64, i32>.Ok(std.os.read(ofd, mut chunk)?) } catch {
-            std.os.Errno { code } => Result<u64, i32>.Err(code)
-        }
-        let _ = std.os.into_raw(move ofd)
-        match res {
-            .Ok(n) if n > 0 => {
-                let id = rt.sockets[j].id.clone()
-                push_socket_bytes(id, chunk.view_of()[0..n], mut rt.sockets[j].buf, mut rt.sockets[j].overflow, mut rt.events)
-            }
-            .Err(code) if code == ERR_EINTR => continue
-            .Err(code) if code == ERR_EAGAIN => break
-            .Ok(_) | .Err(_) => { closed = true; break }
-        }
-    }
-    if closed {
-        let s = rt.sockets.remove(j) catch { std.NotFound { .. } => return false }
-        if s.fd >= 0 { let _ = Native.close(s.fd) }
-        if !s.buf.is_empty() {
-            let line = trim_cr(std.text.from_utf8_lossy(s.buf.view_of()))
-            rt.events.push_back(.SocketLine { id: s.id.clone(), line })
-        }
-        rt.events.push_back(.SocketClosed { id: s.id })
-        return false
-    }
-    true
+    let id = rt.sockets[j].id.clone()
+    let lines: Vec<str> = []
+    let open = read_lines(rt.sockets[j].fd, mut rt.sockets[j].buf, mut rt.sockets[j].overflow, mut lines)
+    for line in move lines { rt.events.push_back(.SocketLine { id: id.clone(), line }) }
+    if open { return true }
+    let _ = Native.close(rt.sockets[j].fd)
+    rt.events.push_back(.SocketClosed { id })
+    false
 }
 
-priv fn spawn_io_child(command: Vec<str>, stdout_fd: i32, stderr_fd: i32) -> Option<i32> needs {
+/// Reads once from a socket, and adds the lines that are complete, or the rest once it is closed.
+/// Returns whether it is still open.
+fn read_lines(fd: i32, mut buf: std.bytes.Bytes, mut overflow: bool, mut lines: Vec<str>) -> bool needs { Native } {
+    let chunk: Vec<u8> = [0 for _ in 0..4096]
+    // MSG_DONTWAIT
+    let n = Native.recv(fd, mut chunk, 0x40)
+    if n > 0 { take_lines(chunk.view_of()[0..n.to_u64()], mut buf, mut overflow, mut lines); return true }
+    if n < 0 && pipe_still_open(fd) { return true }
+    if !buf.is_empty() { lines.push(trim_cr(std.text.from_utf8_lossy(buf.view_of()))); buf.clear() }
+    false
+}
+
+/// `fds` are its standard input, output and error. Without the first one, its input is empty.
+priv fn spawn_io_child(command: Vec<str>, fds: Vec<i32>) -> Option<i32> needs {
     Native, std.sys.Env, std.sys.ProcSys
 } {
     let program = command.get(0) catch { std.NotFound { .. } => return .None }
@@ -553,9 +594,9 @@ priv fn spawn_io_child(command: Vec<str>, stdout_fd: i32, stderr_fd: i32) -> Opt
     let _ = std.sys.ProcSys.attrs_sigdefault(mut attributes, mut defaults)
     let _ = std.sys.ProcSys.attrs_flags(mut attributes, std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETPGROUP)
 
-    let code = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", 0, 0)
-    if code == 0 { code = std.sys.ProcSys.actions_dup(mut actions, stdout_fd, 1) }
-    if code == 0 { code = std.sys.ProcSys.actions_dup(mut actions, stderr_fd, 2) }
+    let code = if fds[0] < 0 { std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", 0, 0) } else { std.sys.ProcSys.actions_dup(mut actions, fds[0], 0) }
+    if code == 0 { code = std.sys.ProcSys.actions_dup(mut actions, fds[1], 1) }
+    if code == 0 { code = std.sys.ProcSys.actions_dup(mut actions, fds[2], 2) }
     if code == 0 { code = Native.actions_close_from(mut actions, 3) }
     if code == 0 {
         code = std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attributes), command, environment) catch {
@@ -564,14 +605,6 @@ priv fn spawn_io_child(command: Vec<str>, stdout_fd: i32, stderr_fd: i32) -> Opt
     }
     if code != 0 { return .None }
     .Some(pid.value)
-}
-
-priv fn kill_child_group(pid: i32) needs { std.sys.ProcSys } {
-    if pid <= 0 { return }
-    let _ = std.sys.ProcSys.kill(-pid, std.sys.SIGKILL)
-    let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
-    let status = std.sys.SpawnStatus { value: 0 }
-    let _ = std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG) catch { std.os.Errno { .. } => 0 }
 }
 
 priv fn exit_code_of(exit: std.sys.Exit) -> i32 {
@@ -592,69 +625,22 @@ priv fn append_bounded(mut buf: std.bytes.Bytes, bytes: [u8], limit: u64) {
     if take > 0 { buf.push_bytes(bytes[0..take]) }
 }
 
-priv fn push_stream_bytes(
-    id: str
-    is_stderr: bool
-    bytes: [u8]
-    mut buf: std.bytes.Bytes
-    mut overflow: bool
-    mut events: std.VecDeque<bolts.IoEvent>
-) {
+/// Splits what arrived into lines. `buf` keeps the start of an unfinished one. Lines are cut at
+/// [[IO_MAX_LINE]].
+priv fn take_lines(bytes: [u8], mut buf: std.bytes.Bytes, mut overflow: bool, mut lines: Vec<str>) {
     let start: u64 = 0
     for i in 0..bytes.len() {
-        if bytes[i] == '\n' {
-            if !overflow && i > start {
-                append_bounded(mut buf, bytes[start..i], IO_MAX_LINE)
-            }
-            let line = trim_cr(std.text.from_utf8_lossy(buf.view_of()))
-            buf.clear()
-            overflow = false
-            events.push_back(.StreamLine { id: id.clone(), line, stderr: is_stderr })
-            start = i + 1
-        }
+        if bytes[i] != '\n' { continue }
+        if !overflow { append_bounded(mut buf, bytes[start..i], IO_MAX_LINE) }
+        lines.push(trim_cr(std.text.from_utf8_lossy(buf.view_of())))
+        buf.clear()
+        overflow = false
+        start = i + 1
     }
-    if start < bytes.len() && !overflow {
-        let rest = bytes[start..bytes.len()]
-        let space = IO_MAX_LINE.saturating_sub(buf.len())
-        if rest.len() > space {
-            if space > 0 { buf.push_bytes(rest[0..space]) }
-            overflow = true
-        } else {
-            buf.push_bytes(rest)
-        }
-    }
-}
-
-priv fn push_socket_bytes(
-    id: str
-    bytes: [u8]
-    mut buf: std.bytes.Bytes
-    mut overflow: bool
-    mut events: std.VecDeque<bolts.IoEvent>
-) {
-    let start: u64 = 0
-    for i in 0..bytes.len() {
-        if bytes[i] == '\n' {
-            if !overflow && i > start {
-                append_bounded(mut buf, bytes[start..i], IO_MAX_LINE)
-            }
-            let line = trim_cr(std.text.from_utf8_lossy(buf.view_of()))
-            buf.clear()
-            overflow = false
-            events.push_back(.SocketLine { id: id.clone(), line })
-            start = i + 1
-        }
-    }
-    if start < bytes.len() && !overflow {
-        let rest = bytes[start..bytes.len()]
-        let space = IO_MAX_LINE.saturating_sub(buf.len())
-        if rest.len() > space {
-            if space > 0 { buf.push_bytes(rest[0..space]) }
-            overflow = true
-        } else {
-            buf.push_bytes(rest)
-        }
-    }
+    if overflow { return }
+    let rest = bytes[start..bytes.len()]
+    overflow = rest.len() > IO_MAX_LINE.saturating_sub(buf.len())
+    append_bounded(mut buf, rest, IO_MAX_LINE)
 }
 
 priv fn trim_cr(s: str) -> str {

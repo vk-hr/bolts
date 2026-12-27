@@ -14,7 +14,7 @@ pub const DEFAULT_SESSION_DIRS: [str; 3] = [
 /// A discovered Wayland session entry.
 @derive(Eq, Show)
 pub struct Session {
-    /// Desktop entry ID without `.desktop` suffix (e.g. `"niri"`). Empty for custom `--cmd`.
+    /// Desktop entry ID without `.desktop` suffix (e.g. `"niri"`).
     pub id: str
     /// Display name shown in the session picker.
     pub name: str
@@ -44,6 +44,16 @@ pub fn Session.env_vars(s: Session) -> Vec<str> {
         env.push("XDG_SESSION_DESKTOP=${s.id}")
     }
     env
+}
+
+/// The command for `StartSession`. greetd joins the parts with spaces and gives them to a shell.
+pub fn Session.shell_cmd(s: Session) -> Vec<str> { [shell_quoted(part) for part in s.cmd] }
+
+/// One word for `/bin/sh` that means exactly `word`.
+priv fn shell_quoted(word: str) -> str {
+    let bytes: [u8] = word
+    let plain = !bytes.is_empty() && bytes.all({ b => b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b"_-./:=,+@%".any({ x => x == b }) })
+    if plain { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
 }
 
 /// Returns the directories to scan for `wayland-sessions/*.desktop`.
@@ -100,6 +110,7 @@ pub fn discover_sessions_in(dirs: [str]) -> Vec<Session> needs { std.sys.Fs } {
             let _ = seen.insert(name.clone())
             if app.hidden || app.no_display { continue }
             if !app.kind.is_empty() && app.kind != "Application" { continue }
+            if app.try_exec.starts_with("/") && !(std.sys.Fs.exists(app.try_exec) ?? true) { continue }
             if app.name.is_empty() || app.exec.is_empty() { continue }
             let cmd = xdg.apps.expand_exec(
                 app.exec
@@ -125,21 +136,6 @@ pub fn discover_sessions_in(dirs: [str]) -> Vec<Session> needs { std.sys.Fs } {
         if cmp != .Equal { cmp } else { a.id.cmp(b.id) }
     })
     sessions
-}
-
-/// Builds a custom [[Session]] from an explicit command string (`--cmd`), or `.None` if empty.
-pub fn custom_session(cmd_line: str) -> Option<Session> {
-    let trimmed = cmd_line.trim()
-    if trimmed.is_empty() { return .None }
-    let cmd = xdg.apps.expand_exec(trimmed, xdg.apps.ExecContext {})
-    if cmd.is_empty() { return .None }
-    .Some(Session {
-        id: ""
-        name: trimmed
-        comment: "Custom command"
-        cmd
-        desktop_names: []
-    })
 }
 
 /// Finds the initial session index matching `default_session` (by id, id + `.desktop`, or name,
