@@ -35,6 +35,19 @@ context.modules = [
 ]
 """
 
+/// The daemon that belongs to the library this program uses. Nix's checks have no `pipewire` in PATH.
+priv fn daemon() -> str needs { std.sys.Fs } {
+    let maps = std.sys.Fs.read_text("/proc/self/maps") ?? ""
+    for line in maps.lines() {
+        if !line.contains("/lib/libpipewire-0.3.so") { continue }
+        let at = line.find("/") ?? 0
+        let end = line.find("/lib/libpipewire-0.3.so") ?? at
+        let program = "${line[at..end]}/bin/pipewire"
+        if std.sys.Fs.exists(program) ?? false { return program }
+    }
+    "pipewire"
+}
+
 /// Waits for the daemon's socket, for at most five seconds.
 priv fn appears(path: str) needs { std.sys.Clock, std.sys.Fs } {
     for _ in 0..500 {
@@ -61,7 +74,7 @@ test "a private daemon: at most 8 streams, and its end" {
         std.sys.write_text("$at/test.conf", DAEMON)?
         let argv: Vec<std.bytes.Bytes> = []
         // If the test fails, nothing stops the daemon but `timeout`.
-        for w in ["env", "XDG_RUNTIME_DIR=$at", "PIPEWIRE_RUNTIME_DIR=$at", "PIPEWIRE_CONFIG_DIR=$at", "timeout", "--foreground", "30", "pipewire", "-c", "test.conf"] {
+        for w in ["env", "XDG_RUNTIME_DIR=$at", "PIPEWIRE_RUNTIME_DIR=$at", "PIPEWIRE_CONFIG_DIR=$at", "timeout", "--foreground", "30", daemon(), "-c", "test.conf"] {
             let b = std.bytes.Bytes.new()
             b.push_str(w)
             argv.push(move b)
