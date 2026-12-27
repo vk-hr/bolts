@@ -68,7 +68,7 @@ Off unless `services.polkit_agent = true` in `settings.toml`.
 
 ## Done when
 
-- [x] Virtual machine tests ([`tests/vm-lock.nix`](../../tests/vm-lock.nix)) cover wrong password, right password, crash while locked, monitor added while locked, `logind` sleep delay inhibitor, `loginctl lock-session`, `--ready-fd`, and `polkitd` agent registration
+- [x] Virtual machine tests ([`tests/vm-lock-sessions.nix`](../../tests/vm-lock-sessions.nix)) cover wrong password, right password, crash while locked, monitor added while locked, `logind` sleep delay inhibitor, `loginctl lock-session`, `--ready-fd`, and `polkitd` agent registration
 - [x] [`tests/vm-lock-custom.nix`](../../tests/vm-lock-custom.nix) covers a custom lock with battery, a player and pictures, clicks and media keys, every kind of broken frame while typing, and a frozen or dead bus, player and helper while locking, typing and unlocking
 - [x] Killing any Bolts process while locked never shows the desktop
 - [x] A dedicated security review has audited only Milestone 4's code (all 14 findings fixed)
