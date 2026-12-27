@@ -198,6 +198,19 @@ test "a dead or frozen helper ends pictures and nothing else" {
     }
 }
 
+test "a helper that dies while it has nothing to do doesn't keep the lock busy" {
+    provide { Native, std.sys.Host } {
+        let l = Loader.start(LOADER_PIXELS)
+        defer l.close()
+        let _ = test_shell("kill -KILL ${l.pid}")?
+        test_nap(50)
+        let start = test_now()
+        let _ = poll_fds([l.wait()], 200)
+        assert test_now() - start >= 190
+        assert !l.ask(test_picture("$PICTURES/halves.png"), test_now()) && !l.works()
+    }
+}
+
 test "the helper ends with the lock screen" {
     provide { Native, std.sys.Host } {
         let l = Loader.start(LOADER_PIXELS)

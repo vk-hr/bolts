@@ -100,7 +100,9 @@ fn Loader.works(l: Loader) -> bool { l.socket >= 0 }
 /// Whether [[Loader.ask]] may be called.
 fn Loader.is_free(l: Loader) -> bool { l.works() && !l.busy }
 
-fn Loader.wait(l: Loader) -> PollWait { PollWait { fd: l.socket } }
+/// Only while it is busy. If it died before, its socket would be ready all the time and nobody would read
+/// it, so the lock would never rest. [[Loader.ask]] notices that it is dead.
+fn Loader.wait(l: Loader) -> PollWait { PollWait { fd: if l.busy { l.socket } else { -1 } } }
 
 /// When it needs [[Loader.answer]] even if nothing arrives.
 fn Loader.wake_at(l: Loader) -> u64 { if l.busy { l.until } else { std.u64.MAX } }

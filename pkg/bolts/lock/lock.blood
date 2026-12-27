@@ -26,6 +26,7 @@ pub struct PasswordBuf {
     priv char_count: u64 = 0
 }
 
+/// Has room for the longest password, because a buffer that grows leaves copies behind that nobody wipes.
 pub fn PasswordBuf.new() -> PasswordBuf {
     PasswordBuf { bytes: Vec.with_capacity(MAX_PASSWORD_BYTES), char_count: 0 }
 }
@@ -103,10 +104,10 @@ pub enum KeyOutcome {
 pub struct State {
     pub phase: Phase = .Typing
     pub status: Status = .Idle
-    pub password: PasswordBuf = PasswordBuf {}
+    pub password: PasswordBuf
 }
 
-pub fn State.new() -> State { State {} }
+pub fn State.new() -> State { State { password: PasswordBuf.new() } }
 
 /// Handles a pressed key event.
 ///
