@@ -9,6 +9,8 @@ priv const INSIDE: f32 = 8.0
 priv const FRAME: f32 = 6.0
 /// The key of what holds everything on a surface.
 priv const ROOT: str = "bar"
+/// How round the corners of a popup or panel are.
+pub const CORNER: u32 = 10
 /// Upper bound on opt-in transition duration (`Style.animate_ms`), in milliseconds.
 const MAX_ANIMATE_MS: u32 = 5_000
 
@@ -34,6 +36,8 @@ priv struct Look {
     fg_override: Option<bolts.settings.Color> = .None
     /// Root background alpha (`0.0..=1.0`; defaults to `0.75` when `blur` is enabled, else `1.0`).
     bg_alpha: f32 = 1.0
+    /// How large the pictures of live previews are, which keep their shape.
+    previews: Vec<bolts.Preview> = []
     hits: Vec<u32> = []
 }
 
@@ -113,7 +117,7 @@ fn Canvas.rect_of_key(c: Canvas, key: str) -> Option<ui.Rect> { c.scene.rect_of(
 fn Canvas.update_headless(mut c: Canvas) {
     if !c.scene.wants_frame_now() { return }
     c.changed = true
-    let look = Look { items: c.look.items.clone(), theme: c.look.theme.clone(), way: c.look.way, width: c.width, highlighted: c.highlighted, scrolls: c.look.scrolls, bg_alpha: c.bg_alpha }
+    let look = Look { items: c.look.items.clone(), theme: c.look.theme.clone(), way: c.look.way, width: c.width, highlighted: c.highlighted, scrolls: c.look.scrolls, bg_alpha: c.bg_alpha, previews: c.look.previews.clone() }
     let _ = c.scene.step_with(look, mut c.encoder, ui.TestText.default_fractional(), lay_out)
 }
 
@@ -148,6 +152,26 @@ fn Canvas.set_options(mut c: Canvas, options: bolts.SurfaceOptions) {
     c.bg_alpha = alpha
     c.look.bg_alpha = alpha
     c.lay_out_again()
+}
+
+/// Has the sizes of the pictures that live previews show.
+fn Canvas.set_previews(mut c: Canvas, previews: Vec<bolts.Preview>) {
+    if c.look.previews == previews { return }
+    c.look.previews = previews.clone()
+    if any_preview(c.look.items) { c.lay_out_again() }
+}
+
+priv fn any_preview(items: Vec<Item>) -> bool { items.any({ i => i.kind is .Preview { .. } || any_preview(i.items) }) }
+
+/// The largest size with the shape of the picture `id` that fits in `room`.
+fn fitted(previews: Vec<bolts.Preview>, id: u32, room: ui.Size) -> ui.Size {
+    for p in previews {
+        if p.picture.id != id || p.width == 0 || p.height == 0 { continue }
+        let (w, h) = (p.width.to_f32(), p.height.to_f32())
+        let scale = std.f32.min(room.w / w, room.h / h)
+        return ui.Size { w: w * scale, h: h * scale }
+    }
+    room
 }
 
 /// Synchronizes the scene's monotonic clock to `now_ns` (nanoseconds).
@@ -249,7 +273,7 @@ fn Canvas.fit(mut c: Canvas, host: u64, width: Option<u32>, most: Extent) needs 
     if c.found_for == .Some((width, most)) { return }
     let scene = ui.Scene.open<u32>(64, most.width.to_f32(), ENDLESS)
     scene.prefer(.Instant)
-    let look = Look { items: c.look.items.clone(), theme: c.look.theme.clone(), way: c.look.way, width: (width ?? most.width).to_f32(), highlighted: c.highlighted, measuring: .Some(width), bg_alpha: c.bg_alpha }
+    let look = Look { items: c.look.items.clone(), theme: c.look.theme.clone(), way: c.look.way, width: (width ?? most.width).to_f32(), highlighted: c.highlighted, measuring: .Some(width), bg_alpha: c.bg_alpha, previews: c.look.previews.clone() }
     let nowhere = Encoder { frame: ui.engine.FrameBuffers.empty() }
     let _ = scene.step_host_text_with(look, mut nowhere, c.text(host), lay_out)
     let size = scene.rect_of(ui.key("room").child(ROOT)) ?? ui.Rect.zero()
@@ -294,7 +318,7 @@ fn Canvas.update(mut c: Canvas, host: u64) needs { ui.WindowHost } {
     if !c.scene.wants_frame_now() { return }
     c.changed = true
     let text = c.text(host)
-    let cut = Look { items: if c.look.way is .Sheet { c.look.items.clone() } else { cut_titles(c.look, host, c.width) }, theme: c.look.theme.clone(), way: c.look.way, width: c.width, highlighted: c.highlighted, scrolls: c.look.scrolls, bg_alpha: c.bg_alpha }
+    let cut = Look { items: if c.look.way is .Sheet { c.look.items.clone() } else { cut_titles(c.look, host, c.width) }, theme: c.look.theme.clone(), way: c.look.way, width: c.width, highlighted: c.highlighted, scrolls: c.look.scrolls, bg_alpha: c.bg_alpha, previews: c.look.previews.clone() }
     let _ = c.scene.step_host_text_with(cut, mut c.encoder, text, lay_out)
 }
 
@@ -419,7 +443,7 @@ priv fn lay_out(l: Look, mut v: ui.View<u32>) {
 /// A popup or panel: a frame with round corners.
 priv fn lay_out_sheet(l: Look, mut v: ui.View<u32>) {
     let frame = v.style(ui.Style {
-        bg: .Some(color_alpha(l.theme.bg(), l.bg_alpha)), pad: ui.Insets.all(FRAME), radius: 10.0
+        bg: .Some(color_alpha(l.theme.bg(), l.bg_alpha)), pad: ui.Insets.all(FRAME), radius: CORNER.to_f32()
         border: .Some(color(l.theme.colors[2])), border_w: 1.0
     })
     let box = ui.Box { style: frame, w: .Fill, h: .Fill, gap: 2.0 }
@@ -505,26 +529,32 @@ priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
         }
         .Row => {
             let row_st = apply_style(ui.Style { pad: ui.Insets.xy(INSIDE, 2.0) }, item.style)
-            let inside = Look { items: [], theme: l.theme.clone(), way: .Along, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override) }
+            let inside = Look { items: [], theme: l.theme.clone(), way: .Along, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override), previews: l.previews.clone() }
             v.row(item.key, ui.Box { style: v.style(row_st), w: .Fill, h: .Hug, align: .Center, gap: GAP }) { mut v => put(item.items, inside, mut v) }
         }
         .Column => {
             let col_st = apply_style(ui.Style {}, item.style)
             let style_id = if item.style is .Some(_) { v.style(col_st) } else { ui.StyleId.none() }
-            let inside = Look { items: [], theme: l.theme.clone(), way: .Sheet, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override) }
+            let inside = Look { items: [], theme: l.theme.clone(), way: .Sheet, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override), previews: l.previews.clone() }
             v.col(item.key, ui.Box { style: style_id, w: .Fill, h: .Hug, gap: 2.0 }) { mut v => put(item.items, inside, mut v) }
         }
         .Scroll { max_height } => {
             let scroll_st = apply_style(ui.Style {}, item.style)
             let style_id = if item.style is .Some(_) { v.style(scroll_st) } else { ui.StyleId.none() }
-            let inside = Look { items: [], theme: l.theme.clone(), way: .Sheet, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override) }
+            let inside = Look { items: [], theme: l.theme.clone(), way: .Sheet, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override), previews: l.previews.clone() }
             v.scroll(item.key, ui.Box { style: style_id, w: .Fill, h: .Hug, max_h: max_height, gap: 2.0 }) { mut v => put(item.items, inside, mut v) }
         }
         .Preview { width, height } => {
             let size = ui.Size { w: width.to_f32(), h: height.to_f32() }
             if shows(label.picture) {
                 let st = apply_style(ui.Style { radius: 6.0 }, item.style)
-                v.image_styled(item.key, size, ui.ImageId { raw: label.picture.id }, v.style(st))
+                let own = v.style(st)
+                let inside = fitted(l.previews, label.picture.id, size)
+                v.col(item.key, ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, align: .Center }) { mut v =>
+                    v.spacer("above", .Hug, .Fill)
+                    v.image_styled("picture", inside, ui.ImageId { raw: label.picture.id }, own)
+                    v.spacer("below", .Hug, .Fill)
+                }
             } else {
                 let box_st = apply_style(ui.Style { bg: .Some(color(l.theme.colors[1])), radius: 6.0, border: .Some(color(l.theme.colors[2])), border_w: 1.0 }, item.style)
                 v.rect(item.key, ui.Box { style: v.style(box_st), w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } })
@@ -533,7 +563,7 @@ priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
         .Card { tone } => {
             let edge = if tone == .Normal { color(l.theme.colors[3]) } else { tone_color(tone, l.theme) }
             let frame = v.style(apply_style(ui.Style { bg: .Some(color(l.theme.colors[1])), pad: ui.Insets.all(4.0), radius: 8.0, border: .Some(edge), border_w: 1.0 }, item.style))
-            let inside = Look { items: [], theme: l.theme.clone(), way: l.way, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override) }
+            let inside = Look { items: [], theme: l.theme.clone(), way: l.way, width: l.width, highlighted: l.highlighted, fg_override: next_fg(item.style, l.fg_override), previews: l.previews.clone() }
             v.col(item.key, ui.Box { style: frame, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                 if item.target is .Some(t) { v.on_click(t) }
                 put(item.items, inside, mut v)

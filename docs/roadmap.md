@@ -151,15 +151,17 @@ User-customizable lock screen layouts with fail-safe security guarantees.
 
 Finish end-to-end host/DSL plumbing for M5–M7 capabilities and close Wayland protocol gaps.
 
-- [ ] Expose surface options in the config DSL (`Shell` / surface modifiers): `opacity`, boolean `pass_through`, shaped multi-rect `wl_region` input masks, `inhibit_shortcuts`, explicit layer-shell layer (`Background`/`Bottom`/`Top`/`Overlay`), margins, and exclusive-zone control
-- [ ] Wire live previews end-to-end in `bolts.host`: `ext_image_copy_capture_v1` (outputs + `ext_foreign_toplevel_image_capture_source_manager_v1` toplevels) and `zwlr_screencopy_manager_v1` fallback into `Pictures` and `Panel.preview(...)`, with frame-rate throttling and zero idle capture cost
-- [ ] Wire compositor background blur (`ext_background_effect_v1` / `org_kde_kwin_blur_manager`) where advertised
-- [ ] Wire a `wl_surface.frame`-driven animation ticker in `bolts.host` so opt-in `Style.animate_ms > 0` transitions animate smoothly to completion and return to 0% idle CPU once settled
-- [ ] Wire `Action.FocusToplevel` and full window management actions (activate, close, minimize, maximize, fullscreen, move-to-workspace) via `zwlr_foreign_toplevel_management_v1` and WM IPC
+- [x] Expose surface options in the config DSL (`Shell` / surface modifiers): `opacity`, boolean `pass_through`, shaped multi-rect `wl_region` input masks, `inhibit_shortcuts`, explicit layer-shell layer (`Background`/`Bottom`/`Top`/`Overlay`), margins, and exclusive-zone control
+- [x] Wire live previews end-to-end in `bolts.host`: `ext_image_copy_capture_v1` (outputs + `ext_foreign_toplevel_image_capture_source_manager_v1` toplevels) and `zwlr_screencopy_manager_v1` fallback into `Pictures` and `Panel.preview(...)`, with frame-rate throttling and zero idle capture cost
+- [x] Wire compositor background blur (`ext_background_effect_v1`) where advertised
+- [ ] Prove the `org_kde_kwin_blur_manager` fallback on a compositor that has only that (only unit tested so far)
+- [x] Wire a `wl_surface.frame`-driven animation ticker in `bolts.host` so opt-in `Style.animate_ms > 0` transitions animate smoothly to completion and return to 0% idle CPU once settled
+- [x] Wire `Action.FocusToplevel` and full window management actions (activate, close, minimize, maximize, fullscreen, move-to-workspace) via `zwlr_foreign_toplevel_management_v1` and WM IPC
+- [ ] Prove the same actions on Hyprland, which none of the headless tests run (niri, sway and labwc are covered)
 
 **Done when:**
 
-- [ ] Headless compositor tests verify config-set opacity, shaped multi-rect click-through regions, live output/toplevel preview rendering via `Panel.preview`, smooth spring transitions settling back to idle, and activating/closing a real toplevel window.
+- [x] Headless compositor tests verify config-set opacity, shaped multi-rect click-through regions, live output/toplevel preview rendering via `Panel.preview`, smooth spring transitions settling back to idle, and activating/closing a real toplevel window.
 
 ## Milestone 10: Service, Compositor & I/O Depth
 
