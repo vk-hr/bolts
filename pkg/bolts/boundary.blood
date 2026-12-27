@@ -3,7 +3,7 @@
 namespace bolts.boundary
 
 /// Goes up when the functions below change in a way that [[abi]] can't see.
-priv const VERSION: u64 = 11
+priv const VERSION: u64 = 12
 
 /// The face number that `State.theme.font` is registered under, with the renderer and for
 /// measuring. Without a font in the theme, text uses face 0.
@@ -88,6 +88,12 @@ pub struct Reply {
     pub has_animations: bool = false
     /// All of them. Those that aren't here any more stop working.
     pub shortcuts: Vec<bolts.GlobalShortcut> = []
+    /// When the config wants a [[Input.Tick]] for the surface `""`, on the clock of `now_ns`. 0 for never.
+    pub wake_at: u64 = 0
+    /// The fonts that frames use, besides the theme's.
+    pub fonts: Vec<Face> = []
+    /// What is wrong with what the config describes, for the user to read.
+    pub problems: Vec<str> = []
 }
 
 @derive(Eq, Show, Copy, std.Json)
@@ -120,7 +126,8 @@ pub enum Input {
     ToggleOverlay { id: str }
     /// Delivers a host-managed I/O event or custom `bolts ctl emit` IPC event to the config.
     Io { event: bolts.IoEvent }
-    /// Advances opt-in UI animations to monotonic timestamp `now_ns` without re-running `shell()`.
+    /// Advances opt-in UI animations to monotonic timestamp `now_ns` without re-running `shell()`, and
+    /// shows a tooltip whose time has come.
     Tick { now_ns: u64 }
 }
 
@@ -254,6 +261,8 @@ pub fn abi() -> u64 {
         ]
         has_animations: true
         shortcuts: [bolts.GlobalShortcut { id: "", description: "" }]
+        fonts: [Face { face: 0, name: "", weight: 0 }]
+        problems: [""]
     }
     let inputs: Vec<SurfaceInput> = [
         SurfaceInput { surface: "", input: .Enter { x: 0.0, y: 0.0 } }
@@ -261,6 +270,7 @@ pub fn abi() -> u64 {
         SurfaceInput { surface: "", input: .TextCommit { text: "" } }
         SurfaceInput { surface: "", input: .TextPreedit { text: "" } }
         SurfaceInput { surface: "", input: .ToggleOverlay { id: "" } }
+        SurfaceInput { surface: "", input: .Io { event: .Started } }
         SurfaceInput { surface: "", input: .Io { event: .Ipc { target: "", payload: "" } } }
         SurfaceInput { surface: "", input: .Io { event: .IpcCall { id: 0, target: "", payload: "" } } }
         SurfaceInput { surface: "", input: .Io { event: .GlobalShortcut { id: "", pressed: false } } }
@@ -279,7 +289,7 @@ pub fn abi() -> u64 {
 /// The addresses of the shell process's functions, and what to give to those that measure. `open`
 /// gets them. `fonts` changes with the surface that is laid out.
 @derive(Copy)
-priv struct Host { reply: u64, frame: u64, measure: u64, metrics: u64, first_fonts: u64, fonts: u64 }
+priv struct Host { reply: u64, frame: u64, measure: u64, metrics: u64, first_fonts: u64, fonts: u64, use_font: u64 }
 
 /// Calls into the shell process. The generated code provides it.
 pub extern service Calls {
@@ -290,6 +300,7 @@ pub extern service Calls {
     )
     @indirect priv fn measure(f: u64, fonts: u64, text: [u8], size: f32, face: u64, family: [u8]) -> f32
     @indirect priv fn metrics(f: u64, fonts: u64, size: f32, face: u64, mut out: [f32]) -> u64
+    @indirect priv fn use_font(f: u64, fonts: u64, face: u32, name: [u8], weight: u32) -> u32
 }
 
 /// `ui` measures text by calling `blood_ui_measure_text`. The generated code defines that function
@@ -303,6 +314,12 @@ pub fn measure(host: u64, text: [u8], size: f32, face: u64, family: [u8]) -> f32
 pub fn metrics(host: u64, size: f32, face: u64, mut out: [f32]) -> u64 needs { Calls } {
     let h = std.hot.with_box<Host, Host>(host, |h| h)
     Calls.metrics(h.metrics, h.fonts, size, face, mut out)
+}
+
+/// Measures texts of this `face` with a font from now on. Returns whether there is such a font.
+fn use_font(host: u64, face: u8, name: str, weight: u8) -> bool needs { Calls } {
+    let h = std.hot.with_box<Host, Host>(host, |h| h)
+    Calls.use_font(h.use_font, h.first_fonts, face.to_u32(), name, weight.to_u32()) != 0
 }
 
 /// What a slider emits when its value changes.
@@ -346,6 +363,29 @@ pub enum Kind {
     Scroll { max_height: f32 }
     /// Live preview image placeholder (`ext_image_copy_capture_v1`).
     Preview { width: u32, height: u32 }
+    /// Like a row, but only as wide as what is in it.
+    Group
+    /// Bit `n` of `auto` is set if column `n` is as wide as what is in it.
+    Grid { columns: u32, auto: u32 }
+    Stack
+    /// These three show the item's `samples`.
+    Ring { size: u32 }
+    Bars { width: u32, height: u32 }
+    Sparkline { width: u32, height: u32 }
+}
+
+/// The most columns of a grid.
+pub const MAX_COLUMNS: u64 = 32
+
+/// What [[bolts.Panel.on]] reacts to besides a click: places in [[Drawn]]'s targets.
+@derive(Eq, Show)
+pub struct Reacts {
+    pub middle: Option<u32> = .None
+    pub right: Option<u32> = .None
+    pub double: Option<u32> = .None
+    pub enter: Option<u32> = .None
+    pub leave: Option<u32> = .None
+    pub tooltip: str = ""
 }
 
 /// One widget. `target` is its place in [[Drawn]]'s targets. Rows, columns and cards have `items`.
@@ -360,6 +400,9 @@ pub struct Item {
     pub placeholder: str = ""
     /// Optional per-widget style override (Milestone 7).
     pub style: Option<bolts.Style> = .None
+    pub on: Option<Reacts> = .None
+    /// Each from 0 to 1.
+    pub samples: Vec<f32> = []
 }
 
 /// What kind of surface the config described, as far as it decides that.
@@ -375,6 +418,8 @@ pub enum Shape {
     Background { width: u32, height: u32 }
     /// Movable/resizable floating `xdg_toplevel` window.
     Window { title: str, width: u32, height: u32 }
+    /// Of something on the surface `parent`.
+    Tooltip { parent: str }
 }
 
 /// A surface as the config described it. Popups are here even when they are closed.

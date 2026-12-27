@@ -1,0 +1,69 @@
+/// A media card: the cover with its controls while the pointer is on it, the title, and how far the
+/// track is. In the bar, a middle click pauses and a right click skips. Copy it to
+/// `~/.config/bolts/shell/`.
+namespace shell
+
+@derive(std.Json)
+pub struct State { on_cover: bool = false }
+
+priv const BIG: bolts.Style = bolts.Style { font_size: .Some(18.0) }
+
+pub enum Msg { OnCover(bool) }
+
+pub fn update(mut my: State, move msg: Msg, mut _cmds: bolts.Cmds<Msg>) {
+    match msg { .OnCover(on) => my.on_cover = on }
+}
+
+pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
+    v.bar(s.primary(), .Top, 32) { mut b =>
+        for t in s.players {
+            let quick: bolts.On<Msg> = bolts.On { middle: .Run(.PlayPause { player: t.id.clone() }), right: .Run(.NextTrack { player: t.id.clone() }) }
+            b.on("quick ${t.id}", quick) { mut b =>
+                b.popup(t.id, bolts.Label { text: bolts.short(t.title, 30), tooltip: "${t.title}\n${t.artist}" }) { mut p => card(t, my, mut p) }
+            }
+        }
+        b.spacer()
+        b.text(s.clock.format("%H:%M"))
+    }
+}
+
+fn card(t: bolts.Player, my: State, mut p: bolts.Panel<Msg>) {
+    p.width(268)
+    let cover: bolts.On<Msg> = bolts.On { enter: .Send(.OnCover(true)), leave: .Send(.OnCover(false)), double: .Run(.RaisePlayer { player: t.id.clone() }) }
+    p.on("cover", cover) { mut p =>
+        p.styled("frame", bolts.Style { width: .Some(240.0), radius: .Some(12.0), clip: true, margin: .Some(6.0) }) { mut p =>
+            p.stack { mut p =>
+                p.picture(t.cover, 240)
+                if my.on_cover || t.cover.id == 0 { controls(t, mut p) }
+            }
+        }
+    }
+    p.text(bolts.Label { text: t.title.clone(), style: bolts.Style { font_size: .Some(16.0), font_weight: .Some(.Semibold) } })
+    p.text(bolts.Label { text: t.artist.clone(), tone: .Muted })
+    if t.length is .Some(length) && length > 0 {
+        p.progress(t.position.to_f32() / length.to_f32(), .Accent)
+        p.row { mut b =>
+            b.text(bolts.Label { text: time(t.position), tone: .Muted })
+            b.spacer()
+            b.text(bolts.Label { text: time(length), tone: .Muted })
+        }
+    }
+}
+
+fn controls(t: bolts.Player, mut p: bolts.Panel<Msg>) {
+    let look = bolts.Style { bg: .Some(bolts.settings.Color { red: 0, green: 0, blue: 0 }), opacity: .Some(0.85), radius: .Some(12.0), width: .Some(236.0) }
+    p.styled("controls", look) { mut p =>
+        p.row { mut b =>
+            b.button(bolts.Label { text: "◀◀", enabled: t.can_previous, style: BIG }, .PreviousTrack { player: t.id.clone() })
+            b.spacer()
+            b.button(bolts.Label { text: if t.playback == .Playing { "❚❚" } else { "▶" }, style: BIG }, .PlayPause { player: t.id.clone() })
+            b.spacer()
+            b.button(bolts.Label { text: "▶▶", enabled: t.can_next, style: BIG }, .NextTrack { player: t.id.clone() })
+        }
+    }
+}
+
+fn time(seconds: u64) -> str {
+    let s = seconds % 60
+    "${seconds / 60}:${if s < 10 { "0" } else { "" }}$s"
+}

@@ -36,6 +36,11 @@ struct Host {
     text_input_enabled: bool = false
     /// Whether any visible surface currently has active opt-in animations.
     has_animations: bool = false
+    /// As in [[bolts.boundary.Reply]].
+    wake_at: u64 = 0
+    fonts: Vec<bolts.boundary.Face> = []
+    /// What the config said last is wrong with it, so that it is only shown once.
+    told: Vec<str> = []
     /// Live preview targets requested by the latest config reply.
     wanted_previews: Vec<bolts.PreviewRequest> = []
     shortcuts: Shortcuts = Shortcuts {}
@@ -167,6 +172,7 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     let preview_upd = h.previews.drain(now, mut h.state, mut windows)
     if preview_upd.state_changed { h.news = true }
     if preview_upd.frame_uploaded { h.redraw_preview_surfaces() }
+    if h.alive && h.wake_at != 0 && h.wake_at <= now { h.heard(try { h.library.tick("", now)? }, fonts, mut windows) }
     if h.news {
         h.news = false
         if h.alive { h.heard(try { h.library.set_state(h.state)? }, fonts, mut windows) }
@@ -185,6 +191,8 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
         windows.set_text_input(h.text_input_enabled, .None, .None)?
     }
 
+    // Once each, before anything is drawn with them.
+    for f in h.fonts { windows.use_font(f.face, f.name, f.weight) }
     windows.want(wanted(h.surfaces, h.problems.lines().len(), h.state))
     for id in std.mem.take(mut h.redraw) { windows.redraw(id) }
     for r in windows.ready() { h.draw(r, fonts, mut windows)? }
@@ -291,7 +299,7 @@ priv fn Host.patience(h: Host, keyboard: bolts.windows.Keyboard) -> i32 needs { 
     for due in [
         h.wm.wake_at(), h.services.wake_at(), h.ctl.wake_at(), h.clip_io.wake_at()
         h.io.wake_at(), h.polkit_helper.wake_at(), h.sleep.wake_at(), h.previews.wake_at()
-        keyboard.next_repeat_at()
+        keyboard.next_repeat_at(), if h.wake_at == 0 { .None } else { .Some(h.wake_at) }
     ] {
         if due is .Some(at) { left = std.num.min(left, at.saturating_sub(std.sys.Clock.now())) }
     }
@@ -419,7 +427,9 @@ priv fn Host.heard(mut h: Host, answer: Result<bolts.boundary.Reply, bolts.libra
     match answer {
         .Ok(reply) => {
             for s in reply.surfaces { if s.redraw { h.redraw.push(s.id.clone()) } }
+            let told = h.told.clone()
             h.take(reply)
+            if h.told != told { for p in h.told { std.sys.Stdio.eprintln(p) } }
         }
         .Err(e) => h.crashed(e, fonts, mut windows)
     }
@@ -434,6 +444,13 @@ fn Host.take(mut h: Host, reply: bolts.boundary.Reply) {
     h.has_animations = reply.has_animations
     h.wanted_previews = reply.previews.clone()
     h.shortcuts.want(reply.shortcuts)
+    h.wake_at = reply.wake_at
+    h.fonts = reply.fonts.clone()
+    if h.told != reply.problems {
+        h.told = reply.problems.clone()
+        h.problems.widgets = h.told.clone()
+        h.redraw_panels()
+    }
     h.show_menus(reply.menus)
 }
 
@@ -448,6 +465,9 @@ priv fn Host.crashed(mut h: Host, e: bolts.library.Error, fonts: bolts.gfx.Fonts
     h.alive = false
     h.want_text_input = false
     h.has_animations = false
+    h.wake_at = 0
+    h.told = []
+    h.problems.widgets = []
     h.wanted_previews = []
     if h.previews.clear(mut h.services.pictures, mut h.state, mut windows) { h.news = true }
     h.io.reset()
@@ -506,6 +526,8 @@ priv fn Host.replace(mut h: Host, path: str, fonts: bolts.gfx.Fonts, mut windows
     h.report(if s.from_defaults { ["The config crashed with what it remembered, so it forgot that."] }
         else if s.reset.is_empty() { [] }
         else { ["These fields of `State` have another type now and were reset: ${std.text.join(s.reset, ", ")}"] })
+    h.told = []
+    h.problems.widgets = []
 }
 
 priv fn Host.report(mut h: Host, lines: Vec<str>) {

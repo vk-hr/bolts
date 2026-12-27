@@ -487,6 +487,27 @@ test "Host.take tracks has_animations and wanted_previews from Reply" {
     }
 }
 
+test "what is wrong with a config's widgets shows once, and a click takes it away" {
+    provide { std.sys.Host } {
+        let h = Host {
+            config: "", library: bolts.library.Library.none(), actions: std.VecDeque.new(), io_cmds: std.VecDeque.new()
+            wm: WmLink.from_backend(.Wayland), services: Services.new(), io: IoRuntime.new(), inbox: bolts.control.Reader.new()
+            state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+        }
+        let face = bolts.boundary.Face { face: 40, name: "Some Font", weight: ui.FACE_BOLD }
+        let reply = bolts.boundary.Reply { surfaces: [], wake_at: 7, fonts: [face.clone()], problems: ["no font"] }
+        h.take(reply.clone())
+        assert h.wake_at == 7 && h.fonts == [face] && h.problems.lines() == ["no font"]
+        h.problems = Problems {}
+        h.take(reply.clone())
+        assert h.problems.lines() == []
+        h.take(bolts.boundary.Reply { problems: ["another"], ..reply.clone() })
+        assert h.problems.lines() == ["another"]
+        h.take(bolts.boundary.Reply { surfaces: [] })
+        assert h.wake_at == 0 && h.problems.lines() == []
+    }
+}
+
 test "a preview whose capture ended is tried again" {
     let ps = PreviewScheduler.new()
     let pictures = bolts.services.Pictures.new()

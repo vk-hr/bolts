@@ -74,7 +74,7 @@ pub fn load(path: str, fonts: u64) -> Library needs { Native } fails { Error } {
 /// [[Library.popups]].
 pub fn Library.open(mut l: Library, saved: [u8], popups: Vec<str>, state: bolts.State) -> bolts.boundary.Reply needs { Native } fails { Error } {
     if l.functions.is_empty() { fail .NotLoaded { reason: "there is none yet" } }
-    let host = [Native.on_reply().raw(), Native.on_frame().raw(), Native.on_measure().raw(), Native.on_metrics().raw(), l.fonts]
+    let host = [Native.on_reply().raw(), Native.on_frame().raw(), Native.on_measure().raw(), Native.on_metrics().raw(), l.fonts, Native.on_font().raw()]
     let text = std.json.encode(state)
     let open = std.json.encode(popups)
     let f = l.functions[bolts.boundary.OPEN.to_u64()]

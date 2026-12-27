@@ -92,7 +92,46 @@ Blood closures can only be passed directly to a call. They can't be kept in a va
 | `v.background(id, output)` | A full-output layer behind normal windows (wallpaper / desktop widgets) |
 | `v.window(id, title, width, height)` | A floating `xdg_toplevel` desktop window |
 
-Inside panels, popups, overlays, windows and backgrounds, you can also use `p.volume_slider`, `p.stream_slider`, `p.brightness_slider`, `p.text_field`, `p.text_field_with`, `p.password_field`, `p.scroll`, `p.styled`, `p.preview`, `v.field_text(id)` / `p.field_text(id)`, and `bolts.filter_apps(s.apps, query)`.
+Inside panels, popups, overlays, windows and backgrounds, you can also use `p.volume_slider`, `p.stream_slider`, `p.brightness_slider`, `p.text_field`, `p.text_field_with`, `p.password_field`, `p.scroll`, `p.preview`, `v.field_text(id)` / `p.field_text(id)`, and `bolts.filter_apps(s.apps, query)`.
+
+## Richer widgets
+
+Three finished configs are in [`examples/widgets`](../examples/widgets): a system monitor, a media card and a calendar. Copy one to `~/.config/bolts/shell/`, or take the parts you like.
+
+| Call | Shows |
+|---|---|
+| `p.grid([.Fill, .Fill, .Auto]) { mut p => ... }` | What you put in it, in rows with these columns. `.Fill` shares the room that is left, `.Auto` is as wide as what is in it |
+| `p.stack { mut p => ... }` | Everything at the same place, the last one in front |
+| `p.ring(share, size, tone)` | A circle that fills up, for a `share` from 0 to 1 |
+| `p.progress(share, tone)` | The same as a line |
+| `p.sparkline(samples, width, height, tone)` | A line through the last 64 of these values from 0 to 1 |
+| `p.bars(samples, width, height, tone)` | A bar for each of them |
+| `p.styled(id, style) { mut p => ... }` | What you put in it, with this look |
+| `p.on(id, reactions) { mut p => ... }` | What you put in it, which reacts to the pointer |
+
+Bars have `b.ring`, `b.sparkline`, `b.bars`, `b.styled` and `b.on`.
+
+A `bolts.Style` can have `pad`, `margin`, `width`, `height`, `gap`, `align`, `radius`, `bg`, `hover_bg`, `fg`, `border`, `opacity`, `font`, `font_size`, `font_weight`, and `clip: true` to cut off what goes over its edge, also at round corners. A label can have one too:
+
+```blood
+p.styled("cover", bolts.Style { width: .Some(240.0), radius: .Some(12.0), clip: true }) { mut p => p.picture(t.cover, 240) }
+p.text(bolts.Label { text: t.title.clone(), style: bolts.Style { font_weight: .Some(.Bold) } })
+```
+
+`font` is the name of a font, or the path of a file. A name has all its weights, and a file only its own. If there is no such font, Bolts says so once and takes the theme's. A config can use 16, counting each weight. Fonts and sizes also count for what is inside of a `styled`.
+
+`bolts.On` says what happens. Each is `.Run(action)` or `.Send(msg)`:
+
+```blood
+b.on("player", bolts.On { middle: .Run(.PlayPause { player: t.id.clone() }), tooltip: "Middle click pauses" }) { mut b => b.text(t.title) }
+```
+
+- `click`, `middle` and `right` are the mouse buttons. `double` is a second click within 0.4 seconds, and the first one still counts for `click`.
+- `enter` and `leave` say that the pointer came or went. To change only the background, `hover_bg` in the style is enough, if a click does something there.
+- `tooltip` shows after half a second. A label has one too: `bolts.Label { text: "13:05", tooltip: "Sunday" }`.
+- A button inside of an `on` gets the clicks on it first.
+
+Rather than hang, a config shows at most 10 000 widgets, 24 deep. If there are more, the rest is left out and the screen says so. A function that calls itself inside of `{ mut p => ... }` can't be built yet, because of a mistake in the compiler.
 
 ## What a surface asks of the compositor
 

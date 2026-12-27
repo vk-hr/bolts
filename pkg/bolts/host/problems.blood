@@ -11,6 +11,8 @@ const MAX_LINE: u64 = 400
 struct Problems {
     /// The last thing that went wrong with the config's code.
     config: Vec<str> = []
+    /// What is wrong with what it describes, such as a font that isn't there.
+    widgets: Vec<str> = []
     settings: Vec<str> = []
     /// Why something doesn't work that the settings switch on.
     services: Vec<str> = []
@@ -18,6 +20,7 @@ struct Problems {
 
 fn Problems.lines(p: Problems) -> Vec<str> {
     let out = p.config.clone()
+    for s in some_of(p.widgets) { out.push(s.clone()) }
     for s in p.settings { out.push(s.clone()) }
     for s in p.services { out.push(s.clone()) }
     out

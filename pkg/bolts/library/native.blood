@@ -23,6 +23,7 @@ pub extern service Native {
     @c_symbol("bolts_host_frame") priv fn on_frame() -> std.ffi.Ptr<u8>
     @c_symbol("blood_ui_measure_text") priv fn on_measure() -> std.ffi.Ptr<u8>
     @c_symbol("blood_ui_font_metrics") priv fn on_metrics() -> std.ffi.Ptr<u8>
+    @c_symbol("bolts_use_font") priv fn on_font() -> std.ffi.Ptr<u8>
 }
 
 /// Copies text from C memory.

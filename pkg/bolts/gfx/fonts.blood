@@ -35,6 +35,14 @@ pub fn Fonts.use_font(mut f: Fonts, face: u8, name: str, weight: u8) -> bool nee
     Native.font_face(f.raw, face.to_u32(), bytes, bytes.len(), std.num.min(weight, ui.FACE_BOLD).to_u32())
 }
 
+/// Does the same for who only has a [[Fonts.handle]]. Returns 1 if there is such a font.
+@export("bolts_use_font")
+pub fn use_font(handle: u64, face: u32, name: [u8], weight: u32) -> u32 {
+    let (fonts, _) = unpack(handle)
+    if fonts == 0 || face < ui.FACE_USER.to_u32() || face > 255 { return 0 }
+    provide { Native } { if Native.font_face(fonts, face, name, name.len(), std.num.min(weight, ui.FACE_BOLD.to_u32())) { 1 } else { 0 } }
+}
+
 /// What `ui.engine.HostText.handle` needs to measure for a window with this scale. Widths depend on
 /// it a little, because fonts are fitted to the pixels.
 pub fn Fonts.handle(f: Fonts, scale: Scale) -> u64 {

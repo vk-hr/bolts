@@ -1,0 +1,84 @@
+/// Where a tooltip goes, and when it shows.
+namespace bolts.boundary
+
+/// How long the pointer rests on something before its tooltip shows, in nanoseconds.
+const TOOLTIP_AFTER: u64 = 500_000_000
+/// Two clicks within this time, in nanoseconds, are a double click.
+const DOUBLE_WITHIN: u64 = 400_000_000
+/// How far apart they may be, in logical pixels.
+const DOUBLE_NEAR: f32 = 4.0
+/// The width at which a tooltip continues on the next line.
+const TOOLTIP_WIDTH: u32 = 360
+/// Between a tooltip and what it is for.
+priv const AWAY: i32 = 4
+
+/// The tooltip of what the pointer is on.
+@derive(Eq, Show)
+struct Tooltip {
+    surface: str
+    /// Of the widget, as `ui` knows it.
+    about: ui.Id
+    text: str
+    /// When to show it.
+    at: u64
+    shows: bool = false
+}
+
+/// Puts a tooltip of this size next to `about`, a place on the surface `id`, which is as large as `on`.
+///
+/// As a popup it would take the keyboard after a click on the surface, like a menu. So it is a panel
+/// that is as far from the edges of the monitor as it has to be. Only the compositor knows where menus,
+/// overlays and windows are, so there it is a popup, like a submenu.
+fn place_tooltip(parent: Shape, id: str, options: bolts.SurfaceOptions, about: Area, size: Extent, on: Extent, output: bolts.Output) -> (Place, bolts.SurfaceOptions) {
+    let Extent { width, height } = size
+    let through = bolts.SurfaceOptions { pass_through: true, layer: .Some(.Overlay), exclusive_zone: .None }
+    match parent {
+        .Bar { edge, size: thick, .. } => {
+            let flat = edge is .Top | .Bottom
+            let m = options.margins ?? bolts.Margins {}
+            let along = if flat { m.left + beside(about.x, about.width, width, on.width) } else { m.top + beside(about.y, about.height, height, on.height) }
+            // Where the bar reserves room, a panel starts after it.
+            let bar = if options.exclusive_zone is .Auto | .Size { .. } { AWAY } else { AWAY + thick.to_i32() }
+            let (corner, margins): (bolts.Corner, bolts.Margins) = match edge {
+                .Top => (.TopLeft, bolts.Margins { top: bar + m.top, left: along })
+                .Bottom => (.BottomLeft, bolts.Margins { bottom: bar + m.bottom, left: along })
+                .Left => (.TopLeft, bolts.Margins { left: bar + m.left, top: along })
+                .Right => (.TopRight, bolts.Margins { right: bar + m.right, top: along })
+            }
+            (.Panel { corner, width, height }, bolts.SurfaceOptions { margins: .Some(margins), ..through })
+        }
+        .Panel { corner, .. } => {
+            let margins = near(corner, options.margins ?? bolts.Margins.all(MARGIN.to_i32()), about, size, on, output)
+            (.Panel { corner, width, height }, bolts.SurfaceOptions { margins: .Some(margins), ..through })
+        }
+        .Background { .. } => {
+            let margins = near(.TopLeft, bolts.Margins {}, about, size, on, output)
+            (.Panel { corner: .TopLeft, width, height }, bolts.SurfaceOptions { margins: .Some(margins), exclusive_zone: .Ignore, ..through })
+        }
+        _ => (.Popup { parent: id.clone(), button: about, side: .Bottom, width, height }, bolts.SurfaceOptions { pass_through: true })
+    }
+}
+
+/// How far from its `corner` a tooltip is, if its surface is `m` away from there. It is below what it
+/// is for, or above if the monitor ends there.
+priv fn near(corner: bolts.Corner, m: bolts.Margins, about: Area, size: Extent, on: Extent, output: bolts.Output) -> bolts.Margins {
+    let (width, height, most) = (size.width.to_i32(), size.height.to_i32(), output.height.to_i32())
+    let (on_width, on_height) = (on.width.to_i32(), on.height.to_i32())
+    let x = about.x.to_i32() + (about.width.to_i32() - width) / 2
+    let (below, above) = (about.y.to_i32() + about.height.to_i32() + AWAY, about.y.to_i32() - height - AWAY)
+    let (top, left) = (corner is .TopLeft | .TopRight, corner is .TopLeft | .BottomLeft)
+    let fits = if top { m.top + below + height <= most } else { m.bottom + on_height - below >= height }
+    let y = if fits { below } else { above }
+    bolts.Margins {
+        top: if top { std.num.max(m.top + y, 0) } else { 0 }
+        bottom: if top { 0 } else { std.num.max(m.bottom + on_height - y - height, 0) }
+        left: if left { std.num.max(m.left + x, 0) } else { 0 }
+        right: if left { 0 } else { std.num.max(m.right + on_width - x - width, 0) }
+    }
+}
+
+/// The start of something `own` long whose middle is that of `from` and `wide`, inside of `all`.
+priv fn beside(from: u32, wide: u32, own: u32, all: u32) -> i32 {
+    let at = from.to_i32() + (wide.to_i32() - own.to_i32()) / 2
+    std.num.max(std.num.min(at, all.to_i32() - own.to_i32()), 0)
+}

@@ -24,6 +24,9 @@ pub struct Label {
     pub enabled: bool = true
     /// Whether it has a check mark. `None` is for what can't have one.
     pub checked: Option<bool> = .None
+    pub style: Style = Style {}
+    /// Shows up beside it when the pointer rests on it.
+    pub tooltip: str = ""
 }
 
 /// What a text or a button can show: a string or a [[Label]].
@@ -84,7 +87,7 @@ pub fn Bar.focus_grab<Msg>(mut b: Bar<Msg>, enabled: bool) { b.sheet.options.foc
 /// Text on one line.
 pub fn Bar.text<Msg, L: Labelled>(mut b: Bar<Msg>, text: L) {
     let l = Labelled.label(text)
-    b.sheet.add(Label { text: one_line(l.text), tone: l.tone }, .Text)
+    b.sheet.add(Label { text: one_line(l.text), ..l }, .Text)
 }
 
 /// A button that has `action` done. In a popup, that also closes it, except for what is often done
@@ -123,6 +126,33 @@ pub fn Bar.column<Msg>(mut b: Bar<Msg>, body: |mut Panel<Msg>| -> ()) {
     body(mut p)
     b.sheet.join(key, .Column, .None, move p.sheet)
 }
+
+/// Widgets that belong together, such as a pill with a background of its own. It is as wide as what is
+/// in it. `id` identifies it when others come and go.
+pub fn Bar.styled<Msg>(mut b: Bar<Msg>, id: str, style: Style, body: |mut Bar<Msg>| -> ()) {
+    let key = b.sheet.named_key(id)
+    let inner = Bar<Msg> { sheet: b.sheet.part(key) }
+    body(mut inner)
+    b.sheet.join_styled(key, .Group, .None, .Some(style.clone()), move inner.sheet)
+}
+
+/// Like [[Panel.on]], as wide as what is in it.
+pub fn Bar.on<Msg>(mut b: Bar<Msg>, id: str, move on: On<Msg>, body: |mut Bar<Msg>| -> ()) {
+    let key = b.sheet.named_key(id)
+    let (click, reacts) = b.sheet.reacts(move on)
+    let inner = Bar<Msg> { sheet: b.sheet.part(key) }
+    body(mut inner)
+    b.sheet.join_on(key, .Group, click, move reacts, move inner.sheet)
+}
+
+/// Like [[Panel.ring]].
+pub fn Bar.ring<Msg>(mut b: Bar<Msg>, share: f32, size: u32, tone: Tone) { b.sheet.ring(share, size, tone) }
+
+/// Like [[Panel.sparkline]].
+pub fn Bar.sparkline<Msg>(mut b: Bar<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone) { b.sheet.samples(samples, .Sparkline { width, height }, tone) }
+
+/// Like [[Panel.bars]].
+pub fn Bar.bars<Msg>(mut b: Bar<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone) { b.sheet.samples(samples, .Bars { width, height }, tone) }
 
 /// Buttons of the tray in a bar. More would push everything else out of it.
 priv const MAX_TRAY: u64 = 8
@@ -219,7 +249,7 @@ pub fn Panel.focus_grab<Msg>(mut p: Panel<Msg>, enabled: bool) { p.sheet.options
 /// Text that continues on the next line where it doesn't fit.
 pub fn Panel.text<Msg, L: Labelled>(mut p: Panel<Msg>, text: L) {
     let l = Labelled.label(text)
-    p.sheet.add(Label { text: clean(l.text, true), tone: l.tone }, .Text)
+    p.sheet.add(Label { text: clean(l.text, true), ..l }, .Text)
 }
 
 /// Makes the popup or panel `width` logical pixels wide. Otherwise a popup is as wide as what is in it,
@@ -270,13 +300,55 @@ pub fn Panel.scroll<Msg>(mut p: Panel<Msg>, id: str, max_height: f32, body: |mut
     p.sheet.join(key, .Scroll { max_height }, .None, move inner.sheet)
 }
 
-/// A column container with per-widget style overrides (`pad`, `radius`, `bg`, `fg`, `animate_ms`).
+/// Widgets below each other that look as `style` says. `id` identifies them when others come and go.
 pub fn Panel.styled<Msg>(mut p: Panel<Msg>, id: str, style: Style, body: |mut Panel<Msg>| -> ()) {
     let key = p.sheet.named_key(id)
     let inner = Panel<Msg> { sheet: p.sheet.part(key) }
     body(mut inner)
-    p.sheet.join_styled(key, .Column, .None, .Some(style), move inner.sheet)
+    p.sheet.join_styled(key, .Column, .None, .Some(style.clone()), move inner.sheet)
 }
+
+/// Widgets in rows with these columns, from left to right. `[.Auto, .Fill]` puts names beside values.
+pub fn Panel.grid<Msg>(mut p: Panel<Msg>, columns: Vec<Track>, body: |mut Panel<Msg>| -> ()) {
+    let n = std.num.min(columns.len(), bolts.boundary.MAX_COLUMNS)
+    let auto: u32 = 0
+    for i in 0..n { if columns[i] is .Auto { auto = auto | 1u32 << i.to_u32() } }
+    p.part(.Grid { columns: n.to_u32(), auto }, body)
+}
+
+/// Widgets on top of each other, the last one in front. Each is in the middle.
+pub fn Panel.stack<Msg>(mut p: Panel<Msg>, body: |mut Panel<Msg>| -> ()) { p.part(.Stack, body) }
+
+priv fn Panel.part<Msg>(mut p: Panel<Msg>, kind: bolts.boundary.Kind, body: |mut Panel<Msg>| -> ()) {
+    let key = p.sheet.next_key()
+    let inner = Panel<Msg> { sheet: p.sheet.part(key) }
+    body(mut inner)
+    p.sheet.join(key, kind, .None, move inner.sheet)
+}
+
+/// Widgets that do something together when the user clicks them, or moves the pointer over them.
+/// Buttons in it still do what they do for `click`. `id` identifies it when others come and go.
+pub fn Panel.on<Msg>(mut p: Panel<Msg>, id: str, move on: On<Msg>, body: |mut Panel<Msg>| -> ()) {
+    let key = p.sheet.named_key(id)
+    let (click, reacts) = p.sheet.reacts(move on)
+    let inner = Panel<Msg> { sheet: p.sheet.part(key) }
+    body(mut inner)
+    p.sheet.join_on(key, .Column, click, move reacts, move inner.sheet)
+}
+
+/// A ring that is full when `share` is 1, `size` logical pixels wide and high.
+pub fn Panel.ring<Msg>(mut p: Panel<Msg>, share: f32, size: u32, tone: Tone) { p.sheet.ring(share, size, tone) }
+
+/// A bar as wide as the panel that is full when `share` is 1.
+pub fn Panel.progress<Msg>(mut p: Panel<Msg>, share: f32, tone: Tone) {
+    p.sheet.add(Label { tone }, .Progress { value: (bolts.boundary.share(share) * 10_000.0).to_u32(), max: 10_000, muted: false })
+}
+
+/// A line through `samples`, which are from 0 to 1. Of more than 64 it shows the last ones.
+pub fn Panel.sparkline<Msg>(mut p: Panel<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone) { p.sheet.samples(samples, .Sparkline { width, height }, tone) }
+
+/// A bar for each of `samples`, side by side. They are as for [[Panel.sparkline]].
+pub fn Panel.bars<Msg>(mut p: Panel<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone) { p.sheet.samples(samples, .Bars { width, height }, tone) }
 
 /// A live preview image box (`width` × `height` logical pixels). Shows `picture` when loaded
 /// (`picture.id != 0`), or a themed placeholder box when `picture.id == 0`.
@@ -505,7 +577,15 @@ struct Known {
     overlays: Vec<str> = []
     fields: Map<str, bolts.boundary.FieldState>
     focused_field: Option<str> = .None
+    /// How many widgets there are so far, on all surfaces.
+    widgets: u64 = 0
+    left_out: bool = false
 }
+
+/// Of all surfaces together. More only come from a loop that goes wrong.
+const MAX_WIDGETS: u64 = 10_000
+/// How deep containers can be in each other.
+const MAX_DEPTH: u32 = 24
 
 priv fn Known.empty() -> Known { Known { fields: Map.new() } }
 impl std.Default for Known { fn default() -> Known { Known.empty() } }
@@ -532,6 +612,8 @@ struct Sheet<Msg> {
     previews: Vec<PreviewRequest> = []
     /// Before the keys of its widgets.
     prefix: str = ""
+    /// How many containers it is in.
+    depth: u32 = 0
     /// How many widgets have such a key. Not the number of items, because workspaces come and go.
     places: u64 = 0
     items: Vec<bolts.boundary.Item> = []
@@ -585,21 +667,65 @@ priv fn Sheet.named_key<Msg>(s: Sheet<Msg>, id: str) -> str {
 fn Sheet.part<Msg>(mut s: Sheet<Msg>, key: str) -> Sheet<Msg> {
     let part = Sheet.new<Msg>(std.mem.take(mut s.known), s.id, s.output, s.side)
     part.prefix = "$key."
+    part.depth = s.depth + 1
     part.first = s.first + s.targets.len()
     part
 }
 
 fn Sheet.join<Msg>(mut s: Sheet<Msg>, key: str, kind: bolts.boundary.Kind, target: Option<u32>, move part: Sheet<Msg>) {
-    s.join_styled(key, kind, target, .None, move part)
+    s.join_item(bolts.boundary.Item { key: key.clone(), label: Label {}, kind, target }, move part)
 }
 
-priv fn Sheet.join_styled<Msg>(mut s: Sheet<Msg>, key: str, kind: bolts.boundary.Kind, target: Option<u32>, style: Option<Style>, move part: Sheet<Msg>) {
+priv fn Sheet.join_styled<Msg>(mut s: Sheet<Msg>, key: str, kind: bolts.boundary.Kind, target: Option<u32>, move style: Option<Style>, move part: Sheet<Msg>) {
+    s.join_item(bolts.boundary.Item { key: key.clone(), label: Label {}, kind, target, style }, move part)
+}
+
+priv fn Sheet.join_on<Msg>(mut s: Sheet<Msg>, key: str, kind: bolts.boundary.Kind, target: Option<u32>, move on: bolts.boundary.Reacts, move part: Sheet<Msg>) {
+    s.join_item(bolts.boundary.Item { key: key.clone(), label: Label {}, kind, target, on: .Some(on) }, move part)
+}
+
+priv fn Sheet.join_item<Msg>(mut s: Sheet<Msg>, move item: bolts.boundary.Item, move part: Sheet<Msg>) {
     let Sheet { known, items, targets, popups, previews, .. } = move part
     s.known = move known
     s.targets.append_move(move targets)
     s.popups.append_move(move popups)
     s.previews.append_move(move previews)
-    s.items.push(bolts.boundary.Item { key: key.clone(), label: Label {}, kind, target, items: move items, style })
+    item.items = move items
+    s.push(move item)
+}
+
+/// Every widget comes through here.
+priv fn Sheet.push<Msg>(mut s: Sheet<Msg>, move item: bolts.boundary.Item) {
+    s.known.widgets += 1
+    if item.style is .Some(style) { item.style = .Some(style.cleaned()) }
+    if s.known.widgets <= MAX_WIDGETS && s.depth <= MAX_DEPTH { s.items.push(move item) } else { s.known.left_out = true }
+}
+
+/// The numbers for what happens in [[Panel.on]]: that of a click, and the others.
+priv fn Sheet.reacts<Msg>(mut s: Sheet<Msg>, move on: On<Msg>) -> (Option<u32>, bolts.boundary.Reacts) {
+    let On { click, middle, right, double, enter, leave, tooltip } = move on
+    let click = s.reaction(move click)
+    (click, bolts.boundary.Reacts {
+        middle: s.reaction(move middle), right: s.reaction(move right), double: s.reaction(move double)
+        enter: s.reaction(move enter), leave: s.reaction(move leave), tooltip: clean(tooltip, true)
+    })
+}
+
+priv fn Sheet.reaction<Msg>(mut s: Sheet<Msg>, move r: Reaction<Msg>) -> Option<u32> {
+    match move r {
+        .Nothing => .None
+        .Run(action) => s.target(.Run(move action))
+        .Send(msg) => s.target(.Send(move msg))
+    }
+}
+
+priv fn Sheet.ring<Msg>(mut s: Sheet<Msg>, share: f32, size: u32, tone: Tone) { s.samples([share], .Ring { size }, tone) }
+
+priv fn Sheet.samples<Msg>(mut s: Sheet<Msg>, samples: Vec<f32>, kind: bolts.boundary.Kind, tone: Tone) {
+    let key = s.next_key()
+    // Without what isn't a number, because that is never equal to what was there before.
+    let last = [bolts.boundary.share(x) for x in samples[samples.len().saturating_sub(bolts.boundary.MAX_SAMPLES)..]]
+    s.push(bolts.boundary.Item { key, label: Label { tone }, kind, target: .None, samples: last })
 }
 
 /// Adds what a click does, and returns its number.
@@ -610,7 +736,8 @@ priv fn Sheet.target<Msg>(mut s: Sheet<Msg>, move target: bolts.boundary.Target<
 
 priv fn Sheet.put<Msg>(mut s: Sheet<Msg>, key: str, label: Label, kind: bolts.boundary.Kind, move target: Option<bolts.boundary.Target<Msg>>) {
     let place: Option<u32> = if move target is .Some(t) { s.target(move t) } else { .None }
-    s.items.push(bolts.boundary.Item { key: key.clone(), label: label.clone(), kind, target: place })
+    let style: Option<Style> = if label.style == (Style {}) { .None } else { .Some(label.style.clone()) }
+    s.push(bolts.boundary.Item { key: key.clone(), label: Label { tooltip: clean(label.tooltip, true), ..label.clone() }, kind, target: place, style })
 }
 
 fn Sheet.add<Msg>(mut s: Sheet<Msg>, label: Label, kind: bolts.boundary.Kind) {
@@ -642,7 +769,7 @@ priv fn Sheet.text_field<Msg>(mut s: Sheet<Msg>, id: str, placeholder: str, pass
     let field = s.known.fields.lookup(id) ?? bolts.boundary.FieldState {}
     let shown_text = field.display(bolts.boundary.FieldView { password, focused })
     let place = s.target(.TextField { id: id.clone(), password, submit: move submit })
-    s.items.push(bolts.boundary.Item {
+    s.push(bolts.boundary.Item {
         key: key.clone()
         label: Label { text: shown_text }
         kind: .TextField { password, focused }

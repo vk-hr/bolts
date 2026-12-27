@@ -1,0 +1,48 @@
+/// The small drawings: rings, bars and lines.
+namespace bolts.boundary
+
+/// How many values a line or bars can show. `ui` draws at most 256 strokes at once.
+pub const MAX_SAMPLES: u64 = 64
+/// The largest side of a drawing, in logical pixels.
+const MAX_SIDE: u32 = 2048
+
+/// A share from 0 to 1. What isn't a number counts as nothing.
+pub fn share(x: f32) -> f32 { if std.f32.is_finite(x) { std.f32.min(std.f32.max(x, 0.0), 1.0) } else { 0.0 } }
+
+priv fn stroke(width: f32, ink: ui.Color) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND } }
+
+/// A circle that fills up from the top, clockwise.
+fn paint_ring(mut c: ui.canvas.Ctx, side: f32, full: f32, ink: ui.Color, track: ui.Color) {
+    let width = std.f32.max(side / 10.0, 2.0)
+    let middle = ui.canvas.Pt.new(side / 2.0, side / 2.0)
+    let radius = (side - width) / 2.0
+    let (top, around) = (-std.f32.PI / 2.0, std.f32.PI * 2.0)
+    c.arc(middle, radius, top, top + around, stroke(width, track))
+    if full > 0.0 { c.arc(middle, radius, top, top + around * full, stroke(width, ink)) }
+}
+
+/// A line from the first sample to the last, over the whole width.
+fn paint_sparkline(mut c: ui.canvas.Ctx, size: ui.Size, samples: Vec<f32>, ink: ui.Color) {
+    let (line, n) = (stroke(1.5, ink), samples.len())
+    for i in 1..n { c.line(spot(size, samples, i - 1), spot(size, samples, i), line) }
+    if n == 1 { c.line(spot(size, samples, 0), ui.canvas.Pt.new(size.w - 1.0, spot(size, samples, 0).y), line) }
+}
+
+/// Where a sample is, with a pixel of room for the thickness of the line.
+priv fn spot(size: ui.Size, samples: Vec<f32>, i: u64) -> ui.canvas.Pt {
+    let step = if samples.len() > 1 { (size.w - 2.0) / (samples.len() - 1).to_f32() } else { 0.0 }
+    ui.canvas.Pt.new(1.0 + step * i.to_f32(), size.h - 1.0 - share(samples[i]) * (size.h - 2.0))
+}
+
+/// A bar for each sample, side by side, each on a track of the full height.
+fn paint_bars(mut c: ui.canvas.Ctx, size: ui.Size, samples: Vec<f32>, ink: ui.Color, track: ui.Color) {
+    let step = size.w / samples.len().to_f32()
+    let width = std.f32.max(step * 0.7, 1.0)
+    for i in 0..samples.len() {
+        let x = step * (i.to_f32() + 0.5)
+        let (low, high) = (ui.canvas.Pt.new(x, size.h), ui.canvas.Pt.new(x, 0.0))
+        c.line(low, high, ui.canvas.StrokeStyle { width, ink: track })
+        let full = share(samples[i])
+        if full > 0.0 { c.line(low, ui.canvas.Pt.new(x, size.h * (1.0 - full)), ui.canvas.StrokeStyle { width, ink }) }
+    }
+}

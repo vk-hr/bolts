@@ -162,18 +162,20 @@ priv fn toasts(mut l: Library, move s: bolts.State, fonts: bolts.gfx.Fonts) need
 }
 
 /// Draws a frame with the software driver. `icon` becomes a red picture with a clear corner.
-priv fn look(name: str, f: Frame, size: bolts.gfx.Size, icon: Option<u32>) -> bool needs { DriverEnv, bolts.gfx.Native, std.sys.Env, std.sys.Fs } fails { bolts.gfx.Error, std.sys.IoError, image.Error } {
+fn look(name: str, f: Frame, size: bolts.gfx.Size, icon: Option<u32>, scale: bolts.gfx.Scale = NORMAL, faces: Vec<bolts.boundary.Face> = []) -> bool needs { DriverEnv, bolts.gfx.Native, std.sys.Env, std.sys.Fs } fails { bolts.gfx.Error, std.sys.IoError, image.Error } {
     if std.sys.Env.var("BOLTS_TEST_DRIVER") is .Some(path) { let _ = DriverEnv.setenv(b"VK_DRIVER_FILES\0", "$path\0", 1) }
-    let r = bolts.gfx.Renderer.open(.Offscreen, size, NORMAL, true)?
+    let r = bolts.gfx.Renderer.open(.Offscreen, size, scale, true)?
     defer r.close()
     let _ = r.use_font(bolts.boundary.THEME_FACE, std.sys.Env.var("BOLTS_TEST_FONT") ?? "", ui.FACE_REGULAR)
+    for x in faces { assert r.use_font(x.face, x.name, x.weight) }
     if icon is .Some(raw) { r.put_image(ui.ImageId { raw }, bolts.gfx.Size { width: 2, height: 2 }, [0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255])? }
     r.draw(f.buffers, f.text)?
-    let px: Vec<u8> = [0 for _ in 0..size.width.to_u64() * size.height.to_u64() * 4]
+    let pixels = size.at(scale)
+    let px: Vec<u8> = [0 for _ in 0..pixels.width.to_u64() * pixels.height.to_u64() * 4]
     r.read_pixels(mut px)?
     // From blue, green, red. Colors stay multiplied by alpha.
     for i in 0..px.len() / 4 { let blue = px[i * 4]; px[i * 4] = px[i * 4 + 2]; px[i * 4 + 2] = blue }
-    let got = image.Image { w: size.width, h: size.height, pixels: move px }
+    let got = image.Image { w: pixels.width, h: pixels.height, pixels: move px }
     let stored = "pkg/bolts/library/images/$name.png"
     if std.sys.Fs.exists(stored)? {
         let want = image.decode(std.sys.Fs.read(stored)?, image.Caps.default())?

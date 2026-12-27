@@ -181,7 +181,7 @@ Match Quickshell's depth across compositors, system services, and `bolts.io`.
 
 Close remaining UI expressiveness, multi-instance, and login greeter gaps.
 
-- [ ] Richer UI primitives: `grid` and `stack` (overlay) layout containers, `clip` (rounded clipping container), explicit sizing/margins/alignment, per-widget interaction handlers (hover state, middle/right click, double-click, tooltips), per-widget font family/weight, and lightweight vector/canvas primitives (progress rings, bar/sparkline meters for audio visualizers and system stats)
+- [x] Richer UI primitives: `grid` and `stack` (overlay) layout containers, `clip` (rounded clipping container), explicit sizing/margins/alignment, per-widget interaction handlers (hover state, middle/right click, double-click, tooltips), per-widget font family/weight, and lightweight vector/canvas primitives (progress rings, bar/sparkline meters for audio visualizers and system stats)
 - [x] Multi-instance shells: named concurrent shell instances (`bolts run --name <id>`, `bolts ctl --name <id> ...`, per-instance `ctl-<name>.sock` with `0600` + `SO_PEERCRED`)
 - [x] Standalone `bolts greeter` mode backed by `pkg/greetd` (isolated from `bolts.host`, sharing the same fail-safe boundary principles as `bolts lock`)
 
