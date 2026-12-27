@@ -393,13 +393,14 @@ b.popup("net", if s.network.active.is_empty() { "Offline" } else { bolts.short(s
     for c in s.network.saved {
         if c.kind == .Vpn { p.button(bolts.short(c.name, 30), .ConnectSaved { uuid: c.uuid.clone() }) }
     }
-    p.text_field("hotspot", "Password for a hotspot", true)
-    p.button("Start hotspot", .StartHotspot { ssid: "Mine", password: .Some(p.field_text("hotspot")) })
+    if s.network.error is .Some(e) { p.text(e, .Urgent) }
+    // Enter starts it. An empty field means the saved password.
+    p.password_field("hotspot", "Password for a hotspot", .StartHotspot { ssid: "Mine" })
     p.button("Stop hotspot", .StopHotspot)
 }
 ```
 
-A hotspot uses WPA2, and its password has 8 to 63 letters, digits and signs of ASCII. NetworkManager saves it, so later `.StartHotspot { ssid: "Mine" }` is enough. Another password or band changes the saved one. Bolts never starts a hotspot without a password, not even a saved one. It never reads a password that NetworkManager has. If a hotspot or a saved connection doesn't start, nothing says why yet: look at `journalctl -u NetworkManager`.
+A hotspot uses WPA2, and its password has 8 to 63 letters, digits and signs of ASCII. NetworkManager saves it, so later `.StartHotspot { ssid: "Mine" }` is enough. Another password or band changes the saved one. Bolts never starts a hotspot without a password, not even a saved one. It never reads a password that NetworkManager has. If a hotspot or a saved connection can't be started, `s.network.error` says why, until something else is. One that starts and fails later isn't there: look at `journalctl -u NetworkManager`.
 
 ## Actions
 

@@ -479,6 +479,11 @@ priv fn Config.submit_field<My, Msg>(mut c: Config<My, Msg>, fid: str, action: b
             c.clear_field(fid)
             .ConnectWifi { ssid: ssid.clone(), password: .Some(text) }
         }
+        .StartHotspot { ssid, band, .. } => {
+            c.clear_field(fid)
+            // Without a text, the saved password counts.
+            .StartHotspot { ssid: ssid.clone(), password: if text == "" { .None } else { .Some(text) }, band }
+        }
         .RespondBluetooth { accept, .. } => {
             c.clear_field(fid)
             .RespondBluetooth { accept, text }

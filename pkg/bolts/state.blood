@@ -425,6 +425,8 @@ pub struct Network {
     pub wired: Vec<WiredDevice> = []
     /// Every saved connection, also those that aren't in reach.
     pub saved: Vec<SavedNet> = []
+    /// Why the last hotspot or saved connection wasn't started, until something else is.
+    pub error: Option<str> = .None
 }
 
 /// The radio band of a hotspot.

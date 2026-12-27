@@ -53,6 +53,7 @@ pub struct Network {
     priv pending: Vec<PendingNetCall> = []
     priv scanning_until: Option<u64> = .None
     priv prompt: Option<bolts.WifiPrompt> = .None
+    priv error: Option<str> = .None
     priv shown: bolts.Network = bolts.Network {}
 }
 
@@ -63,6 +64,8 @@ priv enum NetCallKind {
     Connect { ssid: str, secured: bool }
     /// Starts the hotspot once its settings are saved.
     SaveHotspot { path: str, device: str }
+    /// Starts a hotspot or a saved connection.
+    Start
     Other
 }
 
@@ -162,13 +165,18 @@ pub fn Network.act(mut n: Network, mut bus: dbus.Connection, action: bolts.Actio
             n.deactivate(mut bus, path, now)
             false
         }
-        .ConnectWifi { ssid, password } => n.connect_wifi(mut bus, ssid, password, now)
+        .ConnectWifi { ssid, password } => {
+            n.error = .None
+            let changed = n.connect_wifi(mut bus, ssid, password, now)
+            n.update_shown() || changed
+        }
         .ConnectSaved { uuid } => {
             // An open hotspot is one that everyone can join, and Bolts never starts that.
             let path = n.saved.find({ c => c.uuid == uuid && (c.hotspot is .None || c.protected) }) ?? { return false }
+            n.error = .None
             // NetworkManager finds the device.
-            n.activate(mut bus, path, "/", "/", .Other, now)
-            false
+            n.activate(mut bus, path, "/", "/", .Start, now)
+            n.update_shown()
         }
         .ForgetSaved { uuid } => {
             let path = n.saved.find({ c => c.uuid == uuid }) ?? { return false }
@@ -176,8 +184,8 @@ pub fn Network.act(mut n: Network, mut bus: dbus.Connection, action: bolts.Actio
             false
         }
         .StartHotspot { ssid, password, band } => {
-            n.start_hotspot(mut bus, ssid, password, band, now)
-            false
+            n.error = n.start_hotspot(mut bus, ssid, password, band, now)
+            n.update_shown()
         }
         .StopHotspot => {
             for a in n.shown.active.clone() { if a.hotspot { n.deactivate(mut bus, a.id, now) } }
@@ -285,24 +293,26 @@ priv fn Network.connect_wifi(mut n: Network, mut bus: dbus.Connection, ssid: str
     n.update_shown()
 }
 
-/// Never starts one that is open: a password is there, or the saved one has it.
-priv fn Network.start_hotspot(mut n: Network, mut bus: dbus.Connection, ssid: str, password: Option<str>, band: Option<bolts.WifiBand>, now: u64) {
-    if ssid.is_empty() || ssid.len() > 32 { return }
-    if password is .Some(p) && !is_passphrase(p) { return }
-    let .Some(device) = n.hotspot_device(band) else { return }
+/// Never starts one that is open: a password is there, or the saved one has it. Returns why it can't start.
+priv fn Network.start_hotspot(mut n: Network, mut bus: dbus.Connection, ssid: str, password: Option<str>, band: Option<bolts.WifiBand>, now: u64) -> Option<str> {
+    if ssid.is_empty() || ssid.len() > 32 { return .Some("The name of a hotspot has 1 to 32 bytes") }
+    if password is .Some(p) && !is_passphrase(p) { return .Some("The password of a hotspot has 8 to 63 letters, digits and signs") }
+    let .Some(device) = n.hotspot_device(band) else { return .Some("No Wi-Fi device here can be this hotspot") }
     let name = plain_name(ssid)
     let saved = n.saved.find({ c => c.hotspot.is_some() && c.ssid == name && (c.protected || password.is_some()) })
     let .Some(path) = saved else {
         if password is .Some(p) {
-            let _ = n.call(mut bus, NM_PATH, NM, "AddAndActivateConnection", [hotspot_settings(ssid, p, band), .Path(device), .Path("/")], .Other, now)
+            let _ = n.call(mut bus, NM_PATH, NM, "AddAndActivateConnection", [hotspot_settings(ssid, p, band), .Path(device), .Path("/")], .Start, now)
+            return .None
         }
-        return
+        return .Some("A new hotspot needs a password")
     }
-    if password is .None && band is .None { n.activate(mut bus, path, device, "/", .Other, now); return }
-    let .Some(old) = n.saved.known.get_view(path) else { return }
+    if password is .None && band is .None { n.activate(mut bus, path, device, "/", .Start, now); return .None }
+    let .Some(old) = n.saved.known.get_view(path) else { return .None }
     let settings = changed_hotspot(old.hotspot ?? dbus.dict([]), password, band)
     // 1 is to write it to disk.
     let _ = n.call(mut bus, path, NM_SAVED_CONN, "Update2", [settings, .Uint32(1), dbus.dict([])], .SaveHotspot { path: path.clone(), device }, now)
+    .None
 }
 
 /// A radio that can be an access point with WPA2, if possible one that isn't in use.
@@ -333,25 +343,32 @@ priv fn Network.handle_reply(mut n: Network, mut bus: dbus.Connection, at: u64, 
         }
         .Connect { ssid, secured } => {
             if result is .Err(f) && secured {
-                let msg = plain_line(if f.message == "" { f.name.clone() } else { f.message.clone() })
-                n.prompt = .Some(bolts.WifiPrompt { ssid, error: .Some(msg) })
+                n.prompt = .Some(bolts.WifiPrompt { ssid, error: .Some(reason(f)) })
                 return true
             }
             false
         }
         .SaveHotspot { path, device } => {
-            if result is .Ok(_) { n.activate(mut bus, path, device, "/", .Other, now) }
+            if result is .Err(f) { n.error = .Some(reason(f)); return true }
+            n.activate(mut bus, path, device, "/", .Start, now)
+            false
+        }
+        .Start => {
+            if result is .Err(f) { n.error = .Some(reason(f)); return true }
             false
         }
         .Other => false
     }
 }
 
+priv fn reason(f: dbus.Failure) -> str { plain_line(if f.message == "" { f.name.clone() } else { f.message.clone() }) }
+
 /// Forgets everything about the NetworkManager that was there.
 priv fn Network.reset(mut n: Network, mut bus: dbus.Connection) {
     n.objects = NmObjects.new()
     n.saved = SavedConns.new()
     n.prompt = .None
+    n.error = .None
     n.scanning_until = .None
     for p in n.pending { bus.forget(p.serial) }
     n.pending = []
@@ -425,7 +442,7 @@ priv fn Network.read_state(n: Network) -> bolts.Network {
     bolts.Network {
         enabled: n.manager.get("NetworkingEnabled") is .Some(v) && v.bool() == .Some(true)
         wifi_enabled: n.manager.get("WirelessEnabled") is .Some(v) && v.bool() == .Some(true)
-        scanning: n.scanning_until.is_some(), active, wifi: n.read_wifi(mut used), prompt: n.prompt.clone(), wired, saved: n.saved.shown.clone()
+        scanning: n.scanning_until.is_some(), active, wifi: n.read_wifi(mut used), prompt: n.prompt.clone(), wired, saved: n.saved.shown.clone(), error: n.error.clone()
     }
 }
 

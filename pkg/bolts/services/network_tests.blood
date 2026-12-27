@@ -52,6 +52,8 @@ struct FakeNm {
     calls: Vec<FakeCall> = []
     /// If set, AddAndActivateConnection returns this error.
     fail_add_and_activate: Option<str> = .None
+    /// The same for ActivateConnection.
+    fail_activate: Option<str> = .None
     /// If true, RequestScan does not reply (to test timeouts).
     hang_scan: bool = false
     /// The most calls that waited for an answer at once.
@@ -152,7 +154,8 @@ priv fn FakeNm.answer(mut f: FakeNm, m: dbus.Message) fails { dbus.Invalid } {
         }
         "ActivateConnection" => {
             f.calls.push(FakeCall { path: m.path.clone(), interface: m.interface.clone(), member: m.member.clone(), body: m.body.clone() })
-            body.push(.Path("/org/freedesktop/NetworkManager/ActiveConnection/88"))
+            if f.fail_activate is .Some(msg) { err = .Some(("org.freedesktop.NetworkManager.UnknownConnection", msg.clone())) }
+            else { body.push(.Path("/org/freedesktop/NetworkManager/ActiveConnection/88")) }
         }
         _ => {
             f.calls.push(FakeCall { path: m.path.clone(), interface: m.interface.clone(), member: m.member.clone(), body: m.body.clone() })
@@ -521,6 +524,12 @@ test "a hotspot always has a password" {
     let _ = run(mut f, mut n, 0)?
     assert f.called() == []
 
+    // It says why.
+    let _ = n.act(mut f.bus, .StartHotspot { ssid: "New" }, 0)
+    assert shown(n).error == .Some("A new hotspot needs a password")
+    assert n.act(mut f.bus, .StartHotspot { ssid: "New", password: .Some("seven77") }, 0)
+    assert shown(n).error is .Some(e) && e.contains("8 to 63") && !e.contains("seven77")
+
     // A new one.
     let _ = n.act(mut f.bus, .StartHotspot { ssid: "New", password: .Some("correct horse"), band: .Some(.Ghz5) }, 0)
     assert !std.json.encode(shown(n)).contains("correct horse")
@@ -536,8 +545,21 @@ test "a hotspot always has a password" {
     assert security.get("psk") is .Some(v) && v.str() == .Some("correct horse")
     assert made.get("ipv4") is .Some(ip) && ip.get("method") is .Some(v) && v.str() == .Some("shared")
 
+    assert shown(n).error is .None
+
+    // NetworkManager refuses, for a hotspot and for a saved connection, until something else starts.
+    f.fail_activate = .Some("No\nway")
+    for refused in [bolts.Action.StartHotspot { ssid: "Mine" }, .ConnectSaved { uuid: "client" }] {
+        let _ = n.act(mut f.bus, refused, 0)
+        assert shown(n).error is .None
+        assert run(mut f, mut n, 0)? && shown(n).error == .Some("No way")
+        let _ = f.called()
+    }
+    f.fail_activate = .None
+
     // The saved one, with its own password.
     let _ = n.act(mut f.bus, .StartHotspot { ssid: "Mine" }, 0)
+    assert shown(n).error is .None
     let _ = run(mut f, mut n, 0)?
     assert f.calls[0].body == [.Path("/saved/mine"), .Path("/dev/wlan1"), .Path("/")] && f.called() == ["ActivateConnection"]
     // On another band, without touching the password.
