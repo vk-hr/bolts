@@ -333,7 +333,7 @@ priv fn check(config: str, name: str) -> u8 needs {
     1
 }
 
-priv const SETTINGS: str = "# See docs/config.md in Bolts' sources.
+const SETTINGS: str = "# See docs/config.md in Bolts' sources.
 
 [theme]
 # scheme = \"colors.toml\"    # any Base16 scheme, with a path that starts at this folder
@@ -350,16 +350,30 @@ font_size = 14
 # polkit_agent = true
 # Bolts tracks clipboard text history in memory via ext_data_control_v1.
 # clipboard_history = true
+# Measures how loud the default output and input are, all the time.
+# audio_peaks = true
 
 [lock]
 # background = \"/path/to/wallpaper.png\"
 # pam_service = \"bolts\"
+# avatar = \"me.png\"
+# show_battery = true
+# show_media = true
+# media_controls = true       # anyone at the locked screen can pause and skip
+# images = { logo = \"logo.png\" }    # for a lock screen of your own
 
 [idle]
 # dim_seconds = 120
 # lock_seconds = 300
 # lock_on_sleep = true
 # lock_on_lid = false
+
+# The login screen, `bolts greeter`. It reads /etc/bolts/settings.toml, not this file.
+[greeter]
+# background = \"login.png\"
+# default_user = \"ada\"
+# default_session = \"niri\"
+# sessions_dir = \"/etc/sessions\"
 "
 
 /// Writes an example. It never changes what is there.
