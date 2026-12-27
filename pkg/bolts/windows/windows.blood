@@ -947,7 +947,7 @@ priv fn Windows.open_window(mut w: Windows, key: u64, global: u32, wanted: Surfa
     let output = w.screens[s].output
     let surface = w.globals.compositor.create_surface(mut w.conn)?
     let role = match wanted.place {
-        .Popup { parent, .. } => w.open_popup(surface, parent, wanted.place)? ?? { surface.destroy(mut w.conn)?; return }
+        .Popup { parent, .. } => w.open_popup(surface, parent, wanted)? ?? { surface.destroy(mut w.conn)?; return }
         .Window { title, .. } => {
             let xdg = w.globals.popups.get_xdg_surface(mut w.conn, surface)?
             let toplevel = xdg.get_toplevel(mut w.conn)?
@@ -1184,12 +1184,12 @@ priv fn layer_interactivity(mode: KeyboardInteractivity, version: u32) -> waylan
 }
 
 /// Makes `surface` a popup, or returns `None` if its parent has gone.
-priv fn Windows.open_popup(mut w: Windows, surface: wayland.protocols.WlSurface, parent: str, place: Place) -> Option<Role> fails { wayland.Error } {
+priv fn Windows.open_popup(mut w: Windows, surface: wayland.protocols.WlSurface, parent: str, wanted: Surface) -> Option<Role> fails { wayland.Error } {
     let .Some(s) = w.plan.shown.find_index({ s => s.surface.id == parent && !s.closed }) else { return .None }
     let on = w.plan.shown[s].key
     let .Some(i) = w.windows.find_index({ x => x.key == on }) else { return .None }
     let under = w.windows[i].role
-    let positioner = w.position(place)?
+    let positioner = w.position(wanted.place)?
     let xdg = w.globals.popups.get_xdg_surface(mut w.conn, surface)?
     let parent_xdg: Option<wayland.protocols.XdgSurface> = match under {
         .Popup { xdg: outer, .. } | .Toplevel { xdg: outer, .. } => .Some(outer)
@@ -1198,8 +1198,9 @@ priv fn Windows.open_popup(mut w: Windows, surface: wayland.protocols.WlSurface,
     let popup = xdg.get_popup(mut w.conn, parent_xdg, positioner)?
     if under is .Layer { layer } { layer.get_popup(mut w.conn, popup)? }
     positioner.destroy(mut w.conn)?
-    // A popup may only take the grab from one that has it.
-    let grabs = !(under is .Popup { grabs: false, .. }) && !w.grab_covers(w.root_of(on))
+    // A popup may only take the grab from one that has it. One that can't be clicked, such as a tooltip,
+    // would take the keyboard from its menu.
+    let grabs = !wanted.pass_through && !(under is .Popup { grabs: false, .. }) && !w.grab_covers(w.root_of(on))
     if grabs && w.pressed is .Some(serial) { popup.grab(mut w.conn, w.globals.seat, serial)? } else { grabs = false }
     .Some(.Popup { xdg, popup, size: bolts.gfx.Size { width: 0, height: 0 }, grabs })
 }
