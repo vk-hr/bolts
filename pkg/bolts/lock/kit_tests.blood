@@ -1,0 +1,712 @@
+/// Tests for what a custom lock screen can say to the lock screen: every limit at its edge, damaged
+/// and random answers, the time the worst answer takes, and what happens to a real `lock.blood` that
+/// asks for too much.
+namespace bolts.lock
+
+priv const RED: bolts.settings.Color = bolts.settings.Color { red: 255, green: 0, blue: 0 }
+priv const AREA: kit.LockRect = kit.LockRect { x: 1.0, y: 2.0, w: 30.0, h: 40.0 }
+/// Just past a limit.
+priv const TINY: f32 = 0.001
+
+priv fn read_back(out: kit.LockOutput) -> Option<kit.LockOutput> {
+    kit.decode_output(std.bytes.of_str(std.json.encode(out)))
+}
+
+/// Whether the lock screen takes a frame with just these commands.
+priv fn takes(cmds: [kit.Cmd]) -> bool {
+    read_back(kit.LockOutput { cmds: cmds.to_vec() }).is_some()
+}
+
+priv fn takes_zone(zone: kit.MediaZone) -> bool {
+    read_back(kit.LockOutput { zones: [zone.clone()] }).is_some()
+}
+
+priv fn takes_json(json: str) -> bool {
+    kit.decode_output(std.bytes.of_str(json)).is_some()
+}
+
+priv fn rect(x: f32, y: f32, w: f32, h: f32, radius: f32 = 0.0) -> kit.Cmd {
+    .Rect { x, y, w, h, radius, r: 1, g: 2, b: 3, a: 4 }
+}
+
+priv fn text(content: str, size: f32 = 14.0) -> kit.Cmd {
+    .Text { x: 0.0, y: 0.0, w: 10.0, h: 10.0, size, text: content.clone(), r: 1, g: 2, b: 3, a: 4 }
+}
+
+priv fn styled(radius: f32, border_w: f32, blur: f32, dy: f32, alpha: f32) -> kit.Cmd {
+    .Box {
+        x: 0.0, y: 0.0, w: 10.0, h: 10.0, radius, r: 1, g: 2, b: 3, a: 4, border_w, br: 5, bg: 6, bb: 7, ba: 8
+        shadow_blur: blur, shadow_dy: dy, shadow_alpha: alpha
+    }
+}
+
+priv fn image(slot: u32) -> kit.Cmd { .Image { x: 0.0, y: 0.0, w: 10.0, h: 10.0, slot } }
+
+priv fn icon() -> kit.Cmd { .Icon { x: 0.0, y: 0.0, w: 10.0, h: 10.0, icon: .Lock, r: 1, g: 2, b: 3, a: 4 } }
+
+priv fn clip() -> kit.Cmd { .PushClip { x: 0.0, y: 0.0, w: 10.0, h: 10.0, radius: 2.0 } }
+
+priv fn zone(player_id: str) -> kit.MediaZone {
+    kit.MediaZone { x: 0.0, y: 0.0, w: 10.0, h: 10.0, player_id: player_id.clone(), action: .Next }
+}
+
+/// One of everything, drawn with the helpers that a user has.
+priv fn full_view() -> kit.LockView {
+    let v = kit.LockView.new()
+    v.fill(1, 2, 3, 4)
+    v.rect(1.5, -2.25, 3.0, 4.0, 5.0, 6, 7, 8, 9)
+    v.text(1.0, 2.0, 3.0, 4.0, 14.0, "12:34", 6, 7, 8, 9)
+    v.box_styled(AREA, kit.BoxStyle { fill: RED, radius: 8.0, border_width: 1.5, shadow_blur: 24.0, shadow_dy: -8.0, shadow_alpha: 0.45 })
+    v.text_styled(AREA, "ünï \"quoted\" \\ \n 🔒", kit.TextStyle { size: 20.0, color: RED, align: .Right, weight: .Mono })
+    v.push_clip(AREA, 4.0)
+    v.image(AREA, 3, .Contain, 6.0, 128)
+    v.icon(AREA, .BatteryCharging, RED)
+    v.pop_clip()
+    v.media_zone(AREA, ":1.42", .PlayPause)
+    v
+}
+
+test "LockRect cuts a screen into parts that add up" {
+    let state = kit.LockState { user: "", clock_hm: "", entered_dots: 0, width: 1920, height: 1080, theme: bolts.settings.Theme.default() }
+    let r = kit.LockRect.screen(state)
+    assert r == kit.LockRect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }
+    assert r.inset(10.0) == kit.LockRect { x: 10.0, y: 10.0, w: 1900.0, h: 1060.0 }
+    assert r.inset_xy(10.0, 20.0) == kit.LockRect { x: 10.0, y: 20.0, w: 1900.0, h: 1040.0 }
+    assert r.center(400.0, 200.0) == kit.LockRect { x: 760.0, y: 440.0, w: 400.0, h: 200.0 }
+
+    let (top, below) = r.split_top(80.0)
+    assert top == kit.LockRect { x: 0.0, y: 0.0, w: 1920.0, h: 80.0 }
+    assert below == kit.LockRect { x: 0.0, y: 80.0, w: 1920.0, h: 1000.0 }
+    let (bottom, above) = r.split_bottom(80.0)
+    assert bottom == kit.LockRect { x: 0.0, y: 1000.0, w: 1920.0, h: 80.0 }
+    assert above == kit.LockRect { x: 0.0, y: 0.0, w: 1920.0, h: 1000.0 }
+    let (left, right_of) = below.split_left(20.0)
+    assert left == kit.LockRect { x: 0.0, y: 80.0, w: 20.0, h: 1000.0 }
+    assert right_of == kit.LockRect { x: 20.0, y: 80.0, w: 1900.0, h: 1000.0 }
+    let (right, left_of) = below.split_right(20.0)
+    assert right == kit.LockRect { x: 1900.0, y: 80.0, w: 20.0, h: 1000.0 }
+    assert left_of == kit.LockRect { x: 0.0, y: 80.0, w: 1900.0, h: 1000.0 }
+}
+
+test "LockRect never returns a negative size or NaN" {
+    let r = kit.LockRect { x: 5.0, y: 5.0, w: 100.0, h: 50.0 }
+    for by in [-10.0f32, 0.0, 60.0, 1.0e30, std.f32.INFINITY, std.f32.NAN] {
+        let (a, b) = r.split_top(by)
+        let (c, d) = r.split_bottom(by)
+        let (e, f) = r.split_left(by)
+        let (g, h) = r.split_right(by)
+        for part in [a, b, c, d, e, f, g, h, r.inset(by), r.center(by, by)] {
+            // It also stays inside `r`.
+            assert part.w >= 0.0 && part.h >= 0.0
+            assert part.x >= r.x && part.y >= r.y
+            assert part.x + part.w <= r.x + r.w && part.y + part.h <= r.y + r.h
+        }
+    }
+}
+
+test "everything a view can draw arrives unchanged" {
+    let v = full_view()
+    let out = kit.decode_output(std.bytes.of_str(v.encode_output())) ?? kit.LockOutput {}
+    assert out.cmds == v.cmds
+    assert out.zones == v.zones
+    assert out.cmds.len() == 9 && out.zones.len() == 1
+    assert kit.LockView.new().encode_output() == std.json.encode(kit.LockOutput {})
+}
+
+test "every icon, action, fit, alignment and weight arrives unchanged" {
+    for i in [
+        kit.LockIcon.Lock, .Play, .Pause, .Next, .Previous, .Music, .Battery, .BatteryCharging, .BatteryLow, .Keyboard
+        .User, .Warning
+    ] {
+        let v = kit.LockView.new()
+        v.icon(AREA, i, RED)
+        assert (kit.decode_output(std.bytes.of_str(v.encode_output())) ?? kit.LockOutput {}).cmds == v.cmds
+    }
+    for action in [kit.MediaAction.PlayPause, .Next, .Previous] {
+        let v = kit.LockView.new()
+        v.media_zone(AREA, "p", action)
+        assert (kit.decode_output(std.bytes.of_str(v.encode_output())) ?? kit.LockOutput {}).zones == v.zones
+    }
+    for fit in [kit.ImageFit.Fill, .Contain, .Cover] {
+        let v = kit.LockView.new()
+        v.image(AREA, 1, fit)
+        assert (kit.decode_output(std.bytes.of_str(v.encode_output())) ?? kit.LockOutput {}).cmds == v.cmds
+    }
+    for align in [kit.TextAlign.Left, .Center, .Right] {
+        for weight in [kit.TextWeight.Regular, .Bold, .Mono] {
+            let v = kit.LockView.new()
+            v.text_styled(AREA, "x", kit.TextStyle { size: 12.0, color: RED, align, weight })
+            assert (kit.decode_output(std.bytes.of_str(v.encode_output())) ?? kit.LockOutput {}).cmds == v.cmds
+        }
+    }
+}
+
+test "limit: 512 commands" {
+    let v = kit.LockView.new()
+    for _ in 0..kit.MAX_COMMANDS { v.fill(0, 0, 0, 0) }
+    assert !v.overflowed && takes(v.cmds)
+    // One more is not dropped in silence: the whole answer becomes invalid.
+    v.fill(0, 0, 0, 0)
+    assert v.overflowed && v.cmds.len() == kit.MAX_COMMANDS
+    assert !takes_json(v.encode_output())
+    // And the lock screen counts for itself.
+    v.cmds.push(.Fill { r: 0, g: 0, b: 0, a: 0 })
+    assert !takes(v.cmds)
+    assert kit.decode_cmds(std.bytes.of_str(v.encode())) is .None
+}
+
+test "limit: 32 images, 64 icons and 64 clips" {
+    assert takes([image(1) for _ in 0..32]) && !takes([image(1) for _ in 0..33])
+    assert takes([icon() for _ in 0..64]) && !takes([icon() for _ in 0..65])
+    let clips: Vec<kit.Cmd> = []
+    for _ in 0..64 {
+        clips.push(clip())
+        clips.push(.PopClip)
+    }
+    assert takes(clips)
+    clips.push(clip())
+    clips.push(.PopClip)
+    assert !takes(clips)
+}
+
+test "limit: clips are balanced and at most 8 deep" {
+    assert nested_clips_ok(1) && nested_clips_ok(8) && !nested_clips_ok(9)
+    assert !takes([clip()])
+    assert !takes([.PopClip])
+    assert !takes([.PopClip, clip()])
+    assert !takes([clip(), .PopClip, .PopClip])
+    assert !takes([clip(), clip(), .PopClip])
+}
+
+priv fn nested_clips_ok(depth: u64) -> bool {
+    let cmds: Vec<kit.Cmd> = [clip() for _ in 0..depth]
+    for _ in 0..depth { cmds.push(.PopClip) }
+    takes(cmds)
+}
+
+test "limit: image slots 1 to 64" {
+    assert !takes([image(0)])
+    assert takes([image(1)]) && takes([image(64)])
+    assert !takes([image(65)]) && !takes([image(std.u32.MAX)])
+}
+
+test "limit: 16 media zones" {
+    let v = kit.LockView.new()
+    for _ in 0..16 { v.media_zone(AREA, "p", .Next) }
+    assert takes_json(v.encode_output())
+    v.media_zone(AREA, "p", .Next)
+    assert v.overflowed && v.zones.len() == 16
+    assert !takes_json(v.encode_output())
+    assert read_back(kit.LockOutput { zones: [zone("p") for _ in 0..17] }) is .None
+}
+
+test "limit: player ids are 1 to 128 bytes without control characters" {
+    assert !takes_zone(zone(""))
+    assert takes_zone(zone(std.text.repeat("a", 128))) && !takes_zone(zone(std.text.repeat("a", 129)))
+    assert takes_zone(zone(std.text.repeat("é", 64))) && !takes_zone(zone(std.text.repeat("é", 65)))
+    assert takes_zone(zone("org.mpris.MediaPlayer2.vlc ~"))
+    for bad in ["\0", "a\nb", "\x1b[2J", "\x1f", "\x7f", "\u{80}", "\u{9f}"] { assert !takes_zone(zone(bad)) }
+}
+
+test "limit: 256 bytes per text and 8192 in all" {
+    assert takes([text("")])
+    assert takes([text(std.text.repeat("a", 256))]) && !takes([text(std.text.repeat("a", 257))])
+    assert takes([text(std.text.repeat("é", 128))]) && !takes([text(std.text.repeat("é", 129))])
+    let cmds: Vec<kit.Cmd> = [text(std.text.repeat("a", 256)) for _ in 0..32]
+    assert takes(cmds)
+    cmds.push(text("a"))
+    assert !takes(cmds)
+}
+
+test "limit: font sizes 6 to 256" {
+    assert takes([text("a", 6.0)]) && takes([text("a", 256.0)])
+    assert !takes([text("a", 6.0 - TINY)]) && !takes([text("a", 256.1)])
+}
+
+test "limit: coordinates and sizes up to 16384" {
+    let m = kit.MAX_COORD
+    let over = m + 1.0
+    let nan = std.f32.NAN
+    let inf = std.f32.INFINITY
+    // Good and bad (x, y, w, h), for all that has a place.
+    for (x, y, w, h) in [(m, m, m, m), (-m, -m, TINY, TINY)] {
+        assert takes([rect(x, y, w, h)])
+        assert places(x, y, w, h) == [true, true, true, true, true, true, true]
+    }
+    for (x, y, w, h) in [
+        (over, 0.0f32, 1.0f32, 1.0f32), (-over, 0.0, 1.0, 1.0), (0.0, over, 1.0, 1.0), (0.0, -over, 1.0, 1.0), (0.0, 0.0, over, 1.0)
+        (0.0, 0.0, 1.0, over), (0.0, 0.0, -TINY, 1.0), (0.0, 0.0, 1.0, -TINY), (nan, 0.0, 1.0, 1.0), (0.0, nan, 1.0, 1.0)
+        (0.0, 0.0, nan, 1.0), (0.0, 0.0, 1.0, nan), (inf, 0.0, 1.0, 1.0), (0.0, -inf, 1.0, 1.0), (0.0, 0.0, inf, 1.0)
+        (0.0, 0.0, 1.0, inf)
+    ] {
+        assert places(x, y, w, h) == [false, false, false, false, false, false, false]
+    }
+}
+
+/// Which of the things with a place are taken there: rectangle, text, box, image, icon, clip, zone.
+priv fn places(x: f32, y: f32, w: f32, h: f32) -> Vec<bool> {
+    let at = kit.LockRect { x, y, w, h }
+    let of: Vec<kit.LockView> = [kit.LockView.new() for _ in 0..7]
+    of[0].rect(x, y, w, h, 0.0, 0, 0, 0, 0)
+    of[1].text(x, y, w, h, 12.0, "a", 0, 0, 0, 0)
+    of[2].box_styled(at, kit.BoxStyle { fill: RED })
+    of[3].image(at, 1)
+    of[4].icon(at, .Lock, RED)
+    of[5].push_clip(at)
+    of[5].pop_clip()
+    of[6].media_zone(at, "p", .Next)
+    [takes_json(v.encode_output()) for v in of]
+}
+
+test "limit: images, icons, clips and zones need an area" {
+    // An empty clip matters most: the renderer takes all zeros for no clip.
+    for (w, h) in [(0.0f32, 5.0f32), (5.0, 0.0), (0.0, 0.0)] {
+        assert places(0.0, 0.0, w, h) == [true, true, true, false, false, false, false]
+    }
+}
+
+test "limit: radius, border and shadow" {
+    let m = kit.MAX_COORD
+    let nan = std.f32.NAN
+    assert takes([styled(m, 64.0, 128.0, 128.0, 1.0)]) && takes([styled(0.0, 0.0, 0.0, -128.0, 0.0)])
+    for bad in [
+        styled(m + 1.0, 0.0, 0.0, 0.0, 0.0), styled(-TINY, 0.0, 0.0, 0.0, 0.0), styled(nan, 0.0, 0.0, 0.0, 0.0)
+        styled(0.0, 64.1, 0.0, 0.0, 0.0), styled(0.0, -TINY, 0.0, 0.0, 0.0), styled(0.0, nan, 0.0, 0.0, 0.0)
+        styled(0.0, 0.0, 128.1, 0.0, 0.0), styled(0.0, 0.0, -TINY, 0.0, 0.0), styled(0.0, 0.0, nan, 0.0, 0.0)
+        styled(0.0, 0.0, 0.0, 128.1, 0.0), styled(0.0, 0.0, 0.0, -128.1, 0.0), styled(0.0, 0.0, 0.0, nan, 0.0)
+        styled(0.0, 0.0, 0.0, 0.0, 1.001), styled(0.0, 0.0, 0.0, 0.0, -TINY), styled(0.0, 0.0, 0.0, 0.0, nan)
+    ] {
+        assert !takes([bad.clone()])
+    }
+    for radius in [-TINY, m + 1.0, nan] {
+        assert !takes([rect(0.0, 0.0, 1.0, 1.0, radius)])
+        assert !takes([.Image { x: 0.0, y: 0.0, w: 1.0, h: 1.0, slot: 1, radius }])
+        assert !takes([.PushClip { x: 0.0, y: 0.0, w: 1.0, h: 1.0, radius }, .PopClip])
+    }
+}
+
+test "limit: 262144 bytes, which the largest valid frame stays under" {
+    let json = std.json.encode(kit.LockOutput {})
+    let pad = kit.MAX_OUTPUT_BYTES - json.len()
+    assert takes_json("$json${std.text.repeat(" ", pad)}")
+    assert !takes_json("$json${std.text.repeat(" ", pad + 1)}")
+    assert largest_frame().len() < kit.MAX_OUTPUT_BYTES
+}
+
+test "malformed answers are refused" {
+    assert takes_json(r#"{"cmds":[{"Fill":{"r":0,"g":0,"b":0,"a":0}}],"zones":[]}"#)
+    let taken: Vec<str> = []
+    for bad in [
+        "", " ", "null", "0", "[]", "\"\"", "{", "not json", "{\"cmds\":[", "{\"cmds\":null}", "{\"zones\":{}}"
+        r#"{"cmds":[]} x"#, r#"{"cmds":[]}{}"#, r#"{"cmds":[],"cmds":[]}"#
+        // What the lock screen doesn't know, it doesn't skip.
+        r#"{"cmds":[],"unlock":true}"#
+        r#"{"cmds":["Unlock"]}"#
+        r#"{"cmds":[{"Fill":{"r":0,"g":0,"b":0,"a":0,"z":0}}]}"#
+        r#"{"cmds":[{"Fill":{"r":0,"g":0,"b":0,"a":0},"Rect":{}}]}"#
+        // Colors that don't fit, and wrong types.
+        r#"{"cmds":[{"Fill":{"r":256,"g":0,"b":0,"a":0}}]}"#
+        r#"{"cmds":[{"Fill":{"r":-1,"g":0,"b":0,"a":0}}]}"#
+        r#"{"cmds":[{"Fill":{"r":"0","g":0,"b":0,"a":0}}]}"#
+        // A picture is a number, never a path.
+        r#"{"cmds":[{"Image":{"x":0,"y":0,"w":1,"h":1,"slot":"/etc/passwd"}}]}"#
+        r#"{"cmds":[{"Image":{"x":0,"y":0,"w":1,"h":1,"slot":-1}}]}"#
+        r#"{"cmds":[{"Image":{"x":0,"y":0,"w":1,"h":1,"slot":4294967297}}]}"#
+        r#"{"cmds":[{"Icon":{"x":0,"y":0,"w":1,"h":1,"icon":"Unlock","r":0,"g":0,"b":0,"a":0}}]}"#
+        r#"{"zones":[{"x":0,"y":0,"w":1,"h":1,"player_id":"p","action":"Unlock"}]}"#
+        r#"{"zones":[{"x":0,"y":0,"w":1,"h":1,"action":"Next"}]}"#
+        // Numbers that are no numbers.
+        r#"{"cmds":[{"PushClip":{"x":1e999,"y":0,"w":1,"h":1,"radius":0}},"PopClip"]}"#
+        r#"{"cmds":[{"PushClip":{"x":NaN,"y":0,"w":1,"h":1,"radius":0}},"PopClip"]}"#
+        r#"{"cmds":[{"PushClip":{"x":null,"y":0,"w":1,"h":1,"radius":0}},"PopClip"]}"#
+    ] {
+        if takes_json(bad) { taken.push(bad.clone()) }
+    }
+    assert taken == []
+    // Nesting can't exhaust the stack, neither where it is expected nor in a field nobody reads.
+    let deep = std.text.repeat("[", 200_000)
+    assert !takes_json(deep) && !takes_json("{\"cmds\":$deep") && !takes_json("{\"x\":$deep")
+    // Not UTF-8.
+    let raw = std.bytes.of_str(std.json.encode(kit.LockOutput { cmds: [text("aaa")] }))
+    for b in mut raw { if b == 'a' { b = 0xff } }
+    assert kit.decode_output(raw) is .None
+}
+
+test "a missing field is refused" {
+    let whole = std.json.encode(kit.LockOutput { cmds: [rect(1.0, 1.0, 1.0, 1.0)], zones: [zone("p")] })
+    assert takes_json(whole)
+    let taken: Vec<str> = []
+    for field in ["\"x\":1.0,", "\"w\":1.0,", "\"radius\":0.0,", "\"r\":1,", "\"player_id\":\"p\",", ",\"action\":\"Next\""] {
+        assert whole.contains(field)
+        if takes_json(whole.replace(field, "")) { taken.push(field.clone()) }
+    }
+    assert taken == []
+}
+
+/// The limits again, written the other way round, to check the decoder against.
+priv fn check_limits(out: kit.LockOutput) -> bool {
+    let depth: i64 = 0
+    let ok = out.cmds.len() <= 512 && out.zones.len() <= 16
+    let (images, icons, clips, bytes) = (0u64, 0u64, 0u64, 0u64)
+    let sizes: Vec<(f32, f32, f32)> = []
+    for c in out.cmds {
+        match c {
+            .Fill { .. } => {}
+            .Rect { x, y, w, h, radius, .. } => {
+                sizes.append_move([(x, -16384.0, 16384.0), (y, -16384.0, 16384.0), (w, 0.0, 16384.0), (h, 0.0, 16384.0), (radius, 0.0, 16384.0)])
+            }
+            .Text { x, y, w, h, size, text: t, .. } => {
+                bytes += t.len()
+                ok = ok && t.len() <= 256
+                sizes.append_move([(x, -16384.0, 16384.0), (y, -16384.0, 16384.0), (w, 0.0, 16384.0), (h, 0.0, 16384.0), (size, 6.0, 256.0)])
+            }
+            .Box { x, y, w, h, radius, border_w, shadow_blur, shadow_dy, shadow_alpha, .. } => {
+                sizes.append_move([(x, -16384.0, 16384.0), (y, -16384.0, 16384.0), (w, 0.0, 16384.0), (h, 0.0, 16384.0), (radius, 0.0, 16384.0)])
+                sizes.append_move([(border_w, 0.0, 64.0), (shadow_blur, 0.0, 128.0), (shadow_dy, -128.0, 128.0), (shadow_alpha, 0.0, 1.0)])
+            }
+            .Image { x, y, w, h, slot, radius, .. } => {
+                images += 1
+                ok = ok && slot >= 1 && slot <= 64 && w != 0.0 && h != 0.0
+                sizes.append_move([(x, -16384.0, 16384.0), (y, -16384.0, 16384.0), (w, 0.0, 16384.0), (h, 0.0, 16384.0), (radius, 0.0, 16384.0)])
+            }
+            .Icon { x, y, w, h, .. } => {
+                icons += 1
+                ok = ok && w != 0.0 && h != 0.0
+                sizes.append_move([(x, -16384.0, 16384.0), (y, -16384.0, 16384.0), (w, 0.0, 16384.0), (h, 0.0, 16384.0)])
+            }
+            .PushClip { x, y, w, h, radius } => {
+                clips += 1
+                depth += 1
+                ok = ok && depth <= 8 && w != 0.0 && h != 0.0
+                sizes.append_move([(x, -16384.0, 16384.0), (y, -16384.0, 16384.0), (w, 0.0, 16384.0), (h, 0.0, 16384.0), (radius, 0.0, 16384.0)])
+            }
+            .PopClip => {
+                depth -= 1
+                ok = ok && depth >= 0
+            }
+        }
+    }
+    for z in out.zones {
+        ok = ok && z.w != 0.0 && z.h != 0.0 && z.player_id.len() >= 1 && z.player_id.len() <= 128
+        for b in std.bytes.of_str(z.player_id) { ok = ok && b >= 32 && b != 127 }
+        sizes.append_move([(z.x, -16384.0, 16384.0), (z.y, -16384.0, 16384.0), (z.w, 0.0, 16384.0), (z.h, 0.0, 16384.0)])
+    }
+    for (v, lo, hi) in sizes { ok = ok && std.f32.is_finite(v) && !(v < lo) && !(v > hi) }
+    ok && depth == 0 && images <= 32 && icons <= 64 && clips <= 64 && bytes <= 8192
+}
+
+/// Mostly a sane number, and at times one at or past a limit.
+priv fn any_f32(mut rng: std.rand.Rng) -> f32 {
+    if rng.below(60) != 0 { return rng.range_f32(7.0, 60.0).to_i64().to_f32() / 64.0 + 6.0 }
+    let odd: [f32; 12] = [
+        0.0, -0.0, -1.0, 1.0, 64.0, 128.0, 256.0, 16384.0, 16385.0, -16384.0, std.f32.NAN, std.f32.INFINITY
+    ]
+    odd[rng.below(12)]
+}
+
+priv fn any_cmd(mut rng: std.rand.Rng, mut depth: u64) -> kit.Cmd {
+    let f: Vec<f32> = [any_f32(mut rng) for _ in 0..9]
+    let c = rng.below(256).to_u8()
+    match rng.below(8) {
+        0 => .Fill { r: c, g: c, b: c, a: c }
+        1 => .Rect { x: f[0], y: f[1], w: f[2], h: f[3], radius: f[4], r: c, g: c, b: c, a: c }
+        2 => .Text { x: f[0], y: f[1], w: f[2], h: f[3], size: f[4], text: std.text.repeat("é\"", rng.below(87)), r: c, g: c, b: c, a: c }
+        3 => .Box {
+            x: f[0], y: f[1], w: f[2], h: f[3], radius: f[4], r: c, g: c, b: c, a: c, border_w: f[5], br: c, bg: c, bb: c, ba: c
+            shadow_blur: f[6], shadow_dy: f[7], shadow_alpha: if rng.below(60) == 0 { f[8] } else { 0.5 }
+        }
+        4 => .Image { x: f[0], y: f[1], w: f[2], h: f[3], slot: if rng.below(30) == 0 { rng.below(70).to_u32() } else { 5 }, radius: f[4] }
+        5 => .Icon { x: f[0], y: f[1], w: f[2], h: f[3], icon: .Music, r: c, g: c, b: c, a: c }
+        6 => {
+            depth += 1
+            .PushClip { x: f[0], y: f[1], w: f[2], h: f[3], radius: f[4] }
+        }
+        _ => {
+            if depth == 0 && rng.below(30) != 0 { return .Fill { r: c, g: c, b: c, a: c } }
+            if depth > 0 { depth -= 1 }
+            .PopClip
+        }
+    }
+}
+
+priv fn any_output(mut rng: std.rand.Rng) -> kit.LockOutput {
+    let depth: u64 = 0
+    let most = if rng.below(20) == 0 { 530u64 } else { 20 }
+    let out = kit.LockOutput { cmds: [any_cmd(mut rng, mut depth) for _ in 0..rng.below(most)] }
+    if rng.below(10) != 0 { for _ in 0..depth { out.cmds.push(.PopClip) } }
+    for _ in 0..rng.below(if rng.below(20) == 0 { 19 } else { 4 }) {
+        let id = if rng.below(20) == 0 { std.text.repeat("\x01", rng.below(2)) } else { std.text.repeat("p", rng.below(130)) }
+        out.zones.push(kit.MediaZone { x: any_f32(mut rng), y: 0.0, w: any_f32(mut rng), h: 5.0, player_id: id, action: .Next })
+    }
+    out
+}
+
+test "random frames are taken exactly when they keep to the limits" {
+    let rng = std.rand.seeded(12)
+    let taken: u64 = 0
+    for _ in 0..3_000 {
+        let out = any_output(mut rng)
+        let back = read_back(out)
+        assert back.is_some() == check_limits(out)
+        if back is .Some(same) {
+            taken += 1
+            assert same == out
+        }
+    }
+    // Both answers came up often enough to mean something.
+    assert taken > 500 && taken < 2_500
+}
+
+test "damaged answers never trap, and never get past a limit" {
+    let rng = std.rand.seeded(2_026)
+    let whole = std.bytes.of_str(full_view().encode_output())
+    let scraps: Vec<str> = [
+        "{", "}", "[", "]", ",", ":", "\"", "\\", "\\u0000", "\\ud800", "null", "true", "-", "1e999", "1e38", "0", "-1", "99999", "\"PopClip\"",
+        ",\"PopClip\"", "\"slot\":0", "\"x\":", "\0", "é", "[[[[[[[["
+    ]
+    let taken: u64 = 0
+    for _ in 0..30_000 {
+        let bytes = whole.clone()
+        for _ in 0..=rng.below(3) {
+            let at = rng.below(bytes.len() + 1)
+            let end = std.num.min(at + rng.below(12), bytes.len())
+            // Cut a piece out, and put a scrap, a random byte, or nothing in its place.
+            let next: Vec<u8> = bytes[0..at].to_vec()
+            match rng.below(3) {
+                0 => next.append_copy(std.bytes.of_str(scraps[rng.below(scraps.len())]))
+                1 => next.push(rng.below(256).to_u8())
+                _ => {}
+            }
+            if rng.below(40) != 0 { next.append_copy(bytes[end..bytes.len()].to_vec()) }
+            bytes = next
+            if bytes.is_empty() { break }
+        }
+        if kit.decode_output(bytes) is .Some(out) {
+            taken += 1
+            assert check_limits(out)
+        }
+    }
+    assert taken > 100 && taken < 29_000
+}
+
+test "random bytes and random JSON never trap" {
+    let rng = std.rand.seeded(7)
+    let words: Vec<str> = [
+        "{", "}", "[", "]", ",", ":", "\"cmds\"", "\"zones\"", "\"Fill\"", "\"Image\"", "\"PushClip\"", "\"PopClip\"", "\"x\"", "\"slot\"", "1", "-0.0"
+        "1e999", "null", " "
+    ]
+    for _ in 0..20_000 {
+        let noise: Vec<u8> = [rng.below(256).to_u8() for _ in 0..rng.below(80)]
+        assert kit.decode_output(noise) is .None
+        let b = std.bytes.of_str("{\"cmds\":[")
+        for _ in 0..rng.below(40) { b.append_copy(std.bytes.of_str(words[rng.below(words.len())])) }
+        if kit.decode_output(b) is .Some(out) { assert check_limits(out) }
+    }
+}
+
+/// The longest JSON that the helpers can make within the limits.
+priv fn largest_frame() -> str {
+    let out = kit.LockOutput {}
+    // Numbers with the most digits.
+    let n: f32 = -1234.5677
+    let p: f32 = 0.00012345678
+    for _ in 0..8 { out.cmds.push(.PushClip { x: n, y: n, w: p, h: p, radius: p }) }
+    // Each byte of this text takes six in JSON.
+    for _ in 0..32 {
+        out.cmds.push(.Text {
+            x: n, y: n, w: p, h: p, size: 123.45678, text: std.text.repeat("\x01", 256), r: 255, g: 255, b: 255, a: 255, weight: .Regular
+        })
+    }
+    while out.cmds.len() < 504 {
+        out.cmds.push(.Box {
+            x: n, y: n, w: p, h: p, radius: p, r: 255, g: 255, b: 255, a: 255, border_w: p, br: 255, bg: 255, bb: 255, ba: 255
+            shadow_blur: p, shadow_dy: -p, shadow_alpha: p
+        })
+    }
+    for _ in 0..8 { out.cmds.push(.PopClip) }
+    for _ in 0..16 {
+        out.zones.push(kit.MediaZone { x: n, y: n, w: p, h: p, player_id: std.text.repeat("\"", 128), action: .PlayPause })
+    }
+    assert check_limits(out)
+    std.json.encode(out)
+}
+
+/// `json` with its first `0.5` written with so many digits that it takes [[kit.MAX_OUTPUT_BYTES]].
+priv fn with_long_number(json: str, digits: str) -> str {
+    let room = kit.MAX_OUTPUT_BYTES - json.len()
+    json.replace("0.5", "0.5${std.text.repeat(digits, room / digits.len())}")
+}
+
+/// Milliseconds that decoding takes, the best of three.
+priv fn decode_ms(json: str, valid: bool) -> f64 needs { std.sys.Clock } {
+    let bytes = std.bytes.of_str(json)
+    let best: u64 = std.u64.MAX
+    for _ in 0..3 {
+        let before = std.sys.Clock.now()
+        let out = kit.decode_output(bytes)
+        best = std.num.min(best, std.sys.Clock.now() - before)
+        assert out.is_some() == valid
+    }
+    best.to_f64() / 1_000_000.0
+}
+
+test "the worst answers decode in a small part of the 500 ms watchdog" {
+    provide { std.sys.Host } {
+        let half = std.json.encode(kit.LockOutput { cmds: [rect(0.5, 0.0, 1.0, 1.0)] })
+        // 2,500 numbers of 90 digits, just beside the middle of two floats, where rounding is hardest.
+        let hard = std.json.encode(kit.LockOutput { cmds: [rect(0.5, 0.5, 0.5, 0.5, 0.5) for _ in 0..500] })
+            .replace("0.5", "1.00000005960464477539062500000000000000000000000000000000000000000000000000000001")
+        assert hard.len() <= kit.MAX_OUTPUT_BYTES
+        let deep = std.text.repeat("[", kit.MAX_OUTPUT_BYTES)
+        let many = "{\"cmds\":[${std.text.repeat("\"PopClip\",", 26_000)}\"PopClip\"]}"
+        let fills = "{\"cmds\":[${std.text.repeat("{\"Fill\":{\"r\":0,\"g\":0,\"b\":0,\"a\":0}},", 7_000)}\"PopClip\"]}"
+        for (name, json, valid) in [
+            ("largest valid frame", largest_frame(), true)
+            ("one number of 262,000 digits", with_long_number(half, "1"), true)
+            ("one number of 262,000 zeros and nines", with_long_number(half, "0000000009"), true)
+            ("2,500 numbers that are hard to round", hard, true)
+            ("262,144 brackets", deep, false)
+            ("26,001 commands", many, false)
+            ("7,000 fills", fills, false)
+        ] {
+            let ms = decode_ms(json, valid)
+            std.sys.Stdio.eprintln("decode: $name, ${json.len()} bytes: $ms ms")
+            assert ms < 100.0
+        }
+    }
+}
+
+test "the state has no password, no way to unlock and no path" {
+    // A new field has to be added here, and so has to be thought about.
+    let state = kit.LockState { user: "", clock_hm: "", entered_dots: 0, width: 1, height: 1, theme: bolts.settings.Theme.default() }
+    state.players = [kit.LockPlayer { id: "", name: "", playback: .Paused }]
+    state.battery = .Some(kit.LockBattery { percent: 1, charge: .Full })
+    state.hover = .Some(kit.LockHover { player_id: "", action: .Next })
+    state.images = [kit.LockImage { name: "", slot: 32, width: 1, height: 1 }]
+    let json = std.json.encode(state)
+    assert std.json.decode<kit.LockState>(json)? == state
+    let value = std.json.decode<std.json.Value>(json)?
+    assert keys_of(value) == [
+        "user", "clock_hm", "entered_dots", "auth", "status", "output", "width", "height", "theme", "battery", "players"
+        "media_controls", "hover", "keyboard_layout", "keyboard_layout_index", "keyboard_layout_count", "caps_lock"
+        "background_image", "avatar_image", "images"
+    ]
+    assert keys_of(value.get("players")?.at(0)?) == [
+        "id", "name", "playback", "title", "artist", "album", "cover_image", "can_play", "can_next", "can_previous"
+    ]
+    assert keys_of(value.get("battery")?) == ["percent", "charge", "minutes"]
+    assert keys_of(value.get("hover")?) == ["player_id", "action"]
+    assert keys_of(value.get("images")?.at(0)?) == ["name", "slot", "width", "height"]
+}
+
+priv fn keys_of(v: std.json.Value) -> Vec<str> {
+    let keys: Vec<str> = []
+    if v is .Object { keys: ks, .. } { for i in 0..ks.len() { keys.push(ks.get(i).clone()) } }
+    keys
+}
+
+/// A `lock.blood` whose `draw` has this body.
+priv fn lock_source(body: str) -> str {
+    "namespace lock\n\npub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {\n    let all = bolts.lock.kit.LockRect.screen(state)\n$body\n}\n"
+}
+
+/// Builds `body` as a custom lock and draws one frame. Its commands, or `.None` if it was refused
+/// and turned off.
+priv fn draw_with(body: str) -> Option<Vec<kit.Cmd>> needs { Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("bolts-lock-kit-")?
+    defer { let _ = try { tmp.close()? } }
+    let c = open_custom(tmp.path(), lock_source(body))?
+    defer c.close()
+    assert c.phase() == .Ready
+    let cmds = c.draw(sample_state())
+    // Refused once, it stays off.
+    assert c.is_ready() == cmds.is_some()
+    if cmds is .None { assert c.draw(sample_state()) is .None }
+    cmds
+}
+
+test "a real lock.blood draws styled boxes and text" {
+    provide { Native, bolts.gfx.Native, TestEnv, std.sys.Host } {
+        let cmds = draw_with(r#"    let (top, _) = all.split_top(100.0)
+    v.box_styled(top, bolts.lock.kit.BoxStyle { fill: bolts.settings.Color { red: 255, green: 0, blue: 0 }, border_width: 10.0, border: bolts.settings.Color { red: 0, green: 255, blue: 0 } })
+    v.text_styled(all, "WWWW", bolts.lock.kit.TextStyle { size: 40.0, color: bolts.settings.Color { red: 255, green: 255, blue: 255 }, align: .Right, weight: .Bold })
+    v.media_zone(top, "p", .Next)"#)? ?? []
+        assert cmds.len() == 2 && can_render(cmds)
+
+        if std.sys.Env.var("BOLTS_TEST_DRIVER") is .Some(path) {
+            let _ = TestEnv.setenv(b"VK_DRIVER_FILES\0", "$path\0", 1)
+        }
+        // The size in `sample_state`.
+        let size = bolts.gfx.Size { width: 640, height: 400 }
+        let r = bolts.gfx.Renderer.open(.Offscreen, size, bolts.gfx.Scale {}, false)?
+        defer r.close()
+        let frame = render_custom(cmds, bolts.settings.Theme.default(), size)
+        r.draw(frame.buffers, frame.text)?
+        let px: Vec<u8> = [0 for _ in 0..640u64 * 400 * 4]
+        r.read_pixels(mut px)?
+        // BGRA: a green border around red.
+        assert px[(5 * 640 + 300) * 4 + 1] == 255 && px[(5 * 640 + 300) * 4 + 2] == 0
+        assert px[(50 * 640 + 300) * 4 + 1] == 0 && px[(50 * 640 + 300) * 4 + 2] == 255
+        // White text only at the right, halfway down, though the box is much taller than a line.
+        assert white_in(px, 0, 320, 0, 400) == 0
+        assert white_in(px, 320, 640, 170, 230) > 100
+        assert white_in(px, 320, 640, 0, 170) == 0 && white_in(px, 320, 640, 230, 400) == 0
+    }
+}
+
+/// White pixels in the columns `x0..x1` and rows `y0..y1` of a picture 640 pixels wide.
+priv fn white_in(px: [u8], x0: u64, x1: u64, y0: u64, y1: u64) -> u64 {
+    let n: u64 = 0
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let at = (y * 640 + x) * 4
+            if px[at] == 255 && px[at + 1] == 255 && px[at + 2] == 255 { n += 1 }
+        }
+    }
+    n
+}
+
+test "a lock.blood with an image falls back to the built-in screen" {
+    provide { Native, std.sys.Host } { assert draw_with("    v.image(all, 1)")? is .None }
+}
+
+test "a lock.blood with an icon falls back to the built-in screen" {
+    provide { Native, std.sys.Host } {
+        assert draw_with("    v.icon(all, .Lock, state.theme.fg())")? is .None
+    }
+}
+
+test "a lock.blood with a clip falls back to the built-in screen" {
+    provide { Native, std.sys.Host } {
+        assert draw_with("    v.push_clip(all)\n    v.fill(1, 2, 3, 255)\n    v.pop_clip()")? is .None
+    }
+}
+
+test "a lock.blood with 513 commands falls back to the built-in screen" {
+    provide { Native, std.sys.Host } {
+        assert draw_with("    for _ in 0..513u64 { v.fill(1, 2, 3, 255) }")? is .None
+    }
+}
+
+test "a full frame of a real lock.blood takes a small part of the watchdog" {
+    provide { Native, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-full-")?
+        defer { let _ = try { tmp.close()? } }
+        let c = open_custom(tmp.path(), lock_source(r#"    for _ in 0..32u64 {
+        v.text(0.00012345678, 0.00012345678, 100.0, 20.0, 14.0, std.text.repeat("\x01", 256), 255, 255, 255, 255)
+    }
+    for _ in 0..480u64 {
+        v.box_styled(all.inset(0.00012345678), bolts.lock.kit.BoxStyle { fill: state.theme.bg(), radius: 0.00012345678, shadow_blur: 0.00012345678 })
+    }"#))?
+        defer c.close()
+        let best: u64 = std.u64.MAX
+        for _ in 0..3 {
+            let before = std.sys.Clock.now()
+            let cmds = c.draw(sample_state()) ?? []
+            best = std.num.min(best, std.sys.Clock.now() - before)
+            assert cmds.len() == 512
+        }
+        std.sys.Stdio.eprintln("draw, encode and decode of a full frame: ${best / 1000} us")
+        assert best < 100_000_000
+    }
+}

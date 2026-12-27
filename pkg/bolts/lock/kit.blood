@@ -3,20 +3,42 @@
 namespace bolts.lock.kit
 
 /// Version of the custom lock ABI. A cached library with another value is never loaded.
-pub const LOCK_ABI: u64 = 1
-/// Most drawing commands one frame may hold. Extra commands are dropped.
+pub const LOCK_ABI: u64 = 2
+
+/// Most drawing commands in one frame.
 pub const MAX_COMMANDS: u64 = 512
+/// Most `Cmd.Image` in one frame.
+pub const MAX_IMAGE_COMMANDS: u64 = 32
+/// Most `Cmd.Icon` in one frame.
+pub const MAX_ICON_COMMANDS: u64 = 64
+/// Most `Cmd.PushClip` in one frame.
+pub const MAX_CLIPS: u64 = 64
+/// Most clips that are open at the same time.
+pub const MAX_CLIP_DEPTH: u64 = 8
+/// Most [[MediaZone]]s in one frame.
+pub const MAX_MEDIA_ZONES: u64 = 16
+/// Highest image slot. Slot 0 is no image.
+pub const MAX_IMAGE_SLOT: u32 = 64
 /// Most dots [[LockState.entered_dots]] ever reports.
 pub const MAX_DOTS: u32 = 32
-/// Longest UTF-8 byte length allowed for one `Cmd.Text`.
+/// Longest UTF-8 byte length of one `Cmd.Text`.
 pub const MAX_TEXT_BYTES: u64 = 256
-/// Longest combined UTF-8 byte length across all `Cmd.Text` commands in one frame.
+/// Longest combined UTF-8 byte length of all `Cmd.Text` in one frame.
 pub const MAX_TOTAL_TEXT_BYTES: u64 = 8192
-/// Coordinate/size magnitude bound for custom drawing commands.
+/// Longest UTF-8 byte length of [[MediaZone.player_id]].
+pub const MAX_PLAYER_ID_BYTES: u64 = 128
+/// Coordinates lie in `-MAX_COORD..=MAX_COORD`, sizes and radii in `0..=MAX_COORD`.
 pub const MAX_COORD: f32 = 16384.0
-/// Minimum and maximum font size (pt) for custom `Cmd.Text`.
+/// Widest border of a `Cmd.Box`.
+pub const MAX_BORDER_WIDTH: f32 = 64.0
+/// Largest shadow blur of a `Cmd.Box`, and how far its shadow may move up or down.
+pub const MAX_SHADOW_BLUR: f32 = 128.0
+/// Smallest font size of a `Cmd.Text`.
 pub const MIN_FONT_SIZE: f32 = 6.0
+/// Largest font size of a `Cmd.Text`.
 pub const MAX_FONT_SIZE: f32 = 256.0
+/// Longest encoded [[LockOutput]]. The largest one that keeps to the limits above fits.
+pub const MAX_OUTPUT_BYTES: u64 = 262_144
 
 /// Where authentication stands.
 @derive(Eq, Show, Copy, std.Json)
@@ -27,14 +49,69 @@ pub enum LockAuth {
     Error
 }
 
+/// What a battery is doing.
+@derive(Eq, Show, Copy, std.Json)
+pub enum LockCharge { Charging, Discharging, Full, Waiting }
+
+/// The battery.
+@derive(Eq, Show, Copy, std.Json)
+pub struct LockBattery {
+    /// 0 to 100.
+    pub percent: u32
+    pub charge: LockCharge
+    /// Minutes until it is full or empty, if known.
+    pub minutes: Option<u32> = .None
+}
+
+/// Whether a media player plays.
+@derive(Eq, Show, Copy, std.Json)
+pub enum LockPlayback { Playing, Paused, Stopped }
+
+/// A media player.
+@derive(Eq, Show, std.Json)
+pub struct LockPlayer {
+    /// Names the player in a [[MediaZone]].
+    pub id: str
+    pub name: str
+    pub playback: LockPlayback
+    pub title: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    /// Image slot of the cover, or 0 without one.
+    pub cover_image: u32 = 0
+    pub can_play: bool = false
+    pub can_next: bool = false
+    pub can_previous: bool = false
+}
+
+/// All that a [[MediaZone]] can ask for.
+@derive(Eq, Show, Copy, std.Json)
+pub enum MediaAction { PlayPause, Next, Previous }
+
+/// The [[MediaZone]] under the pointer.
+@derive(Eq, Show, std.Json)
+pub struct LockHover {
+    pub player_id: str
+    pub action: MediaAction
+}
+
+/// A picture from the user's settings.
+@derive(Eq, Show, std.Json)
+pub struct LockImage {
+    pub name: str
+    pub slot: u32
+    pub width: u32
+    pub height: u32
+}
+
 /// All that a custom lock screen may know. There is no password, no PAM handle and no way to
-/// unlock in it.
+/// unlock in it. Pictures are slot numbers, never paths.
 @derive(Eq, Show, std.Json)
 pub struct LockState {
     pub user: str
     /// `HH:MM`.
     pub clock_hm: str
-    /// Number of typed characters, at most 32.
+    /// Number of typed characters, at most [[MAX_DOTS]].
     pub entered_dots: u32
     pub auth: LockAuth = .Idle
     /// A sentence for the user, such as `Wrong password`. Empty when there is nothing to say.
@@ -44,74 +121,372 @@ pub struct LockState {
     pub width: u32
     pub height: u32
     pub theme: bolts.settings.Theme
+    pub battery: Option<LockBattery> = .None
+    pub players: Vec<LockPlayer> = []
+    /// Whether a [[MediaZone]] does anything.
+    pub media_controls: bool = false
+    pub hover: Option<LockHover> = .None
+    /// Name of the active keyboard layout, or empty if unknown.
+    pub keyboard_layout: str = ""
+    pub keyboard_layout_index: u32 = 0
+    pub keyboard_layout_count: u32 = 0
+    pub caps_lock: bool = false
+    /// Image slot of the wallpaper, or 0 without one.
+    pub background_image: u32 = 0
+    /// Image slot of the user's picture, or 0 without one.
+    pub avatar_image: u32 = 0
+    pub images: Vec<LockImage> = []
+}
+
+/// Where text sits in its box.
+@derive(Eq, Show, Copy, std.Json)
+pub enum TextAlign { Left, Center, Right }
+
+/// How text looks.
+@derive(Eq, Show, Copy, std.Json)
+pub enum TextWeight { Regular, Bold, Mono }
+
+/// How a picture fits its box: stretched, whole with gaps, or cropped.
+@derive(Eq, Show, Copy, std.Json)
+pub enum ImageFit { Fill, Contain, Cover }
+
+/// The icons that a custom lock screen can draw.
+@derive(Eq, Show, Copy, std.Json)
+pub enum LockIcon {
+    Lock
+    Play
+    Pause
+    Next
+    Previous
+    Music
+    Battery
+    BatteryCharging
+    BatteryLow
+    Keyboard
+    User
+    Warning
 }
 
 /// One drawing command, as it travels from a custom lock to the lock screen.
 @derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub enum Cmd {
     Fill { r: u8, g: u8, b: u8, a: u8 }
     Rect { x: f32, y: f32, w: f32, h: f32, radius: f32, r: u8, g: u8, b: u8, a: u8 }
-    Text { x: f32, y: f32, w: f32, h: f32, size: f32, text: str, r: u8, g: u8, b: u8, a: u8 }
+    Text {
+        x: f32, y: f32, w: f32, h: f32, size: f32, text: str, r: u8, g: u8, b: u8, a: u8
+        align: TextAlign = .Center, weight: TextWeight = .Regular
+    }
+    /// A rounded rectangle with a border and a shadow.
+    Box {
+        x: f32, y: f32, w: f32, h: f32, radius: f32, r: u8, g: u8, b: u8, a: u8
+        border_w: f32, br: u8, bg: u8, bb: u8, ba: u8
+        shadow_blur: f32, shadow_dy: f32, shadow_alpha: f32
+    }
+    /// A picture that the lock screen has loaded, by its slot.
+    Image { x: f32, y: f32, w: f32, h: f32, slot: u32, fit: ImageFit = .Cover, radius: f32 = 0.0, alpha: u8 = 255 }
+    Icon { x: f32, y: f32, w: f32, h: f32, icon: LockIcon, r: u8, g: u8, b: u8, a: u8 }
+    /// Cuts everything up to its `PopClip` to a rounded rectangle.
+    PushClip { x: f32, y: f32, w: f32, h: f32, radius: f32 }
+    PopClip
+}
+
+/// A place that controls a media player when clicked. It draws nothing.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MediaZone {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    /// A [[LockPlayer.id]].
+    pub player_id: str
+    pub action: MediaAction
+}
+
+/// All that a custom lock screen answers for one frame.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LockOutput {
+    pub cmds: Vec<Cmd> = []
+    pub zones: Vec<MediaZone> = []
+}
+
+/// A rectangle in logical pixels, for laying things out. None of its functions returns a negative
+/// size.
+@derive(Eq, Show, Copy)
+pub struct LockRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// The whole output.
+pub fn LockRect.screen(state: LockState) -> LockRect {
+    LockRect { x: 0.0, y: 0.0, w: state.width.to_f32(), h: state.height.to_f32() }
+}
+
+/// `r` without a margin of `by` on all sides.
+pub fn LockRect.inset(r: LockRect, by: f32) -> LockRect { r.inset_xy(by, by) }
+
+/// `r` without a margin of `dx` left and right and `dy` above and below.
+pub fn LockRect.inset_xy(r: LockRect, dx: f32, dy: f32) -> LockRect {
+    let mx = within(dx, r.w * 0.5)
+    let my = within(dy, r.h * 0.5)
+    LockRect { x: r.x + mx, y: r.y + my, w: positive(r.w - mx * 2.0), h: positive(r.h - my * 2.0) }
+}
+
+/// A rectangle of `w` by `h` in the middle of `r`, shrunk to fit into it.
+pub fn LockRect.center(r: LockRect, w: f32, h: f32) -> LockRect {
+    let cw = within(w, r.w)
+    let ch = within(h, r.h)
+    LockRect { x: r.x + (r.w - cw) * 0.5, y: r.y + (r.h - ch) * 0.5, w: cw, h: ch }
+}
+
+/// The top `h` of `r`, and the rest.
+pub fn LockRect.split_top(r: LockRect, h: f32) -> (LockRect, LockRect) {
+    let cut = within(h, r.h)
+    (LockRect { x: r.x, y: r.y, w: r.w, h: cut }, LockRect { x: r.x, y: r.y + cut, w: r.w, h: positive(r.h - cut) })
+}
+
+/// The bottom `h` of `r`, and the rest.
+pub fn LockRect.split_bottom(r: LockRect, h: f32) -> (LockRect, LockRect) {
+    let cut = within(h, r.h)
+    let rest = positive(r.h - cut)
+    (LockRect { x: r.x, y: r.y + rest, w: r.w, h: cut }, LockRect { x: r.x, y: r.y, w: r.w, h: rest })
+}
+
+/// The left `w` of `r`, and the rest.
+pub fn LockRect.split_left(r: LockRect, w: f32) -> (LockRect, LockRect) {
+    let cut = within(w, r.w)
+    (LockRect { x: r.x, y: r.y, w: cut, h: r.h }, LockRect { x: r.x + cut, y: r.y, w: positive(r.w - cut), h: r.h })
+}
+
+/// The right `w` of `r`, and the rest.
+pub fn LockRect.split_right(r: LockRect, w: f32) -> (LockRect, LockRect) {
+    let cut = within(w, r.w)
+    let rest = positive(r.w - cut)
+    (LockRect { x: r.x + rest, y: r.y, w: cut, h: r.h }, LockRect { x: r.x, y: r.y, w: rest, h: r.h })
+}
+
+/// `v`, or 0 if it is negative or not a number.
+priv fn positive(v: f32) -> f32 { if v > 0.0 { v } else { 0.0 } }
+
+/// `v` between 0 and `most`.
+priv fn within(v: f32, most: f32) -> f32 {
+    let top = positive(most)
+    if v > top { top } else { positive(v) }
 }
 
 /// What a custom `draw` paints on. Coordinates are logical pixels from the top left.
+///
+/// The limits of this file hold for one frame. If a frame breaks one, the lock screen doesn't draw
+/// a part of it: it goes back to the built-in screen until it is unlocked.
 @derive(Eq, Show)
 pub struct LockView {
     pub cmds: Vec<Cmd> = []
+    pub zones: Vec<MediaZone> = []
+    /// Whether something was left out, because there was too much of it.
+    pub overflowed: bool = false
 }
 
 /// A new empty view.
 pub fn LockView.new() -> LockView { LockView {} }
 
-/// Covers the whole surface with one color.
-pub fn LockView.fill(mut v: LockView, r: u8, g: u8, b: u8, a: u8) {
-    if v.cmds.len() < MAX_COMMANDS { v.cmds.push(.Fill { r, g, b, a }) }
+priv fn LockView.add(mut v: LockView, move cmd: Cmd) {
+    if v.cmds.len() < MAX_COMMANDS { v.cmds.push(cmd) } else { v.overflowed = true }
 }
+
+/// Covers the whole surface with one color.
+pub fn LockView.fill(mut v: LockView, r: u8, g: u8, b: u8, a: u8) { v.add(.Fill { r, g, b, a }) }
 
 /// Draws a rounded rectangle.
 pub fn LockView.rect(mut v: LockView, x: f32, y: f32, w: f32, h: f32, radius: f32, r: u8, g: u8, b: u8, a: u8) {
-    if v.cmds.len() < MAX_COMMANDS { v.cmds.push(.Rect { x, y, w, h, radius, r, g, b, a }) }
+    v.add(.Rect { x, y, w, h, radius, r, g, b, a })
 }
 
 /// Draws one line of text, centered in the box.
 pub fn LockView.text(mut v: LockView, x: f32, y: f32, w: f32, h: f32, size: f32, text: str, r: u8, g: u8, b: u8, a: u8) {
-    if v.cmds.len() < MAX_COMMANDS { v.cmds.push(.Text { x, y, w, h, size, text: text.clone(), r, g, b, a }) }
+    v.add(.Text { x, y, w, h, size, text: text.clone(), r, g, b, a })
+}
+
+/// How [[LockView.box_styled]] draws a box.
+@derive(Eq, Show, Copy)
+pub struct BoxStyle {
+    pub fill: bolts.settings.Color
+    pub alpha: u8 = 255
+    pub radius: f32 = 0.0
+    /// At most [[MAX_BORDER_WIDTH]]. 0 is no border.
+    pub border_width: f32 = 0.0
+    pub border: bolts.settings.Color = bolts.settings.Color { red: 0, green: 0, blue: 0 }
+    pub border_alpha: u8 = 255
+    /// At most [[MAX_SHADOW_BLUR]].
+    pub shadow_blur: f32 = 0.0
+    /// How far the shadow moves down.
+    pub shadow_dy: f32 = 0.0
+    /// 0 is no shadow, 1 a black one.
+    pub shadow_alpha: f32 = 0.0
+}
+
+/// Draws a rounded rectangle with a border and a shadow.
+pub fn LockView.box_styled(mut v: LockView, at: LockRect, style: BoxStyle) {
+    v.add(.Box {
+        x: at.x, y: at.y, w: at.w, h: at.h, radius: style.radius
+        r: style.fill.red, g: style.fill.green, b: style.fill.blue, a: style.alpha
+        border_w: style.border_width
+        br: style.border.red, bg: style.border.green, bb: style.border.blue, ba: style.border_alpha
+        shadow_blur: style.shadow_blur, shadow_dy: style.shadow_dy, shadow_alpha: style.shadow_alpha
+    })
+}
+
+/// How [[LockView.text_styled]] writes text.
+@derive(Eq, Show, Copy)
+pub struct TextStyle {
+    pub size: f32
+    pub color: bolts.settings.Color
+    pub alpha: u8 = 255
+    pub align: TextAlign = .Center
+    pub weight: TextWeight = .Regular
+}
+
+/// Writes one line of text into a box, halfway down.
+pub fn LockView.text_styled(mut v: LockView, at: LockRect, text: str, style: TextStyle) {
+    v.add(.Text {
+        x: at.x, y: at.y, w: at.w, h: at.h, size: style.size, text: text.clone()
+        r: style.color.red, g: style.color.green, b: style.color.blue, a: style.alpha
+        align: style.align, weight: style.weight
+    })
+}
+
+/// Draws the picture in `slot`, which comes from the [[LockState]] and must not be 0.
+pub fn LockView.image(mut v: LockView, at: LockRect, slot: u32, fit: ImageFit = .Cover, radius: f32 = 0.0, alpha: u8 = 255) {
+    v.add(.Image { x: at.x, y: at.y, w: at.w, h: at.h, slot, fit, radius, alpha })
+}
+
+/// Draws an icon in one color.
+pub fn LockView.icon(mut v: LockView, at: LockRect, icon: LockIcon, color: bolts.settings.Color, alpha: u8 = 255) {
+    v.add(.Icon { x: at.x, y: at.y, w: at.w, h: at.h, icon, r: color.red, g: color.green, b: color.blue, a: alpha })
+}
+
+/// Cuts everything to a rounded rectangle, until [[LockView.pop_clip]].
+pub fn LockView.push_clip(mut v: LockView, at: LockRect, radius: f32 = 0.0) {
+    v.add(.PushClip { x: at.x, y: at.y, w: at.w, h: at.h, radius })
+}
+
+/// Ends the last [[LockView.push_clip]]. Each one needs its own.
+pub fn LockView.pop_clip(mut v: LockView) { v.add(.PopClip) }
+
+/// Makes a click on `at` control the player with this [[LockPlayer.id]].
+pub fn LockView.media_zone(mut v: LockView, at: LockRect, player_id: str, action: MediaAction) {
+    if v.zones.len() < MAX_MEDIA_ZONES {
+        v.zones.push(MediaZone { x: at.x, y: at.y, w: at.w, h: at.h, player_id: player_id.clone(), action })
+    } else {
+        v.overflowed = true
+    }
 }
 
 /// The commands as JSON.
 pub fn LockView.encode(v: LockView) -> str { std.json.encode(v.cmds) }
 
-priv fn finite_in(v: f32, lo: f32, hi: f32) -> bool {
-    v >= lo && v <= hi
+/// The commands and zones as JSON. Empty, which [[decode_output]] refuses, if the view overflowed.
+pub fn LockView.encode_output(v: LockView) -> str {
+    if v.overflowed { return "" }
+    std.json.encode(LockOutput { cmds: v.cmds.clone(), zones: v.zones.clone() })
 }
 
 /// Reads and validates commands that [[LockView.encode]] wrote. Anything malformed, non-finite, or
 /// exceeding resource bounds returns `.None`.
 pub fn decode_cmds(bytes: [u8]) -> Option<Vec<Cmd>> {
+    if bytes.len() > MAX_OUTPUT_BYTES { return .None }
     let cmds = std.json.decode_bytes<Vec<Cmd>>(bytes) catch { std.json.Bad { .. } => return .None }
-    if cmds.len() > MAX_COMMANDS { return .None }
+    if !cmds_ok(cmds) { return .None }
+    .Some(move cmds)
+}
+
+/// Reads what [[LockView.encode_output]] wrote. This is where the lock screen stops trusting the
+/// custom one: `.None` if anything is malformed or breaks a limit of this file. It never repairs or
+/// drops a part. It can't tell whether a slot holds a picture or a player exists, so whoever uses
+/// the result has to.
+pub fn decode_output(bytes: [u8]) -> Option<LockOutput> {
+    if bytes.len() > MAX_OUTPUT_BYTES { return .None }
+    let out = std.json.decode_bytes<LockOutput>(bytes) catch { std.json.Bad { .. } => return .None }
+    if !cmds_ok(out.cmds) || out.zones.len() > MAX_MEDIA_ZONES { return .None }
+    for z in out.zones {
+        if !area_ok(z.x, z.y, z.w, z.h) || !player_id_ok(z.player_id) { return .None }
+    }
+    .Some(move out)
+}
+
+/// False for NaN.
+priv fn finite_in(v: f32, lo: f32, hi: f32) -> bool {
+    v >= lo && v <= hi
+}
+
+priv fn rect_ok(x: f32, y: f32, w: f32, h: f32) -> bool {
+    finite_in(x, -MAX_COORD, MAX_COORD) && finite_in(y, -MAX_COORD, MAX_COORD) &&
+        finite_in(w, 0.0, MAX_COORD) && finite_in(h, 0.0, MAX_COORD)
+}
+
+/// Like [[rect_ok]], for what needs an area. For a clip this is a matter of safety: the renderer
+/// takes one that is all zeros for no clip at all.
+priv fn area_ok(x: f32, y: f32, w: f32, h: f32) -> bool {
+    rect_ok(x, y, w, h) && w > 0.0 && h > 0.0
+}
+
+priv fn player_id_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_PLAYER_ID_BYTES { return false }
+    for c in id.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) { return false }
+    }
+    true
+}
+
+priv fn cmds_ok(cmds: [Cmd]) -> bool {
+    if cmds.len() > MAX_COMMANDS { return false }
     let total_text: u64 = 0
+    let images: u64 = 0
+    let icons: u64 = 0
+    let clips: u64 = 0
+    let depth: u64 = 0
     for cmd in cmds {
         match cmd {
             .Fill { .. } => {}
             .Rect { x, y, w, h, radius, .. } => {
-                if !finite_in(x, -MAX_COORD, MAX_COORD) || !finite_in(y, -MAX_COORD, MAX_COORD) ||
-                   !finite_in(w, 0.0, MAX_COORD) || !finite_in(h, 0.0, MAX_COORD) ||
-                   !finite_in(radius, 0.0, MAX_COORD) {
-                    return .None
-                }
+                if !rect_ok(x, y, w, h) || !finite_in(radius, 0.0, MAX_COORD) { return false }
             }
             .Text { x, y, w, h, size, text, .. } => {
-                if !finite_in(x, -MAX_COORD, MAX_COORD) || !finite_in(y, -MAX_COORD, MAX_COORD) ||
-                   !finite_in(w, 0.0, MAX_COORD) || !finite_in(h, 0.0, MAX_COORD) ||
-                   !finite_in(size, MIN_FONT_SIZE, MAX_FONT_SIZE) {
-                    return .None
-                }
-                if text.len() > MAX_TEXT_BYTES { return .None }
+                if !rect_ok(x, y, w, h) || !finite_in(size, MIN_FONT_SIZE, MAX_FONT_SIZE) { return false }
                 total_text += text.len()
-                if total_text > MAX_TOTAL_TEXT_BYTES { return .None }
+                if text.len() > MAX_TEXT_BYTES || total_text > MAX_TOTAL_TEXT_BYTES { return false }
+            }
+            .Box { x, y, w, h, radius, border_w, shadow_blur, shadow_dy, shadow_alpha, .. } => {
+                if !rect_ok(x, y, w, h) || !finite_in(radius, 0.0, MAX_COORD) ||
+                   !finite_in(border_w, 0.0, MAX_BORDER_WIDTH) || !finite_in(shadow_blur, 0.0, MAX_SHADOW_BLUR) ||
+                   !finite_in(shadow_dy, -MAX_SHADOW_BLUR, MAX_SHADOW_BLUR) || !finite_in(shadow_alpha, 0.0, 1.0) {
+                    return false
+                }
+            }
+            .Image { x, y, w, h, slot, radius, .. } => {
+                images += 1
+                if images > MAX_IMAGE_COMMANDS || slot == 0 || slot > MAX_IMAGE_SLOT { return false }
+                if !area_ok(x, y, w, h) || !finite_in(radius, 0.0, MAX_COORD) { return false }
+            }
+            .Icon { x, y, w, h, .. } => {
+                icons += 1
+                if icons > MAX_ICON_COMMANDS || !area_ok(x, y, w, h) { return false }
+            }
+            .PushClip { x, y, w, h, radius } => {
+                clips += 1
+                depth += 1
+                if clips > MAX_CLIPS || depth > MAX_CLIP_DEPTH { return false }
+                if !area_ok(x, y, w, h) || !finite_in(radius, 0.0, MAX_COORD) { return false }
+            }
+            .PopClip => {
+                if depth == 0 { return false }
+                depth -= 1
             }
         }
     }
-    .Some(move cmds)
+    depth == 0
 }

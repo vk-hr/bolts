@@ -14,8 +14,6 @@ pub const WATCHDOG_MS: u32 = 500
 pub const BUILD_TIMEOUT_MS: i64 = 120_000
 /// Largest `lock.blood` that is read.
 priv const MAX_SOURCE: u64 = 262_144
-/// Room for the commands of one frame, as JSON.
-priv const OUT_CAP: u64 = 262_144
 
 /// Where a custom lock stands.
 @derive(Eq, Show, Copy)
@@ -303,8 +301,8 @@ pub fn CustomLock.wait(mut c: CustomLock, max_ms: i64) needs { Native, std.sys.C
 pub fn CustomLock.draw(mut c: CustomLock, state: kit.LockState) -> Option<Vec<kit.Cmd>> needs { Native, std.sys.Stdio } {
     if c.phase != .Ready { return .None }
     let input = std.json.encode(state)
-    let out: Vec<u8> = [0 for _ in 0..OUT_CAP]
-    let n = Native.guarded_draw(c.draw_fn, c.trap_fn, input, input.len(), mut out, OUT_CAP, WATCHDOG_MS)
+    let out: Vec<u8> = [0 for _ in 0..kit.MAX_OUTPUT_BYTES]
+    let n = Native.guarded_draw(c.draw_fn, c.trap_fn, input, input.len(), mut out, kit.MAX_OUTPUT_BYTES, WATCHDOG_MS)
     if n < 0 {
         let reason = match n {
             -2 => "a frame took longer than ${WATCHDOG_MS} ms"
@@ -321,11 +319,15 @@ pub fn CustomLock.draw(mut c: CustomLock, state: kit.LockState) -> Option<Vec<ki
         }
         return .None
     }
-    let .Some(cmds) = kit.decode_cmds(out.view_of()[0..n.to_u64()]) else {
-        c.disable("the custom lock sent an answer that makes no sense")
+    let .Some(answer) = kit.decode_output(out.view_of()[0..n.to_u64()]) else {
+        c.disable("a frame of the custom lock is malformed or breaks a limit of bolts.lock.kit")
         return .None
     }
-    .Some(move cmds)
+    if !can_render(answer.cmds) {
+        c.disable("the custom lock draws images, icons or clips, which are not supported yet")
+        return .None
+    }
+    .Some(std.mem.take(mut answer.cmds))
 }
 
 /// Turns the custom lock off for good: closes the library, stops a build, and says why on stderr.
@@ -484,7 +486,7 @@ pub fn draw(in_ptr: u64, in_len: u64, out_ptr: u64, out_cap: u64) -> u64 {
         let state = std.json.decode_bytes<bolts.lock.kit.LockState>(buf) catch { std.json.Bad { .. } => return std.u64.MAX }
         let v = bolts.lock.kit.LockView.new()
         lock.draw(state, mut v)
-        let out = v.encode()
+        let out = v.encode_output()
         if out.len() > out_cap { return std.u64.MAX }
         let _ = Mem.write(out_ptr, out, out.len())
         out.len()
