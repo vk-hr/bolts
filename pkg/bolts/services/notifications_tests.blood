@@ -365,3 +365,61 @@ pub fn bench_notify(mut b: std.perf.Bencher) -> u64 {
     }
     total
 }
+
+test "do not disturb shows nothing, and nothing late" {
+    let d = Desk.new()?
+    // On screen, waiting for its turn, and without an end.
+    for _ in 0..6 { let _ = d.notify(Note {}, 0)? }
+    let critical = d.notify(Note { hints: [("urgency", .Byte(2))] }, 0)?
+    let brief = d.notify(Note { hints: [("transient", .Bool(true))] }, 0)?
+    let _ = d.signals()?
+    assert d.n.set_dnd(mut d.bus, true, SECOND)
+    assert d.signals()? == [":1.7 NotificationClosed $brief 1"]
+    assert d.ids() == [critical, 6, 5, 4, 3, 2, 1] && d.state.toasts().is_empty() && d.n.wake_at() is .None
+
+    let new = d.notify(Note {}, 2 * SECOND)?
+    let late = d.notify(Note { hints: [("urgency", .Byte(2)), ("transient", .Bool(true))] }, 2 * SECOND)?
+    let never = d.notify(Note { timeout: 0 }, 2 * SECOND)?
+    // It is told the number first, and then that this one is over.
+    let _ = d.n.handle(mut d.bus, call("Notify", ":1.8", [.Str(""), .Uint32(0), .Str(""), .Str("brief"), .Str(""), dbus.strs([]), dbus.dict([("transient", .Bool(true))]), .Int32(-1)]), 2 * SECOND)
+    let answers = sent(mut d.bus)?
+    assert [m.kind for m in answers] == [.Return, .Signal] && answers[0].body == [answers[1].body[0].clone()] && answers[1].to == ":1.8"
+    // The first redraw waited, because so much came at once.
+    let _ = d.n.wake(mut d.bus, 3 * SECOND)
+    assert d.ids()[0..3] == [never, late, new] && d.state.toasts().is_empty() && d.n.wake_at() is .None
+
+    assert !d.n.set_dnd(mut d.bus, false, 4 * SECOND)
+    assert !d.n.wake(mut d.bus, 100 * SECOND)
+    assert d.n.act(mut d.bus, .CloseNotification { id: never }, 100 * SECOND) && d.shown().len() == 9 && d.state.toasts().is_empty()
+    let after = d.notify(Note {}, 101 * SECOND)?
+    let urgent = d.notify(Note { hints: [("urgency", .Byte(2))] }, 101 * SECOND)?
+    let _ = d.shown()
+    assert [t.id for t in d.state.toasts()] == [urgent, after]
+}
+
+test "a program takes a written answer" {
+    let d = Desk.new()?
+    let actions: Vec<str> = ["default", "", "inline-reply", "Reply", "read", "Mark as read"]
+    let id = d.notify(Note { actions: actions.clone(), hints: [("x-kde-reply-placeholder-text", .Str("Reply to\nAda"))] }, 0)?
+    let resident = d.notify(Note { actions, hints: [("resident", .Bool(true))], timeout: 0 }, SECOND)?
+    let plain = d.notify(Note { hints: [("x-kde-reply-placeholder-text", .Str("no"))], timeout: 700 }, 2 * SECOND)?
+    let s = d.shown()
+    assert s[2].can_reply && s[2].reply_placeholder == "Reply to Ada" && s[2].timeout_ms is .None && !s[2].resident
+    assert s[2].choices == [bolts.Choice { key: "read", label: "Mark as read" }] && s[2].clickable
+    assert s[1].can_reply && s[1].reply_placeholder == "" && s[1].resident && s[1].timeout_ms == .Some(0)
+    assert !s[0].can_reply && s[0].reply_placeholder == "" && s[0].timeout_ms == .Some(700)
+    let _ = d.signals()?
+    assert d.n.act(mut d.bus, .ReplyNotification { id, text: "Yes, at 8 ☕" }, 3 * SECOND)
+    assert !d.n.act(mut d.bus, .ReplyNotification { id: resident, text: "One" }, 3 * SECOND)
+    assert !d.n.act(mut d.bus, .ReplyNotification { id: resident, text: "Two" }, 3 * SECOND)
+    assert d.signals()? == [
+        ":1.7 NotificationReplied $id Yes, at 8 ☕", ":1.7 NotificationClosed $id 2"
+        ":1.7 NotificationReplied $resident One", ":1.7 NotificationReplied $resident Two"
+    ]
+    // Nothing to say, nobody to say it to, and what a message can't carry.
+    for (to, text) in [(resident, " \n"), (resident, "a\0b"), (plain, "Hello"), (id, "Again"), (99, "Hello")] {
+        assert !d.n.act(mut d.bus, .ReplyNotification { id: to, text: text.clone() }, 4 * SECOND)
+    }
+    assert !d.n.act(mut d.bus, .ChooseNotification { id: resident, key: "inline-reply" }, 4 * SECOND)
+    assert d.signals()? == [] && d.ids() == [plain, resident]
+}

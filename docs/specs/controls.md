@@ -20,6 +20,9 @@ Over the system D-Bus (`org.freedesktop.NetworkManager`).
 - Deduplicates access points by SSID, keeping the strongest signal and marking whether the SSID is secured, currently connected, or has a saved connection profile.
 - Actions: `SetWifiEnabled`, `ScanWifi`, `ConnectWifi`, `DisconnectNet`, `CancelWifiPrompt`.
 - Connecting to a secured SSID without a saved profile and with `password: .None` sets `network.prompt = .Some(WifiPrompt { ssid, error: .None })` so the config can show a password field. Submitting `ConnectWifi { ssid, password: .Some(pw) }` creates/activates the connection and clears the prompt; passwords are never stored in `bolts.State`.
+- Also: wired devices with their carrier and speed, addresses, gateway, frequency, the banner of a VPN, and saved connections, which can be started and forgotten. Secrets are never read.
+- A hotspot always has WPA2 and a password of 8 to 63 characters. Without a password, only a saved one that is protected starts. Open ones never do, not as a saved connection either.
+- At most 128 access points, 256 saved connections and 32 active ones.
 - Missing NetworkManager leaves `state.network` empty and recovers when it appears.
 
 ## Bluetooth (BlueZ)

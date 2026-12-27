@@ -24,6 +24,7 @@ const CTL_USAGE: str = "usage: bolts ctl [--name NAME] SUBCOMMAND
   brightness [+|-]N%  set or step screen brightness (0..100%)
   toggle ID           toggle an overlay by id (e.g. launcher)
   inhibit [on|off|toggle]  inhibit compositor idle timers (default: toggle)
+  dnd [on|off|toggle]  do not disturb: notifications without toasts (default: toggle)
   lock                lock the session (starts bolts lock)
   emit TARGET [PAYLOAD]  send a custom IPC event to the running config
   call [--timeout MS] TARGET [PAYLOAD]  ask the running config, and print the JSON it answers
@@ -116,6 +117,12 @@ fn parse_ctl(args: [str]) -> CtlParse {
             } else {
                 .Error("inhibit expects optional on, off, or toggle")
             }
+        }
+        "dnd" => match if args.len() == 1 { "toggle" } else if args.len() == 2 { args[1].clone() } else { "" } {
+            "toggle" => .Action(.ToggleDnd)
+            "on" => .Action(.SetDnd { enabled: true })
+            "off" => .Action(.SetDnd { enabled: false })
+            _ => .Error("dnd expects optional on, off, or toggle")
         }
         "lock" => {
             if args.len() != 1 { return .Error("lock takes no arguments") }

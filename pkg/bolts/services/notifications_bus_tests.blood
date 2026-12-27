@@ -85,7 +85,7 @@ fn Client.call(mut c: Client, member: str, move body: Vec<dbus.Value>) -> u32 ne
 }
 
 fn Client.notify(mut c: Client, title: str) -> u32 needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
-    c.call("Notify", [.Str("test"), .Uint32(0), .Str(""), .Str(title.clone()), .Str(""), dbus.strs(["default", "Open", "yes", "Yes"]), dbus.dict([]), .Int32(-1)])?
+    c.call("Notify", [.Str("test"), .Uint32(0), .Str(""), .Str(title.clone()), .Str(""), dbus.strs(["default", "Open", "yes", "Yes", "inline-reply", "Reply"]), dbus.dict([]), .Int32(-1)])?
 }
 
 /// What it heard, in short: `= [Uint32(1)]` for an answer, `NotificationClosed [..]` for a signal.
@@ -134,7 +134,7 @@ test "notifications go over a bus, and only their senders hear about them" {
         let _ = a.notify("one")?
         let _ = b.notify("two")?
         shell.serve(mut n)?
-        assert a.heard()? == ["= Bolts Bolts 0.1 1.2", "= actions,body,icon-static,persistence", "= 1"]
+        assert a.heard()? == ["= Bolts Bolts 0.1 1.2", "= actions,body,icon-static,inline-reply,persistence", "= 1"]
         assert b.heard()? == ["= 2"]
         assert titles(mut n) == ["two", "one"]
 
@@ -142,6 +142,15 @@ test "notifications go over a bus, and only their senders hear about them" {
         let _ = shell.settle()?
         assert a.heard()? == ["ActionInvoked 1 yes", "NotificationClosed 1 2"]
         assert b.heard()? == []
+        // What the user writes is for the sender alone, though `a` asked for all signals too.
+        a.bus.add_match(dbus.Match { interface: SERVER.clone() })?
+        let _ = b.notify("three")?
+        shell.serve(mut n)?
+        assert b.heard()? == ["= 3"] && a.heard()? == []
+        assert n.act(mut shell.bus, .ReplyNotification { id: 3, text: "On my way, 5 min" }, 0)
+        let _ = shell.settle()?
+        assert b.heard()? == ["NotificationReplied 3 On my way, 5 min", "NotificationClosed 3 2"]
+        assert a.heard()? == []
         let _ = b.call("CloseNotification", [.Uint32(2)])?
         let _ = b.call("CloseNotification", [.Uint32(2)])?
         let _ = b.call("Notify", [.Str("wrong")])?
@@ -153,11 +162,11 @@ test "notifications go over a bus, and only their senders hear about them" {
         // The sender is gone, but the notification isn't.
         let c = d.join()?
         defer c.leave()
-        let _ = c.notify("three")?
+        let _ = c.notify("four")?
         c.crash()?
         shell.serve(mut n)?
-        assert titles(mut n) == ["three"]
-        assert n.act(mut shell.bus, .OpenNotification { id: 3 }, 0)
+        assert titles(mut n) == ["four"]
+        assert n.act(mut shell.bus, .OpenNotification { id: 4 }, 0)
         shell.serve(mut n)?
         assert titles(mut n) == []
     }
