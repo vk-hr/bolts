@@ -16,10 +16,13 @@ struct Problems {
     settings: Vec<str> = []
     /// Why something doesn't work that the settings switch on.
     services: Vec<str> = []
+    /// Why the screen isn't locked, although it should be.
+    lock: Vec<str> = []
 }
 
 fn Problems.lines(p: Problems) -> Vec<str> {
-    let out = p.config.clone()
+    let out = some_of(p.lock)
+    for s in p.config { out.push(s.clone()) }
     for s in some_of(p.widgets) { out.push(s.clone()) }
     for s in p.settings { out.push(s.clone()) }
     for s in p.services { out.push(s.clone()) }

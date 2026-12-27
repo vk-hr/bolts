@@ -30,8 +30,9 @@ pub struct Reading {
 
 /// Reads `settings.toml`. A setting that isn't there gets its default. One with a wrong value
 /// keeps the value from `current` or `running`, and so does everything if the text isn't TOML.
+/// What the lock screen tells others about media is off instead, see [[LockConfig.private]].
 pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
-    let (root, found) = try { open(text)? } catch { p => return Reading { theme: current.clone(), services: running, problems: [p.clone()] } }
+    let (root, found) = try { open(text)? } catch { p => return Reading { theme: current.clone(), services: running, lock: LockConfig.private(), problems: [p.clone()] } }
     let theme = Theme.default()
     let services = Services {}
     let lock = LockConfig {}
@@ -48,6 +49,7 @@ pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
             found.report([name.clone()], "must be a table")
             if name == "theme" { theme = current.clone() }
             if name == "services" { services = running }
+            if name == "lock" { lock = LockConfig.private() }
             continue
         }
         for e in entries {
@@ -96,8 +98,8 @@ pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
                 }
                 "lock.avatar" => lock.avatar = found.path_of(path, e.value)
                 "lock.show_battery" => lock.show_battery = found.yes_or_no(path, e.value, true)
-                "lock.show_media" => lock.show_media = found.yes_or_no(path, e.value, true)
-                "lock.media_controls" => lock.media_controls = found.yes_or_no(path, e.value, true)
+                "lock.show_media" => lock.show_media = found.yes_or_no(path, e.value, false)
+                "lock.media_controls" => lock.media_controls = found.yes_or_no(path, e.value, false)
                 "lock.images" => lock.images = found.images(path, e.value)
                 "greeter.background" => greeter.background = found.path_of(path, e.value)
                 "greeter.default_user" => {

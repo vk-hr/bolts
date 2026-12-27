@@ -1,7 +1,13 @@
-/// Unit tests for [[SleepInhibitor]] readiness pipe, timeout expiry, and hold release.
+/// Tests for [[SleepInhibitor]]: what the lock says, how long suspend waits for it, and the inhibitor.
 namespace bolts.host
 
-test "SleepInhibitor releases hold_fd when lock signals fd 3 and on 2s timeout" {
+/// Waits until the lock says something.
+priv fn hear_within_5_s(mut s: SleepInhibitor) -> Option<str> needs { Native, std.os.Libc } {
+    for _ in 0..100 { if wait_any([Wait { fd: s.poll_fd() }], 50)[0] { return s.hear() } }
+    .Some("nothing heard")
+}
+
+test "suspend waits until the lock says that the screen is locked, but not forever" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
         let t = std.r#test.TempDir.with_prefix("slp")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -16,21 +22,12 @@ test "SleepInhibitor releases hold_fd when lock signals fd 3 and on 2s timeout" 
         let s = SleepInhibitor { enabled: true, hold_fd: hold1[1] }
         defer s.close()
         let now: u64 = 10_000_000_000
-        s.on_sleep_with([ready_script], now)
+        assert s.lock_with([ready_script]) is .None
+        s.wait_for_lock(now)
         assert s.poll_fd() >= 0
         assert s.wake_at() == .Some(now + SLEEP_LOCK_TIMEOUT)
 
-        // Wait until the fake lock writes byte 1 on fd 3.
-        let got_ready = false
-        for _ in 0..100 {
-            let ready = wait_any([Wait { fd: s.poll_fd() }], 50)
-            if ready[0] {
-                s.hear()
-                got_ready = true
-                break
-            }
-        }
-        assert got_ready
+        assert hear_within_5_s(mut s) is .None
         assert s.poll_fd() == -1
         assert s.wake_at() is .None
         assert s.hold_fd == -1
@@ -38,18 +35,54 @@ test "SleepInhibitor releases hold_fd when lock signals fd 3 and on 2s timeout" 
         let eof_buf: [u8; 4] = [0; 4]
         assert Native.read(hold1[0], mut eof_buf) == 0
 
-        // Timeout case: slow lock never writes to fd 3, so expire() releases hold_fd at 2s.
+        // Timeout case: slow lock never writes to fd 3, so expire() releases hold_fd.
         let hold2: [i32; 2] = [-1, -1]
         assert Native.pipe2(mut hold2, O_CLOEXEC | O_NONBLOCK) == 0
         defer { let _ = Native.close(hold2[0]) }
         s.hold_fd = hold2[1]
-        s.on_sleep_with([slow_script], now)
+        assert s.lock_with([slow_script]) is .None
+        s.wait_for_lock(now)
         assert s.poll_fd() >= 0
         s.expire(now + SLEEP_LOCK_TIMEOUT - 1)
         assert s.poll_fd() >= 0 && s.hold_fd >= 0
         s.expire(now + SLEEP_LOCK_TIMEOUT)
-        assert s.poll_fd() == -1 && s.hold_fd == -1
+        assert s.hold_fd == -1 && s.wake_at() is .None
         assert Native.read(hold2[0], mut eof_buf) == 0
+        // It may still say why it can't lock.
+        assert s.poll_fd() >= 0
+    }
+}
+
+test "a lock that doesn't lock says why, and any lock leaves the inhibitor for the next suspend" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("slpwhy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let hold: [i32; 2] = [-1, -1]
+        assert Native.pipe2(mut hold, O_CLOEXEC | O_NONBLOCK) == 0
+        defer { let _ = Native.close(hold[0]) }
+        let s = SleepInhibitor { enabled: true, hold_fd: hold[1] }
+        defer s.close()
+
+        let refuses = make_script(t.path(), "refuses.sh", "printf 'no PAM\\nservice' >&3; exit 1")?
+        assert s.lock_with([refuses]) is .None
+        assert s.wake_at() is .None
+        assert hear_within_5_s(mut s) == .Some("The screen could not be locked: no PAM service")
+
+        let dies = make_script(t.path(), "dies.sh", "kill -9 $$")?
+        assert s.lock_with([dies]) is .None
+        assert hear_within_5_s(mut s) == .Some("The screen could not be locked: `bolts lock` ended too early")
+
+        for byte in ["001", "002"] {
+            let locked = make_script(t.path(), "locked$byte.sh", "printf '\\$byte' >&3")?
+            assert s.lock_with([locked]) is .None
+            assert hear_within_5_s(mut s) is .None
+        }
+
+        assert s.lock_with(["${t.path()}/missing"]) is .Some(why) && why.starts_with("Can't lock the screen. ")
+        assert s.poll_fd() == -1 && s.hold_fd == hold[1]
+        // Nothing to wait for: suspend goes on.
+        s.wait_for_lock(1)
+        assert s.hold_fd == -1 && s.wake_at() is .None
     }
 }
 

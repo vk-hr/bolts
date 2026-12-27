@@ -75,7 +75,8 @@ fn open_custom(tmp: str, source: str) -> CustomLock needs { Native, std.sys.Cloc
     std.sys.Fs.make_dir_all(dir)?
     let path = std.path.join(dir, "lock.blood")
     std.sys.Fs.write_atomic(path, std.bytes.of_str(source))?
-    let c = CustomLock.open_with(path, build_env(tmp)?)
+    let c = CustomLock.prepare_source(path)
+    c.open_with(build_env(tmp)?)
     c.wait(300_000)
     c
 }
@@ -84,7 +85,9 @@ test "no lock.blood means no custom lock and no overhead" {
     provide { Native, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bolts-lock-none-")?
         defer { let _ = try { tmp.close()? } }
-        let c = CustomLock.open(std.path.join(tmp.path(), "config"))
+        let c = CustomLock.prepare(std.path.join(tmp.path(), "config"))
+        assert c.socket < 0
+        c.open()
         assert c.phase() == .Off
         assert !c.is_building()
         assert c.draw(sample_state()) is .None
@@ -144,7 +147,7 @@ test "a crashing custom lock is caught, disabled, and does not take the process 
     }
 }
 
-test "a hanging custom lock is stopped by the 500 ms watchdog" {
+test "a hanging custom lock is stopped after 500 ms" {
     provide { Native, TestEnv, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bolts-lock-hang-")?
         defer { let _ = try { tmp.close()? } }
@@ -198,7 +201,7 @@ test "view helpers encode commands and cap their number" {
     assert kit.decode_cmds(std.bytes.of_str(v_coord.encode())) is .None
 }
 
-test "a stack-overflowing custom lock is caught on the alternate signal stack" {
+test "a custom lock that overflows its stack is only gone" {
     provide { Native, TestEnv, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bolts-lock-stack-")?
         defer { let _ = try { tmp.close()? } }
@@ -218,7 +221,117 @@ test "untrusted root or relative blood path is rejected" {
         let path = std.path.join(dir, "lock.blood")
         std.sys.Fs.write_atomic(path, std.bytes.of_str(GOOD))?
         let env = BuildEnv { cache: std.path.join(tmp.path(), "cache"), root: ".", blood: "blood" }
-        let c = CustomLock.open_with(path, env)
+        let c = CustomLock.prepare_source(path)
+        assert c.phase() == .Off && c.socket >= 0
+        c.open_with(env)
+        assert c.socket < 0
         assert c.phase() == .Off
+    }
+}
+
+/// Never ends and allocates all the time. Stopped by a signal in our own process, this froze the lock:
+/// it often came in the middle of `malloc`, which then stayed locked.
+priv const ALLOCATES: str = r#"namespace lock
+
+pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
+    let n: u64 = 0
+    while state.width != 12345 {
+        let s: Vec<str> = []
+        for i in 0..200u64 { s.push(std.text.repeat("x", 1 + (i * 37 + n) % 900)) }
+        n += s.len()
+    }
+    v.fill(1, 2, 3, 255)
+}
+"#
+
+priv const GREEDY: str = r#"namespace lock
+
+pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
+    let all: Vec<str> = []
+    while state.width != 12345 { all.push(std.text.repeat("x", 50_000_000)) }
+    v.fill(1, 2, 3, 255)
+}
+"#
+
+test "a custom lock that hangs while it allocates leaves our memory usable" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-allocates-")?
+        defer { let _ = try { tmp.close()? } }
+        for _ in 0..8 {
+            let c = open_custom(tmp.path(), ALLOCATES)?
+            assert c.phase() == .Ready
+            let pid = c.artist
+            assert c.draw(sample_state()) is .None && c.phase() == .Off
+            assert !std.sys.Fs.exists("/proc/$pid")?
+            let ours: Vec<str> = [std.text.repeat("y", 1 + k * 31) for k in 0..500u64]
+            assert ours.len() == 500
+        }
+        let c = open_custom(tmp.path(), GREEDY)?
+        assert c.phase() == .Ready
+        assert c.draw(sample_state()) is .None && c.phase() == .Off
+    }
+}
+
+test "the process of a custom lock has only its socket, and ends with the lock's side of it" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-process-")?
+        defer { let _ = try { tmp.close()? } }
+        let c = open_custom(tmp.path(), GOOD)?
+        assert c.phase() == .Ready
+        assert test_shell("ls /proc/${c.artist}/fd")?.trim() == "0\n1\n2\n3"
+        assert test_shell("grep NoNewPrivs /proc/${c.artist}/status | cut -f2")?.trim() == "1"
+
+        // Killed between two frames by someone else.
+        let _ = test_shell("kill -KILL ${c.artist}")?
+        assert c.draw(sample_state()) is .None && c.phase() == .Off
+
+        // Frozen.
+        let frozen = open_custom(tmp.path(), GOOD)?
+        let _ = test_shell("kill -STOP ${frozen.artist}")?
+        let pid = frozen.artist
+        assert frozen.draw(sample_state()) is .None && frozen.phase() == .Off
+        assert !std.sys.Fs.exists("/proc/$pid")?
+
+        // As if the lock died: the socket closes, and nobody kills anything.
+        let left = open_custom(tmp.path(), GOOD)?
+        close_fd(left.socket)
+        for _ in 0..200 {
+            if test_shell("grep State /proc/${left.artist}/status")?.contains("Z") { break }
+            test_nap(5)
+        }
+        assert test_shell("grep State /proc/${left.artist}/status")?.contains("Z")
+        Native.artist_stop(-1, left.artist, left.address, MAX_STATE + kit.MAX_OUTPUT_BYTES)
+    }
+}
+
+test "a cached library that isn't one, or that others can write to, is refused with a reason" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bolts-lock-cached-")?
+        defer { let _ = try { tmp.close()? } }
+        assert Native.mkdir_private("${tmp.path()}/private\0") == 1
+        std.sys.Fs.write("${tmp.path()}/private/lock.so", b"not a library")?
+        std.sys.Fs.make_dir_all("${tmp.path()}/open")?
+        let _ = test_shell("cp ${tmp.path()}/private/lock.so ${tmp.path()}/open/; chmod 755 ${tmp.path()}/open; ln -s lock.so ${tmp.path()}/private/link.so")?
+        let source = "${tmp.path()}/lock.blood"
+        std.sys.Fs.write(source, b"")?
+        for (dir, name, why) in [("private", "lock.so", "file too short"), ("open", "lock.so", "not a private file"), ("private", "link.so", "not a private file"), ("private", "../private/lock.so", "not a private file")] {
+            let c = CustomLock.prepare_source(source)
+            defer c.close()
+            let said = ""
+            c.load("${tmp.path()}/$dir", name) catch { Reason { text } => said = text }
+            if !said.contains(why) { std.sys.Stdio.eprintln("$dir/$name: $said") }
+            assert said.contains(why)
+        }
+    }
+}
+
+test "who waits for the ready signal may give up" {
+    provide { Native, std.os.Libc, std.sys.Host } {
+        Native.ignore_broken_pipes()
+        let (ours, theirs) = std.os.unix_pair()?
+        std.os.close_quiet(move theirs)
+        let pending: Option<i32> = .Some(std.os.into_raw(move ours))
+        tell_ready_fd(mut pending, [SAY_LOCKED])
+        assert pending is .None
     }
 }

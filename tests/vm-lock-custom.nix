@@ -121,7 +121,7 @@ let
     [lock.images]
     ${how} = "${pictures}/logo.png"
   '';
-  ways = [ "slot" "size" "zone" "clip" "crash" "hang" ];
+  ways = [ "slot" "size" "zone" "clip" "crash" "greedy" "hang" ];
 
   configs = pkgs.runCommand "bolts-lock-configs" { } ''
     mkdir -p $out/full/lock $out/plain
@@ -258,7 +258,7 @@ pkgs.testers.runNixOSTest {
         report.append(f"{tag}: unlocked {(time.time() - start) * 1000:.0f} ms after the first of {len(rest)} keys")
         assert read(f"/tmp/{tag}.rc") == "0", read(f"/tmp/{tag}.log")
         wait_until(f"{tag}: the desktop is back", lambda: share(GREEN) > 90)
-        assert pids() == [] and machine.execute("pgrep -u alice -x bolts-pictures")[0] != 0, "something of the lock is left"
+        assert pids() == [] and machine.execute("pgrep -u alice -x 'bolts-pictures|bolts-lock-draw'")[0] != 0, "something of the lock is left"
 
     def calls():
         return read("/tmp/player.calls").split()
@@ -398,6 +398,13 @@ pkgs.testers.runNixOSTest {
             unlock(how, PASSWORD[7:])
             print(read(f"/tmp/{how}.log"))
 
+    with subtest("4c: whoever started the lock may be gone before it is ready"):
+        background("bolts lock --config ${configs}/plain --ready-fd 9 9> >(true) > /tmp/unheard.log 2>&1; echo $? > /tmp/unheard.rc")
+        wait_until("unheard: locked", lambda: share(GREEN) < 0.1)
+        time.sleep(1)
+        still_locked()
+        unlock("unheard")
+
     buses = "dbus-daemon|dbus-broker|dbus-broker-lau"
     def freeze(signal, who=buses):
         machine.succeed(f"pkill -{signal} -x '{who}'")
@@ -417,6 +424,12 @@ pkgs.testers.runNixOSTest {
         machine.send_key("audionext")
         wait_until("the player hears again", lambda: "Next" in calls()[len(have):], timeout=10)
         machine.screenshot("4d-helper-killed")
+        still_locked()
+        assert share(LOGO, "40x40+24+24") > 90, "the user's lock screen is gone"
+        machine.succeed("pkill -9 -x bolts-lock-draw")
+        machine.send_key("caps_lock")
+        machine.send_key("caps_lock")
+        wait_until("the built-in screen", lambda: share(LOGO, "40x40+24+24") < 1)
         still_locked()
         unlock("warm", PASSWORD[7:])
 
@@ -455,7 +468,7 @@ pkgs.testers.runNixOSTest {
         time.sleep(2)
         desktop_hidden()
         assert machine.execute("coredumpctl list bolts")[0] != 0, "there is a core dump of the lock"
-        wait_until("the helper goes with it", lambda: machine.execute("pgrep -x bolts-pictures")[0] != 0, timeout=5)
+        wait_until("the helpers go with it", lambda: machine.execute("pgrep -x 'bolts-pictures|bolts-lock-draw'")[0] != 0, timeout=5)
         # The next one takes over.
         lock("full", "after-killed")
         unlock("after-killed")

@@ -186,12 +186,17 @@ struct Settings {
 }
 
 /// Reads `settings.toml` (and its optional Base16 scheme) from `config_dir`, falling back to defaults.
-fn load_settings(config_dir: str) -> Settings needs { std.sys.Fs } {
+fn load_settings(config_dir: str) -> Settings needs { std.sys.Fs, std.sys.Stdio } {
     let fallback = Settings { theme: bolts.settings.Theme.default(), lock: bolts.settings.LockConfig {} }
     let text = std.sys.Fs.read(std.path.join(config_dir, "settings.toml")) catch {
-        std.sys.IoError { .. } => return fallback
+        std.sys.IoError { kind: .NotFound, .. } => return fallback
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bolts lock: can't read settings.toml: ${kind.message()}")
+            return Settings { theme: fallback.theme, lock: bolts.settings.LockConfig.private() }
+        }
     }
     let reading = bolts.settings.read(text, bolts.settings.Theme.default(), bolts.settings.Services {})
+    for p in reading.problems { std.sys.Stdio.eprintln("bolts lock: settings.toml, line ${p.line}: ${p.message}") }
     let theme = reading.theme
     if reading.scheme is .Some(scheme_path) {
         let full_path = resolve_config_path(config_dir, scheme_path)
@@ -281,7 +286,8 @@ priv fn SurfaceRenderer.close(move sr: SurfaceRenderer) needs { bolts.gfx.Native
 /// not exist or the current user cannot be resolved.
 ///
 /// If `ready_fd` is `.Some(fd)`, writes a single byte `1` and closes `fd` only after
-/// `ext_session_lock_v1.locked` is received and at least one lock surface has been drawn.
+/// `ext_session_lock_v1.locked` is received and at least one lock surface has been drawn. If another lock
+/// screen is there already it is a `2`, and if locking isn't possible, a text that says why.
 pub fn run(config_dir: str, ready_fd: Option<i32> = .None) -> u8 needs {
     Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio
@@ -291,34 +297,37 @@ pub fn run(config_dir: str, ready_fd: Option<i32> = .None) -> u8 needs {
         if pending_ready is .Some(fd) { close_fd(fd) }
     }
 
+    Native.ignore_broken_pipes()
     let settings = load_settings(config_dir)
-    // First of all, see context.blood. It opens none of the files and connects to nothing.
+    // First of all, because both start processes that get a copy of our memory. They open none of the
+    // files and connect to nothing.
+    let custom = CustomLock.prepare(config_dir)
+    defer custom.close()
     let context = Context.open(config_dir, settings.lock)
     defer context.close()
     Native.close_to_others()
 
     if !pam.service_exists(settings.lock.pam_service) {
-        std.sys.Stdio.eprintln("bolts lock: PAM service '${settings.lock.pam_service}' not found; refusing to lock")
-        return 1
+        return refuse(mut pending_ready, "PAM service '${settings.lock.pam_service}' not found; refusing to lock")
     }
     let .Some(user) = pam.current_user() else {
-        std.sys.Stdio.eprintln("bolts lock: failed to determine current user; refusing to lock")
-        return 1
+        return refuse(mut pending_ready, "failed to determine current user; refusing to lock")
     }
     let conn = wayland.libwayland.Connection.open() catch {
-        e => {
-            std.sys.Stdio.eprintln("bolts lock: Wayland connection failed: $e")
-            return 1
-        }
+        e => return refuse(mut pending_ready, "Wayland connection failed: $e")
     }
     defer conn.close()
 
-    run_locked(mut conn, config_dir, settings.theme, settings.lock.pam_service, user, mut context, mut pending_ready) catch {
-        e => {
-            std.sys.Stdio.eprintln("bolts lock: Wayland error: $e")
-            1
-        }
+    run_locked(mut conn, config_dir, settings.theme, settings.lock.pam_service, user, mut context, mut custom, mut pending_ready) catch {
+        e => refuse(mut pending_ready, "Wayland error: $e")
     }
+}
+
+/// Says why the screen isn't locked, to whoever can hear it.
+priv fn refuse(mut pending_ready: Option<i32>, why: str) -> u8 needs { Native, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bolts lock: $why")
+    tell_ready_fd(mut pending_ready, why)
+    1
 }
 
 priv fn run_locked(
@@ -328,6 +337,7 @@ priv fn run_locked(
     pam_service: str
     user: str
     mut context: Context
+    mut custom: CustomLock
     mut pending_ready: Option<i32>
 ) -> u8 needs {
     Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native
@@ -336,7 +346,7 @@ priv fn run_locked(
     let found: Vec<(str, u32, u32)> = []
     let registry = conn.display().get_registry(mut conn)?
     let .Some(globals) = discover_globals(mut conn, registry, mut found)? else {
-        return 1
+        return refuse(mut pending_ready, "the compositor can't lock the screen for a program (ext_session_lock_manager_v1)")
     }
 
     let lock = globals.lock_manager.lock(mut conn)?
@@ -352,10 +362,7 @@ priv fn run_locked(
     let is_locked = false
     let any_drawn = false
 
-    let custom = CustomLock.off()
-
     defer {
-        custom.close()
         lock_state.password.wipe()
         auth.close()
         xkb_states.drain_with { move s => s.close() }
@@ -372,9 +379,8 @@ priv fn run_locked(
     // From here on the compositor hides the desktop.
     conn.submit()?
 
-    // An optional custom lock screen. It never sees the password or the PAM handle, and any
-    // failure of it falls back to the built-in screen below.
-    custom = CustomLock.open(config_dir)
+    // An optional custom lock screen. Any failure of it falls back to the built-in screen below.
+    custom.open()
 
     let clock_text = current_clock_text()
 
@@ -439,9 +445,7 @@ priv fn run_locked(
 
         // 4. Signal readiness only after locked event AND at least one drawn frame.
         if is_locked && any_drawn {
-            if std.mem.replace(mut pending_ready, .None) is .Some(fd) {
-                signal_ready_fd(fd)
-            }
+            tell_ready_fd(mut pending_ready, [SAY_LOCKED])
         }
 
         // 5. Wait for Wayland, PAM, the buses and pictures, and for the next second.
@@ -483,17 +487,15 @@ priv fn run_locked(
                 match lock_ev {
                     .Locked => {
                         is_locked = true
-                        if any_drawn {
-                            if std.mem.replace(mut pending_ready, .None) is .Some(fd) {
-                                signal_ready_fd(fd)
-                            }
-                        }
+                        if any_drawn { tell_ready_fd(mut pending_ready, [SAY_LOCKED]) }
                     }
                     .Finished => {
                         // Never call unlock_and_destroy on Finished without PAM Ok.
                         close_all_renderers(mut renderers)
                         destroy_all_surfaces(mut conn, mut surfaces)?
                         if !is_locked {
+                            // The compositor allows one lock screen at a time.
+                            tell_ready_fd(mut pending_ready, [SAY_ALREADY])
                             lock.destroy(mut conn) catch { e => std.sys.Stdio.eprintln("bolts lock: destroy failed: $e") }
                             conn.submit() catch { e => std.sys.Stdio.eprintln("bolts lock: submit failed: $e") }
                         }

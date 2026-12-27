@@ -140,7 +140,7 @@ User-customizable lock screen layouts with fail-safe security guarantees.
 
 - [x] Optional `~/.config/bolts/lock/lock.blood` compiled into a dedicated `lock-<sha256>.so`, loaded only by the standalone `bolts lock` process
 - [x] Strict security boundary: user lock code receives read-only, password-free `LockState` (`clock_hm`, `user`, `output`, `width`, `height`, `theme`, `auth: Idle | Checking | Denied | Error`, `entered_dots: u32`) — never password bytes, never PAM handles, and never `unlock_and_destroy`
-- [x] Automatic fail-safe fallback: if `lock.blood` fails to build, crashes, stack-overflows, traps, or stalls a frame (> 500 ms thread-directed watchdog), `bolts lock` immediately disables it and falls back to the built-in lock screen UI so the user can never be locked out
+- [x] Automatic fail-safe fallback: if `lock.blood` fails to build, crashes, stack-overflows, traps, or stalls a frame (> 500 ms; Milestone 12 moved it from a watchdog thread to a process of its own), `bolts lock` immediately disables it and falls back to the built-in lock screen UI so the user can never be locked out
 
 **Done when:**
 
@@ -195,7 +195,7 @@ Expand custom `lock/lock.blood` capabilities without weakening any Milestone 4/8
 
 - [ ] Extend password-free `bolts.lock.kit.LockState` with read-only session context: `battery`, `players` (MPRIS metadata + safe transport actions only), and `keyboard_layout` — sourced directly inside `bolts lock` with zero shell/host dependencies
 - [ ] Extend `bolts.lock.kit.LockView` with bounded image/icon commands (`Cmd.Image` referencing pre-decoded background/cover/icon slots) and richer layout/clipping/border primitives under strict per-frame resource caps
-- [ ] Keep every Milestone 4/8 invariant intact: zero password/PAM/unlock exposure to custom code, `sigaltstack` + thread-directed 500 ms watchdog, automatic built-in fallback
+- [ ] Keep every Milestone 4/8 invariant intact: zero password/PAM/unlock exposure to custom code, user code in a process of its own that is killed after 500 ms, automatic built-in fallback
 
 **Done when:**
 

@@ -344,7 +344,7 @@ Pictures are numbers of slots, for `v.image(place, slot)`. **A slot is 0 while t
 
 `v.media_zone(place, player.id, .PlayPause)` makes a place a button. That can only ever control a player. Media keys work without one, and reach the first player.
 
-The lock screen doesn't trust this code. If it doesn't compile, crashes, takes longer than 500 ms for a frame, shows an empty slot, names a player that isn't there, or draws a picture, icon, clip or button without a size, the built-in screen takes over until you unlock. What you typed stays. `bolts lock` says why on stderr. The first time after a change, and after an update of Bolts, the built-in screen is there until yours is compiled.
+The lock screen doesn't trust this code, and runs it in a process of its own. If it doesn't compile, crashes, takes longer than 500 ms for a frame, needs more than 1 GiB of memory, shows an empty slot, names a player that isn't there, or draws a picture, icon, clip or button without a size, the built-in screen takes over until you unlock. What you typed stays. `bolts lock` says why on stderr. The first time after a change, and after an update of Bolts, the built-in screen is there until yours is compiled.
 
 A surface's id is its identity. Keep it stable across redraws and reloads.
 
@@ -493,7 +493,7 @@ clipboard_history = false
 audio_peaks = false           # measure how loud the default output and input are
 
 [lock]
-background = "wallpaper.png"  # PNG or JPEG, at most 64 MB and 8192 pixels wide and high
+background = "wallpaper.png"  # PNG or JPEG, at most 64 MB and 8192 pixels wide and high, 33.2 million in all
 avatar = "me.png"             # for a custom lock screen
 pam_service = "bolts"
 show_battery = true
@@ -513,7 +513,8 @@ lock_on_lid = false           # lock when UPower reports the laptop lid closed
 - A service that is switched off gives its name on the bus back at once, so another program can take over. If another program has the name of the notifications, Bolts says so on screen and waits for it.
 - Settings reload without compiling. Bolts notices changes of files that are directly in the config folder.
 - A scheme's path starts at the config folder.
-- A wrong value is reported on screen, and the previous value stays in use.
+- A wrong value is reported on screen, and the previous value stays in use. The lock screen has no previous value. It says so on stderr and uses the default, but shows no media if `show_media` or the whole file can't be read.
+- `lock_on_sleep` can delay suspend for a few seconds, but not prevent it. If the screen can't be locked, the computer sleeps anyway, and Bolts shows on screen what went wrong.
 - Colors use Base16 names: `base00` to `base0F`. Configs read roles, which map to them: `s.theme.fg()`, `bg()`, `muted()`, `accent()` and `urgent()`.
 - The lock screen (`bolts lock`) is a program of its own. It reads `settings.toml` once, when it starts, and never loads your bar. Only a [custom lock screen](#custom-lock-screen-locklockblood) is code of yours that it runs.
 - The lock screen shows its color first, and the wallpaper as soon as that is loaded. Its pictures can't be SVG. All but the wallpaper are shown with at most 256 pixels on their longer side.

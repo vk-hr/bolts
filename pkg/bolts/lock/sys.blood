@@ -17,13 +17,8 @@ pub extern service Native {
     priv fn close(fd: i32) -> i32 = "close"
     priv fn poll(@ptr mut fds: [u32], n: u64, timeout_ms: i32) -> i32 = "poll"
     priv fn write(fd: i32, @ptr from: [u8], len: u64) -> i64 = "write"
-    // guard.c: TOCTOU-free loading, guarded calls into, and building a custom lock library.
-    priv fn open_secure(@ptr cache_dir: [u8], @ptr so_name: [u8], timeout_ms: u32) -> u64 = "bolts_lock_open_secure"
-    priv fn dlsym(library: u64, @ptr name: [u8]) -> u64 = "bolts_lock_dlsym"
-    priv fn dlclose(library: u64) -> i32 = "bolts_lock_dlclose"
-    priv fn dlerror(@ptr mut out: [u8], cap: u64) -> u64 = "bolts_lock_dlerror"
-    priv fn guarded_draw(draw: u64, trap: u64, @ptr input: [u8], in_len: u64, @ptr mut out: [u8], cap: u64, timeout_ms: u32) -> i64 = "bolts_lock_guarded_draw"
-    priv fn guarded_abi(abi: u64, trap: u64, timeout_ms: u32) -> i64 = "bolts_lock_guarded_abi"
+    priv fn write_bytes(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
+    // guard.c: building a custom lock library.
     priv fn spawn(@ptr argv: [u8], @ptr cwd: [u8], @ptr log: [u8]) -> i64 = "bolts_lock_spawn"
     priv fn reap(pid: i64, wait_ms: u32) -> i32 = "bolts_lock_reap"
     priv fn kill_group(pid: i64) = "bolts_lock_kill"
@@ -34,6 +29,11 @@ pub extern service Native {
     priv fn secure_exec(@ptr path: [u8]) -> i32 = "bolts_lock_secure_exec"
     // guard.c: keeps other programs of the user out of our memory.
     priv fn close_to_others() = "bolts_lock_close_to_others"
+    priv fn ignore_broken_pipes() = "bolts_lock_ignore_broken_pipes"
+    // artist.c: the process that a custom lock library runs in, for custom.blood.
+    priv fn artist_start(in_room: u64, out_room: u64, @ptr mut out: [u64]) -> i32 = "bolts_lock_artist_start"
+    priv fn artist_ask(socket: i32, what: u32, len: u64, limit_ms: u32) -> i64 = "bolts_lock_artist_ask"
+    priv fn artist_stop(socket: i32, pid: i64, address: u64, size: u64) = "bolts_lock_artist_stop"
     // guard.c: sockets of message buses, for bus.blood.
     priv fn bus_connect(@ptr path: [u8]) -> i32 = "bolts_lock_bus_connect"
     priv fn bus_recv(fd: i32, @ptr mut to: [u8], cap: u64) -> i64 = "bolts_lock_bus_recv"
@@ -85,12 +85,18 @@ priv fn poll_fds(fds: [PollWait], timeout_ms: i32) -> Vec<bool> needs { Native }
     [polled[i * 2 + 1] >> 16 & ~4 != 0 for i in 0..fds.len()]
 }
 
-/// Writes a single ready byte (`1`) to `fd` and closes it.
-priv fn signal_ready_fd(fd: i32) needs { Native } {
-    defer { let _ = Native.close(fd) }
+/// The one byte for `--ready-fd` once the screen is locked and drawn.
+const SAY_LOCKED: u8 = 1
+/// The same if another lock screen has already locked it.
+const SAY_ALREADY: u8 = 2
+
+/// Tells who waits for `--ready-fd`, and closes it: [[SAY_LOCKED]], [[SAY_ALREADY]], or in words why
+/// the screen isn't locked.
+priv fn tell_ready_fd(mut pending: Option<i32>, what: [u8]) needs { Native } {
+    let fd = std.mem.replace(mut pending, .None) ?? { return }
     if fd < 0 { return }
-    let byte: [u8; 1] = [1]
-    let _ = Native.write(fd, byte, 1)
+    let _ = Native.write(fd, what, what.len())
+    let _ = Native.close(fd)
 }
 
 /// Closes `fd` without signaling readiness.

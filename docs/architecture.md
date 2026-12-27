@@ -126,7 +126,7 @@ flowchart LR
 
 ## Lock screen
 
-The lock screen is a separate program that uses `ext_session_lock_v1`. It reads `settings.toml` and never loads the bar. A [lock screen of your own](config.md#custom-lock-screen-locklockblood) in `lock/lock.blood` is the only code of yours that it runs. That code gets facts to draw, never the password or a way to unlock, and the built-in screen takes over if it crashes, hangs or draws something wrong.
+The lock screen is a separate program that uses `ext_session_lock_v1`. It reads `settings.toml` and never loads the bar. A [lock screen of your own](config.md#custom-lock-screen-locklockblood) in `lock/lock.blood` is the only code of yours that it runs. That code has a process of its own, and gets facts to draw, never the password or a way to unlock, and the built-in screen takes over if it crashes, hangs or draws something wrong.
 
 - Battery and players come from D-Bus straight into the lock process, with limits. A helper without any secret decodes pictures, one child each. See [security](specs/security.md).
 - Under the protocol, the session stays locked if the lock client dies. Running it via [`bolts-lock.service`](systemd/bolts-lock.service) lets systemd restart it cleanly if needed.

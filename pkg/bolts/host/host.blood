@@ -243,7 +243,7 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     if ready[7] {
         if h.polkit_helper.hear(now) is .Some(done) { h.services.finish_polkit_helper(done.cookie, done.ok) }
     }
-    if ready[8] { h.sleep.hear() }
+    if ready[8] { h.lock_said(h.sleep.hear()) }
     if ready[9] && h.services.audio.hear_levels(now, mut h.state) { h.news = true }
     if h.wm.hear_answers(ready[asked_start..ctl_start], mut h.state) { h.changed() }
     h.ctl.hear_clients(ready[ctl_start..clip_start], mut h.actions, now)
@@ -641,27 +641,22 @@ priv fn Host.handle_session(mut h: Host, ev: bolts.services.SessionEvent, now: u
     match ev {
         .Lock => h.spawn_lock()
         .LidClosed => if h.idle.lock_on_lid { h.spawn_lock() }
-        .PrepareForSleep { going: true } => if h.idle.lock_on_sleep { h.sleep.on_sleep(h.config, now) }
+        .PrepareForSleep { going: true } => if h.idle.lock_on_sleep && h.sleep.on_sleep(h.config, now) is .Some(problem) { h.lock_said(.Some(problem)) }
         .PrepareForSleep { going: false } => h.sleep.on_resume_dbus(mut h.services.system.connection)
     }
 }
 
 priv fn Host.spawn_lock(mut h: Host) needs { Native, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
-    let self_exe = std.sys.Process.self_path() catch {
-        std.sys.IoError { kind, path } => {
-            let message = "Can't locate bolts binary ($path): ${kind.message()}"
-            std.sys.Stdio.eprintln(message)
-            h.report([message])
-            return
-        }
-    }
-    start([self_exe, "lock", "--config", h.config.clone()]) catch {
-        std.sys.IoError { kind, path } => {
-            let message = "Can't start $path: ${kind.message()}"
-            std.sys.Stdio.eprintln(message)
-            h.report([message])
-        }
-    }
+    if h.sleep.lock(h.config) is .Some(problem) { h.lock_said(.Some(problem)) }
+}
+
+/// Nobody may think that the screen is locked when it isn't. `problem` says why that is so.
+priv fn Host.lock_said(mut h: Host, problem: Option<str>) needs { std.sys.Stdio } {
+    let lines: Vec<str> = []
+    if problem is .Some(why) { std.sys.Stdio.eprintln(why); lines.push(why.clone()) }
+    if h.problems.lock == lines { return }
+    h.problems.lock = lines
+    h.redraw_panels()
 }
 
 priv fn Host.spawn_detached(mut h: Host, command: Vec<str>) needs { Native, std.sys.Env, std.sys.ProcSys, std.sys.Stdio } {

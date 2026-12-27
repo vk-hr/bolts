@@ -1,17 +1,21 @@
-/// Loads an optional `<config>/lock/lock.blood` as a custom lock screen, and keeps the lock screen
-/// safe from it.
+/// Builds an optional `<config>/lock/lock.blood` and draws with it, and keeps the lock screen safe from it.
 ///
-/// Nothing in here ever sees a password, a PAM handle or an unlock callback: the library only gets a
-/// [[bolts.lock.kit.LockState]] and answers with drawing commands. Every call into it (including
-/// `dlopen`, `abi`, `draw`, and `trap`) is guarded by a 64 KiB alternate signal stack and a
-/// thread-directed `CLOCK_MONOTONIC` 500 ms watchdog (`guard.c`). On any failure the custom screen
-/// stays off for the rest of the lock session and the built-in screen is drawn instead.
+/// The library runs in a process of its own, see artist.c. That one is forked before there is a password,
+/// gets a [[bolts.lock.kit.LockState]] and answers with drawing commands. If it crashes, or takes longer
+/// than [[WATCHDOG_MS]], the lock kills it, and draws the built-in screen for the rest of the session.
 namespace bolts.lock
 
 /// Longest time one frame of a custom lock may take.
 pub const WATCHDOG_MS: u32 = 500
 /// Longest time that building the custom lock may take.
 pub const BUILD_TIMEOUT_MS: i64 = 120_000
+/// The most bytes of a [[kit.LockState]] as text.
+const MAX_STATE: u64 = 262_144
+// The same as in artist.c.
+priv const LOAD: u32 = 1
+priv const DRAW: u32 = 2
+priv const LATE: i64 = -2
+priv const TRAP: i64 = -3
 /// Largest `lock.blood` that is read.
 priv const MAX_SOURCE: u64 = 262_144
 
@@ -40,9 +44,12 @@ pub struct BuildEnv {
 /// A custom lock screen, or nothing.
 pub struct CustomLock {
     priv phase: CustomPhase = .Off
-    priv library: u64 = 0
-    priv draw_fn: u64 = 0
-    priv trap_fn: u64 = 0
+    /// Its `lock.blood`, or empty.
+    priv source: str = ""
+    /// The process that draws. Negative without one.
+    priv socket: i32 = -1
+    priv artist: i64 = 0
+    priv address: u64 = 0
     priv pid: i64 = 0
     priv deadline_ns: u64 = 0
     priv cache_dir: str = ""
@@ -54,7 +61,7 @@ pub struct CustomLock {
 }
 
 /// Why a custom lock can't be used.
-priv struct Reason { text: str }
+struct Reason { text: str }
 
 /// No custom lock.
 pub fn CustomLock.off() -> CustomLock { CustomLock {} }
@@ -103,26 +110,43 @@ pub fn BuildEnv.discover() -> Option<BuildEnv> needs { Native, std.sys.Env, std.
     .Some(BuildEnv { cache, root, blood })
 }
 
-/// Starts the custom lock of `config_dir`, if it has a `lock/lock.blood`. A cached library loads at
-/// once; otherwise it is built in the background and [[CustomLock.poll]] says when it is done.
-pub fn CustomLock.open(config_dir: str) -> CustomLock needs { Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let source = std.path.join(std.path.join(config_dir, "lock"), "lock.blood")
-    if !(std.sys.Fs.exists(source) ?? false) { return CustomLock {} }
-    let .Some(env) = BuildEnv.discover() else {
-        std.sys.Stdio.eprintln("bolts lock: custom lock disabled: no verified Bolts sources or blood compiler found")
-        return CustomLock {}
-    }
-    CustomLock.open_with(source, env)
+/// Starts the process that draws, if `config_dir` has a `lock/lock.blood`. It gets a copy of our memory,
+/// so call this before a password or anything like it is in there, and before other threads run.
+pub fn CustomLock.prepare(config_dir: str) -> CustomLock needs { Native, std.sys.Fs, std.sys.Stdio } {
+    CustomLock.prepare_source(std.path.join(std.path.join(config_dir, "lock"), "lock.blood"))
 }
 
-/// Like [[CustomLock.open]], for a given `lock.blood` and [[BuildEnv]].
-pub fn CustomLock.open_with(source: str, env: BuildEnv) -> CustomLock needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+fn CustomLock.prepare_source(source: str) -> CustomLock needs { Native, std.sys.Fs, std.sys.Stdio } {
     let c = CustomLock {}
+    if !(std.sys.Fs.exists(source) ?? false) { return c }
+    let out: [u64; 3] = [0; 3]
+    if Native.artist_start(MAX_STATE, kit.MAX_OUTPUT_BYTES, mut out) != 1 {
+        c.disable("could not start its process")
+        return c
+    }
+    c.source = source.clone()
+    c.socket = out[0].to_i32()
+    c.artist = out[1].to_i64()
+    c.address = out[2]
+    c
+}
+
+/// Loads what [[CustomLock.prepare]] found. A cached library loads at once; otherwise it is built in the
+/// background and [[CustomLock.poll]] says when it is done.
+pub fn CustomLock.open(mut c: CustomLock) needs { Native, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if c.socket < 0 { return }
+    let .Some(env) = BuildEnv.discover() else { c.disable("no verified Bolts sources or blood compiler found"); return }
+    c.open_with(env)
+}
+
+/// Like [[CustomLock.open]], for a given [[BuildEnv]].
+pub fn CustomLock.open_with(mut c: CustomLock, env: BuildEnv) needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if c.socket < 0 { return }
+    let source = c.source.clone()
     try { c.start(source, env)? } catch {
         Reason { text } => c.disable(text)
         e => c.disable("$e")
     }
-    c
 }
 
 priv fn CustomLock.start(mut c: CustomLock, source: str, env: BuildEnv) needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Reason, std.sys.IoError } {
@@ -210,34 +234,39 @@ priv fn read_own(root: str, rel: str) -> str needs { std.sys.Fs } fails { Reason
     bytes.to_str() catch { std.Malformed { .. } => fail Reason { text: "$path is not UTF-8" } }
 }
 
-/// Opens `so_name` inside `cache_dir` via TOCTOU-free `openat` + `fstat` + `/proc/self/fd/<fd>`,
-/// checks its ABI under guard, and makes it the active library.
-priv fn CustomLock.load(mut c: CustomLock, cache_dir: str, so_name: str) needs { Native } fails { Reason } {
-    let library = Native.open_secure("$cache_dir\0", "$so_name\0", WATCHDOG_MS)
-    if library == 0 { fail Reason { text: "cannot securely load $so_name: ${dl_error()}" } }
-    let abi = Native.dlsym(library, "bolts_lock_abi\0")
-    let draw = Native.dlsym(library, "bolts_lock_draw\0")
-    let trap = Native.dlsym(library, "blood_cdylib_last_trap\0")
-    if abi == 0 || draw == 0 || trap == 0 {
-        let _ = Native.dlclose(library)
-        fail Reason { text: "$so_name is not a valid custom lock" }
+/// Has the other process load `so_name` from `cache_dir`. It checks that nobody else can write there.
+fn CustomLock.load(mut c: CustomLock, cache_dir: str, so_name: str) needs { Native } fails { Reason } {
+    let abi = c.ask(LOAD, "$cache_dir\0$so_name\0")
+    if abi == kit.LOCK_ABI.to_i64() { c.phase = .Ready; return }
+    if abi >= 0 { fail Reason { text: "$so_name was built for another lock ABI" } }
+    let why = why_not(abi, "loading it")
+    if abi != LATE && abi != TRAP && c.answer(256) is .Some(text) && text[0] != 0 {
+        why = std.text.split(std.text.from_utf8_lossy(text), "\0")[0].clone()
     }
-    let abi_res = Native.guarded_abi(abi, trap, WATCHDOG_MS)
-    if abi_res != kit.LOCK_ABI.to_i64() {
-        // Only dlclose on clean ABI mismatch, not if abi() crashed/timed out.
-        if abi_res >= 0 { let _ = Native.dlclose(library) }
-        fail Reason { text: "$so_name was built for another lock ABI" }
-    }
-    c.library = library
-    c.draw_fn = draw
-    c.trap_fn = trap
-    c.phase = .Ready
+    fail Reason { text: "cannot load $so_name: $why" }
 }
 
-priv fn dl_error() -> str needs { Native } {
-    let out: Vec<u8> = [0 for _ in 0..256]
-    let n = Native.dlerror(mut out, 256)
-    std.text.from_utf8_lossy(out.view_of()[0..std.num.min(n, 255)])
+/// Gives the other process something to do and waits for its result. After a negative one it has to end.
+priv fn CustomLock.ask(c: CustomLock, what: u32, text: str) -> i64 needs { Native } {
+    if text.len() > MAX_STATE { return -4 }
+    let _ = Native.write_bytes(c.address, text, text.len())
+    Native.artist_ask(c.socket, what, text.len(), WATCHDOG_MS)
+}
+
+/// A copy of the first bytes of its answer, because it could still change them.
+priv fn CustomLock.answer(c: CustomLock, len: u64) -> Option<Vec<u8>> needs { Native } {
+    if c.address == 0 || len > kit.MAX_OUTPUT_BYTES { return .None }
+    let out: Vec<u8> = Vec.zeroed_u8(len)
+    let _ = Native.read_bytes(mut out, c.address + MAX_STATE, len)
+    .Some(out)
+}
+
+priv fn why_not(result: i64, doing: str) -> str {
+    match result {
+        LATE => "$doing took longer than ${WATCHDOG_MS} ms"
+        TRAP | -1 => "it crashed"
+        _ => "it misbehaved"
+    }
 }
 
 /// Looks at a running build. Returns `true` when the custom lock has just become ready.
@@ -301,26 +330,9 @@ pub fn CustomLock.wait(mut c: CustomLock, max_ms: i64) needs { Native, std.sys.C
 /// it returns all name players in `state`. Whether its slots have pictures is for the caller to check.
 pub fn CustomLock.draw(mut c: CustomLock, state: kit.LockState) -> Option<kit.LockOutput> needs { Native, std.sys.Stdio } {
     if c.phase != .Ready { return .None }
-    let input = std.json.encode(state)
-    let out: Vec<u8> = [0 for _ in 0..kit.MAX_OUTPUT_BYTES]
-    let n = Native.guarded_draw(c.draw_fn, c.trap_fn, input, input.len(), mut out, kit.MAX_OUTPUT_BYTES, WATCHDOG_MS)
-    if n < 0 {
-        let reason = match n {
-            -2 => "a frame took longer than ${WATCHDOG_MS} ms"
-            -3 => "the custom lock crashed"
-            -1 => "the custom lock raised a fatal signal"
-            _ => "the custom lock misbehaved"
-        }
-        // Skip dlclose after a signal/timeout fault so a poisoned library's .fini_array cannot
-        // crash or deadlock the lock screen.
-        if n == -1 || n == -2 {
-            c.disable_fault(reason)
-        } else {
-            c.disable(reason)
-        }
-        return .None
-    }
-    let .Some(answer) = kit.decode_output(out.view_of()[0..n.to_u64()]) else {
+    let n = c.ask(DRAW, std.json.encode(state))
+    if n < 0 { c.disable(why_not(n, "a frame")); return .None }
+    let .Some(answer) = kit.decode_output(c.answer(n.to_u64()) ?? []) else {
         c.disable("a frame of the custom lock is malformed or breaks a limit of bolts.lock.kit")
         return .None
     }
@@ -331,37 +343,19 @@ pub fn CustomLock.draw(mut c: CustomLock, state: kit.LockState) -> Option<kit.Lo
     .Some(move answer)
 }
 
-/// Turns the custom lock off for good: closes the library, stops a build, and says why on stderr.
+/// Turns the custom lock off for good: ends its process and a build, and says why on stderr.
 pub fn CustomLock.disable(mut c: CustomLock, reason: str) needs { Native, std.sys.Stdio } {
-    let had = c.phase != .Off || c.library != 0
-    if c.library != 0 { let _ = Native.dlclose(c.library) }
-    if c.phase == .Building && c.pid > 0 { Native.kill_group(c.pid) }
-    c.library = 0
-    c.draw_fn = 0
-    c.trap_fn = 0
-    c.pid = 0
-    c.phase = .Off
-    if had || !reason.is_empty() { std.sys.Stdio.eprintln("bolts lock: custom lock disabled: $reason; using the built-in lock screen") }
-}
-
-/// Turns the custom lock off after a fatal signal or watchdog timeout without calling `dlclose`.
-priv fn CustomLock.disable_fault(mut c: CustomLock, reason: str) needs { Native, std.sys.Stdio } {
-    if c.phase == .Building && c.pid > 0 { Native.kill_group(c.pid) }
-    c.library = 0
-    c.draw_fn = 0
-    c.trap_fn = 0
-    c.pid = 0
-    c.phase = .Off
+    c.close()
     std.sys.Stdio.eprintln("bolts lock: custom lock disabled: $reason; using the built-in lock screen")
 }
 
-/// Closes the library. Same as turning it off, without a message.
+/// The same without a message.
 pub fn CustomLock.close(mut c: CustomLock) needs { Native } {
-    if c.library != 0 { let _ = Native.dlclose(c.library) }
+    if c.socket >= 0 { Native.artist_stop(c.socket, c.artist, c.address, MAX_STATE + kit.MAX_OUTPUT_BYTES) }
     if c.phase == .Building && c.pid > 0 { Native.kill_group(c.pid) }
-    c.library = 0
-    c.draw_fn = 0
-    c.trap_fn = 0
+    c.socket = -1
+    c.artist = 0
+    c.address = 0
     c.pid = 0
     c.phase = .Off
 }

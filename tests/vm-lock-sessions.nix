@@ -279,6 +279,32 @@ pkgs.testers.runNixOSTest {
         desc="HEADLESS-1 unlocked after logind lock",
     )
 
+    # 5c2. A lock that refuses to start is reported, and the inhibitor is still held. The next lock works.
+    as_alice(f"cp {cfg2}/settings.toml {rt2}/good.toml && printf '\n[lock]\npam_service = \"missing\"\n' >> {cfg2}/settings.toml")
+    as_alice(f"{env2} bolts ctl lock")
+    refused = "The screen could not be locked: PAM service 'missing' not found"
+    wait_until(
+        lambda: refused in machine.succeed(f"cat {rt2}/bolts.log"),
+        timeout=15.0,
+        desc="the shell says that the lock refused",
+        on_fail=lambda: machine.execute(f"cat {rt2}/bolts.log")[1],
+    )
+    assert "bolts" in machine.succeed("systemd-inhibit --list --no-legend"), "a lock without suspend gave the inhibitor up"
+    as_alice(f"cp {rt2}/good.toml {cfg2}/settings.toml")
+    as_alice(f"{env2} bolts ctl lock")
+    wait_until(
+        lambda: green_pct(rt2, wd2, sock2, "HEADLESS-1") < 0.1,
+        timeout=15.0,
+        desc="HEADLESS-1 locked after a lock that refused",
+    )
+    time.sleep(0.5)
+    as_alice(f"{env2} wtype -s 50 'correct-horse-battery-staple' -k Return")
+    wait_until(
+        lambda: green_pct(rt2, wd2, sock2, "HEADLESS-1") > 80.0,
+        timeout=15.0,
+        desc="HEADLESS-1 unlocked after a lock that refused",
+    )
+
     # 5d. `bolts lock --ready-fd N` signals byte 1 only after the lock surface is drawn.
     ready_py = (
         f"import os, subprocess; r, w = os.pipe(); "

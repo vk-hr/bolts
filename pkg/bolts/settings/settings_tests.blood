@@ -201,7 +201,7 @@ test "the lock screen and the greeter" {
     }
 }
 
-test "wrong values for the lock screen and the greeter leave the defaults" {
+test "wrong values for the lock screen and the greeter leave the defaults, but keep media off" {
     let r = read("[lock]\navatar = 1\nshow_media = \"no\"\nimages = 3\n[greeter]\nbackground = false\ndefault_user = \"\"\ndefault_session = 1\nsessions_dir = []\nx = 1")
     assert problems(r) == [
         "2:1 lock.avatar: must be the path of a file"
@@ -213,7 +213,15 @@ test "wrong values for the lock screen and the greeter leave the defaults" {
         "9:1 greeter.sessions_dir: must be the path of a folder"
         "10:1 greeter.x: unknown setting"
     ]
-    assert r.lock == bolts.settings.LockConfig {} && r.greeter == bolts.settings.GreeterConfig {}
+    assert r.lock == bolts.settings.LockConfig { show_media: false } && r.greeter == bolts.settings.GreeterConfig {}
+}
+
+test "a lock screen shows no media if nobody can tell what the settings say about it" {
+    for text in ["[lock]\nshow_media = false\n[broken", "lock = 1", "[lock]\nshow_media = 0\nmedia_controls = 0"] {
+        let r = read(text)
+        assert !problems(r).is_empty()
+        assert r.lock == bolts.settings.LockConfig.private()
+    }
 }
 
 test "images with a wrong name or path are left out, and so are those after the eighth" {

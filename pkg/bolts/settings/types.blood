@@ -44,6 +44,9 @@ pub struct LockConfig {
     pub images: Vec<(str, str)> = []
 }
 
+/// For settings that can't be read: nobody knows whether they wanted privacy.
+pub fn LockConfig.private() -> LockConfig { LockConfig { show_media: false, media_controls: false } }
+
 /// Settings for the login screen (`[greeter]` table).
 @derive(Eq, Show)
 pub struct GreeterConfig {

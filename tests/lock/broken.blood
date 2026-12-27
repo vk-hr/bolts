@@ -17,6 +17,8 @@ pub fn draw(state: bolts.lock.kit.LockState, mut v: bolts.lock.kit.LockView) {
         "zone" => v.media_zone(screen, "org.mpris.MediaPlayer2.nobody", .Next)
         "clip" => v.push_clip(screen)
         "crash" => { assert state.width == 12345 }
+        // This one is always in the middle of an allocation.
+        "greedy" => { let all: Vec<str> = []; while state.width != 12345 { all.push("x".repeat(1000)) } }
         "hang" => { let n: u64 = 0; while state.width != 12345 { n += 1 } }
         _ => {}
     }
