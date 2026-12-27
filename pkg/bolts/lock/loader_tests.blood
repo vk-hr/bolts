@@ -1,7 +1,7 @@
 /// Files that a player may point to, and what becomes of the processes that read them.
 namespace bolts.lock
 
-priv const PICTURES: str = "pkg/bolts/pictures/testdata"
+const PICTURES: str = "pkg/bolts/pictures/testdata"
 
 fn test_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
@@ -15,7 +15,11 @@ fn test_shell(line: str) -> str needs { std.sys.Process } fails { std.sys.IoErro
 }
 
 fn test_picture(path: str, limit_ms: u32 = 5000, max_file: u64 = 4_194_304) -> PictureRequest {
-    PictureRequest { path: path.clone(), side: 128, max_file, limit_ms }
+    PictureRequest { path: path.clone(), size: .Within(128), max_file, limit_ms }
+}
+
+fn test_wallpaper(path: str, width: u32, height: u32) -> PictureRequest {
+    PictureRequest { path: path.clone(), size: .Cover { width, height }, max_file: 16_777_216, limit_ms: 20_000 }
 }
 
 /// Loads one, and waits for it as a main loop would.
@@ -41,7 +45,7 @@ priv fn large_png(side: u32) -> Vec<u8> fails { image.Error } {
 
 test "png and jpeg files are loaded and made smaller" {
     provide { Native, std.sys.Host } {
-        let l = Loader.start()
+        let l = Loader.start(LOADER_PIXELS)
         defer l.close()
         let .Loaded { pixels } = l.test_load(test_picture("$PICTURES/halves.png")) else { fail std.NotFound {} }
         assert (pixels.width, pixels.height, pixels.rgba.len()) == (8, 4, 128)
@@ -50,6 +54,32 @@ test "png and jpeg files are loaded and made smaller" {
             let .Loaded { pixels: jpeg } = l.test_load(test_picture("$PICTURES/$name")) else { fail std.NotFound {} }
             assert (jpeg.width, jpeg.height) == (128, 64)
         }
+    }
+}
+
+test "a wallpaper covers the screen and is as sharp as the file, within what there is room for" {
+    provide { Native, std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "pics")?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/wall.png"
+        std.sys.Fs.write(path, large_png(1000)?)?
+        let l = Loader.start(810_000)
+        defer l.close()
+        for (width, height, side) in [(700u32, 400u32, 700u32), (400, 700, 700), (1920, 1080, 900), (0, 0, 1)] {
+            let .Loaded { pixels } = l.test_load(test_wallpaper(path, width, height)) else { fail std.NotFound {} }
+            assert (pixels.width, pixels.height) == (side, side)
+        }
+        // Not a pixel is changed, and there is nothing left of the last picture.
+        let roomy = Loader.start(MAX_BACKGROUND_PIXELS)
+        defer roomy.close()
+        for _ in 0..2u64 {
+            let .Loaded { pixels } = roomy.test_load(test_wallpaper(path, 3840, 2160)) else { fail std.NotFound {} }
+            assert (pixels.width, pixels.height) == (1000, 1000)
+            assert pixels.rgba == image.decode(std.sys.Fs.read(path)?, image.Caps.default())?.pixels
+            assert roomy.test_load(test_picture("$PICTURES/halves.png")) is .Loaded { pixels: small } && small.width == 8
+        }
+        std.sys.write_text(path, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"/>")?
+        assert roomy.test_load(test_wallpaper(path, 3840, 2160)) is .Failed && roomy.works()
     }
 }
 
@@ -67,7 +97,7 @@ test "everything else is refused, and the next picture still works" {
         let listener = std.sys.Unix.listen("$at/socket", 1)?
         defer std.sys.Net.close_quiet(move listener)
 
-        let l = Loader.start()
+        let l = Loader.start(LOADER_PIXELS)
         defer l.close()
         let started = test_now()
         for path in [
@@ -90,7 +120,7 @@ test "damaged pictures never hurt anyone but their own process" {
         let tmp = std.r#test.TempDir.new_in("/tmp", "pics")?
         defer tmp.close_quiet()
         let path = "${tmp.path()}/x"
-        let l = Loader.start()
+        let l = Loader.start(LOADER_PIXELS)
         defer l.close()
         let x: u32 = 7
         for name in ["halves.png", "wide.jpg", "wide-progressive.jpg"] {
@@ -118,7 +148,7 @@ test "a slow picture is stopped, in a process that can do nothing but compute" {
         defer tmp.close_quiet()
         let path = "${tmp.path()}/large.png"
         std.sys.Fs.write(path, large_png(2048)?)?
-        let l = Loader.start()
+        let l = Loader.start(LOADER_PIXELS)
         defer l.close()
         // The helper has nothing open but its socket and /dev/null.
         test_nap(20)
@@ -146,13 +176,13 @@ test "a slow picture is stopped, in a process that can do nothing but compute" {
 
 test "a dead or frozen helper ends pictures and nothing else" {
     provide { Native, std.sys.Host } {
-        let dead = Loader.start()
+        let dead = Loader.start(LOADER_PIXELS)
         defer dead.close()
         let _ = test_shell("kill -KILL ${dead.pid}")?
         assert dead.test_load(test_picture("$PICTURES/halves.png")) is .Failed
         assert !dead.works() && !dead.ask(test_picture("$PICTURES/halves.png"), test_now())
 
-        let frozen = Loader.start()
+        let frozen = Loader.start(LOADER_PIXELS)
         defer frozen.close()
         let pid = frozen.pid
         let _ = test_shell("kill -STOP $pid")?
@@ -168,7 +198,7 @@ test "a dead or frozen helper ends pictures and nothing else" {
 
 test "the helper ends with the lock screen" {
     provide { Native, std.sys.Host } {
-        let l = Loader.start()
+        let l = Loader.start(LOADER_PIXELS)
         defer l.close()
         let pid = l.pid
         // As if the lock died: the socket closes, and nobody kills anything.

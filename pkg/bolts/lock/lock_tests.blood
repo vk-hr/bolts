@@ -200,7 +200,6 @@ test "offscreen lock frame renders layout and non-empty pixels" {
             user: "alice"
             bullet_count: 6
             status: .Denied
-            has_background: false
         }
         let frame = render_frame(view, theme, size)
         assert frame.buffers.quads.len() >= 3

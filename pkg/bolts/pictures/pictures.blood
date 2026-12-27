@@ -7,6 +7,10 @@ pub const MAX_SIDE: u32 = 256
 pub const MAX_BYTES: u64 = 16_777_216
 /// The most pixels a PNG or JPEG may have before it is made smaller: 4096 by 4096.
 pub const MAX_PIXELS: u64 = 16_777_216
+/// The most pixels of a file for [[decode_to_cover]]: 7680 by 4320.
+pub const MAX_COVER_PIXELS: u64 = 33_177_600
+/// The longest side of what [[decode_to_cover]] returns. Many GPUs take no more.
+pub const MAX_COVER_SIDE: u32 = 8192
 
 /// Pixels from the top left, 4 bytes each: red, green, blue and alpha, not multiplied.
 @derive(Eq, Show)
@@ -34,6 +38,51 @@ pub fn decode(bytes: [u8], size: u32) -> Pixels fails { Error } {
     if bytes.starts_with(b"\x89PNG") { return shrink(read(bytes, .None)?, side)? }
     if bytes.starts_with(b"\xff\xd8") { return shrink(read(bytes, .Some(side))?, side)? }
     draw(bytes, side)?
+}
+
+/// Decodes a PNG or JPEG file for a whole screen. The result covers `width` by `height`, or is as
+/// large as the file if that is smaller. It has at most `most` pixels and no side over
+/// [[MAX_COVER_SIDE]].
+///
+/// This can take a second and 300 MB for the largest files, so do it in a process of its own.
+pub fn decode_to_cover(bytes: [u8], width: u32, height: u32, most: u64) -> Pixels fails { Error } {
+    let caps = image.Caps { max_pixels: MAX_COVER_PIXELS, ..image.Caps.default() }
+    try {
+        let is_jpeg = bytes.starts_with(b"\xff\xd8")
+        if !is_jpeg && !bytes.starts_with(b"\x89PNG") { fail Error.Unsupported }
+        let header = image.inspect(bytes, caps)?
+        if header.w == 0 || header.h == 0 { fail Error.Damaged }
+        let (w, h) = cover_size(header.w, header.h, width, height, most)
+        let from = if is_jpeg {
+            // Not twice the size as above, which is for small pictures. Here it would cost too much memory.
+            let eighths: u32 = 8
+            while eighths > 1 && header.w / 16 * eighths >= w && header.h / 16 * eighths >= h { eighths /= 2 }
+            image.jpeg_decode_with(bytes, caps, image.JpegOptions { scale: eighths })?
+        } else {
+            image.decode(bytes, caps)?
+        }
+        if from.w == w && from.h == h { return Pixels { width: w, height: h, rgba: move from.pixels } }
+        let to = image.resize_with_cap(from, w, h, MAX_COVER_PIXELS)?
+        Pixels { width: to.w, height: to.h, rgba: move to.pixels }
+    } catch {
+        image.Error.Malformed => fail .Damaged
+        image.Error.Unsupported => fail .Unsupported
+        image.Error.PixelLimit { .. } => fail .TooLarge
+        _ => ?
+    }
+}
+
+/// The size of a `w` by `h` picture that covers `width` by `height`, within the limits.
+priv fn cover_size(w: u32, h: u32, width: u32, height: u32, most: u64) -> (u32, u32) {
+    let (fw, fh) = (w.to_f64(), h.to_f64())
+    let k = std.f64.max(std.num.max(width, 1).to_f64() / fw, std.num.max(height, 1).to_f64() / fh)
+    k = std.f64.min(k, std.f64.sqrt(most.to_f64() / (fw * fh)))
+    k = std.f64.min(k, MAX_COVER_SIDE.to_f64() / std.f64.max(fw, fh))
+    if k >= 1.0 { return (w, h) }
+    // Rounded, one side may be a pixel short of the screen. Rounded up, it could break the limit.
+    let (cw, ch) = (std.num.max((fw * k).round().to_u32(), 1), std.num.max((fh * k).round().to_u32(), 1))
+    if cw.to_u64() * ch.to_u64() <= most { return (cw, ch) }
+    (std.num.max((fw * k).floor().to_u32(), 1), std.num.max((fh * k).floor().to_u32(), 1))
 }
 
 /// Gives every pixel one color and keeps how solid it is, for icons named `*-symbolic`.

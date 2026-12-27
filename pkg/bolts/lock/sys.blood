@@ -32,6 +32,8 @@ pub extern service Native {
     priv fn fsync_file(@ptr path: [u8]) -> i32 = "bolts_lock_fsync_file"
     priv fn secure_root(@ptr path: [u8]) -> i32 = "bolts_lock_secure_root"
     priv fn secure_exec(@ptr path: [u8]) -> i32 = "bolts_lock_secure_exec"
+    // guard.c: keeps other programs of the user out of our memory.
+    priv fn close_to_others() = "bolts_lock_close_to_others"
     // guard.c: sockets of message buses, for bus.blood.
     priv fn bus_connect(@ptr path: [u8]) -> i32 = "bolts_lock_bus_connect"
     priv fn bus_recv(fd: i32, @ptr mut to: [u8], cap: u64) -> i64 = "bolts_lock_bus_recv"
@@ -39,7 +41,7 @@ pub extern service Native {
     // loader.c: reading pictures in another process, for loader.blood.
     priv fn loader_start(room: u64, @ptr mut out: [u64]) -> i32 = "bolts_lock_loader_start"
     priv fn loader_done(@ptr pixels: [u8], len: u64, width: u32, height: u32) = "bolts_lock_loader_done"
-    priv fn loader_ask(socket: i32, id: u32, @ptr path: [u8], len: u64, side: u32, max_file: u64, limit_ms: u32) -> i32 = "bolts_lock_loader_ask"
+    priv fn loader_ask(socket: i32, id: u32, @ptr path: [u8], len: u64, width: u32, height: u32, cover: u32, max_file: u64, limit_ms: u32) -> i32 = "bolts_lock_loader_ask"
     priv fn loader_answer(socket: i32, @ptr mut out: [u32]) -> i32 = "bolts_lock_loader_answer"
     priv fn loader_pixels(address: u64, size: u64, @ptr mut to: [u8], len: u64) -> i32 = "bolts_lock_loader_pixels"
     priv fn loader_stop(socket: i32, pid: i64, address: u64, size: u64) = "bolts_lock_loader_stop"

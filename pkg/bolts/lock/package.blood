@@ -17,7 +17,7 @@ Package {
     ]
     test_deps: [Dep { name: "image", source: .Blood }]
     ffi: Ffi {
-        symbols: ["mmap", "munmap", "lseek", "memcpy", "close", "poll", "write", "setenv", "clock_gettime", "bolts_lock_*"]
+        symbols: ["mmap", "munmap", "lseek", "memcpy", "close", "poll", "write", "setenv", "prctl", "clock_gettime", "bolts_lock_*"]
         linux: Link {
             c_sources: ["guard.c", "loader.c"]
             c_flags: ["-std=gnu11", "-Wall", "-Wextra"]

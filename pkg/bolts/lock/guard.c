@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -447,6 +448,12 @@ int32_t bolts_lock_secure_exec(const char *path) {
     if (!S_ISREG(st.st_mode)) return 0;
     if ((st.st_mode & S_IXUSR) == 0) return 0;
     return trusted_owner_or_ro_store(path, &st);
+}
+
+/* From now on no other program of this user can read or change our memory, look at our descriptors,
+ * or get a core dump of us. What we start with exec is as before. */
+void bolts_lock_close_to_others(void) {
+    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
 }
 
 /* --- Sockets of message buses. None of these waits for the other side. --- */

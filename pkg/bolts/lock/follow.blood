@@ -18,7 +18,7 @@ const FOLLOW_REFRESH: u64 = 15_000
 const FOLLOW_TIMEOUT: u64 = 3000
 /// The least time between two questions to one program that says only that something changed.
 priv const FOLLOW_GAP: u64 = 500
-/// Most players that are followed. [[COVER_PLACES]] has a slot for each.
+/// Most players that are followed. `images.blood` has a slot for each cover.
 const FOLLOW_PLAYERS: u64 = 8
 /// Most names whose owner is asked for at once.
 priv const FOLLOW_CANDIDATES: u64 = 16

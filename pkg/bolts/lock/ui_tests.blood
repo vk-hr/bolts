@@ -13,13 +13,13 @@ priv fn plain_frame(cmds: [kit.Cmd], size: bolts.gfx.Size) -> Frame fails { Undr
     render_custom(cmds, theme, size, bolts.gfx.Scale {}, Faces.system(theme), SentImages.new())?
 }
 
-priv fn open_test(size: bolts.gfx.Size, scale: bolts.gfx.Scale) -> bolts.gfx.Renderer needs { bolts.gfx.Native, TestEnv, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bolts.gfx.Error } {
+fn open_test(size: bolts.gfx.Size, scale: bolts.gfx.Scale) -> bolts.gfx.Renderer needs { bolts.gfx.Native, TestEnv, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bolts.gfx.Error } {
     setup_test_fonts()?
     if std.sys.Env.var("BOLTS_TEST_DRIVER") is .Some(path) { let _ = TestEnv.setenv(b"VK_DRIVER_FILES\0", "$path\0", 1) }
     bolts.gfx.Renderer.open(.Offscreen, size, scale, false)?
 }
 
-priv fn shot(mut r: bolts.gfx.Renderer, frame: Frame, size: bolts.gfx.Size) -> image.Image needs { bolts.gfx.Native } fails { bolts.gfx.Error } {
+fn shot(mut r: bolts.gfx.Renderer, frame: Frame, size: bolts.gfx.Size) -> image.Image needs { bolts.gfx.Native } fails { bolts.gfx.Error } {
     r.draw(frame.buffers, frame.text)?
     let px: Vec<u8> = [0 for _ in 0..size.width.to_u64() * size.height.to_u64() * 4]
     r.read_pixels(mut px)?
@@ -75,11 +75,28 @@ test "the built-in screen looks as it always did" {
         let px = quarters(64, 40)
         r.put_image(ui.ImageId { raw: BG_IMAGE_ID }, bolts.gfx.Size { width: 64, height: 40 }, px.rgba)?
         let theme = bolts.settings.Theme.default()
-        let view = View { time_text: "22:13", user: "alice", bullet_count: 6, status: .Denied, has_background: false }
+        let view = View { time_text: "22:13", user: "alice", bullet_count: 6, status: .Denied }
         let first = matches("builtin", shot(mut r, render_frame(view, theme, size), size)?)?
         theme.font = .Some("DejaVu Sans")
-        let other = View { time_text: "07:05", user: "bob", bullet_count: 0, has_background: true }
+        let other = View { time_text: "07:05", user: "bob", bullet_count: 0, background: .Some(bolts.gfx.Size { width: 64, height: 40 }) }
         assert matches("builtin-background", shot(mut r, render_frame(other, theme, size), size)?)? && first
+    }
+}
+
+test "the built-in screen says which layout is on, and that Caps Lock is" {
+    assert keyboard_hint(Keyboard {}) == ""
+    // The only layout is no news.
+    assert keyboard_hint(Keyboard { layout: "German", count: 1 }) == ""
+    assert keyboard_hint(Keyboard { layout: "German", index: 1, count: 2 }) == "German"
+    assert keyboard_hint(Keyboard { layout: "", count: 2, caps_lock: true }) == "Caps Lock is on"
+    assert keyboard_hint(Keyboard { layout: std.text.repeat("ä", 32), count: 2 }) == "${std.text.repeat("ä", 16)}…"
+    provide { bolts.gfx.Native, TestEnv, std.sys.Host } {
+        let size = bolts.gfx.Size { width: 640, height: 400 }
+        let r = open_test(size, bolts.gfx.Scale {})?
+        defer r.close()
+        let keyboard = Keyboard { layout: "English (intl., with AltGr dead keys)", index: 0, count: 2, caps_lock: true }
+        let view = View { time_text: "22:13", user: "alice", bullet_count: 3, status: .Denied, keyboard }
+        assert matches("builtin-keyboard", shot(mut r, render_frame(view, bolts.settings.Theme.default(), size), size)?)?
     }
 }
 

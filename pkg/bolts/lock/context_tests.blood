@@ -697,3 +697,28 @@ test "keyboard layout and caps lock" {
         assert (s.keyboard_layout, s.keyboard_layout_index, s.keyboard_layout_count, s.caps_lock) == ("German", 1, 2, true)
     }
 }
+
+test "the wallpaper is loaded for the largest monitor, and again only if a larger one comes" {
+    provide { Native, TestTime, std.sys.Host } {
+        let here = std.path.resolve(PICTURES)?
+        let config = bolts.settings.LockConfig { background: .Some("$here/wide.jpg"), show_battery: false, show_media: false }
+        let c = context(BusAddresses { system: "", session: "" }, config)
+        defer c.close()
+        let t = TestLock {}
+        let peers: Vec<TestPeer> = []
+        let count: u64 = 0
+        // The file is twice as wide as high.
+        for (width, height, wide) in [(300u32, 100u32, 300u32), (300, 100, 0), (100, 100, 0), (100, 160, 320), (320, 90, 320), (299, 159, 0)] {
+            c.show_on(bolts.gfx.Size { width, height })
+            if wide != 0 { count += 1 }
+            let until = test_now() + (if wide != 0 { 5000 } else { 100 })
+            while t.pictures.len() < count && test_now() < until { let _ = t.run(mut c, mut peers, 5, { _s => false }) }
+            assert t.pictures.len() == count
+            if wide != 0 {
+                assert t.pictures[count - 1].slot == BG_IMAGE_ID
+                assert t.pictures[count - 1].pixels is .Some(p) && p.width == wide && p.height == wide / 2
+            }
+            assert seen(c).background_image == BG_IMAGE_ID
+        }
+    }
+}

@@ -6,8 +6,8 @@
 /// 1. [[Context.open]] first of all, before connecting to Wayland and before PAM. It starts a
 ///    process that gets a copy of our memory, so no password may be in there yet.
 /// 2. Nothing more until the lock is confirmed and drawn.
-/// 3. From then on, once in each round, after PAM, drawing and all Wayland events: [[Context.step]].
-///    If it returns true, draw.
+/// 3. From then on, once in each round, after PAM, drawing and all Wayland events: [[Context.show_on]]
+///    and [[Context.step]]. If that returns true, draw.
 /// 4. Before each frame, whatever it is drawn for: put [[Context.take_pictures]] where the renderer
 ///    finds them, and then fill in the `LockState` with [[Context.fill]] and [[Keyboard.fill]]. In
 ///    another order, a player could be shown with the cover of the one before.
@@ -16,15 +16,6 @@
 ///
 /// Times are in milliseconds of a clock that never goes back.
 namespace bolts.lock
-
-/// Slot of the wallpaper.
-priv const PLACE_BACKGROUND: u32 = 1
-priv const PLACE_AVATAR: u32 = 2
-/// First slot for covers. Each of the [[FOLLOW_PLAYERS]] places has one.
-priv const PLACE_COVERS: u32 = 3
-/// First slot for the pictures in `[lock.images]`.
-priv const PLACE_IMAGES: u32 = 32
-priv const PLACE_IMAGES_MAX: u64 = 8
 
 priv const COVER_SIDE: u32 = 128
 priv const COVER_FILE: u64 = 4_194_304
@@ -35,6 +26,9 @@ priv const COVER_REST: u64 = 4
 /// For pictures that the user chose.
 priv const OWN_FILE: u64 = 16_777_216
 priv const OWN_LIMIT: u32 = 3000
+/// For the wallpaper, whose file and time are larger.
+priv const BACKGROUND_FILE: u64 = 67_108_864
+priv const BACKGROUND_LIMIT: u32 = 10_000
 
 /// The least time between two changes that [[Context.step]] reports. Otherwise a player could
 /// make the lock screen draw all the time.
@@ -90,6 +84,8 @@ pub linear struct Context {
     priv own: Vec<OwnPicture>
     priv covers: Vec<CoverPlace>
     priv loading: Loading
+    /// The screen that the wallpaper has to cover, in real pixels.
+    priv screen: bolts.gfx.Size
     /// What the loader was asked for isn't wanted any more.
     priv stale: bool
     priv next_cover: u64
@@ -118,26 +114,36 @@ pub fn Context.open(config_dir: str, config: bolts.settings.LockConfig) -> Conte
 /// As [[Context.open]], with other buses.
 pub fn Context.open_with(config_dir: str, config: bolts.settings.LockConfig, addresses: BusAddresses) -> Context needs { Native } {
     let own: Vec<OwnPicture> = []
-    if config.background is .Some(path) { own.push(OwnPicture { slot: PLACE_BACKGROUND, name: "", path: in_folder(config_dir, path) }) }
-    if config.avatar is .Some(path) { own.push(OwnPicture { slot: PLACE_AVATAR, name: "", path: in_folder(config_dir, path) }) }
-    for i in 0..std.num.min(config.images.len(), PLACE_IMAGES_MAX) {
+    if config.background is .Some(path) { own.push(OwnPicture { slot: BG_IMAGE_ID, name: "", path: in_folder(config_dir, path) }) }
+    if config.avatar is .Some(path) { own.push(OwnPicture { slot: AVATAR_SLOT, name: "", path: in_folder(config_dir, path) }) }
+    for i in 0..std.num.min(config.images.len(), SETTINGS_SLOTS.to_u64()) {
         let (name, path) = config.images[i].clone()
-        own.push(OwnPicture { slot: PLACE_IMAGES + i.to_u32(), name, path: in_folder(config_dir, path) })
+        own.push(OwnPicture { slot: FIRST_SETTINGS_SLOT + i.to_u32(), name, path: in_folder(config_dir, path) })
     }
     let needs_loader = config.show_media || !own.is_empty()
     Context {
         system: Bus.new(if config.show_battery { addresses.system } else { "" })
         session: Bus.new(if config.show_media { addresses.session } else { "" })
         battery: BatteryWatch {}, players: PlayerWatch {}
-        loader: if needs_loader { Loader.start() } else { Loader {} }
+        loader: if needs_loader { Loader.start(if config.background is .Some(_) { MAX_BACKGROUND_PIXELS } else { LOADER_PIXELS }) } else { Loader {} }
         own: move own, covers: [CoverPlace {} for _ in 0..FOLLOW_PLAYERS]
-        loading: .Nothing, stale: false, next_cover: 0, covers_at: 0, fresh: []
+        loading: .Nothing, screen: bolts.gfx.Size { width: 1, height: 1 }, stale: false, next_cover: 0, covers_at: 0, fresh: []
         controls: config.show_media && config.media_controls
         shown_battery: .None, shown_players: [], changed: false, changed_at: 0, actions: []
     }
 }
 
 priv fn in_folder(folder: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { std.path.join(folder, path) } }
+
+/// Says how large the monitors are: the widest and the highest one, in real pixels. The wallpaper gets
+/// no larger than that takes. If one comes that is larger than all before, it is loaded again.
+pub fn Context.show_on(mut c: Context, screen: bolts.gfx.Size) {
+    // More never changes the result.
+    let (width, height) = (std.num.min(screen.width, MAX_IMAGE_SIDE), std.num.min(screen.height, MAX_IMAGE_SIDE))
+    if width <= c.screen.width && height <= c.screen.height { return }
+    c.screen = bolts.gfx.Size { width: std.num.max(width, c.screen.width), height: std.num.max(height, c.screen.height) }
+    for o in mut c.own { if o.slot == BG_IMAGE_ID { o.tried = false } }
+}
 
 /// Descriptors to wait for. Those that are negative count for nothing. There is no need to look
 /// which of them is ready.
@@ -213,8 +219,8 @@ priv fn Context.show_players(mut c: Context) {
         // Another track can have its cover in the same file. Then the old one stays until it is read.
         let keep = had.there && path != "" && had.path == path && std.text.split(had.of, "\n")[0] == std.text.split(of, "\n")[0]
         if had.there && !keep {
-            c.fresh.retain { s => s.slot != PLACE_COVERS + place.to_u32() }
-            c.fresh.push(SlotPicture { slot: PLACE_COVERS + place.to_u32(), pixels: .None })
+            c.fresh.retain { s => s.slot != FIRST_COVER_SLOT + place.to_u32() }
+            c.fresh.push(SlotPicture { slot: FIRST_COVER_SLOT + place.to_u32(), pixels: .None })
         }
         if c.loading is .Cover { place: loading, .. } && loading == place { c.stale = true }
         c.covers[place] = CoverPlace { of, wanted: path != "" && c.loader.works(), path, there: keep }
@@ -222,7 +228,7 @@ priv fn Context.show_players(mut c: Context) {
     let players: Vec<kit.LockPlayer> = []
     for v in views {
         let p = v.player.clone()
-        if c.covers[v.place.to_u64()].there { p.cover_image = PLACE_COVERS + v.place }
+        if c.covers[v.place.to_u64()].there { p.cover_image = FIRST_COVER_SLOT + v.place }
         players.push(move p)
     }
     if players != c.shown_players { c.shown_players = move players; c.changed = true }
@@ -245,7 +251,7 @@ priv fn Context.step_pictures(mut c: Context, now: u64) needs { Native } {
                     let had = c.covers[place].there
                     c.covers[place].there = pixels.is_some()
                     if had || pixels.is_some() {
-                        let slot = PLACE_COVERS + place.to_u32()
+                        let slot = FIRST_COVER_SLOT + place.to_u32()
                         c.fresh.retain { s => s.slot != slot }
                         c.fresh.push(SlotPicture { slot, pixels: move pixels })
                         c.changed = true
@@ -261,7 +267,13 @@ priv fn Context.step_pictures(mut c: Context, now: u64) needs { Native } {
     // The user's own pictures go first.
     if c.own.find_index({ o => !o.tried }) is .Some(index) {
         c.own[index].tried = true
-        if c.loader.ask(PictureRequest { path: c.own[index].path.clone(), side: LOADER_SIDE, max_file: OWN_FILE, limit_ms: OWN_LIMIT }, now) { c.loading = .Own(index) }
+        let path = c.own[index].path.clone()
+        let request = if c.own[index].slot == BG_IMAGE_ID {
+            PictureRequest { path, size: .Cover { width: c.screen.width, height: c.screen.height }, max_file: BACKGROUND_FILE, limit_ms: BACKGROUND_LIMIT }
+        } else {
+            PictureRequest { path, size: .Within(LOADER_SIDE), max_file: OWN_FILE, limit_ms: OWN_LIMIT }
+        }
+        if c.loader.ask(request, now) { c.loading = .Own(index) }
         return
     }
     if now < c.covers_at { return }
@@ -271,14 +283,15 @@ priv fn Context.step_pictures(mut c: Context, now: u64) needs { Native } {
         if !c.covers[place].wanted { continue }
         c.covers[place].wanted = false
         c.next_cover = place + 1
-        if c.loader.ask(PictureRequest { path: c.covers[place].path.clone(), side: COVER_SIDE, max_file: COVER_FILE, limit_ms: COVER_LIMIT }, now) {
+        if c.loader.ask(PictureRequest { path: c.covers[place].path.clone(), size: .Within(COVER_SIDE), max_file: COVER_FILE, limit_ms: COVER_LIMIT }, now) {
             c.loading = .Cover { place, since: now }
         }
         return
     }
 }
 
-/// The pictures that changed since the last call, in order. No side is longer than 256.
+/// The pictures that changed since the last call, in order. No side is longer than 256, but the
+/// wallpaper has up to [[MAX_BACKGROUND_PIXELS]].
 /// [[Context.fill]] counts on them being in their slots.
 pub fn Context.take_pictures(mut c: Context) -> Vec<SlotPicture> { std.mem.take(mut c.fresh) }
 
@@ -287,11 +300,11 @@ pub fn Context.fill(c: Context, mut state: kit.LockState) {
     state.battery = c.shown_battery
     state.players = c.shown_players.clone()
     state.media_controls = c.controls
-    state.background_image = c.own_slot(PLACE_BACKGROUND)
-    state.avatar_image = c.own_slot(PLACE_AVATAR)
+    state.background_image = c.own_slot(BG_IMAGE_ID)
+    state.avatar_image = c.own_slot(AVATAR_SLOT)
     state.images = []
     for o in c.own {
-        if o.slot >= PLACE_IMAGES && o.size is .Some(size) {
+        if o.slot >= FIRST_SETTINGS_SLOT && o.size is .Some(size) {
             state.images.push(kit.LockImage { name: o.name.clone(), slot: o.slot, width: size.width, height: size.height })
         }
     }

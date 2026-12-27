@@ -7,6 +7,8 @@
 /// - Only a `pam.AuthResult.Ok` for the current lock session calls `unlock_and_destroy`.
 /// - Password bytes are never logged and are wiped with `pam.wipe_bytes` (`explicit_bzero`) on
 ///   submit, backspace, Escape/Ctrl+U, and teardown.
+/// - Battery, players, pictures and the custom lock can only change what is drawn. Everything about
+///   them comes after PAM, drawing and Wayland events in each round, and none of it blocks.
 namespace bolts.lock
 
 /// Maximum password length accepted in UTF-8 bytes.
@@ -174,7 +176,7 @@ pub fn State.on_auth_result(mut s: State, res: pam.AuthResult) {
     }
 }
 
-// --- Settings and optional background ---
+// --- Settings ---
 
 /// Loaded theme and `[lock]` configuration.
 struct Settings {
@@ -204,19 +206,6 @@ priv fn resolve_config_path(config_dir: str, rel_or_abs: str) -> str {
     if rel_or_abs.starts_with("/") { rel_or_abs.clone() } else { std.path.join(config_dir, rel_or_abs) }
 }
 
-/// Loads and decodes an optional `[lock].background` regular file via `bolts.pictures`.
-priv fn load_background(config_dir: str, background: Option<str>) -> Option<bolts.pictures.Pixels> needs { std.sys.Fs } {
-    let .Some(raw_path) = background else { return .None }
-    let path = resolve_config_path(config_dir, raw_path)
-    let bytes = std.sys.Fs.read_regular_bounded(path, bolts.pictures.MAX_BYTES) catch {
-        std.sys.IoError { .. } => return .None
-    }
-    let pixels = bolts.pictures.decode(bytes.view_of(), bolts.pictures.MAX_SIDE) catch {
-        bolts.pictures.Error.Unsupported | bolts.pictures.Error.Damaged | bolts.pictures.Error.TooLarge => return .None
-    }
-    .Some(move pixels)
-}
-
 // --- Wayland session lock ---
 
 @derive(Copy)
@@ -226,6 +215,7 @@ priv struct Globals {
     seat: wayland.protocols.WlSeat
     lock_manager: wayland.protocols.ExtSessionLockManagerV1
     fractional: Option<(wayland.protocols.WpFractionalScaleManagerV1, wayland.protocols.WpViewporter)>
+    cursors: Option<wayland.protocols.WpCursorShapeManagerV1>
 }
 
 @derive(Copy)
@@ -239,12 +229,45 @@ priv struct OutputSurface {
     scale: bolts.gfx.Scale
     configured: bool
     dirty: bool
+    /// Asks the compositor to say when it wants the next frame.
+    frame: Option<wayland.protocols.WlCallback>
+    /// It hasn't said so since the last frame. Drawing now could wait for it, without end while the
+    /// monitor is off, and nobody could type.
+    waiting: bool
 }
+
+priv fn OutputSurface.can_draw(s: OutputSurface) -> bool { s.configured && s.dirty && !s.waiting }
 
 priv linear struct SurfaceRenderer {
     global: u32
     renderer: bolts.gfx.Renderer
+    faces: Faces
+    sent: SentImages
+    /// Of the frame that is shown. Empty if nothing may be controlled.
+    zones: Vec<kit.MediaZone>
 }
+
+/// The pointer, which only matters over a media zone.
+@derive(Copy)
+priv struct Mouse {
+    pointer: wayland.protocols.WlPointer
+    shape: Option<wayland.protocols.WpCursorShapeDeviceV1>
+    /// Of the last time it came to one of our surfaces.
+    serial: u32 = 0
+    /// The surface that it is on.
+    over: Option<wayland.ObjectId> = .None
+    x: f32 = 0.0
+    y: f32 = 0.0
+    look: Option<MouseLook> = .None
+}
+
+@derive(Eq, Copy)
+priv enum MouseLook { Hidden, Arrow, Hand }
+
+/// How long to wait before trying again to draw what couldn't be drawn.
+priv const RETRY_MS: u32 = 250
+/// The left mouse button in the kernel's `input-event-codes.h`.
+priv const BUTTON_LEFT: u32 = 0x110
 
 priv fn SurfaceRenderer.close(move sr: SurfaceRenderer) needs { bolts.gfx.Native } {
     let SurfaceRenderer { renderer, .. } = move sr
@@ -268,6 +291,11 @@ pub fn run(config_dir: str, ready_fd: Option<i32> = .None) -> u8 needs {
     }
 
     let settings = load_settings(config_dir)
+    // First of all, see context.blood. It opens none of the files and connects to nothing.
+    let context = Context.open(config_dir, settings.lock)
+    defer context.close()
+    Native.close_to_others()
+
     if !pam.service_exists(settings.lock.pam_service) {
         std.sys.Stdio.eprintln("bolts lock: PAM service '${settings.lock.pam_service}' not found; refusing to lock")
         return 1
@@ -276,8 +304,6 @@ pub fn run(config_dir: str, ready_fd: Option<i32> = .None) -> u8 needs {
         std.sys.Stdio.eprintln("bolts lock: failed to determine current user; refusing to lock")
         return 1
     }
-    let background = load_background(config_dir, settings.lock.background)
-
     let conn = wayland.libwayland.Connection.open() catch {
         e => {
             std.sys.Stdio.eprintln("bolts lock: Wayland connection failed: $e")
@@ -286,7 +312,7 @@ pub fn run(config_dir: str, ready_fd: Option<i32> = .None) -> u8 needs {
     }
     defer conn.close()
 
-    run_locked(mut conn, config_dir, settings.theme, settings.lock.pam_service, user, background, mut pending_ready) catch {
+    run_locked(mut conn, config_dir, settings.theme, settings.lock.pam_service, user, mut context, mut pending_ready) catch {
         e => {
             std.sys.Stdio.eprintln("bolts lock: Wayland error: $e")
             1
@@ -300,7 +326,7 @@ priv fn run_locked(
     theme: bolts.settings.Theme
     pam_service: str
     user: str
-    background: Option<bolts.pictures.Pixels>
+    mut context: Context
     mut pending_ready: Option<i32>
 ) -> u8 needs {
     Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native
@@ -319,12 +345,13 @@ priv fn run_locked(
     let auth = pam.Authenticator.new()
     let lock_state = State.new()
     let keyboard: Option<wayland.protocols.WlKeyboard> = .None
+    let typing = Keyboard {}
+    let mouse: Option<Mouse> = .None
+    let images = Images.new()
     let is_locked = false
     let any_drawn = false
 
-    // An optional custom lock screen. It never sees the password or the PAM handle, and any
-    // failure of it falls back to the built-in screen below.
-    let custom = CustomLock.open(config_dir)
+    let custom = CustomLock.off()
 
     defer {
         custom.close()
@@ -340,6 +367,13 @@ priv fn run_locked(
             add_output_surface(mut conn, globals, lock, global, version, mut surfaces)?
         }
     }
+
+    // From here on the compositor hides the desktop.
+    conn.submit()?
+
+    // An optional custom lock screen. It never sees the password or the PAM handle, and any
+    // failure of it falls back to the built-in screen below.
+    custom = CustomLock.open(config_dir)
 
     let clock_text = current_clock_text()
 
@@ -368,25 +402,38 @@ priv fn run_locked(
         // 2b. A custom lock that finished building takes over.
         if custom.poll() { mark_all_dirty(mut surfaces) }
 
-        // 3. Draw every configured dirty lock surface immediately.
-        let view = View {
-            time_text: clock_text.clone()
-            user: user.clone()
-            bullet_count: lock_state.password.chars()
-            status: lock_state.status
-            has_background: background is .Some(_)
-        }
-        for i in 0..surfaces.len() {
-            if surfaces[i].configured && surfaces[i].dirty {
+        // 3. Draw every dirty lock surface that the compositor wants a frame for.
+        let failed = false
+        if surfaces.any({ s => s.can_draw() }) {
+            for p in move context.take_pictures() {
+                let SlotPicture { slot, pixels } = move p
+                if move pixels is .Some(px) { let _ = images.put(slot, px) } else { images.remove(slot) }
+            }
+            let view = View {
+                time_text: clock_text.clone()
+                user: user.clone()
+                bullet_count: lock_state.password.chars()
+                status: lock_state.status
+                keyboard: typing.clone()
+            }
+            let state = state_of(view, theme)
+            context.fill(mut state)
+            for i in 0..surfaces.len() {
+                if !surfaces[i].can_draw() { continue }
                 let was_custom = custom.is_ready()
-                let drawn = draw_surface(mut conn, surfaces[i], view, user, theme, background, mut renderers, mut custom)?
+                let drawn = draw_surface(mut conn, mut surfaces[i], view, state, theme, images, mouse, mut renderers, mut custom)?
                 // The custom lock failed: every surface shows the built-in one from now on.
                 if was_custom && !custom.is_ready() { mark_all_dirty(mut surfaces) }
                 if drawn {
                     surfaces[i].dirty = false
+                    surfaces[i].waiting = true
                     any_drawn = true
+                } else {
+                    failed = true
                 }
             }
+            // A button may have come or gone below the pointer.
+            if mouse is .Some(m) { mouse = .Some(show_cursor(mut conn, m, surfaces, renderers)?) }
         }
 
         // 4. Signal readiness only after locked event AND at least one drawn frame.
@@ -396,18 +443,23 @@ priv fn run_locked(
             }
         }
 
-        // 5. Prepare Wayland read and poll Wayland fd + PAM notification pipe + 1s clock tick.
+        // 5. Wait for Wayland, PAM, the buses and pictures, and for the next second.
         let quiet = conn.prepare()?
-        let fds: [PollWait; 2] = [
+        // Battery, players and pictures have to wait until the screen is locked.
+        let follows = is_locked && any_drawn
+        let now = now_ms()
+        let others = if follows { context.waits(now) } else { [PollWait { fd: -1 }, PollWait { fd: -1 }, PollWait { fd: -1 }] }
+        let fds: [PollWait; 5] = [
             PollWait { fd: conn.poll_fd(), write: conn.wants_write() }
             PollWait { fd: auth.poll_fd(), write: false }
+            others[0]
+            others[1]
+            others[2]
         ]
-        let any_dirty = false
-        for s in surfaces {
-            if s.configured && s.dirty { any_dirty = true }
-        }
-        let timeout = if !quiet || any_dirty { 0 } else if custom.is_building() { 100 } else { 1000 }
-        let ready = poll_fds(fds, timeout)
+        let most: u32 = if !quiet { 0 }
+            else if surfaces.any({ s => s.can_draw() }) { if failed { RETRY_MS } else { 0 } }
+            else if custom.is_building() { 100 } else { 1000 }
+        let ready = poll_fds(fds, (if follows { context.wait_ms(now, most) } else { most }).to_i32())
         conn.finish(ready[0])?
 
         // 6. Drain all Wayland events.
@@ -461,6 +513,17 @@ priv fn run_locked(
                         kb.release(mut conn)?
                     }
                 }
+                let has_pointer = capabilities.has(wayland.protocols.WlSeat.Capability.POINTER)
+                if has_pointer && mouse is .None {
+                    let pointer = globals.seat.get_pointer(mut conn)?
+                    let shape: Option<wayland.protocols.WpCursorShapeDeviceV1> = if globals.cursors is .Some(all) { .Some(all.get_pointer(mut conn, pointer)?) } else { .None }
+                    mouse = .Some(Mouse { pointer, shape })
+                } else if !has_pointer && mouse is .Some(m) {
+                    mouse = .None
+                    if m.shape is .Some(shape) { shape.destroy(mut conn)? }
+                    if (wayland.Backend.version(conn, m.pointer.id) ?? 0) >= 3 { m.pointer.release(mut conn)? }
+                    mark_all_dirty(mut surfaces)
+                }
                 continue
             }
 
@@ -472,6 +535,7 @@ priv fn run_locked(
                             if format is .XkbV1 {
                                 if read_keymap_fd(raw, size) is .Some(bytes) {
                                     replace_keymap(mut xkb_states, bytes)
+                                    if read_keyboard(xkb_states, mut typing) { mark_all_dirty(mut surfaces) }
                                 }
                             } else {
                                 let _ = Native.close(raw)
@@ -481,6 +545,7 @@ priv fn run_locked(
                     .Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
                         if xkb_states.len_linear() > 0 {
                             xkb_states[0].update_mask(mods_depressed, mods_latched, mods_locked, group)
+                            if read_keyboard(xkb_states, mut typing) { mark_all_dirty(mut surfaces) }
                         }
                     }
                     .Key { key, state, .. } => {
@@ -488,7 +553,10 @@ priv fn run_locked(
                         if is_press && xkb_states.len_linear() > 0 {
                             let decoded = xkb_states[0].key(key, true)
                             match lock_state.on_key(decoded) {
-                                .Unchanged => ()
+                                // Media keys write nothing, so they end up here.
+                                .Unchanged => if state is .Pressed && media_key(decoded.sym, context.shown_players) is .Some(key) {
+                                    let _ = context.media(key.player_id, key.action, now_ms())
+                                }
                                 .Redraw => mark_all_dirty(mut surfaces)
                                 .Submit => {
                                     let started = auth.start(pam_service, user, lock_state.password.view())
@@ -507,6 +575,11 @@ priv fn run_locked(
                 continue
             }
 
+            if mouse is .Some(m) && m.pointer.event(e) is .Some(event) {
+                mouse = .Some(move_mouse(mut conn, m, event, mut surfaces, renderers, mut context)?)
+                continue
+            }
+
             // Per-output and per-lock-surface events.
             for i in 0..surfaces.len() {
                 if surfaces[i].lock_surface.event(e) is .Some(.Configure { serial, width, height }) {
@@ -514,6 +587,11 @@ priv fn run_locked(
                     surfaces[i].size = bolts.gfx.Size { width: std.num.max(width, 1), height: std.num.max(height, 1) }
                     surfaces[i].configured = true
                     surfaces[i].dirty = true
+                    break
+                }
+                if surfaces[i].frame is .Some(frame) && frame.event(e) is .Some(.Done { .. }) {
+                    surfaces[i].frame = .None
+                    surfaces[i].waiting = false
                     break
                 }
                 if surfaces[i].fractional is .Some((scaler, _)) && scaler.event(e) is .Some(.PreferredScale { scale }) {
@@ -529,6 +607,12 @@ priv fn run_locked(
                     break
                 }
             }
+        }
+
+        // 7. Last, what others say about battery, players and pictures.
+        if follows {
+            context.show_on(largest_screen(surfaces))
+            if context.step(now_ms()) { mark_all_dirty(mut surfaces) }
         }
     }
 }
@@ -565,7 +649,8 @@ priv fn discover_globals(
     let viewports: Option<wayland.protocols.WpViewporter> = bind_global(mut conn, registry, found)?
     let fractional: Option<(wayland.protocols.WpFractionalScaleManagerV1, wayland.protocols.WpViewporter)> =
         if scales is .Some(s) && viewports is .Some(v) { .Some((s, v)) } else { .None }
-    .Some(Globals { registry, compositor, seat, lock_manager, fractional })
+    let cursors: Option<wayland.protocols.WpCursorShapeManagerV1> = bind_global(mut conn, registry, found)?
+    .Some(Globals { registry, compositor, seat, lock_manager, fractional, cursors })
 }
 
 priv fn bind_global<T: wayland.Object>(
@@ -613,6 +698,8 @@ priv fn add_output_surface(
         scale: bolts.gfx.Scale {}
         configured: false
         dirty: false
+        frame: .None
+        waiting: false
     })
 }
 
@@ -647,13 +734,15 @@ priv fn destroy_surface_objects(mut conn: wayland.libwayland.Connection, s: Outp
     }
 }
 
+/// Draws one monitor. False if that failed.
 priv fn draw_surface(
     mut conn: wayland.libwayland.Connection
-    s: OutputSurface
+    mut s: OutputSurface
     view: View
-    user: str
+    state: kit.LockState
     theme: bolts.settings.Theme
-    background: Option<bolts.pictures.Pixels>
+    images: Images
+    mouse: Option<Mouse>
     mut renderers: Vec<SurfaceRenderer>
     mut custom: CustomLock
 ) -> bool needs { Native, wayland.libwayland.Native, bolts.gfx.Native, std.sys.Stdio } fails { wayland.Error } {
@@ -668,68 +757,185 @@ priv fn draw_surface(
                 return false
             }
         }
-        if theme.font is .Some(font_name) {
-            let _ = renderer.use_font(THEME_FACE, font_name, ui.FACE_REGULAR)
-        }
-        if background is .Some(px) {
-            renderer.put_image(ui.ImageId { raw: BG_IMAGE_ID }, bolts.gfx.Size { width: px.width, height: px.height }, px.rgba) catch {
-                e => std.sys.Stdio.eprintln("bolts lock: background upload failed: $e")
-            }
-        }
-        renderers.push_linear(SurfaceRenderer { global: s.global, renderer: move renderer })
+        let faces = Faces.load(mut renderer, theme)
+        renderers.push_linear(SurfaceRenderer { global: s.global, renderer: move renderer, faces, sent: SentImages.new(), zones: [] })
     }
+    let .Some(i) = find_renderer(renderers, s.global) else { return false }
 
     if s.fractional is .Some((_, viewport)) {
         viewport.set_destination(mut conn, s.size.width.to_i32(), s.size.height.to_i32())?
     } else {
         s.wl_surface.set_buffer_scale(mut conn, std.num.max((s.scale.in_120ths / 120).to_i32(), 1))?
     }
+    // After a frame that failed it is still there.
+    if s.frame is .None { s.frame = .Some(s.wl_surface.frame(mut conn)?) }
     conn.submit()?
 
-    let frame = draw_frame(view, user, theme, s, mut custom)
-    if find_renderer(renderers, s.global) is .Some(idx) {
-        renderers[idx].renderer.resize(s.size, s.scale)
-        let ok = try { renderers[idx].renderer.draw(frame.buffers, frame.text)? }
-        if ok is .Err(_) {
-            close_renderer(mut renderers, s.global)
-            return false
-        }
-        return true
+    // A picture that this monitor has no memory for is left out below.
+    let _ = renderers[i].sent.update(images, mut renderers[i].renderer)
+    let here = state.clone()
+    here.output = "output-${s.global}"
+    here.width = s.size.width
+    here.height = s.size.height
+    if mouse is .Some(m) && m.over == .Some(s.wl_surface.id) { here.hover = zone_at(renderers[i].zones, m.x, m.y) }
+    let (frame, zones) = draw_frame(view, move here, s.scale, renderers[i].faces, renderers[i].sent, mut custom)
+    renderers[i].renderer.resize(s.size, s.scale)
+    let ok = try { renderers[i].renderer.draw(frame.buffers, frame.text)? }
+    if ok is .Err(_) {
+        close_renderer(mut renderers, s.global)
+        return false
     }
-    false
+    renderers[i].zones = move zones
+    true
 }
 
-/// The custom lock screen's frame if there is one and it works; otherwise the built-in one.
-priv fn draw_frame(view: View, user: str, theme: bolts.settings.Theme, s: OutputSurface, mut custom: CustomLock) -> Frame needs { Native, std.sys.Stdio } {
+/// What a custom lock may know, without what depends on the monitor. Only what is safe to show: the
+/// number of dots, never the password.
+priv fn state_of(view: View, theme: bolts.settings.Theme) -> kit.LockState {
+    let (auth, status) = match view.status {
+        .Idle => (kit.LockAuth.Idle, "")
+        .Checking => (kit.LockAuth.Checking, "Checking...")
+        .Denied => (kit.LockAuth.Denied, "Wrong password")
+        .AuthError => (kit.LockAuth.Error, "Authentication error")
+    }
+    let state = kit.LockState {
+        user: view.user.clone()
+        clock_hm: view.time_text.clone()
+        entered_dots: std.num.min(view.bullet_count, MAX_VISIBLE_BULLETS).to_u32()
+        auth
+        status: status.clone()
+        width: 0
+        height: 0
+        theme: theme.clone()
+    }
+    view.keyboard.fill(mut state)
+    state
+}
+
+/// The custom lock screen's frame if there is one and it works; otherwise the built-in one. Also
+/// what a click on it does. `sent` is what the monitor's renderer has.
+fn draw_frame(
+    view: View, move state: kit.LockState, scale: bolts.gfx.Scale, faces: Faces, sent: SentImages, mut custom: CustomLock
+) -> (Frame, Vec<kit.MediaZone>) needs { Native, std.sys.Stdio } {
+    let size = bolts.gfx.Size { width: state.width, height: state.height }
     if custom.is_ready() {
-        let (auth, status) = match view.status {
-            .Idle => (kit.LockAuth.Idle, "")
-            .Checking => (kit.LockAuth.Checking, "Checking...")
-            .Denied => (kit.LockAuth.Denied, "Wrong password")
-            .AuthError => (kit.LockAuth.Error, "Authentication error")
-        }
-        // Only what is safe to show: the number of dots, never the password.
-        let state = kit.LockState {
-            user: user.clone()
-            clock_hm: view.time_text.clone()
-            entered_dots: std.num.min(view.bullet_count, MAX_VISIBLE_BULLETS).to_u32()
-            auth
-            status: status.clone()
-            output: "output-${s.global}"
-            width: s.size.width
-            height: s.size.height
-            theme: theme.clone()
-        }
-        if custom.draw(state) is .Some(cmds) {
-            let frame = try { render_custom(cmds, theme, s.size, s.scale, Faces.system(theme), SentImages.new())? }
+        forget_missing(mut state, sent)
+        if custom.draw(state) is .Some(answer) {
+            let frame = try { render_custom(answer.cmds, state.theme, size, scale, faces, sent)? }
             match move frame {
-                .Ok(f) => return f
+                .Ok(f) => return (f, if state.media_controls { std.mem.take(mut answer.zones) } else { [] })
                 .Err(e) => custom.disable("a frame ${e.reason()}")
             }
         }
     }
-    render_frame(view, theme, s.size)
+    let own = view.clone()
+    own.background = sent.size(BG_IMAGE_ID)
+    (render_frame(own, state.theme, size), [])
 }
+
+/// Takes out what isn't there on this monitor: slots without a picture, and a button of a player
+/// that is gone.
+priv fn forget_missing(mut state: kit.LockState, sent: SentImages) {
+    if sent.size(state.background_image) is .None { state.background_image = 0 }
+    if sent.size(state.avatar_image) is .None { state.avatar_image = 0 }
+    for p in mut state.players { if sent.size(p.cover_image) is .None { p.cover_image = 0 } }
+    state.images.retain { one => sent.size(one.slot).is_some() }
+    if state.hover is .Some(h) && !(state.media_controls && state.players.any({ p => p.id == h.player_id })) { state.hover = .None }
+}
+
+/// Follows the pointer. The one thing it can do is [[Context.media]].
+priv fn move_mouse(
+    mut conn: wayland.libwayland.Connection
+    was: Mouse
+    event: wayland.protocols.WlPointer.Event
+    mut surfaces: Vec<OutputSurface>
+    renderers: Vec<SurfaceRenderer>
+    mut context: Context
+) -> Mouse needs { Native, std.sys.Clock } fails { wayland.Error } {
+    let m = was
+    match event {
+        .Enter { serial, surface, surface_x, surface_y } => {
+            m.serial = serial
+            m.look = .None
+            m.over = if surface is .Some(s) { .Some(s.id) } else { .None }
+            m.x = surface_x.to_f64().to_f32()
+            m.y = surface_y.to_f64().to_f32()
+        }
+        .Leave { .. } => m.over = .None
+        .Motion { surface_x, surface_y, .. } => {
+            m.x = surface_x.to_f64().to_f32()
+            m.y = surface_y.to_f64().to_f32()
+        }
+        .Button { button: BUTTON_LEFT, state: .Pressed, .. } => {
+            if m.zone(surfaces, renderers) is .Some(z) { let _ = context.media(z.player_id, z.action, now_ms()) }
+            return m
+        }
+        _ => return m
+    }
+    let (left, entered) = (was.zone(surfaces, renderers), m.zone(surfaces, renderers))
+    if was.over != m.over || left != entered {
+        for s in mut surfaces {
+            let here: Option<wayland.ObjectId> = .Some(s.wl_surface.id)
+            if left.is_some() && was.over == here || entered.is_some() && m.over == here { s.dirty = true }
+        }
+    }
+    show_cursor(mut conn, m, surfaces, renderers)?
+}
+
+/// What a click would do now.
+priv fn Mouse.zone(m: Mouse, surfaces: Vec<OutputSurface>, renderers: Vec<SurfaceRenderer>) -> Option<kit.LockHover> {
+    let i = m.renderer(surfaces, renderers)?
+    zone_at(renderers[i].zones, m.x, m.y)
+}
+
+/// The renderer of the monitor that it is on.
+priv fn Mouse.renderer(m: Mouse, surfaces: Vec<OutputSurface>, renderers: Vec<SurfaceRenderer>) -> Option<u64> {
+    let i = surfaces.find_index({ s => m.over == .Some(s.wl_surface.id) })?
+    find_renderer(renderers, surfaces[i].global)
+}
+
+/// Shows the pointer only on a screen with something to click. A compositor that has no cursors to
+/// choose from shows whatever it did before.
+priv fn show_cursor(mut conn: wayland.libwayland.Connection, m: Mouse, surfaces: Vec<OutputSurface>, renderers: Vec<SurfaceRenderer>) -> Mouse fails { wayland.Error } {
+    let .Some(shape) = m.shape else { return m }
+    if m.over is .None { return m }
+    let look: MouseLook = match m.renderer(surfaces, renderers) {
+        .Some(i) if !renderers[i].zones.is_empty() => if m.zone(surfaces, renderers).is_some() { .Hand } else { .Arrow }
+        _ => .Hidden
+    }
+    if m.look == .Some(look) { return m }
+    match look {
+        .Hidden => m.pointer.set_cursor(mut conn, m.serial, .None, 0, 0)?
+        .Arrow => shape.set_shape(mut conn, m.serial, .Default)?
+        .Hand => shape.set_shape(mut conn, m.serial, .Pointer)?
+    }
+    let now = m
+    now.look = .Some(look)
+    now
+}
+
+/// The widest and the highest monitor, in real pixels.
+priv fn largest_screen(surfaces: Vec<OutputSurface>) -> bolts.gfx.Size {
+    let most = bolts.gfx.Size { width: 1, height: 1 }
+    for s in surfaces {
+        if !s.configured { continue }
+        let px = s.size.at(s.scale)
+        most = bolts.gfx.Size { width: std.num.max(most.width, px.width), height: std.num.max(most.height, px.height) }
+    }
+    most
+}
+
+/// Reads the layout and Caps Lock. True if they changed.
+priv fn read_keyboard(xkb_states: Vec<xkb.State>, mut typing: Keyboard) -> bool needs { xkb.Native } {
+    if xkb_states.len_linear() == 0 { return false }
+    let now = Keyboard.read(xkb_states[0])
+    if now == typing { return false }
+    typing = move now
+    true
+}
+
+/// Milliseconds of a clock that never goes back.
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
 priv fn find_renderer(renderers: Vec<SurfaceRenderer>, global: u32) -> Option<u64> {
     for i in 0..renderers.len_linear() {

@@ -1,0 +1,28 @@
+/// What clicks and keys at the lock screen can do to media players. All of it goes through
+/// [[Context.media]], which checks it again. Nothing in here knows of the password.
+namespace bolts.lock
+
+/// What a point on the screen controls. Of zones that overlap, the last one counts.
+fn zone_at(zones: [kit.MediaZone], x: f32, y: f32) -> Option<kit.LockHover> {
+    let found: Option<kit.LockHover> = .None
+    for z in zones {
+        if x >= z.x && y >= z.y && x < z.x + z.w && y < z.y + z.h {
+            found = .Some(kit.LockHover { player_id: z.player_id.clone(), action: z.action })
+        }
+    }
+    found
+}
+
+/// What a key does, if it is a media key and there is a player. They are for the first one.
+fn media_key(sym: u32, players: [kit.LockPlayer]) -> Option<kit.LockHover> {
+    if players.is_empty() { return .None }
+    let action: kit.MediaAction = match sym {
+        xkb.XF86_AUDIO_PLAY => .PlayPause
+        // Keyboards with a key of its own for this one mean it.
+        xkb.XF86_AUDIO_PAUSE if players[0].playback == .Playing => .PlayPause
+        xkb.XF86_AUDIO_NEXT => .Next
+        xkb.XF86_AUDIO_PREV => .Previous
+        _ => return .None
+    }
+    .Some(kit.LockHover { player_id: players[0].id.clone(), action })
+}
