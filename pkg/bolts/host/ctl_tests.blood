@@ -25,7 +25,7 @@ test "ctl.sock creates mode 0600 socket, checks SO_PEERCRED UID, and dispatches 
             assert srv.clients.len() == 1
             let line = "${std.json.encode(bolts.Action.ToggleOverlay { id: "launcher" })}\n"
             std.sys.Net.send(client, std.bytes.of_str(line))?
-            srv.hear_clients([true], mut actions)
+            srv.hear_clients([true], mut actions, 400)
             assert srv.clients.is_empty()
             let resp = std.bytes.Bytes.new()
             let _ = std.sys.Net.recv_upto(client, mut resp, 256)?
@@ -39,7 +39,7 @@ test "ctl.sock creates mode 0600 socket, checks SO_PEERCRED UID, and dispatches 
             defer std.sys.Net.close_quiet(move client)
             srv.accept_all(200)
             std.sys.Net.send(client, b"not valid json\n")?
-            srv.hear_clients([true], mut actions)
+            srv.hear_clients([true], mut actions, 400)
             let resp = std.bytes.Bytes.new()
             let _ = std.sys.Net.recv_upto(client, mut resp, 256)?
             let text = resp.to_str() ?? ""
@@ -59,7 +59,7 @@ test "ctl.sock creates mode 0600 socket, checks SO_PEERCRED UID, and dispatches 
             srv.accept_all(300)
             let line = "${std.json.encode(action)}\n"
             std.sys.Net.send(client, std.bytes.of_str(line))?
-            srv.hear_clients([true], mut actions)
+            srv.hear_clients([true], mut actions, 400)
             let resp = std.bytes.Bytes.new()
             let _ = std.sys.Net.recv_upto(client, mut resp, 256)?
             assert (resp.to_str() ?? "") == "{\"ok\":false,\"error\":\"credential actions are not accepted on ctl.sock\"}\n"
@@ -74,5 +74,92 @@ test "ctl.sock creates mode 0600 socket, checks SO_PEERCRED UID, and dispatches 
         assert peer_uid_matches(a, .Some(my_uid))
         assert !peer_uid_matches(a, .Some(my_uid.wrapping_add(1)))
         assert !peer_uid_matches(a, .None)
+    }
+}
+
+test "names of shells" {
+    for good in ["a", "9", "left-bar_2", "x".repeat(64)] { assert valid_name(good) }
+    for bad in ["", "-a", "_a", ".", "..", "a/b", "a b", "a.b", "ä", "a\n", "x".repeat(65)] { assert !valid_name(bad) }
+}
+
+priv fn ask(mut srv: CtlServer, path: str, target: str, now: u64) -> i32 needs { Native, std.os.Libc, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let client = std.sys.Unix.connect(path)?
+    let line = "${std.json.encode(CtlRequest.Call { target: target.clone(), payload: "p", timeout_ms: 1000 })}\n"
+    std.sys.Net.send(client, std.bytes.of_str(line)) catch { e => { std.sys.Net.close_quiet(move client); fail e } }
+    let actions: std.VecDeque<bolts.Action> = std.VecDeque.new()
+    srv.accept_all(now)
+    srv.hear_clients([true for _ in srv.clients], mut actions, now)
+    std.os.into_raw(move client)
+}
+
+/// What the client got before the connection ended.
+priv fn told(fd: i32) -> CtlReply needs { std.os.Libc, std.sys.Net } fails { std.sys.IoError, std.json.Bad } {
+    let client = std.os.from_raw(fd)
+    let got = std.bytes.Bytes.new()
+    defer std.sys.Net.close_quiet(move client)
+    while std.sys.Net.recv_upto(client, mut got, 65_536)? > 0 {}
+    std.json.decode_bytes<CtlReply>(got.view_of())?
+}
+
+test "calls are answered, refused, too late or dropped" {
+    provide { std.sys.Host, std.os.Libc, Native } {
+        let t = std.r#test.TempDir.with_prefix("c")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/s"
+        let srv = CtlServer.open(path)
+        defer srv.close()
+
+        let a = ask(mut srv, path, "a", 0)?
+        let b = ask(mut srv, path, "b", 0)?
+        assert srv.next_call() == .Some(.IpcCall { id: 1, target: "a", payload: "p" })
+        assert srv.next_call() == .Some(.IpcCall { id: 2, target: "b", payload: "p" })
+        assert srv.next_call() is .None
+        srv.reply(2, true, " {\"n\": [1, null]} ")
+        assert told(b)? == CtlReply { ok: true, result: .Some("{\"n\": [1, null]}") }
+        srv.reply(1, false, "no such thing")
+        assert told(a)? == CtlReply { ok: false, error: .Some("no such thing"), answered: true }
+        // Only the first answer counts, and nobody has this id.
+        srv.reply(1, true, "1")
+        srv.reply(99, true, "1")
+
+        let c = ask(mut srv, path, "c", 0)?
+        srv.reply(3, true, "not json")
+        assert told(c)? == CtlReply { ok: false, error: .Some("the config's answer isn't JSON"), answered: true }
+        let d = ask(mut srv, path, "d", 0)?
+        srv.reply(4, true, "")
+        assert told(d)? == CtlReply { ok: true, result: .Some("") }
+
+        let e = ask(mut srv, path, "e", 0)?
+        assert srv.wake_at() == .Some(1_000_000_000)
+        srv.expire(1_000_000_000)
+        assert told(e)? == CtlReply { ok: false, error: .Some("the config didn't answer in time") }
+        // It is too late to ask the config.
+        assert srv.next_call() is .None
+
+        let f = ask(mut srv, path, "f", 0)?
+        srv.fail_calls("reload")
+        assert told(f)? == CtlReply { ok: false, error: .Some("reload") }
+        assert srv.next_call() is .None
+
+        // This one didn't wait.
+        let g = ask(mut srv, path, "g", 0)?
+        let _ = Native.close(g)
+        let actions: std.VecDeque<bolts.Action> = std.VecDeque.new()
+        srv.hear_clients([true], mut actions, 0)
+        assert srv.clients.is_empty() && srv.next_call() is .None
+    }
+}
+
+test "a second shell doesn't take the control socket of the first" {
+    provide { std.sys.Host, std.os.Libc, Native } {
+        let t = std.r#test.TempDir.with_prefix("c")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/s"
+        let first = CtlServer.open(path)
+        defer first.close()
+        let second = CtlServer.open(path)
+        assert second.fd == -1
+        second.close()
+        assert someone_listens(path)
     }
 }

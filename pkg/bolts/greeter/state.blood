@@ -132,6 +132,8 @@ pub struct State {
     pub session_active: bool = false
     pub pending_cancel: bool = false
     pub queued_create: bool = false
+    /// The user answered a prompt in this session.
+    pub answered: bool = false
 }
 
 /// Creates a new greeter state with discovered `sessions`, optional `default_user`, and
@@ -154,13 +156,17 @@ pub fn State.new(
         secret: SecretBuf.new()
         sessions: sessions.clone()
         selected_session: selected
-        status_message: ""
-        status_kind: .Info
+        status_message: if sessions.is_empty() { "No Wayland sessions are installed" } else { "" }
+        status_kind: if sessions.is_empty() { .Error } else { .Info }
         session_active: false
         pending_cancel: false
         queued_create: false
     }
 }
+
+/// Asks for the password at once if the user is known. Otherwise people who see their name would type
+/// it into the field for the name, where everyone can read it.
+pub fn State.begin(mut s: State) -> Action { if s.username.is_empty() { .None } else { s.submit_input() } }
 
 /// Wipes any secret material held in the state via `explicit_bzero`.
 pub fn State.wipe(mut s: State) needs { Native } {
@@ -192,8 +198,19 @@ pub fn State.cycle_session(mut s: State, delta: i64) -> bool {
 ///
 /// Callers must wipe the returned `Vec<u8>` via [[wipe_bytes]] immediately after `send()`.
 pub fn State.take_auth_response_frame(mut s: State) -> Vec<u8> needs { Native } {
-    let text = std.text.from_utf8_lossy(s.secret.view())
-    let frame = greetd.encode_request(.PostAuthMessageResponse { response: .Some(move text) })
+    // By hand, because `greetd.encode_request` makes copies on the way that nobody wipes. The room is
+    // enough, so that this one never moves.
+    let frame: Vec<u8> = Vec.with_capacity(2 * MAX_SECRET_BYTES + 128)
+    for _ in 0..greetd.HEADER_LEN { frame.push(0) }
+    for b in b"{\"type\":\"post_auth_message_response\",\"response\":\"" { frame.push(b) }
+    for b in s.secret.view() {
+        // [[SecretBuf.push_text]] takes no control characters, so JSON has nothing else to escape.
+        if b == '"' || b == '\\' { frame.push('\\') }
+        frame.push(b)
+    }
+    for b in b"\"}" { frame.push(b) }
+    let len = frame.len() - greetd.HEADER_LEN
+    for i in 0..greetd.HEADER_LEN { frame[i] = (len >> (8 * i) & 0xff).to_u8() }
     s.secret.wipe()
     frame
 }
@@ -226,7 +243,9 @@ pub fn State.on_key(mut s: State, ev: xkb.KeyEvent) -> Action needs { Native } {
             s.focus = .Input
             return .Redraw
         }
-        return .None
+        if ev.text.is_empty() || ev.mods.ctrl || ev.mods.alt || ev.mods.logo { return .None }
+        // Nothing else to type here, so it is meant for the input.
+        s.focus = .Input
     }
 
     // Input focused.
@@ -262,13 +281,12 @@ pub fn State.on_click(mut s: State, target: HitTarget) -> Action needs { Native 
     }
     match target {
         .None => .None
+        // The focus stays, because the next thing to type is still the password.
         .SessionPrev => {
-            s.focus = .SessionPicker
             let _ = s.cycle_session(-1)
             .Redraw
         }
         .SessionNext => {
-            s.focus = .SessionPicker
             let _ = s.cycle_session(1)
             .Redraw
         }
@@ -291,6 +309,7 @@ pub fn State.on_response(mut s: State, resp: greetd.Response) -> Action needs { 
             s.queued_create = false
             s.phase = .Waiting
             s.session_active = true
+            s.answered = false
             return .SendCreateSession { username: s.username.clone() }
         }
         return .Redraw
@@ -331,7 +350,7 @@ pub fn State.on_response(mut s: State, resp: greetd.Response) -> Action needs { 
                     s.phase = .Starting
                     s.status_message = "Starting ${sess.name}..."
                     s.status_kind = .Info
-                    .SendStartSession { cmd: sess.cmd.clone(), env: sess.env_vars() }
+                    .SendStartSession { cmd: sess.shell_cmd(), env: sess.env_vars() }
                 } else {
                     s.phase = .Username
                     s.focus = .Input
@@ -355,14 +374,21 @@ pub fn State.on_response(mut s: State, resp: greetd.Response) -> Action needs { 
         }
         .Error { error_type, description } => {
             s.secret.wipe()
-            s.status_message = if !description.is_empty() {
-                description.clone()
-            } else if error_type == .AuthError {
-                "Authentication failed"
+            // greetd only has a code such as AUTH_ERR. If PAM said more, that is on screen already.
+            if error_type == .AuthError {
+                if s.status_message.is_empty() || s.status_kind != .Error { s.status_message = "Login failed. Try again." }
             } else {
-                "Session error"
+                s.status_message = if description.is_empty() { "Session error" } else { description.clone() }
             }
             s.status_kind = .Error
+            // The next try starts at the password again. Back at the name, someone who types on would
+            // show the password to everyone. Without an answer in between, this could go on forever.
+            if error_type == .AuthError && s.answered && s.session_active {
+                s.phase = .Waiting
+                s.pending_cancel = true
+                s.queued_create = true
+                return .SendCancel
+            }
             s.phase = .Username
             s.focus = .Input
             if s.session_active {
@@ -406,6 +432,7 @@ priv fn State.submit_input(mut s: State) -> Action {
             }
             s.phase = .Waiting
             s.session_active = true
+            s.answered = false
             .SendCreateSession { username: s.username.clone() }
         }
         .Prompt { .. } => {
@@ -414,6 +441,7 @@ priv fn State.submit_input(mut s: State) -> Action {
                 s.status_kind = .Info
             }
             s.phase = .Waiting
+            s.answered = true
             .SendAuthResponse
         }
         _ => .None
