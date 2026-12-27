@@ -1,4 +1,4 @@
-/// What niri says about workspaces and windows. The names and rules follow niri's own `niri-ipc`
+/// What niri says about workspaces, windows and keyboard layouts. The names and rules follow niri's own `niri-ipc`
 /// crate at 26.04. Fields that aren't listed here are skipped when reading.
 namespace niri
 
@@ -31,6 +31,56 @@ pub struct Window {
     pub is_focused: bool
     pub is_floating: bool = false
     pub is_urgent: bool = false
+    pub layout: Option<WindowLayout>
+}
+
+/// How large a window is. Niri says more here, but no place among all monitors.
+@derive(std.Json, Eq, Show)
+pub struct WindowLayout {
+    /// Width and height in logical pixels, without borders.
+    pub window_size: Vec<i64> = []
+}
+
+/// The new layout of the window `id`. Niri writes it as a list of the two.
+@derive(Eq, Show)
+pub struct WindowLayoutChange {
+    pub id: u64
+    pub layout: WindowLayout
+}
+
+impl std.Json for WindowLayoutChange {
+    fn to_json(x: WindowLayoutChange, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.Json.to_json(x.id, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(x.layout, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> WindowLayoutChange fails { std.json.Bad } { WindowLayoutChange.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> WindowLayoutChange fails { std.json.Bad } {
+        expect(bytes, mut at, .OpenList, "[")?
+        let id = std.Json.from_json<u64>(bytes, mut at)?
+        expect(bytes, mut at, .Comma, ",")?
+        let layout = std.Json.from_json_at<WindowLayout>(bytes, mut at, depth + 1)?
+        expect(bytes, mut at, .CloseList, "]")?
+        WindowLayoutChange { id, layout: move layout }
+    }
+    fn absent() -> WindowLayoutChange fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a window and its layout", found: .Missing } }
+}
+
+priv fn expect(bytes: [u8], mut at: u64, token: std.json.Token, name: str) fails { std.json.Bad } {
+    let from = at
+    let found = std.json.lex(bytes, mut at)
+    if found != token { fail std.json.Bad { at: from, expected: name.clone(), found } }
+}
+
+/// The layouts of the keyboard, in the order of niri's config.
+@derive(std.Json, Eq, Show)
+pub struct KeyboardLayouts {
+    /// As libxkbcommon names them, such as `English (US)`.
+    pub names: Vec<str>
+    /// The place in `names` of the active one.
+    pub current_idx: u64
 }
 
 /// A change that niri reports. [[State]].apply follows them.
@@ -48,4 +98,7 @@ pub enum Event {
     WindowClosed { id: u64 }
     WindowFocusChanged { id: Option<u64> }
     WindowUrgencyChanged { id: u64, urgent: bool }
+    WindowLayoutsChanged { changes: Vec<WindowLayoutChange> }
+    KeyboardLayoutsChanged { keyboard_layouts: KeyboardLayouts }
+    KeyboardLayoutSwitched { idx: u64 }
 }

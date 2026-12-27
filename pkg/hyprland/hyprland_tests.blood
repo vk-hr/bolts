@@ -17,8 +17,6 @@ test "socket1 encoders" {
     assert hyprland.encode_workspaces() == "j/workspaces"
     assert hyprland.encode_active_window() == "j/activewindow"
     assert hyprland.encode_monitors() == "j/monitors"
-    assert hyprland.encode_dispatch_workspace(3) == "dispatch workspace 3"
-    assert hyprland.encode_dispatch_workspace(-99) == "dispatch workspace -99"
 }
 
 test "socket1 JSON decoders" {
@@ -37,7 +35,7 @@ test "socket1 JSON decoders" {
     let mons = hyprland.decode_monitors(mon_json)?
     assert mons.len() == 2
     assert mons[0].focused
-    assert mons[0].active_workspace == .Some(hyprland.MonitorWorkspace { id: 1, name: "1" })
+    assert mons[0].active_workspace == .Some(hyprland.WorkspaceRef { id: 1, name: "1" })
 }
 
 test "socket2 parser handles all supported events at any chunk size" {
@@ -45,15 +43,15 @@ test "socket2 parser handles all supported events at any chunk size" {
     let whole = read_all(log, log.len())
     assert whole.len() == 14
     assert whole[0] == .Event { event: .Workspace { name: "2" } }
-    assert whole[1] == .Event { event: .WorkspaceV2 { id: 2, name: "2:web" } }
+    assert whole[1] == .Event { event: .WorkspaceV2 { address: "2", name: "2:web" } }
     assert whole[2] == .Event { event: .FocusedMon { monitor: "DP-1", workspace: "2:web" } }
-    assert whole[3] == .Event { event: .FocusedMonV2 { monitor: "DP-1", workspace_id: 2 } }
+    assert whole[3] == .Event { event: .FocusedMonV2 { monitor: "DP-1", workspace: "2" } }
     assert whole[4] == .Event { event: .ActiveWindow { class: "firefox", title: "Docs, Guide & Notes" } }
     assert whole[5] == .Event { event: .ActiveWindowV2 { address: "55a1bc0" } }
     assert whole[6] == .Event { event: .CreateWorkspace { name: "3" } }
-    assert whole[7] == .Event { event: .CreateWorkspaceV2 { id: 3, name: "3:code" } }
+    assert whole[7] == .Event { event: .CreateWorkspaceV2 { address: "3", name: "3:code" } }
     assert whole[8] == .Event { event: .DestroyWorkspace { name: "3" } }
-    assert whole[9] == .Event { event: .DestroyWorkspaceV2 { id: 3, name: "3:code" } }
+    assert whole[9] == .Event { event: .DestroyWorkspaceV2 { address: "3", name: "3:code" } }
     assert whole[10] == .Event { event: .Urgent { address: "55a1bc0" } }
     assert whole[11] == .Event { event: .MonitorAdded { name: "HDMI-A-1" } }
     assert whole[12] == .Event { event: .MonitorRemoved { name: "HDMI-A-1" } }
@@ -65,7 +63,7 @@ test "socket2 parser handles all supported events at any chunk size" {
 }
 
 test "socket2 parser rejects malformed and oversized lines and recovers" {
-    let bad = "no_separator\nworkspacev2>>notanumber,foo\nfocusedmon>>missingcomma\nactivewindowv2>>abc\n"
+    let bad = "no_separator\nworkspacev2>>nocomma\nfocusedmon>>missingcomma\nactivewindowv2>>abc\n"
     let msgs = read_all(bad, 100)
     assert msgs.len() == 4
     assert msgs[0] is .Invalid
@@ -108,9 +106,9 @@ test "state tracks workspaces and active window across socket1 and socket2" {
     assert s.workspaces[0].focused && !s.workspaces[1].focused
     assert s.focused_monitor == .Some("DP-1")
 
-    s.apply(.CreateWorkspaceV2 { id: 3, name: "3:dev" })
+    s.apply(.CreateWorkspaceV2 { address: "3", name: "3:dev" })
     assert s.workspaces.len() == 3
-    s.apply(.WorkspaceV2 { id: 3, name: "3:dev" })
+    s.apply(.WorkspaceV2 { address: "3", name: "3:dev" })
     assert !s.workspaces[0].focused && s.workspaces[2].focused
 
     s.apply(.ActiveWindowV2 { address: "55a1bc0" })
@@ -120,10 +118,10 @@ test "state tracks workspaces and active window across socket1 and socket2" {
     s.apply(.ActiveWindow { class: "", title: "" })
     assert s.active_window is .None
 
-    s.apply(.DestroyWorkspaceV2 { id: 3, name: "3:dev" })
+    s.apply(.DestroyWorkspaceV2 { address: "3", name: "3:dev" })
     assert s.workspaces.len() == 2
 
-    s.apply(.FocusedMonV2 { monitor: "HDMI-A-1", workspace_id: 2 })
+    s.apply(.FocusedMonV2 { monitor: "HDMI-A-1", workspace: "2" })
     assert s.focused_monitor == .Some("HDMI-A-1")
     assert s.workspaces[1].focused
 }
@@ -162,7 +160,7 @@ test "j/clients and j/devices encoders and decoders" {
         hidden: false
         at: [10, 40]
         size: [1900, 1030]
-        workspace: hyprland.MonitorWorkspace { id: 2, name: "2:code" }
+        workspace: hyprland.WorkspaceRef { id: 2, address: "2", name: "2:code" }
         floating: false
         pseudo: true
         monitor: 0
@@ -187,50 +185,13 @@ test "j/clients and j/devices encoders and decoders" {
     assert hyprland.decode_active_keymap(r#"{"keyboards":[]}"#)? is .None
 }
 
-test "validated dispatchers and address checks reject injection attempts" {
-    assert hyprland.is_valid_address("0x0")
-    assert hyprland.is_valid_address("0x55a1Bc0DeF123456")
-    assert !hyprland.is_valid_address("")
-    assert !hyprland.is_valid_address("0x")
-    assert !hyprland.is_valid_address("55a1bc0")
-    assert !hyprland.is_valid_address("0X55a1bc0")
-    assert !hyprland.is_valid_address("0x1234567890abcdef0") // 17 hex digits > 16
-    assert !hyprland.is_valid_address("0x55a1bc0;exec pwn")
-    assert !hyprland.is_valid_address("0x55g1")
-
-    assert hyprland.encode_dispatch("focuswindow", "address:0x55a1bc0") == .Some("dispatch focuswindow address:0x55a1bc0")
-    assert hyprland.encode_dispatch("killactive", "") == .Some("dispatch killactive")
-    assert hyprland.encode_dispatch("", "1") is .None
-    assert hyprland.encode_dispatch("bad dispatcher", "1") is .None
-    assert hyprland.encode_dispatch("exec;evil", "1") is .None
-    assert hyprland.encode_dispatch("focuswindow", "address:0x1;exec pwn") is .None
-    assert hyprland.encode_dispatch("focuswindow", "address:0x1\nexec pwn") is .None
-    assert hyprland.encode_dispatch("focuswindow", "address:0x1\rexec pwn") is .None
-    let nul_arg = std.bytes.Bytes.new()
-    nul_arg.push_str("address:0x1")
-    nul_arg.push_byte(0)
-    assert hyprland.encode_dispatch("focuswindow", std.bytes.to_str(nul_arg.view_of())?) is .None
-
-    assert hyprland.encode_focus_window("0x55a1bc0") == .Some("dispatch focuswindow address:0x55a1bc0")
-    assert hyprland.encode_close_window("0x55a1bc0") == .Some("dispatch closewindow address:0x55a1bc0")
-    assert hyprland.encode_move_window_to_workspace_silent("0x55a1bc0", 3) == .Some("dispatch movetoworkspacesilent 3,address:0x55a1bc0")
-    assert hyprland.encode_fullscreen(0) == .Some("dispatch fullscreen 0")
-    assert hyprland.encode_fullscreen(1) == .Some("dispatch fullscreen 1")
-    assert hyprland.encode_fullscreen(2) is .None
-    assert hyprland.encode_fullscreen(-1) is .None
-
-    assert hyprland.encode_focus_window("55a1bc0") is .None
-    assert hyprland.encode_close_window("0x1;kill") is .None
-    assert hyprland.encode_move_window_to_workspace_silent("invalid", 3) is .None
-}
-
 test "socket2 client and keyboard layout events update hyprland.State" {
     let stream = "openwindow>>55a1bc0,2,foot,Editor, Main\nwindowtitlev2>>55a1bc0,New, Title\nmovewindowv2>>55a1bc0,3,3:dev\nchangefloatingmode>>55a1bc0,1\npin>>55a1bc0,1\nactivewindowv2>>55a1bc0\nfullscreen>>1\nactivelayout>>at-translated-set-2-keyboard,English (US, intl.)\nfullscreen>>0\nclosewindow>>55a1bc0\n"
     let whole = read_all(stream, stream.len())
     assert whole == [
         .Event { event: .OpenWindow { address: "55a1bc0", workspace_name: "2", class: "foot", title: "Editor, Main" } }
         .Event { event: .WindowTitleV2 { address: "55a1bc0", title: "New, Title" } }
-        .Event { event: .MoveWindowV2 { address: "55a1bc0", workspace_id: 3, workspace_name: "3:dev" } }
+        .Event { event: .MoveWindowV2 { address: "55a1bc0", workspace: "3", workspace_name: "3:dev" } }
         .Event { event: .ChangeFloatingMode { address: "55a1bc0", floating: true } }
         .Event { event: .Pin { address: "55a1bc0", pinned: true } }
         .Event { event: .ActiveWindowV2 { address: "55a1bc0" } }
@@ -242,7 +203,7 @@ test "socket2 client and keyboard layout events update hyprland.State" {
     assert read_all(stream, 7) == whole
 
     // Reject malformed new events cleanly.
-    let bad = "openwindow>>only,two\nmovewindowv2>>abc,notnum,name\nchangefloatingmode>>abc,2\nfullscreen>>maybe\npin>>abc,x\n"
+    let bad = "openwindow>>only,two\nmovewindowv2>>abc,name\nchangefloatingmode>>abc,2\nfullscreen>>maybe\npin>>abc,x\n"
     let bad_msgs = read_all(bad, 64)
     assert bad_msgs.len() == 5
     for m in bad_msgs { assert m is .Invalid }
@@ -255,14 +216,14 @@ test "socket2 client and keyboard layout events update hyprland.State" {
     s.apply(.OpenWindow { address: "55a1bc0", workspace_name: "2", class: "foot", title: "Editor, Main" })
     assert s.clients.len() == 1
     assert s.clients[0].address == "0x55a1bc0"
-    assert s.clients[0].workspace == hyprland.MonitorWorkspace { id: 2, name: "2" }
+    assert s.clients[0].workspace == hyprland.WorkspaceRef { id: 2, address: "2", name: "2" }
     assert s.clients[0].title == "Editor, Main" && s.clients[0].mapped
 
     s.apply(.WindowTitleV2 { address: "55a1bc0", title: "Renamed" })
     assert s.clients[0].title == "Renamed"
 
-    s.apply(.MoveWindowV2 { address: "55a1bc0", workspace_id: 3, workspace_name: "3:dev" })
-    assert s.clients[0].workspace == hyprland.MonitorWorkspace { id: 3, name: "3:dev" }
+    s.apply(.MoveWindowV2 { address: "55a1bc0", workspace: "3", workspace_name: "3:dev" })
+    assert s.clients[0].workspace == hyprland.WorkspaceRef { id: 3, address: "3", name: "3:dev" }
 
     s.apply(.ChangeFloatingMode { address: "55a1bc0", floating: true })
     assert s.clients[0].floating
@@ -271,16 +232,79 @@ test "socket2 client and keyboard layout events update hyprland.State" {
     assert s.clients[0].pinned
 
     s.apply(.ActiveWindowV2 { address: "55a1bc0" })
-    s.apply(.Fullscreen { active: true })
-    assert s.clients[0].fullscreen == 1
-
-    s.apply(.Fullscreen { active: false })
-    assert s.clients[0].fullscreen == 0
-
-    s.apply(.ActiveLayout { keyboard: "at-translated-set-2-keyboard", layout: "German" })
-    assert s.active_layout == .Some("German")
-
     s.apply(.CloseWindow { address: "55a1bc0" })
     assert s.clients.is_empty()
     assert s.active_window is .None
+}
+
+fn recorded(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("pkg/hyprland/testdata/$name")? }
+
+test "what Hyprland 0.57.2 sent is all understood, also with commas in the name of a workspace" {
+    let messages = read_all(provide { std.sys.Host } { recorded("hyprland-0.57.2.events")? }, 7)
+    assert !messages.any({ m => m is .Invalid { .. } })
+    assert messages.any({ m => m == .Event { event: .WorkspaceV2 { address: "it's, mail", name: "it's, mail" } } })
+    assert messages.any({ m => m == .Event { event: .MoveWindowV2 { address: "58d58dee4a30", workspace: "it's, mail", workspace_name: "it's, mail" } } })
+    assert messages.any({ m => m == .Event { event: .MoveWindowV2 { address: "58d58dee4a30", workspace: "special:magic", workspace_name: "special:magic" } } })
+}
+
+test "recorded answers: a workspace without a number, two monitors, and the layout" {
+    let s = hyprland.State {}
+    s.apply_workspaces(hyprland.decode_workspaces(provide { std.sys.Host } { recorded("workspaces.json")? })?)
+    s.apply_monitors(hyprland.decode_monitors(provide { std.sys.Host } { recorded("monitors.json")? })?)
+    assert ["${w.id} ${w.name} on ${w.monitor} ${w.visible} ${w.focused}" for w in s.workspaces] == [
+        "1 1 on SECOND true false", "0 it's, mail on WAYLAND-1 true true", "0 special:magic on WAYLAND-1 false false"
+    ]
+    assert s.workspaces[2].is_special()
+    let clients = hyprland.decode_clients(provide { std.sys.Host } { recorded("clients.json")? })?
+    assert [c.workspace.address.clone() for c in clients].contains("special:magic")
+    assert hyprland.decode_active_keymap(provide { std.sys.Host } { recorded("devices.json")? })? == .Some("German")
+}
+
+test "events move the focus between monitors and workspaces" {
+    let s = hyprland.State {}
+    s.apply_workspaces(hyprland.decode_workspaces(provide { std.sys.Host } { recorded("workspaces.json")? })?)
+    s.apply_monitors(hyprland.decode_monitors(provide { std.sys.Host } { recorded("monitors.json")? })?)
+    s.apply(.FocusedMonV2 { monitor: "SECOND", workspace: "1" })
+    assert [w.focused for w in s.workspaces] == [true, false, false]
+    assert [w.visible for w in s.workspaces] == [true, true, false]
+    // A new one on the second monitor hides the first there, and nothing on the other monitor.
+    s.apply(.CreateWorkspaceV2 { address: "4", name: "4" })
+    s.apply(.WorkspaceV2 { address: "4", name: "4" })
+    assert [(w.address.clone(), w.visible, w.focused) for w in s.workspaces] == [
+        ("1", false, false), ("4", true, true), ("it's, mail", true, false), ("special:magic", false, false)
+    ]
+    s.apply(.MoveWorkspaceV2 { address: "4", name: "4", monitor: "WAYLAND-1" })
+    assert s.workspaces[1].monitor == "WAYLAND-1"
+}
+
+test "older versions number workspaces that only have a name" {
+    let all = hyprland.decode_workspaces(r#"[{"id":-1337,"name":"mail","monitor":"DP-1"},{"id":2,"name":"2","monitor":"DP-1"}]"#)?
+    assert [w.address.clone() for w in all] == ["-1337", "2"]
+    let s = hyprland.State {}
+    s.apply_workspaces(move all)
+    s.apply(.WorkspaceV2 { address: "-1337", name: "mail" })
+    assert [(w.name.clone(), w.focused) for w in s.workspaces] == [("2", false), ("mail", true)]
+}
+
+test "a window that wants attention marks its workspace until that is shown" {
+    let s = hyprland.State {}
+    s.apply_workspaces(hyprland.decode_workspaces(provide { std.sys.Host } { recorded("workspaces.json")? })?)
+    s.apply(.OpenWindow { address: "ab", workspace_name: "1", class: "a", title: "b" })
+    s.apply(.Urgent { address: "ab" })
+    assert [w.urgent for w in s.workspaces] == [true, false, false]
+    s.apply(.WorkspaceV2 { address: "1", name: "1" })
+    assert !s.workspaces[0].urgent
+}
+
+test "an event that was cut inside a character is still read" {
+    let line = std.bytes.Bytes.new()
+    line.push_str("windowtitlev2>>ab,caf")
+    line.push_byte(0xc3)
+    line.push_byte('\n')
+    assert read_all(line.view_of(), 64)[0] == .Event { event: .WindowTitleV2 { address: "ab", title: "caf\u{fffd}" } }
+}
+
+test "a layout number that Hyprland doesn't know" {
+    let text = r#"{"keyboards":[{"active_layout_index": none,"active_keymap":"English (US)","main":true}]}"#
+    assert hyprland.decode_active_keymap(text)? == .Some("English (US)")
 }

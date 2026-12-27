@@ -25,10 +25,10 @@ test "a recorded stream gives the same messages however it is cut" {
     assert whole.len() == 32
     assert whole[0] == .Started
     for m in whole { assert !(m is .Invalid | .Refused) }
-    // One each of keyboard layouts, config, casts and touchpad, three overview, four focus times.
+    // One each of config, casts and touchpad, three overview, four focus times.
     let unknown: u64 = 0
     for m in whole { if m is .Unknown { unknown += 1 } }
-    assert unknown == 11
+    assert unknown == 10
     for size in [1u64, 7, 1000] { assert read_all(text, size) == whole }
 }
 
@@ -51,8 +51,18 @@ test "fields this library doesn't know are skipped" {
     assert m[1] == .Event { event: .WindowClosed { id: 3 } }
 }
 
+test "a second layout, recorded from niri 26.04" {
+    let layout = "{\"pos_in_scrolling_layout\":[1,1],\"tile_size\":[1272.0,688.0],\"window_size\":[1272,688],\"tile_pos_in_workspace_view\":null,\"window_offset_in_tile\":[0.0,0.0]}"
+    let m = read_all("{\"Ok\":\"Handled\"}\n{\"KeyboardLayoutsChanged\":{\"keyboard_layouts\":{\"names\":[\"English (US)\",\"German\"],\"current_idx\":0}}}\n{\"KeyboardLayoutSwitched\":{\"idx\":1}}\n{\"WindowLayoutsChanged\":{\"changes\":[[2,$layout]]}}\n", 100)
+    assert m[1..] == [
+        .Event { event: .KeyboardLayoutsChanged { keyboard_layouts: niri.KeyboardLayouts { names: ["English (US)", "German"], current_idx: 0 } } }
+        .Event { event: .KeyboardLayoutSwitched { idx: 1 } }
+        .Event { event: .WindowLayoutsChanged { changes: [niri.WindowLayoutChange { id: 2, layout: niri.WindowLayout { window_size: [1272, 688] } }] } }
+    ]
+}
+
 test "a broken line is reported and the next one still read" {
-    for line in ["nope", "", "{\"New\":", "{\"WindowClosed\":{\"id\":\"x\"}}", "{\"WindowClosed\":{}}", "{\"New\":1} 2"] {
+    for line in ["nope", "", "{\"New\":", "{\"WindowClosed\":{\"id\":\"x\"}}", "{\"WindowClosed\":{}}", "{\"New\":1} 2", "{\"WindowLayoutsChanged\":{\"changes\":[[2]]}}"] {
         let m = read_all("{\"Ok\":\"Handled\"}\n$line\n{\"WindowClosed\":{\"id\":3}}\n", 100)
         assert m.len() == 3
         assert m[1] is .Invalid

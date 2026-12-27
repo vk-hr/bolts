@@ -1,0 +1,132 @@
+/// The objects of NetworkManager that matter now, kept up to date.
+///
+/// [[dbus.Remote]] would need two rules on the bus and two calls for each, and there can be hundreds.
+/// The system bus allows 512 rules and 128 open calls to a program, so [[Network]] has one rule for all of
+/// them and asks a few at a time.
+namespace bolts.services
+
+/// More than any object of NetworkManager has. Properties past this are ignored.
+const MAX_NM_PROPERTIES: u64 = 100
+
+struct NmObject {
+    path: str
+    interface: str
+    /// It has told its properties, or didn't want to.
+    told: bool = false
+    /// We wait for its answer.
+    asked: bool = false
+    properties: Vec<(str, dbus.Value)> = []
+}
+
+/// By [[nm_key]].
+struct NmObjects { known: Map<str, NmObject> }
+
+fn NmObjects.new() -> NmObjects { NmObjects { known: Map.new() } }
+
+/// Identifies one interface of an object.
+fn nm_key(path: str, interface: str) -> str { "$path $interface" }
+
+/// Follows exactly these from now on, each a path and an interface. Returns whether some are gone.
+fn NmObjects.keep(mut o: NmObjects, wanted: [(str, str)]) -> bool {
+    let keys: Set<str> = []
+    for (path, interface) in wanted {
+        let key = nm_key(path, interface)
+        if !o.known.contains(key) { o.known.insert(key.clone(), NmObject { path: path.clone(), interface: interface.clone() }) }
+        let _ = keys.insert(key)
+    }
+    if keys.len() == o.known.len() { return false }
+    o.known.retain { key, _ => keys.contains(key) }
+    true
+}
+
+/// At most so many that nobody has asked yet, as path and interface. They count as asked now.
+fn NmObjects.take_unasked(mut o: NmObjects, most: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if most == 0 { return out }
+    o.known.for_each_mut { _, mut x =>
+        if !x.told && !x.asked && out.len() < most {
+            x.asked = true
+            out.push((x.path.clone(), x.interface.clone()))
+        }
+    }
+    out
+}
+
+/// The answer to `GetAll`, or none. Returns whether something is different now.
+fn NmObjects.answered(mut o: NmObjects, key: str, properties: Option<view dbus.Value>) -> bool {
+    let fresh: Vec<(str, dbus.Value)> = []
+    if properties is .Some(p) {
+        for e in p.entries() ?? [] { if fresh.len() < MAX_NM_PROPERTIES && e.key.str() is .Some(name) { fresh.push((name.to_owned(), e.value.clone())) } }
+    }
+    o.known.modify(key) { mut x =>
+        x.told = true
+        x.asked = false
+        x.properties = fresh.clone()
+    }
+}
+
+/// A `PropertiesChanged` signal. Returns whether something is different now.
+fn NmObjects.change(mut o: NmObjects, m: dbus.Message) -> bool {
+    if m.signature() != "sa{sv}as" { return false }
+    let key = nm_key(m.path, m.body[0].str() ?? "")
+    let changed = false
+    let _ = o.known.modify(key) { mut x => changed = x.change(m) }
+    changed
+}
+
+priv fn NmObject.change(mut x: NmObject, m: dbus.Message) -> bool {
+    // The answer that is on its way is newer.
+    if !x.told { return false }
+    let changed = false
+    for e in m.body[1].entries() ?? [] {
+        let name = (e.key.str() ?? "").to_owned()
+        if x.properties.find_index({ p => p.0 == name }) is .Some(i) {
+            if x.properties[i].1 == e.value { continue }
+            x.properties[i].1 = e.value.clone()
+        } else if x.properties.len() < MAX_NM_PROPERTIES { x.properties.push((name, e.value.clone())) } else { continue }
+        changed = true
+    }
+    // These changed too, but the signal doesn't say to what, so it is asked again.
+    if !(m.body[2].items() ?? []).is_empty() { x.told = false; changed = true }
+    changed
+}
+
+/// A property, without its variant.
+fn NmObjects.get(o: NmObjects, path: str, interface: str, name: str) -> Option<view dbus.Value> {
+    let x = o.known.get_view(nm_key(path, interface))?
+    for i in 0..x.properties.len() { if x.properties[i].0 == name { return .Some(x.properties[i].1.inner()) } }
+    .None
+}
+
+fn NmObjects.number(o: NmObjects, path: str, interface: str, name: str) -> u32 {
+    if o.get(path, interface, name) is .Some(v) { v.u32() ?? 0 } else { 0 }
+}
+
+fn NmObjects.text(o: NmObjects, path: str, interface: str, name: str) -> str {
+    if o.get(path, interface, name) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+}
+
+/// The path of another object. NetworkManager says `/` for none.
+fn NmObjects.link(o: NmObjects, path: str, interface: str, name: str) -> Option<str> {
+    let to = o.text(path, interface, name)
+    if is_nonroot_path(to) { .Some(to) } else { .None }
+}
+
+fn NmObjects.links(o: NmObjects, path: str, interface: str, name: str, limit: u64) -> Vec<str> { valid_paths(o.get(path, interface, name), limit) }
+
+/// Whether it told us something. An object that is gone by now didn't.
+fn NmObjects.has(o: NmObjects, path: str, interface: str) -> bool {
+    if o.known.get_view(nm_key(path, interface)) is .Some(x) { !x.properties.is_empty() } else { false }
+}
+
+fn valid_paths(val: Option<view dbus.Value>, limit: u64) -> Vec<str> {
+    let seen: Set<str> = []
+    let .Some(v) = val else { return [] }
+    for item in v.items() ?? [] {
+        if seen.len() >= limit { break }
+        if item.str() is .Some(p) && is_nonroot_path(p) { let _ = seen.insert(p.to_owned()) }
+    }
+    seen.items()
+}
+
+fn is_nonroot_path(p: str) -> bool { p.len() > 1 && std.text.starts_with(p, "/") }

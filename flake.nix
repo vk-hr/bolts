@@ -120,6 +120,18 @@
           inherit pkgs bolts;
           nixosModule = self.nixosModules.default;
         };
+        vm-greeter-test = import ./tests/vm-greeter.nix { inherit pkgs bolts; };
+        vm-network-test = import ./tests/vm-network.nix {
+          inherit pkgs;
+          serve = bloodLib.buildBloodPackage {
+            pname = "network-serve";
+            version = "0.1.0";
+            src = self;
+            entry = "network_serve.main";
+            doCheck = false;
+            buildInputs = libraries;
+          };
+        };
       };
 
       devShells.${system}.default = bloodLib.mkDevShell {

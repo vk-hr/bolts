@@ -1,4 +1,4 @@
-/// Workspaces and windows, kept up to date from events.
+/// Workspaces, windows and keyboard layouts, kept up to date from events.
 namespace niri
 
 /// Start with an empty one, also after the connection was lost: niri sends its full state again.
@@ -8,6 +8,13 @@ pub struct State {
     pub workspaces: Vec<Workspace> = []
     /// In no particular order.
     pub windows: Vec<Window> = []
+    pub keyboard_layouts: Option<KeyboardLayouts> = .None
+}
+
+/// The name of the active keyboard layout.
+pub fn State.keyboard_layout(s: State) -> Option<str> {
+    let .Some(k) = s.keyboard_layouts else { return .None }
+    if k.current_idx < k.names.len() { .Some(k.names[k.current_idx].clone()) } else { .None }
 }
 
 pub fn State.focused_window(s: State) -> Option<view Window> {
@@ -48,6 +55,15 @@ pub fn State.apply(mut s: State, move event: Event) {
         }
         .WindowUrgencyChanged { id, urgent } => {
             for w in mut s.windows { if w.id == id { w.is_urgent = urgent } }
+        }
+        .WindowLayoutsChanged { changes } => {
+            for c in changes {
+                for w in mut s.windows { if w.id == c.id { w.layout = .Some(c.layout.clone()) } }
+            }
+        }
+        .KeyboardLayoutsChanged { keyboard_layouts } => { s.keyboard_layouts = .Some(move keyboard_layouts) }
+        .KeyboardLayoutSwitched { idx } => {
+            if s.keyboard_layouts is .Some(k) { s.keyboard_layouts = .Some(KeyboardLayouts { names: k.names.clone(), current_idx: idx }) }
         }
     }
 }

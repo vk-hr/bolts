@@ -1,0 +1,31 @@
+namespace bolts.host
+
+priv fn described(id: str, app_id: str) -> bolts.GlobalShortcut { bolts.GlobalShortcut { id: id.clone(), app_id: app_id.clone(), description: "d" } }
+
+test "shortcuts that would end the connection are left out" {
+    let (specs, refused) = shortcut_specs([
+        described("launcher", "bolts"), described("bolts", "bolts"), described("a", "b"), described("b", "a"), described("", "bolts")
+        described("x".repeat(129), "bolts"), described("a:b", "bolts"), described("a b", "bolts"), described("lock", "bolts")
+    ])
+    assert [s.id.clone() for s in specs] == ["launcher", "a", "lock"]
+    assert refused.len() == 6
+}
+
+test "a long description is cut between characters" {
+    let long = bolts.GlobalShortcut { id: "a", description: "x${"é".repeat(5000)}", trigger: "SUPER\0+D" }
+    let (specs, _) = shortcut_specs([long])
+    assert specs[0].description.len() == 511 && specs[0].trigger == "SUPER+D"
+}
+
+test "only another list has to be sent" {
+    let s = Shortcuts {}
+    s.want([])
+    assert !s.changed
+    s.want([described("launcher", "bolts")])
+    assert s.changed
+    s.changed = false
+    s.want([described("launcher", "bolts")])
+    assert !s.changed
+    s.want([])
+    assert s.changed
+}

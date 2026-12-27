@@ -1,0 +1,227 @@
+/// Requests that make Hyprland do something, checked so that one can never carry a second.
+namespace hyprland
+
+/// How Hyprland wants its dispatchers written. A version knows only one of the two.
+@derive(Copy, Eq, Show)
+pub enum Syntax {
+    /// A call, such as `hl.dsp.window.close()`. Seen in 0.57.
+    Lua
+    /// A name and what follows it, such as `killactive`. Older versions.
+    Words
+}
+
+/// Longest dispatcher or arguments to send, in bytes.
+pub const MAX_DISPATCH_LEN: u64 = 4_096
+priv const MAX_NESTING: u32 = 8
+
+/// Asks which [[Syntax]] to use. Read the answer with [[decode_syntax]].
+pub fn encode_status() -> str { "j/status" }
+
+@derive(std.Json)
+priv struct StatusWire { @std.Json(rename: "configProvider") config_provider: str = "" }
+
+/// Versions without Lua don't know the request and answer with a sentence.
+pub fn decode_syntax(answer: [u8]) -> Syntax {
+    let status = std.json.decode_bytes<StatusWire>(answer) catch { std.json.Bad { .. } => return .Words }
+    if status.config_provider == "lua" { .Lua } else { .Words }
+}
+
+/// Runs a dispatcher that a person named, or `.None` if this isn't exactly one.
+///
+/// With `.Lua`, `dispatcher` is what follows `hl.dsp.`, such as `window.float`, and `args` is what goes
+/// between the parentheses, such as `{ action = 'toggle' }`: only strings, numbers, `true`, `false`,
+/// `nil` and tables of those. Nothing that runs, so no second call fits in.
+///
+/// With `.Words`, `args` is the rest of the line, without `;`.
+pub fn encode_dispatch(syntax: Syntax, dispatcher: str, args: str) -> Option<str> {
+    if dispatcher.len() > MAX_DISPATCH_LEN || args.len() > MAX_DISPATCH_LEN { return .None }
+    match syntax {
+        .Lua => if is_lua_name(dispatcher) && are_lua_literals(args) { .Some("dispatch hl.dsp.$dispatcher($args)") } else { .None }
+        .Words => {
+            if !is_word(dispatcher) || !is_one_line(args) { return .None }
+            .Some(if args.is_empty() { "dispatch $dispatcher" } else { "dispatch $dispatcher $args" })
+        }
+    }
+}
+
+/// Shows a workspace, or `.None` if its name can't be sent.
+pub fn encode_focus_workspace(syntax: Syntax, workspace: WorkspaceRef) -> Option<str> {
+    let at = selector(syntax, workspace)?
+    match syntax {
+        .Lua => encode_dispatch(syntax, "focus", "{ workspace = $at }")
+        .Words => encode_dispatch(syntax, "workspace", at)
+    }
+}
+
+/// Focuses the window at `address`, or `.None` if that isn't an address. So do the ones below.
+pub fn encode_focus_window(syntax: Syntax, address: str) -> Option<str> {
+    if !is_valid_address(address) { return .None }
+    match syntax {
+        .Lua => encode_dispatch(syntax, "focus", "{ window = 'address:$address' }")
+        .Words => encode_dispatch(syntax, "focuswindow", "address:$address")
+    }
+}
+
+/// Asks the window to close.
+pub fn encode_close_window(syntax: Syntax, address: str) -> Option<str> {
+    if !is_valid_address(address) { return .None }
+    match syntax {
+        .Lua => encode_dispatch(syntax, "window.close", "{ window = 'address:$address' }")
+        .Words => encode_dispatch(syntax, "closewindow", "address:$address")
+    }
+}
+
+/// Moves the window to a workspace without going there.
+pub fn encode_move_window(syntax: Syntax, address: str, workspace: WorkspaceRef) -> Option<str> {
+    if !is_valid_address(address) { return .None }
+    let at = selector(syntax, workspace)?
+    match syntax {
+        .Lua => encode_dispatch(syntax, "window.move", "{ workspace = $at, follow = false, window = 'address:$address' }")
+        .Words => encode_dispatch(syntax, "movetoworkspacesilent", "$at,address:$address")
+    }
+}
+
+/// How a window fills more than its place.
+@derive(Copy, Eq, Show)
+pub enum Fill {
+    /// The whole monitor.
+    Fullscreen
+    /// What bars leave of it.
+    Maximized
+}
+
+/// Makes the window fill that or, without `on`, ends it. Hyprland ends both when asked to end either.
+/// [[Syntax.Words]] can only toggle, and only the focused window: focus it first, and send this only if
+/// it isn't already as wanted.
+pub fn encode_fullscreen(syntax: Syntax, address: str, fill: Fill, on: bool) -> Option<str> {
+    if !is_valid_address(address) { return .None }
+    match syntax {
+        .Lua => {
+            let mode = match fill { .Fullscreen => "fullscreen", .Maximized => "maximized" }
+            let action = if on { "set" } else { "unset" }
+            encode_dispatch(syntax, "window.fullscreen", "{ mode = '$mode', action = '$action', window = 'address:$address' }")
+        }
+        .Words => encode_dispatch(syntax, "fullscreen", match fill { .Fullscreen => "0", .Maximized => "1" })
+    }
+}
+
+/// How a dispatcher names a workspace.
+priv fn selector(syntax: Syntax, w: WorkspaceRef) -> Option<str> {
+    if w.id > 0 { return .Some("${w.id}") }
+    if w.name.is_empty() || !is_one_line(w.name) { return .None }
+    let named = if w.is_special() { w.name.clone() } else { "name:${w.name}" }
+    match syntax {
+        .Lua => .Some("'${named.replace("\\", "\\\\").replace("'", "\\'")}'")
+        // The window follows after a comma.
+        .Words => if named.contains(",") { .None } else { .Some(named) }
+    }
+}
+
+priv fn is_one_line(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < ' ' || b == 0x7f || b == ';' { return false } }
+    true
+}
+
+/// Plugins have names such as `hyprexpo:expo`.
+priv fn is_word(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if !is_letter(b) && !is_digit(b) && b != ':' && b != '-' { return false } }
+    !text.is_empty()
+}
+
+priv fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Names with dots between them.
+priv fn is_lua_name(text: str) -> bool {
+    let start = true
+    for b in std.bytes.of_str(text) {
+        if start {
+            if !is_letter(b) { return false }
+            start = false
+        } else if b == '.' { start = true }
+        else if !is_letter(b) && !is_digit(b) { return false }
+    }
+    !start
+}
+
+/// Values with commas between them, or nothing.
+priv fn are_lua_literals(text: str) -> bool {
+    let r = LuaReader { text: [b for b in std.bytes.of_str(text)] }
+    if r.peek() == 0 { return r.ended() }
+    while true {
+        if !r.value(0) { return false }
+        if r.peek() != ',' { return r.ended() }
+        r.at += 1
+    }
+    false
+}
+
+priv struct LuaReader { text: Vec<u8>, at: u64 = 0 }
+
+/// The next byte that isn't a space, or 0 at the end.
+priv fn LuaReader.peek(mut r: LuaReader) -> u8 {
+    while r.at < r.text.len() && r.text[r.at] == ' ' { r.at += 1 }
+    if r.at < r.text.len() { r.text[r.at] } else { 0 }
+}
+
+priv fn LuaReader.ended(r: LuaReader) -> bool { r.at == r.text.len() }
+
+/// Goes past one value. Returns whether there was one.
+priv fn LuaReader.value(mut r: LuaReader, depth: u32) -> bool {
+    let b = r.peek()
+    if b == '\'' || b == '"' { return r.string(b) }
+    if b == '{' { return depth < MAX_NESTING && r.table(depth) }
+    if b == '-' || is_digit(b) { return r.number() }
+    let word = r.word()
+    word == "true" || word == "false" || word == "nil"
+}
+
+/// A backslash only ever changes what the next byte means inside the string, so skipping both is enough
+/// to find the same end as Lua. If the escape is wrong, Lua refuses all of it.
+priv fn LuaReader.string(mut r: LuaReader, quote: u8) -> bool {
+    r.at += 1
+    while r.at < r.text.len() {
+        let b = r.text[r.at]
+        if b < ' ' || b == 0x7f { return false }
+        r.at += if b == '\\' { 2 } else { 1 }
+        if b == quote { return true }
+        if b == '\\' && r.at <= r.text.len() && r.text[r.at - 1] < ' ' { return false }
+    }
+    false
+}
+
+priv fn LuaReader.number(mut r: LuaReader) -> bool {
+    if r.text[r.at] == '-' { r.at += 1 }
+    if !r.digits() { return false }
+    if r.at < r.text.len() && r.text[r.at] == '.' {
+        r.at += 1
+        return r.digits()
+    }
+    true
+}
+
+priv fn LuaReader.digits(mut r: LuaReader) -> bool {
+    let from = r.at
+    while r.at < r.text.len() && is_digit(r.text[r.at]) { r.at += 1 }
+    r.at > from
+}
+
+priv fn LuaReader.word(mut r: LuaReader) -> str {
+    let from = r.at
+    while r.at < r.text.len() && (is_letter(r.text[r.at]) || is_digit(r.text[r.at])) { r.at += 1 }
+    std.text.from_utf8_lossy(r.text[from..r.at])
+}
+
+/// Values, each with or without `name =` before it.
+priv fn LuaReader.table(mut r: LuaReader, depth: u32) -> bool {
+    r.at += 1
+    while true {
+        if r.peek() == '}' { r.at += 1; return true }
+        let from = r.at
+        if !r.word().is_empty() && !is_digit(r.text[from]) && r.peek() == '=' { r.at += 1 } else { r.at = from }
+        if !r.value(depth + 1) { return false }
+        let next = r.peek()
+        if next == ',' { r.at += 1 } else if next != '}' { return false }
+    }
+    false
+}

@@ -4,6 +4,8 @@
     stand player ID TITLE COVER   a media player with a file as its cover. `title TEXT` changes the title, which is
                                   another track. It seeks, shuffles, loops, and has a volume and a length of 100 s
     stand notifications           a notification server
+    stand network [COUNT]         NetworkManager with a cable, Wi-Fi, a saved VPN and a saved hotspot, and with so many
+                                  more saved networks and access points. `carrier off` on standard input pulls the cable
     stand item TITLE ICON [FOLDER]  a tray item with one entry in its menu, and a folder for its icons
     stand hanging                 a tray item that never answers when its menu opens
     stand busy                    a tray item whose icon changes as fast as it can
@@ -21,7 +23,7 @@ import time
 from gi.repository import Gio, GLib
 
 kind, *args = sys.argv[1:]
-bus = Gio.bus_get_sync(Gio.BusType.SYSTEM if kind == "upower" else Gio.BusType.SESSION)
+bus = Gio.bus_get_sync(Gio.BusType.SYSTEM if kind in ("upower", "network") else Gio.BusType.SESSION)
 loop = GLib.MainLoop()
 S, I, B, D = (lambda v, t=t: GLib.Variant(t, v) for t in "sibd")
 
@@ -132,6 +134,85 @@ def player(id, title, cover):
     export(path, name, ["PlayPause()", "Play()", "Next()", "Previous()", "Seek(x)", "SetPosition(o,x)"], playing, call, ("Volume", "Shuffle", "LoopStatus"))
     commands(retitle)
     own(f"org.mpris.MediaPlayer2.{id}")
+
+
+def network(count=0):
+    nm, root = "org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager"
+    O, U, Y = (lambda v, t=t: GLib.Variant(t, v) for t in ("o", "u", "ay"))
+    paths = lambda all: GLib.Variant("ao", list(all))
+    addresses = lambda *all: GLib.Variant("aa{sv}", [{"address": S(a), "prefix": U(24)} for a in all])
+    saved, active, made = {}, {}, [0]
+
+    def save(uuid, name, type, used, **parts):
+        made[0] += 1
+        path = f"{root}/Settings/{made[0]}"
+        saved[path] = {"connection": {"uuid": S(uuid), "id": S(name), "type": S(type), "timestamp": GLib.Variant("t", used)}} | {
+            k.replace("_", "-"): v for k, v in parts.items()}
+
+        def call(method, values):
+            if method == "GetSettings":
+                return GLib.Variant("(a{sa{sv}})", (saved[path],))
+            if method == "Delete":
+                del saved[path]
+                changed(f"{root}/Settings", f"{nm}.Settings", settings, Connections=paths(saved))
+            if method == "Update2":
+                return GLib.Variant("(a{sv})", ({},))
+
+        export(path, f"{nm}.Settings.Connection", ["GetSettings()a{sa{sv}}", "GetSecrets(s)a{sa{sv}}", "Delete()", "Update2(a{sa{sv}},u,a{sv})a{sv}"], {"Unsaved": B(False)}, call)
+        return path
+
+    def start(name, type, uuid, device, **more):
+        made[0] += 1
+        path = f"{root}/ActiveConnection/{made[0]}"
+        active[path] = type
+        export(path, f"{nm}.Connection.Active", [], {
+            "Id": S(name), "Uuid": S(uuid), "Type": S(type), "State": U(2), "Vpn": B(type == "vpn"), "Devices": paths([device]), "SpecificObject": O("/")} | more)
+        if type == "vpn":
+            export(path, f"{nm}.VPN.Connection", [], {"VpnState": U(5), "Banner": S("Welcome to work.\nBe nice.")})
+        changed(root, nm, manager, ActiveConnections=paths(active))
+        return path
+
+    def call(method, values):
+        if method == "ActivateConnection":
+            about = saved[values[0]]["connection"]
+            return GLib.Variant("(o)", (start(about["id"].unpack(), about["type"].unpack(), about["uuid"].unpack(), f"{root}/Devices/1"),))
+        if method == "AddAndActivateConnection":
+            path = save("ffff-new", "New", "802-11-wireless", 9, **{"802-11-wireless": {"mode": S("ap")}})
+            changed(f"{root}/Settings", f"{nm}.Settings", settings, Connections=paths(saved))
+            changed(wlan, f"{nm}.Device.Wireless", wireless, Mode=U(3))
+            return GLib.Variant("(oo)", (path, start("New", "802-11-wireless", "ffff-new", wlan)))
+        if method == "DeactivateConnection":
+            del active[values[0]]
+            changed(root, nm, manager, ActiveConnections=paths(active))
+
+    save("aaaa-home", "Home", "802-11-wireless", 5, **{"802-11-wireless": {"ssid": Y(b"Home")}})
+    save("bbbb-work", "Work", "vpn", 7)
+    save("cccc-open", "Open", "802-11-wireless", 6, **{"802-11-wireless": {"ssid": Y(b"Open"), "mode": S("ap")}})
+    for n in range(int(count)):
+        save(f"uuid-{n}", f"Network {n} " + "of someone " * 40, "802-11-wireless", 100 + n, **{"802-11-wireless": {"ssid": Y(b"Network %d" % n)}})
+    settings = {"Connections": paths(saved)}
+    export(f"{root}/Settings", f"{nm}.Settings", [], settings)
+
+    eth, wlan = f"{root}/Devices/1", f"{root}/Devices/2"
+    cable = {"Carrier": B(True), "Speed": U(1000)}
+    export(eth, f"{nm}.Device", [], {"DeviceType": U(1), "Interface": S("enp3s0")})
+    export(eth, f"{nm}.Device.Wired", [], cable)
+    points = [("Home", 60, 0x100), ("Cafe", 40, 0)] + [(f"Network {n}", 30, 0) for n in range(min(int(count), 400))]
+    for n, (ssid, strength, rsn) in enumerate(points):
+        export(f"{root}/AccessPoint/{n}", f"{nm}.AccessPoint", [], {
+            "Ssid": Y(ssid.encode()), "Strength": GLib.Variant("y", strength), "RsnFlags": U(rsn), "Frequency": U(5180)})
+    export(wlan, f"{nm}.Device", [], {"DeviceType": U(2), "Interface": S("wlan0"), "ActiveConnection": O("/")})
+    wireless = {"WirelessCapabilities": U(0x7FF), "Mode": U(2), "ActiveAccessPoint": O("/"), "AccessPoints": paths(f"{root}/AccessPoint/{n}" for n in range(len(points)))}
+    export(wlan, f"{nm}.Device.Wireless", ["RequestScan(a{sv})"], wireless)
+    export(f"{root}/IP4Config/1", f"{nm}.IP4Config", [], {"AddressData": addresses("192.168.1.7"), "Gateway": S("192.168.1.1")})
+    export(f"{root}/IP6Config/1", f"{nm}.IP6Config", [], {"AddressData": addresses("fe80::7", "2001:db8::7"), "Gateway": S("fe80::1")})
+
+    manager = {"NetworkingEnabled": B(True), "WirelessEnabled": B(True), "Devices": paths([eth, wlan]), "ActiveConnections": paths([])}
+    methods = ["ActivateConnection(o,o,o)o", "AddAndActivateConnection(a{sa{sv}},o,o)o,o", "DeactivateConnection(o)"]
+    export(root, nm, methods, manager, call)
+    start("Cable", "802-3-ethernet", "dddd-cable", eth, Ip4Config=O(f"{root}/IP4Config/1"), Ip6Config=O(f"{root}/IP6Config/1"))
+    commands(lambda _, how: changed(eth, f"{nm}.Device.Wired", cable, Carrier=B(how == "on")))
+    own(nm)
 
 
 def notifications():

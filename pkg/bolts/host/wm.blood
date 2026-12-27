@@ -59,9 +59,7 @@ fn SwayLink.connect(mut l: SwayLink, now: u64, mut s: bolts.State) -> bool needs
     if !l.socket.connect(now) { return false }
     l.reader = sway.Reader.new()
     l.state = sway.State {}
-    l.socket.queue(sway.encode_get_workspaces().view_of())
-    l.socket.queue(sway.encode_get_tree().view_of())
-    l.socket.queue(sway.encode_subscribe(["workspace", "window"]).view_of())
+    l.socket.queue(sway.encode_hello().view_of())
     l.socket.flush()
     map_sway_state(l.state, mut s)
 }
@@ -92,12 +90,14 @@ fn SwayLink.hear(mut l: SwayLink, now: u64, mut s: bolts.State) -> bool needs { 
             }
         }
     }
+    for q in l.state.questions() { l.socket.queue(q.view_of()) }
+    l.socket.flush()
     map_sway_state(l.state, mut s)
 }
 
 fn SwayLink.focus_workspace(mut l: SwayLink, id: u64) needs { Native } {
     if !l.socket.is_connected() { return }
-    let cmd = sway_focus_command(l.state, id)
+    let .Some(cmd) = sway_focus_command(l.state, id) else { return }
     l.socket.queue(sway.encode_command(cmd).view_of())
     l.socket.flush()
 }
@@ -121,7 +121,7 @@ fn SwayLink.close(mut l: SwayLink) needs { Native } {
 }
 
 @derive(Copy, Eq)
-priv enum HyprQueryKind { Workspaces, Monitors, ActiveWindow, Clients, Dispatch }
+priv enum HyprQueryKind { Status, Workspaces, Monitors, ActiveWindow, Clients, Devices, Dispatch }
 
 priv struct HyprAsked {
     fd: i32
@@ -136,7 +136,14 @@ struct HyprlandLink {
     reader: hyprland.Reader
     state: hyprland.State
     asked: Vec<HyprAsked> = []
+    /// Until Hyprland says otherwise.
+    syntax: hyprland.Syntax = .Lua
+    /// To ask again, as soon as no such question is open.
+    stale: hyprland.Stale = hyprland.Stale {}
 }
+
+/// More than any answer has. Then something is wrong with it.
+priv const HYPR_MAX_ANSWER: u64 = 4_194_304
 
 fn HyprlandLink.new(event_path: str, cmd_path: str) -> HyprlandLink {
     HyprlandLink {
@@ -151,14 +158,33 @@ fn HyprlandLink.connect(mut l: HyprlandLink, now: u64, mut s: bolts.State) -> bo
     if !l.events.connect(now) { return false }
     l.reader = hyprland.Reader.new()
     l.state = hyprland.State {}
-    l.query(hyprland.encode_workspaces(), .Workspaces)
-    l.query(hyprland.encode_monitors(), .Monitors)
+    l.query(hyprland.encode_status(), .Status)
     l.query(hyprland.encode_active_window(), .ActiveWindow)
-    l.query(hyprland.encode_clients(), .Clients)
+    l.stale = hyprland.Stale { workspaces: true, clients: true, layout: true }
+    l.ask_again()
     map_hyprland_state(l.state, mut s)
 }
 
-fn HyprlandLink.hear(mut l: HyprlandLink, now: u64, mut s: bolts.State) -> bool needs { Native, std.sys.Stdio } {
+/// Asks for what events left out. Only one question of a kind is open at a time, so that many events lead
+/// to few questions.
+priv fn HyprlandLink.ask_again(mut l: HyprlandLink) needs { Native, std.os.Libc, std.sys.Stdio } {
+    if l.stale.workspaces && !l.is_asking(.Workspaces) && !l.is_asking(.Monitors) {
+        l.stale.workspaces = false
+        l.query(hyprland.encode_workspaces(), .Workspaces)
+    }
+    if l.stale.clients && !l.is_asking(.Clients) {
+        l.stale.clients = false
+        l.query(hyprland.encode_clients(), .Clients)
+    }
+    if l.stale.layout && !l.is_asking(.Devices) {
+        l.stale.layout = false
+        l.query(hyprland.encode_devices(), .Devices)
+    }
+}
+
+priv fn HyprlandLink.is_asking(l: HyprlandLink, kind: HyprQueryKind) -> bool { l.asked.any({ a => a.kind == kind }) }
+
+fn HyprlandLink.hear(mut l: HyprlandLink, now: u64, mut s: bolts.State) -> bool needs { Native, std.os.Libc, std.sys.Stdio } {
     let bytes = std.bytes.Bytes.new()
     if !l.events.recv(now, mut bytes) {
         l.reader = hyprland.Reader.new()
@@ -170,12 +196,18 @@ fn HyprlandLink.hear(mut l: HyprlandLink, now: u64, mut s: bolts.State) -> bool 
         match move msg {
             .Event { event } => {
                 l.events.mark_healthy()
+                let more = event.leaves_stale()
+                l.stale = hyprland.Stale {
+                    workspaces: l.stale.workspaces || more.workspaces, clients: l.stale.clients || more.clients
+                    layout: l.stale.layout || more.layout
+                }
                 l.state.apply(move event)
             }
             .Invalid { reason, .. } => std.sys.Stdio.eprintln("hyprland sent an invalid event: $reason")
             .Unknown { .. } => ()
         }
     }
+    l.ask_again()
     map_hyprland_state(l.state, mut s)
 }
 
@@ -193,24 +225,28 @@ priv fn HyprlandLink.query(mut l: HyprlandLink, request: str, kind: HyprQueryKin
     }
 }
 
-fn HyprlandLink.hear_answers(mut l: HyprlandLink, ready: [bool], mut s: bolts.State) -> bool needs { Native, std.sys.Stdio } {
+/// `ready` is about the first ones: more may have been asked since the wait.
+fn HyprlandLink.hear_answers(mut l: HyprlandLink, ready: [bool], mut s: bolts.State) -> bool needs { Native, std.os.Libc, std.sys.Stdio } {
     let waiting: Vec<HyprAsked> = []
     let any_applied = false
+    let ask_monitors = false
     let i: u64 = 0
     for a in mut l.asked {
-        let open = !ready[i] || receive(a.fd, mut a.answer)
+        let open = i >= ready.len() || !ready[i] || receive(a.fd, mut a.answer)
         i += 1
-        if open {
+        if open && a.answer.len() <= HYPR_MAX_ANSWER {
             waiting.push(HyprAsked { fd: a.fd, kind: a.kind, answer: a.answer.clone() })
             continue
         }
         let _ = Native.close(a.fd)
         let bytes = a.answer.view_of()
         match a.kind {
+            .Status => l.syntax = hyprland.decode_syntax(bytes)
             .Workspaces => {
                 try {
                     l.state.apply_workspaces(hyprland.decode_workspaces(bytes)?)
-                    any_applied = true
+                    // They say which of these are shown, and there is nothing to draw before that.
+                    ask_monitors = true
                 } catch { std.json.Bad { .. } => std.sys.Stdio.eprintln("hyprland sent invalid workspaces JSON") }
             }
             .Monitors => {
@@ -231,23 +267,35 @@ fn HyprlandLink.hear_answers(mut l: HyprlandLink, ready: [bool], mut s: bolts.St
                     any_applied = true
                 } catch { std.json.Bad { .. } => std.sys.Stdio.eprintln("hyprland sent invalid clients JSON") }
             }
-            .Dispatch => ()
+            .Devices => {
+                try {
+                    l.state.apply_active_layout(hyprland.decode_active_keymap(bytes)?)
+                    any_applied = true
+                } catch { std.json.Bad { .. } => std.sys.Stdio.eprintln("hyprland sent invalid devices JSON") }
+            }
+            .Dispatch => {
+                let said = std.text.from_utf8_lossy(bytes)
+                if said.trim() != "ok" { std.sys.Stdio.eprintln("hyprland refused a request: ${cut_wm_text(said.trim())}") }
+            }
         }
     }
     l.asked = move waiting
+    if ask_monitors { l.query(hyprland.encode_monitors(), .Monitors) }
+    l.ask_again()
     if any_applied { map_hyprland_state(l.state, mut s) } else { false }
 }
 
-fn HyprlandLink.focus_workspace(mut l: HyprlandLink, id: u64) needs { Native, std.os.Libc, std.sys.Stdio } {
-    l.query(hyprland.encode_dispatch_workspace(id.to_i64()), .Dispatch)
-}
-
 fn HyprlandLink.act(mut l: HyprlandLink, action: bolts.Action) -> bool needs { Native, std.os.Libc, std.sys.Stdio } {
-    if action is .FocusWorkspace { id } {
-        l.focus_workspace(id)
+    if action is .HyprDispatch { dispatcher, args } {
+        if hyprland.encode_dispatch(l.syntax, dispatcher, args) is .Some(request) { l.query(request, .Dispatch) }
+        else { std.sys.Stdio.eprintln("not a dispatcher that this hyprland takes: ${cut_wm_text("$dispatcher($args)")}") }
         return true
     }
-    let (handled, cmds) = hypr_toplevel_requests(l.state, action)
+    if action is .FocusWorkspace { id } {
+        if hypr_workspace(l.state, id) is .Some(w) && hyprland.encode_focus_workspace(l.syntax, w) is .Some(request) { l.query(request, .Dispatch) }
+        return true
+    }
+    let (handled, cmds) = hypr_toplevel_requests(l.syntax, l.state, action)
     if !handled { return false }
     for cmd in cmds { l.query(cmd, .Dispatch) }
     true
@@ -327,7 +375,7 @@ fn WmLink.connect(mut w: WmLink, now: u64, mut s: bolts.State) -> bool needs { N
     false
 }
 
-fn WmLink.hear(mut w: WmLink, now: u64, mut s: bolts.State) -> bool needs { Native, std.sys.Stdio } {
+fn WmLink.hear(mut w: WmLink, now: u64, mut s: bolts.State) -> bool needs { Native, std.os.Libc, std.sys.Stdio } {
     if w.niri.take() is .Some(l) {
         let changed = l.hear(now, mut s)
         w.niri = .Some(l)
@@ -354,7 +402,7 @@ fn WmLink.asked_fds(w: WmLink, mut fds: Vec<Wait>) {
     }
 }
 
-fn WmLink.hear_answers(mut w: WmLink, ready: [bool], mut s: bolts.State) -> bool needs { Native, std.sys.Stdio } {
+fn WmLink.hear_answers(mut w: WmLink, ready: [bool], mut s: bolts.State) -> bool needs { Native, std.os.Libc, std.sys.Stdio } {
     if w.niri.take() is .Some(l) {
         l.hear_answers(ready)
         w.niri = .Some(l)
@@ -421,6 +469,17 @@ fn WmLink.sync_wayland(w: WmLink, mut windows: bolts.windows.Windows, mut s: bol
     changed
 }
 
+/// Without a connection that tells the keyboard layout, takes it from the keyboard while one of our surfaces
+/// has the focus. Returns whether it changed.
+fn WmLink.sync_layout(w: WmLink, keyboard: bolts.windows.Keyboard, mut s: bolts.State) -> bool needs { xkb.Native } {
+    if w.kind != .Wayland { return false }
+    let .Some(name) = keyboard.layout() else { return false }
+    let layout: Option<str> = .Some(cut_wm_text(name))
+    if s.keyboard_layout == layout { return false }
+    s.keyboard_layout = layout
+    true
+}
+
 /// Whether nothing is left to do. niri's request for fullscreen toggles it.
 fn already_fullscreen(action: bolts.Action, toplevels: Vec<bolts.Toplevel>) -> bool {
     let .SetToplevelFullscreen { id: wanted, fullscreen } = action else { return false }
@@ -454,7 +513,7 @@ fn WmLink.close(mut w: WmLink) needs { Native } {
     if w.hyprland.take() is .Some(l) { l.close() }
 }
 
-/// Maps `sway.State` into `bolts.State.workspaces`, `bolts.State.window`, and `bolts.State.toplevels`.
+/// Maps `sway.State` into the workspaces, windows and keyboard layout of `bolts.State`.
 fn map_sway_state(sway_state: sway.State, mut s: bolts.State) -> bool {
     let workspaces: Vec<bolts.Workspace> = []
     let i: u64 = 0
@@ -491,14 +550,34 @@ fn map_sway_state(sway_state: sway.State, mut s: bolts.State) -> bool {
             fullscreen: w.fullscreen
             output: w.output.clone()
             workspace: ws_id
+            floating: w.floating
+            pinned: w.sticky
+            xwayland: w.xwayland
+            pid: w.pid
+            x: if w.rect is .Some(r) { wm_place(r.x) } else { .None }
+            y: if w.rect is .Some(r) { wm_place(r.y) } else { .None }
+            width: if w.rect is .Some(r) { wm_length(r.width) } else { .None }
+            height: if w.rect is .Some(r) { wm_length(r.height) } else { .None }
         })
     }
-    if s.workspaces == workspaces && s.window == window && s.toplevels == toplevels { return false }
-    s.workspaces = workspaces
-    s.window = window
-    s.toplevels = toplevels
+    put_wm_state(workspaces, window, toplevels, sway_state.keyboard_layout, mut s)
+}
+
+/// Returns whether anything is different now.
+priv fn put_wm_state(
+    workspaces: Vec<bolts.Workspace>, window: Option<bolts.Window>, toplevels: Vec<bolts.Toplevel>, layout: Option<str>, mut s: bolts.State
+) -> bool {
+    let keyboard_layout = layout.clone().map({ move t => cut_wm_text(t) })
+    if s.workspaces == workspaces && s.window == window && s.toplevels == toplevels && s.keyboard_layout == keyboard_layout { return false }
+    s.workspaces = workspaces.clone()
+    s.window = window.clone()
+    s.toplevels = toplevels.clone()
+    s.keyboard_layout = keyboard_layout
     true
 }
+
+priv fn wm_place(n: i64) -> Option<i32> { if n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64() { .Some(n.to_i32()) } else { .None } }
+priv fn wm_length(n: i64) -> Option<u32> { if n >= 0 && n <= std.u32.MAX.to_i64() { .Some(n.to_u32()) } else { .None } }
 
 priv fn sway_workspace_id_by_name(sway_state: sway.State, name: str) -> Option<u64> {
     let i: u64 = 0
@@ -641,54 +720,48 @@ fn sway_toplevel_command(sway_state: sway.State, action: bolts.Action) -> Option
 
 /// Builds validated Hyprland socket1 dispatch requests for a toplevel action.
 /// Returns `(handled, requests)`; `handled == false` signals fallback to Wayland `wlr` management.
-fn hypr_toplevel_requests(hypr_state: hyprland.State, action: bolts.Action) -> (bool, Vec<str>) {
+fn hypr_toplevel_requests(syntax: hyprland.Syntax, hypr_state: hyprland.State, action: bolts.Action) -> (bool, Vec<str>) {
     match action {
         .FocusToplevel { id } => {
             let .Some(addr) = parse_hypr_window_address(id) else { return (false, []) }
-            if hyprland.encode_focus_window(addr) is .Some(cmd) { (true, [cmd]) } else { (false, []) }
+            if hyprland.encode_focus_window(syntax, addr) is .Some(cmd) { (true, [cmd]) } else { (false, []) }
         }
         .CloseToplevel { id } => {
             let .Some(addr) = parse_hypr_window_address(id) else { return (false, []) }
-            if hyprland.encode_close_window(addr) is .Some(cmd) { (true, [cmd]) } else { (false, []) }
+            if hyprland.encode_close_window(syntax, addr) is .Some(cmd) { (true, [cmd]) } else { (false, []) }
         }
         .MoveToplevelToWorkspace { id, workspace } => {
             let .Some(addr) = parse_hypr_window_address(id) else { return (false, []) }
-            if workspace > std.i64.MAX.to_u64() { return (false, []) }
-            if hyprland.encode_move_window_to_workspace_silent(addr, workspace.to_i64()) is .Some(cmd) {
+            let .Some(to) = hypr_workspace(hypr_state, workspace) else { return (false, []) }
+            if hyprland.encode_move_window(syntax, addr, to) is .Some(cmd) {
                 (true, [cmd])
             } else { (false, []) }
         }
         .SetToplevelFullscreen { id, fullscreen } => {
-            hypr_fullscreen_mode_requests(hypr_state, id, 0, fullscreen)
+            hypr_fill_requests(syntax, hypr_state, id, .Fullscreen, fullscreen)
         }
         .SetToplevelMaximized { id, maximized } => {
-            hypr_fullscreen_mode_requests(hypr_state, id, 1, maximized)
+            hypr_fill_requests(syntax, hypr_state, id, .Maximized, maximized)
         }
         _ => (false, [])
     }
 }
 
-priv fn hypr_fullscreen_mode_requests(hypr_state: hyprland.State, id: str, mode: i64, desired: bool) -> (bool, Vec<str>) {
+priv fn hypr_fill_requests(syntax: hyprland.Syntax, hypr_state: hyprland.State, id: str, fill: hyprland.Fill, desired: bool) -> (bool, Vec<str>) {
     let .Some(addr) = parse_hypr_window_address(id) else { return (false, []) }
     for c in hypr_state.clients {
-        if same_hypr_address(c.address, addr) {
-            let active = if mode == 1 { c.fullscreen == 1 } else { c.fullscreen != 0 }
-            if active == desired { return (true, []) }
-            break
-        }
+        // Otherwise ending one would end the other too.
+        let now = match fill { .Fullscreen => is_hypr_fullscreen(c), .Maximized => is_hypr_maximized(c) }
+        if same_hypr_address(c.address, addr) && now == desired { return (true, []) }
     }
-    let .Some(fs_cmd) = hyprland.encode_fullscreen(mode) else { return (false, []) }
-    let already_focused = if hypr_state.active_window is .Some(aw) {
-        same_hypr_address(aw.address, addr)
-    } else { false }
-    if already_focused {
-        (true, [fs_cmd])
-    } else if hyprland.encode_focus_window(addr) is .Some(focus_cmd) {
-        (true, [focus_cmd, fs_cmd])
-    } else {
-        (false, [])
-    }
+    let .Some(request) = hyprland.encode_fullscreen(syntax, addr, fill, desired) else { return (false, []) }
+    let already_focused = hypr_state.active_window is .Some(aw) && same_hypr_address(aw.address, addr)
+    if syntax is .Words && !already_focused && hyprland.encode_focus_window(syntax, addr) is .Some(focus) { return (true, [focus, request]) }
+    (true, [request])
 }
+
+priv fn is_hypr_maximized(c: hyprland.Client) -> bool { c.fullscreen & 1 != 0 }
+priv fn is_hypr_fullscreen(c: hyprland.Client) -> bool { c.fullscreen & 2 != 0 }
 
 priv fn same_hypr_address(a: str, b: str) -> bool {
     let sa = if a.starts_with("0x") { a[2..] } else { a }
@@ -696,37 +769,52 @@ priv fn same_hypr_address(a: str, b: str) -> bool {
     !sa.is_empty() && sa == sb
 }
 
-/// Builds the Sway `RUN_COMMAND` string for focusing workspace `id`.
-fn sway_focus_command(sway_state: sway.State, id: u64) -> str {
+/// Builds the Sway `RUN_COMMAND` string for focusing workspace `id`, or `.None` if its name can't be quoted.
+fn sway_focus_command(sway_state: sway.State, id: u64) -> Option<str> {
     let i: u64 = 0
     for w in sway_state.workspaces {
         let ws_id: u64 = if w.num > 0 { w.num.to_u64() } else { 1_000_000 + i + 1 }
         if ws_id == id {
-            if w.num >= 0 { return "workspace number ${w.num}" }
-            return "workspace \"${w.name.replace("\"", "\\\"")}\""
+            if w.num >= 0 { return .Some("workspace number ${w.num}") }
+            return if has_sway_forbidden_chars(w.name) { .None } else { .Some("workspace \"${w.name}\"") }
         }
         i += 1
     }
-    "workspace number $id"
+    .Some("workspace number $id")
 }
 
-/// Maps `hyprland.State` into `bolts.State.workspaces`, `bolts.State.window`, and `bolts.State.toplevels`.
-fn map_hyprland_state(hypr_state: hyprland.State, mut s: bolts.State) -> bool {
-    let workspaces: Vec<bolts.Workspace> = []
-    let i: u64 = 0
+/// The workspaces that a config sees, each with its id. Those that open over the others aren't among them:
+/// a bar has no use for a scratchpad between the numbers.
+priv fn hypr_workspaces(hypr_state: hyprland.State) -> Vec<(u64, hyprland.Workspace)> {
+    let out: Vec<(u64, hyprland.Workspace)> = []
     for w in hypr_state.workspaces {
-        let id: u64 = if w.id > 0 { w.id.to_u64() } else { 1_000_000 + i + 1 }
-        let index: u64 = if w.id > 0 { w.id.to_u64() } else { i + 1 }
+        if w.is_special() { continue }
+        out.push((if w.id > 0 { w.id.to_u64() } else { 1_000_001 + out.len() }, w.clone()))
+    }
+    out
+}
+
+/// The workspace with this id. Numbered ones needn't be there yet.
+priv fn hypr_workspace(hypr_state: hyprland.State, id: u64) -> Option<hyprland.WorkspaceRef> {
+    for (known, w) in hypr_workspaces(hypr_state) { if known == id { return .Some(w.reference()) } }
+    if id == 0 || id > 1_000_000 { return .None }
+    .Some(hyprland.WorkspaceRef { id: id.to_i64(), address: "$id", name: "$id" })
+}
+
+/// Maps `hyprland.State` into the workspaces, windows and keyboard layout of `bolts.State`.
+fn map_hyprland_state(hypr_state: hyprland.State, mut s: bolts.State) -> bool {
+    let known = hypr_workspaces(hypr_state)
+    let workspaces: Vec<bolts.Workspace> = []
+    for (id, w) in known {
         workspaces.push(bolts.Workspace {
             id
-            index
+            index: if w.id > 0 { id } else { workspaces.len() + 1 }
             name: if !w.name.is_empty() { .Some(cut_wm_text(w.name)) } else { .None }
             output: if !w.monitor.is_empty() { .Some(w.monitor.clone()) } else { .None }
-            active: w.focused
+            active: w.visible
             focused: w.focused
             urgent: w.urgent
         })
-        i += 1
     }
     let window: Option<bolts.Window> = if hypr_state.active_window is .Some(w) {
         .Some(bolts.Window {
@@ -740,41 +828,30 @@ fn map_hyprland_state(hypr_state: hyprland.State, mut s: bolts.State) -> bool {
         let focused = if hypr_state.active_window is .Some(aw) {
             same_hypr_address(aw.address, c.address)
         } else { false }
-        let (ws_id, output) = hypr_client_location(hypr_state, c)
+        let output: Option<str> = .None
+        for w in hypr_state.workspaces { if w.address == c.workspace.address && !w.monitor.is_empty() { output = .Some(w.monitor.clone()) } }
+        let workspace: Option<u64> = .None
+        for (id, w) in known { if w.address == c.workspace.address { workspace = .Some(id) } }
         toplevels.push(bolts.Toplevel {
             id: "hypr:${c.address}"
             title: cut_wm_text(c.title)
             app: cut_wm_text(c.class)
             focused
-            maximized: c.fullscreen == 1
-            fullscreen: c.fullscreen != 0
+            maximized: is_hypr_maximized(c)
+            fullscreen: is_hypr_fullscreen(c)
             output
-            workspace: ws_id
+            workspace
+            floating: c.floating
+            pinned: c.pinned
+            xwayland: c.xwayland
+            pid: if c.pid > 0 { .Some(c.pid) } else { .None }
+            x: if c.at.len() == 2 { wm_place(c.at[0]) } else { .None }
+            y: if c.at.len() == 2 { wm_place(c.at[1]) } else { .None }
+            width: if c.size.len() == 2 { wm_length(c.size[0]) } else { .None }
+            height: if c.size.len() == 2 { wm_length(c.size[1]) } else { .None }
         })
     }
-    if s.workspaces == workspaces && s.window == window && s.toplevels == toplevels { return false }
-    s.workspaces = workspaces
-    s.window = window
-    s.toplevels = toplevels
-    true
-}
-
-priv fn hypr_client_location(hypr_state: hyprland.State, c: hyprland.Client) -> (Option<u64>, Option<str>) {
-    let ws_id: Option<u64> = if c.workspace.id > 0 { .Some(c.workspace.id.to_u64()) } else { .None }
-    let output: Option<str> = .None
-    let i: u64 = 0
-    for w in hypr_state.workspaces {
-        let id: u64 = if w.id > 0 { w.id.to_u64() } else { 1_000_000 + i + 1 }
-        let matches = (c.workspace.id > 0 && w.id == c.workspace.id)
-            || (!c.workspace.name.is_empty() && w.name == c.workspace.name)
-        if matches {
-            if ws_id is .None { ws_id = .Some(id) }
-            if !w.monitor.is_empty() { output = .Some(w.monitor.clone()) }
-            break
-        }
-        i += 1
-    }
-    (ws_id, output)
+    put_wm_state(workspaces, window, toplevels, hypr_state.active_layout, mut s)
 }
 
 /// Maps generic Wayland `ext_workspace_v1` workspaces into `bolts.State.workspaces`.

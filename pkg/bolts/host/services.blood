@@ -20,6 +20,8 @@ struct Services {
     session_events: std.VecDeque<bolts.services.SessionEvent>
     media: Option<bolts.services.Media> = .None
     notifications: Option<bolts.services.Notifications> = .None
+    /// Do not disturb. It is here because the service is a new one after a setting or the bus went away.
+    dnd: bool = false
     tray: Option<bolts.services.Tray> = .None
     brightness: bolts.services.Brightness
     custom_backlight: bool = false
@@ -176,7 +178,7 @@ fn Services.use(mut s: Services, enabled: bolts.settings.Services) needs { std.s
 
 /// Starts session-bus services that should run and don't.
 priv fn Services.start(mut s: Services) needs { std.sys.Stdio } {
-    if s.enabled.notifications && s.notifications is .None { s.notifications = started("notifications", try { bolts.services.Notifications.new(mut s.session.connection)? }) }
+    if s.enabled.notifications && s.notifications is .None { s.notifications = started("notifications", try { bolts.services.Notifications.new(mut s.session.connection)? }); s.set_dnd(s.dnd, 0) }
     if s.enabled.tray_watcher && s.tray is .None { s.tray = started("tray", try { bolts.services.Tray.new(mut s.session.connection, std.os.current_pid())? }) }
 }
 
@@ -322,6 +324,7 @@ fn Services.act(mut s: Services, action: bolts.Action, now: u64, current_brightn
             s.stale = true
         }
     }
+    match action { .SetDnd { enabled } => s.set_dnd(enabled, now), .ToggleDnd => s.set_dnd(!s.dnd, now), _ => () }
     if s.media.take() is .Some(m) { let _ = m.act(mut s.session.connection, action, now); s.media = .Some(m) }
     if s.notifications.take() is .Some(n) {
         if n.act(mut s.session.connection, action, now) { s.stale = true }
@@ -329,6 +332,15 @@ fn Services.act(mut s: Services, action: bolts.Action, now: u64, current_brightn
     }
     if s.tray.take() is .Some(t) { let _ = t.act(mut s.session.connection, action, now); s.tray = .Some(t) }
     polkit_effect
+}
+
+priv fn Services.set_dnd(mut s: Services, dnd: bool, now: u64) {
+    if dnd != s.dnd { s.stale = true }
+    s.dnd = dnd
+    if s.notifications.take() is .Some(n) {
+        if n.set_dnd(mut s.session.connection, dnd, now) { s.stale = true }
+        s.notifications = .Some(n)
+    }
 }
 
 fn Services.act_brightness(mut s: Services, action: bolts.Action, now: u64, current_brightness: Option<bolts.Brightness>) -> bool needs { std.sys.Fs } {
@@ -408,6 +420,7 @@ priv fn Services.round(mut s: Services, now: u64, mut state: bolts.State, mut wi
     if s.battery is .Some(b) { b.fill(mut s.pictures, mut state) } else { state.battery = .None }
     if s.media is .Some(m) { m.fill(mut s.pictures, mut state) } else { state.players = [] }
     if s.notifications.take() is .Some(n) { n.fill(mut s.pictures, mut state); s.notifications = .Some(n) } else { state.notifications = [] }
+    state.dnd = s.dnd
     if s.tray is .Some(t) { t.fill(mut s.pictures, mut state) } else { state.tray = [] }
     if s.network is .Some(net) { net.fill(mut s.pictures, mut state) } else { state.network = bolts.Network {} }
     if s.bluetooth is .Some(bt) { bt.fill(mut s.pictures, mut state) } else { state.bluetooth = bolts.Bluetooth {} }
