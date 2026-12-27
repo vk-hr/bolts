@@ -18,10 +18,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -445,4 +447,46 @@ int32_t bolts_lock_secure_exec(const char *path) {
     if (!S_ISREG(st.st_mode)) return 0;
     if ((st.st_mode & S_IXUSR) == 0) return 0;
     return trusted_owner_or_ro_store(path, &st);
+}
+
+/* --- Sockets of message buses. None of these waits for the other side. --- */
+
+/* Connects to the socket at `path`, which must be absolute: no abstract sockets. A bus whose
+ * queue is full counts as not there. Returns the descriptor, or -1. */
+int32_t bolts_lock_bus_connect(const char *path) {
+    struct sockaddr_un addr;
+    size_t len;
+    int fd;
+    if (!path || path[0] != '/') return -1;
+    len = strlen(path);
+    if (len >= sizeof addr.sun_path) return -1;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, len);
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Reads up to `cap` bytes. Returns how many, 0 if there are none yet, or -1 if the connection is
+ * over. Descriptors that come along are closed by the kernel, because nothing asks for them. */
+int64_t bolts_lock_bus_recv(int32_t fd, uint8_t *to, uint64_t cap) {
+    ssize_t n;
+    if (cap == 0) return 0;
+    n = recv(fd, to, cap, MSG_DONTWAIT);
+    if (n > 0) return n;
+    return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1;
+}
+
+/* Sends what the socket takes. Returns how much, 0 if it is full, or -1 if the connection is over. */
+int64_t bolts_lock_bus_send(int32_t fd, const uint8_t *from, uint64_t len) {
+    ssize_t n;
+    if (len == 0) return 0;
+    n = send(fd, from, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n >= 0) return n;
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? 0 : -1;
 }

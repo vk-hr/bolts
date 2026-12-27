@@ -89,11 +89,13 @@ pub fn build_view(state: State, time_text: str, has_background: bool) -> View {
     let (prompt_label, input_text, secret_bullets, is_secret, is_busy) = match state.phase {
         .Username => ("Username", state.username.clone(), 0u64, false, false)
         .Prompt { kind, message } => {
-            let label = if message.trim().is_empty() {
+            let asked = if message.trim().is_empty() {
                 if kind == .Secret { "Password" } else { "Response" }
             } else {
                 message.trim()
             }
+            // Whose password it is. The name may come from the settings.
+            let label = "${state.username} · $asked"
             match kind {
                 .Secret => (label, "", state.secret.chars(), true, false)
                 .Visible => (label, std.text.from_utf8_lossy(state.secret.view()), 0u64, false, false)
@@ -219,8 +221,8 @@ pub fn render_frame(view: View, theme: bolts.settings.Theme, size: bolts.gfx.Siz
         }
     } else if !view.input_text.is_empty() {
         push_text(mut b, mut text, field_rect, pill_rect, view.input_text, 15.0, face, ALIGN_CENTER, theme.fg())
-    } else if !view.is_busy {
-        push_text(mut b, mut text, field_rect, pill_rect, view.prompt_label, 14.0, face, ALIGN_CENTER, theme.colors[3])
+    } else if !view.is_busy && view.focus == .Input {
+        push_text(mut b, mut text, field_rect, pill_rect, "…", 14.0, face, ALIGN_CENTER, theme.colors[3])
     }
 
     // Submit button pill.
@@ -242,7 +244,9 @@ pub fn render_frame(view: View, theme: bolts.settings.Theme, size: bolts.gfx.Siz
     // Status / error banner.
     if !view.status_message.is_empty() {
         let status_color = if view.status_kind == .Error { theme.urgent() } else { theme.accent() }
-        let status_rect = ui.Rect.new(inner_x, card_y + 276.0, inner_w, 48.0)
+        // Text in a rectangle for more than one line starts at the left.
+        let status_h: f32 = if view.status_message.len() * 8 <= inner_w.to_u64() { 20.0 } else { 48.0 }
+        let status_rect = ui.Rect.new(inner_x, card_y + 276.0, inner_w, status_h)
         push_text(mut b, mut text, status_rect, card_rect, view.status_message, 13.0, face, ALIGN_CENTER, status_color)
     }
 

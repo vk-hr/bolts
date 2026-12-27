@@ -128,7 +128,7 @@ fn ClipboardIo.flush(mut io: ClipboardIo) needs { Native } {
     }
 }
 
-priv fn pipe_still_open(fd: i32) -> bool needs { Native } {
+fn pipe_still_open(fd: i32) -> bool needs { Native } {
     let pfd: Vec<u32> = [fd.to_u32(), 4]
     let _ = Native.poll(mut pfd, 1, 0)
     let revents = pfd[1] >> 16

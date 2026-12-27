@@ -1,0 +1,357 @@
+/// What the lock screen knows about the world: battery, media players, pictures and keyboard.
+///
+/// Nothing in here may delay the lock or weaken it. No function blocks or fails: a bus or a file
+/// that misbehaves only makes its information disappear. How to use it in the main loop:
+///
+/// 1. [[Context.open]] first of all, before connecting to Wayland and before PAM. It starts a
+///    process that gets a copy of our memory, so no password may be in there yet.
+/// 2. Nothing more until the lock is confirmed and drawn.
+/// 3. From then on, once in each round, after PAM, drawing and all Wayland events: [[Context.step]].
+///    If it returns true, draw.
+/// 4. Before each frame, whatever it is drawn for: put [[Context.take_pictures]] where the renderer
+///    finds them, and then fill in the `LockState` with [[Context.fill]] and [[Keyboard.fill]]. In
+///    another order, a player could be shown with the cover of the one before.
+/// 5. Wait for [[Context.waits]] too, and no longer than [[Context.wait_ms]].
+/// 6. [[Context.close]] after unlocking.
+///
+/// Times are in milliseconds of a clock that never goes back.
+namespace bolts.lock
+
+/// Slot of the wallpaper.
+priv const PLACE_BACKGROUND: u32 = 1
+priv const PLACE_AVATAR: u32 = 2
+/// First slot for covers. Each of the [[FOLLOW_PLAYERS]] places has one.
+priv const PLACE_COVERS: u32 = 3
+/// First slot for the pictures in `[lock.images]`.
+priv const PLACE_IMAGES: u32 = 32
+priv const PLACE_IMAGES_MAX: u64 = 8
+
+priv const COVER_SIDE: u32 = 128
+priv const COVER_FILE: u64 = 4_194_304
+priv const COVER_LIMIT: u32 = 1000
+/// Pause after a cover. After a slow one it is [[COVER_REST]] times as long as that took.
+priv const COVER_PAUSE: u64 = 250
+priv const COVER_REST: u64 = 4
+/// For pictures that the user chose.
+priv const OWN_FILE: u64 = 16_777_216
+priv const OWN_LIMIT: u32 = 3000
+
+/// The least time between two changes that [[Context.step]] reports. Otherwise a player could
+/// make the lock screen draw all the time.
+const CONTEXT_CHANGE_GAP: u64 = 100
+
+/// The least time between two media actions, and how many there may be in [[ACTION_WINDOW]].
+const ACTION_GAP: u64 = 150
+const ACTION_MOST: u64 = 10
+const ACTION_WINDOW: u64 = 5000
+
+/// Where the buses are. An empty address is a bus that is never used.
+pub struct BusAddresses { pub system: str, pub session: str }
+
+/// A slot that has another picture now.
+pub struct SlotPicture {
+    pub slot: u32
+    /// `.None` empties the slot.
+    pub pixels: Option<bolts.pictures.Pixels>
+}
+
+/// A picture that the user chose.
+priv struct OwnPicture {
+    slot: u32
+    /// In `[lock.images]`.
+    name: str
+    path: str
+    tried: bool = false
+    size: Option<bolts.gfx.Size> = .None
+}
+
+/// The cover in one place.
+priv struct CoverPlace {
+    /// The player it belongs to and the track, or empty.
+    of: str = ""
+    path: str = ""
+    /// Whether `path` has yet to be loaded.
+    wanted: bool = false
+    /// Whether the slot has a picture.
+    there: bool = false
+}
+
+/// What is being loaded.
+@derive(Copy)
+priv enum Loading { Nothing, Own { index: u64 }, Cover { place: u64, since: u64 } }
+
+/// See the top of this file.
+pub linear struct Context {
+    priv system: Bus
+    priv session: Bus
+    priv battery: BatteryWatch
+    priv players: PlayerWatch
+    priv loader: Loader
+    priv own: Vec<OwnPicture>
+    priv covers: Vec<CoverPlace>
+    priv loading: Loading
+    /// What the loader was asked for isn't wanted any more.
+    priv stale: bool
+    priv next_cover: u64
+    priv covers_at: u64
+    priv fresh: Vec<SlotPicture>
+    priv controls: bool
+    priv shown_battery: Option<kit.LockBattery>
+    priv shown_players: Vec<kit.LockPlayer>
+    /// Something changed that [[Context.step]] hasn't reported yet.
+    priv changed: bool
+    priv changed_at: u64
+    priv actions: Vec<u64>
+}
+
+/// Reads the addresses of the buses from the environment, and starts the process that loads
+/// pictures. Takes about a millisecond, connects to nothing and opens none of the files.
+///
+/// Relative paths in the settings start in `config_dir`.
+pub fn Context.open(config_dir: str, config: bolts.settings.LockConfig) -> Context needs { Native, std.sys.Env } {
+    let session = std.sys.Env.var_non_empty("DBUS_SESSION_BUS_ADDRESS")
+        ?? (if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(dir) { "unix:path=$dir/bus" } else { "" })
+    let system = std.sys.Env.var_non_empty("DBUS_SYSTEM_BUS_ADDRESS") ?? dbus.SYSTEM_BUS
+    Context.open_with(config_dir, config, BusAddresses { system, session })
+}
+
+/// As [[Context.open]], with other buses.
+pub fn Context.open_with(config_dir: str, config: bolts.settings.LockConfig, addresses: BusAddresses) -> Context needs { Native } {
+    let own: Vec<OwnPicture> = []
+    if config.background is .Some(path) { own.push(OwnPicture { slot: PLACE_BACKGROUND, name: "", path: in_folder(config_dir, path) }) }
+    if config.avatar is .Some(path) { own.push(OwnPicture { slot: PLACE_AVATAR, name: "", path: in_folder(config_dir, path) }) }
+    for i in 0..std.num.min(config.images.len(), PLACE_IMAGES_MAX) {
+        let (name, path) = config.images[i].clone()
+        own.push(OwnPicture { slot: PLACE_IMAGES + i.to_u32(), name, path: in_folder(config_dir, path) })
+    }
+    let needs_loader = config.show_media || !own.is_empty()
+    Context {
+        system: Bus.new(if config.show_battery { addresses.system } else { "" })
+        session: Bus.new(if config.show_media { addresses.session } else { "" })
+        battery: BatteryWatch {}, players: PlayerWatch {}
+        loader: if needs_loader { Loader.start() } else { Loader {} }
+        own: move own, covers: [CoverPlace {} for _ in 0..FOLLOW_PLAYERS]
+        loading: .Nothing, stale: false, next_cover: 0, covers_at: 0, fresh: []
+        controls: config.show_media && config.media_controls
+        shown_battery: .None, shown_players: [], changed: false, changed_at: 0, actions: []
+    }
+}
+
+priv fn in_folder(folder: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { std.path.join(folder, path) } }
+
+/// Descriptors to wait for. Those that are negative count for nothing. There is no need to look
+/// which of them is ready.
+fn Context.waits(c: Context, now: u64) -> [PollWait; 3] {
+    [c.system.wait(now), c.session.wait(now), c.loader.wait()]
+}
+
+/// After how many milliseconds [[Context.step]] is needed even if nothing arrives. At most
+/// `most`.
+pub fn Context.wait_ms(c: Context, now: u64, most: u32) -> u32 {
+    let at = std.num.min(c.system.wake_at(), std.num.min(c.session.wake_at(), c.loader.wake_at()))
+    if c.system.is_joined() { at = std.num.min(at, c.battery.wake_at()) }
+    if c.session.is_joined() { at = std.num.min(at, c.players.wake_at()) }
+    if c.changed { at = std.num.min(at, c.changed_at + CONTEXT_CHANGE_GAP) }
+    if c.loader.is_free() {
+        if c.own.any({ o => !o.tried }) { at = now }
+        else if c.covers.any({ p => p.wanted }) { at = std.num.min(at, c.covers_at) }
+    }
+    if at <= now { 0 } else { std.num.min(at - now, most.to_u64()).to_u32() }
+}
+
+/// Reads what has arrived, within limits, and asks for what is missing. Returns whether there is
+/// something new to draw, at most ten times a second.
+pub fn Context.step(mut c: Context, now: u64) -> bool needs { Native } {
+    c.step_battery(now)
+    c.step_players(now)
+    c.step_pictures(now)
+    if !c.changed || now < c.changed_at + CONTEXT_CHANGE_GAP { return false }
+    c.changed = false
+    c.changed_at = now
+    true
+}
+
+priv fn Context.step_battery(mut c: Context, now: u64) needs { Native } {
+    let news = c.system.step(now)
+    if news.joined { c.battery.start(mut c.system.connection, now) }
+    if c.system.is_joined() {
+        for e in news.events { c.battery.handle(mut c.system.connection, e, now) }
+        if !c.battery.tick(mut c.system.connection, now) { c.system.drop(now); news.lost = true }
+    }
+    if !c.system.flush(now) { news.lost = true }
+    if news.lost { c.battery = BatteryWatch {} }
+    let shown = c.battery.shown()
+    if shown != c.shown_battery { c.shown_battery = shown; c.changed = true }
+}
+
+priv fn Context.step_players(mut c: Context, now: u64) needs { Native } {
+    let news = c.session.step(now)
+    if news.joined { c.players.start(mut c.session.connection, now) }
+    if c.session.is_joined() {
+        for e in news.events { c.players.handle(mut c.session.connection, e, now) }
+        if !c.players.tick(mut c.session.connection, now) { c.session.drop(now); news.lost = true }
+    }
+    if !c.session.flush(now) { news.lost = true }
+    if news.lost { c.players = PlayerWatch {} }
+    c.show_players()
+}
+
+/// Brings the shown players and the wishes for covers up to date.
+priv fn Context.show_players(mut c: Context) {
+    let views = c.players.shown()
+    for place in 0..c.covers.len() {
+        let view = views.find_index({ v => v.place.to_u64() == place })
+        let (of, path) = match view {
+            .None => ("", "")
+            .Some(i) => {
+                let p = views[i].player
+                if views[i].cover == "" { ("", "") } else { ("${p.id}\n${p.title}\n${p.artist}\n${p.album}", views[i].cover.clone()) }
+            }
+        }
+        let had = c.covers[place]
+        if had.of == of && had.path == path { continue }
+        // Another track can have its cover in the same file. Then the old one stays until it is read.
+        let keep = had.there && path != "" && had.path == path && std.text.split(had.of, "\n")[0] == std.text.split(of, "\n")[0]
+        if had.there && !keep {
+            c.fresh.retain { s => s.slot != PLACE_COVERS + place.to_u32() }
+            c.fresh.push(SlotPicture { slot: PLACE_COVERS + place.to_u32(), pixels: .None })
+        }
+        if c.loading is .Cover { place: loading, .. } && loading == place { c.stale = true }
+        c.covers[place] = CoverPlace { of, wanted: path != "" && c.loader.works(), path, there: keep }
+    }
+    let players: Vec<kit.LockPlayer> = []
+    for v in views {
+        let p = v.player.clone()
+        if c.covers[v.place.to_u64()].there { p.cover_image = PLACE_COVERS + v.place }
+        players.push(move p)
+    }
+    if players != c.shown_players { c.shown_players = move players; c.changed = true }
+}
+
+priv fn Context.step_pictures(mut c: Context, now: u64) needs { Native } {
+    let news = c.loader.answer(now)
+    if !(news is .Waiting) {
+        let pixels: Option<bolts.pictures.Pixels> = match move news { .Loaded { pixels } => .Some(pixels), _ => .None }
+        match c.loading {
+            .Nothing => ()
+            .Own { index } => if move pixels is .Some(p) {
+                c.own[index].size = .Some(bolts.gfx.Size { width: p.width, height: p.height })
+                c.fresh.push(SlotPicture { slot: c.own[index].slot, pixels: .Some(p) })
+                c.changed = true
+            }
+            .Cover { place, since } => {
+                c.covers_at = now + std.num.max(COVER_PAUSE, now.saturating_sub(since) * COVER_REST)
+                if !c.stale {
+                    let had = c.covers[place].there
+                    c.covers[place].there = pixels.is_some()
+                    if had || pixels.is_some() {
+                        let slot = PLACE_COVERS + place.to_u32()
+                        c.fresh.retain { s => s.slot != slot }
+                        c.fresh.push(SlotPicture { slot, pixels: move pixels })
+                        c.changed = true
+                        c.show_players()
+                    }
+                }
+            }
+        }
+        c.loading = .Nothing
+        c.stale = false
+    }
+    if !c.loader.is_free() { return }
+    // The user's own pictures go first.
+    if c.own.find_index({ o => !o.tried }) is .Some(index) {
+        c.own[index].tried = true
+        if c.loader.ask(PictureRequest { path: c.own[index].path.clone(), side: LOADER_SIDE, max_file: OWN_FILE, limit_ms: OWN_LIMIT }, now) { c.loading = .Own(index) }
+        return
+    }
+    if now < c.covers_at { return }
+    // In turn, so that a player that changes its cover all the time can't hide the others.
+    for k in 0..c.covers.len() {
+        let place = (c.next_cover + k) % c.covers.len()
+        if !c.covers[place].wanted { continue }
+        c.covers[place].wanted = false
+        c.next_cover = place + 1
+        if c.loader.ask(PictureRequest { path: c.covers[place].path.clone(), side: COVER_SIDE, max_file: COVER_FILE, limit_ms: COVER_LIMIT }, now) {
+            c.loading = .Cover { place, since: now }
+        }
+        return
+    }
+}
+
+/// The pictures that changed since the last call, in order. No side is longer than 256.
+/// [[Context.fill]] counts on them being in their slots.
+pub fn Context.take_pictures(mut c: Context) -> Vec<SlotPicture> { std.mem.take(mut c.fresh) }
+
+/// Fills in the battery, the players, whether they can be controlled, and the slots of all pictures.
+pub fn Context.fill(c: Context, mut state: kit.LockState) {
+    state.battery = c.shown_battery
+    state.players = c.shown_players.clone()
+    state.media_controls = c.controls
+    state.background_image = c.own_slot(PLACE_BACKGROUND)
+    state.avatar_image = c.own_slot(PLACE_AVATAR)
+    state.images = []
+    for o in c.own {
+        if o.slot >= PLACE_IMAGES && o.size is .Some(size) {
+            state.images.push(kit.LockImage { name: o.name.clone(), slot: o.slot, width: size.width, height: size.height })
+        }
+    }
+}
+
+/// `slot` if there is a picture in it, and 0 if not.
+priv fn Context.own_slot(c: Context, slot: u32) -> u32 {
+    if c.own.any({ o => o.slot == slot && o.size.is_some() }) { slot } else { 0 }
+}
+
+/// Does what someone at the lock screen asked for with a click or a key. `player_id` is the
+/// `LockPlayer.id` of a player that is shown.
+///
+/// Returns false, and does nothing, if the settings don't allow it, that player isn't there or
+/// can't, or it was too soon after the last one.
+pub fn Context.media(mut c: Context, player_id: str, action: kit.MediaAction, now: u64) -> bool needs { Native } {
+    if !c.controls || !c.session.is_joined() { return false }
+    // The bus doesn't read. This would happen much later.
+    if !c.session.connection.output().is_empty() { return false }
+    if !c.shown_players.any({ p => p.id == player_id }) { return false }
+    c.actions.retain { at => now.saturating_sub(at) < ACTION_WINDOW }
+    if c.actions.len() >= ACTION_MOST || !c.actions.is_empty() && now.saturating_sub(c.actions[c.actions.len() - 1]) < ACTION_GAP { return false }
+    if !c.players.act(mut c.session.connection, player_id, action) { return false }
+    c.actions.push(now)
+    if !c.session.flush(now) { c.players = PlayerWatch {} }
+    true
+}
+
+/// Closes the connections and ends the process that loads pictures. Takes 100 ms at most.
+pub fn Context.close(move c: Context) needs { Native } {
+    let Context { system, session, loader, .. } = move c
+    system.close()
+    session.close()
+    loader.close()
+}
+
+// --- Keyboard ---
+
+/// The keyboard layout and Caps Lock.
+@derive(Eq, Show)
+pub struct Keyboard {
+    /// Its name, such as `German`, or empty.
+    pub layout: str = ""
+    pub index: u32 = 0
+    pub count: u32 = 0
+    pub caps_lock: bool = false
+}
+
+/// Reads them. They only change with a `keymap` or `modifiers` event of the keyboard.
+pub fn Keyboard.read(s: xkb.State) -> Keyboard needs { xkb.Native } {
+    Keyboard {
+        layout: plain_text(s.active_layout_name() ?? "", 64)
+        index: s.layout_index(), count: s.layout_count(), caps_lock: s.caps_lock()
+    }
+}
+
+/// Fills in the fields about the keyboard.
+pub fn Keyboard.fill(k: Keyboard, mut state: kit.LockState) {
+    state.keyboard_layout = k.layout.clone()
+    state.keyboard_layout_index = k.index
+    state.keyboard_layout_count = k.count
+    state.caps_lock = k.caps_lock
+}

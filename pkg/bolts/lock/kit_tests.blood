@@ -631,7 +631,7 @@ test "a real lock.blood draws styled boxes and text" {
     v.box_styled(top, bolts.lock.kit.BoxStyle { fill: bolts.settings.Color { red: 255, green: 0, blue: 0 }, border_width: 10.0, border: bolts.settings.Color { red: 0, green: 255, blue: 0 } })
     v.text_styled(all, "WWWW", bolts.lock.kit.TextStyle { size: 40.0, color: bolts.settings.Color { red: 255, green: 255, blue: 255 }, align: .Right, weight: .Bold })
     v.media_zone(top, "p", .Next)"#)? ?? []
-        assert cmds.len() == 2 && can_render(cmds)
+        assert cmds.len() == 2
 
         if std.sys.Env.var("BOLTS_TEST_DRIVER") is .Some(path) {
             let _ = TestEnv.setenv(b"VK_DRIVER_FILES\0", "$path\0", 1)
@@ -640,7 +640,7 @@ test "a real lock.blood draws styled boxes and text" {
         let size = bolts.gfx.Size { width: 640, height: 400 }
         let r = bolts.gfx.Renderer.open(.Offscreen, size, bolts.gfx.Scale {}, false)?
         defer r.close()
-        let frame = render_custom(cmds, bolts.settings.Theme.default(), size)
+        let frame = plain_frame(cmds, size)?
         r.draw(frame.buffers, frame.text)?
         let px: Vec<u8> = [0 for _ in 0..640u64 * 400 * 4]
         r.read_pixels(mut px)?
@@ -666,19 +666,13 @@ priv fn white_in(px: [u8], x0: u64, x1: u64, y0: u64, y1: u64) -> u64 {
     n
 }
 
-test "a lock.blood with an image falls back to the built-in screen" {
-    provide { Native, std.sys.Host } { assert draw_with("    v.image(all, 1)")? is .None }
-}
-
-test "a lock.blood with an icon falls back to the built-in screen" {
+test "a real lock.blood draws icons in clips, but no picture that isn't there" {
     provide { Native, std.sys.Host } {
-        assert draw_with("    v.icon(all, .Lock, state.theme.fg())")? is .None
-    }
-}
-
-test "a lock.blood with a clip falls back to the built-in screen" {
-    provide { Native, std.sys.Host } {
-        assert draw_with("    v.push_clip(all)\n    v.fill(1, 2, 3, 255)\n    v.pop_clip()")? is .None
+        let size = bolts.gfx.Size { width: 640, height: 400 }
+        let cmds = draw_with("    v.push_clip(all, 9.0)\n    v.icon(all, .Lock, state.theme.fg())\n    v.pop_clip()")? ?? []
+        assert cmds.len() == 3 && plain_frame(cmds, size)?.buffers.tris.len() > 0
+        let missing = draw_with("    v.image(all, 1)")? ?? []
+        assert (try { plain_frame(missing, size)? }) is .Err(.EmptySlot { slot: 1 })
     }
 }
 
