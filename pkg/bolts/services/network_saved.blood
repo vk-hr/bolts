@@ -1,0 +1,205 @@
+/// The connections that NetworkManager has saved, and the settings of hotspots.
+///
+/// They come from `GetSettings`, which leaves out all secrets. Nothing here may ever call `GetSecrets`.
+namespace bolts.services
+
+const WIFI: str = "802-11-wireless"
+const WIFI_SECURITY: str = "802-11-wireless-security"
+
+/// How many we read. Each costs a call.
+const MAX_SAVED_CONNS: u64 = 4096
+/// How many are in the state. It is copied each time something changes.
+const MAX_SHOWN_CONNS: u64 = 256
+/// While very many are read, the state gets them in portions of this size.
+const SAVED_PORTION: u64 = 256
+
+struct SavedConn {
+    uuid: str
+    name: str
+    kind: bolts.NetKind
+    /// When it was last in use, in seconds since 1970.
+    used: u64 = 0
+    /// Of Wi-Fi.
+    ssid: str = ""
+    /// This machine is the access point. Then these are its settings, to change them.
+    hotspot: Option<dbus.Value> = .None
+    /// Joining it takes a password that is hard to break.
+    protected: bool = false
+    /// Nobody wants to see it in a list.
+    hidden: bool = false
+}
+
+struct SavedConns {
+    /// Those that told us their settings, by path.
+    known: Map<str, SavedConn>
+    wanted: Set<str>
+    unasked: Set<str>
+    asked: Set<str>
+    /// The ones used last come first.
+    shown: Vec<bolts.SavedNet> = []
+    /// Networks that can be joined without asking for a password.
+    ssids: Set<str>
+}
+
+fn SavedConns.new() -> SavedConns { SavedConns { known: Map.new(), wanted: [], unasked: [], asked: [], ssids: [] } }
+
+/// Follows exactly these. Returns whether [[SavedConns.shown]] is different now.
+fn SavedConns.keep(mut s: SavedConns, paths: Vec<str>) -> bool {
+    s.wanted = []
+    for p in paths { let _ = s.wanted.insert(p.clone()) }
+    let before = s.known.len()
+    s.known.retain { p, _ => s.wanted.contains(p) }
+    s.unasked.retain { p => s.wanted.contains(p) }
+    for p in paths { if !s.known.contains(p) && !s.asked.contains(p) { let _ = s.unasked.insert(p.clone()) } }
+    s.known.len() != before && s.refresh()
+}
+
+/// Its settings changed.
+fn SavedConns.updated(mut s: SavedConns, path: str) { if s.wanted.contains(path) { let _ = s.unasked.insert(path.clone()) } }
+
+/// At most so many to ask for their settings.
+fn SavedConns.take_unasked(mut s: SavedConns, most: u64) -> Vec<str> {
+    let items = s.unasked.items_view()
+    let out: Vec<str> = [p.clone() for p in items[0..std.num.min(most, items.len())]]
+    for p in out { let _ = s.unasked.shift_remove(p); let _ = s.asked.insert(p.clone()) }
+    out
+}
+
+/// The answer to `GetSettings`, or none. Returns whether [[SavedConns.shown]] is different now.
+fn SavedConns.answered(mut s: SavedConns, path: str, settings: Option<view dbus.Value>) -> bool {
+    let _ = s.asked.remove(path)
+    if settings is .Some(v) && s.wanted.contains(path) && read_saved(v) is .Some(c) { s.known.insert(path.clone(), c) }
+    if !(s.unasked.is_empty() && s.asked.is_empty()) && s.known.len() % SAVED_PORTION != 0 { return false }
+    s.refresh()
+}
+
+priv fn SavedConns.refresh(mut s: SavedConns) -> bool {
+    let ssids: Set<str> = []
+    let order: Vec<(u64, u64)> = []
+    let all = s.known.values_view()
+    for i in 0..all.len() {
+        if all[i].ssid != "" && all[i].hotspot is .None { let _ = ssids.insert(all[i].ssid.clone()) }
+        if !all[i].hidden { order.push((all[i].used, i)) }
+    }
+    order.sort_by { a, b =>
+        if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } }
+        else if all[a.1].name != all[b.1].name { if all[a.1].name < all[b.1].name { .Less } else { .Greater } }
+        else if all[a.1].uuid < all[b.1].uuid { .Less } else if all[a.1].uuid == all[b.1].uuid { .Equal } else { .Greater }
+    }
+    let shown: Vec<bolts.SavedNet> = []
+    for (_, i) in order[0..std.num.min(order.len(), MAX_SHOWN_CONNS)] {
+        shown.push(bolts.SavedNet { uuid: all[i].uuid.clone(), name: all[i].name.clone(), kind: all[i].kind })
+    }
+    let changed = shown != s.shown || ssids.len() != s.ssids.len() || !ssids.is_subset(s.ssids)
+    s.shown = shown
+    s.ssids = ssids
+    changed
+}
+
+/// The path of the one used last for which `is` returns true.
+fn SavedConns.find(s: SavedConns, is: |SavedConn| -> bool) -> Option<str> {
+    let best: Option<u64> = .None
+    let all = s.known.values_view()
+    for i in 0..all.len() {
+        if !is(all[i]) { continue }
+        if best is .Some(b) && all[b].used >= all[i].used { continue }
+        best = .Some(i)
+    }
+    if best is .Some(b) { .Some(s.known.keys_view()[b].clone()) } else { .None }
+}
+
+priv fn read_saved(settings: dbus.Value) -> Option<SavedConn> {
+    let about = settings.get("connection")?
+    let uuid = field(about, "uuid")
+    // It is how actions name it, so half of one is no use.
+    if uuid == "" || uuid.len() > 128 { return .None }
+    let kind = field(about, "type")
+    let c = SavedConn {
+        uuid, name: plain_name(field(about, "id")), kind: net_kind_of(kind), hidden: kind == "loopback"
+        used: if about.get("timestamp") is .Some(t) { t.u64() ?? 0 } else { 0 }
+    }
+    if settings.get(WIFI) is .Some(wifi) {
+        if wifi.get("ssid") is .Some(v) { c.ssid = ssid_text(v) }
+        if field(wifi, "mode") == "ap" { c.hotspot = .Some(settings.clone()) }
+    }
+    if settings.get(WIFI_SECURITY) is .Some(sec) {
+        let how = field(sec, "key-mgmt")
+        c.protected = how == "wpa-psk" || how == "sae"
+    }
+    .Some(c)
+}
+
+priv fn field(d: dbus.Value, name: str) -> str { if d.get(name) is .Some(v) { (v.str() ?? "").to_owned() } else { "" } }
+
+/// The settings of a new hotspot, as `nmcli device wifi hotspot` makes them. There is none without a password.
+fn hotspot_settings(ssid: str, password: str, band: Option<bolts.WifiBand>) -> dbus.Value {
+    let wifi: Vec<(str, dbus.Value)> = [("mode", .Str("ap")), ("ssid", .Bytes(std.bytes.of_str(ssid)))]
+    if band is .Some(b) { wifi.push(("band", .Str(band_name(b)))) }
+    settings_of([
+        ("connection", dbus.dict([("type", .Str(WIFI.clone())), ("id", .Str(ssid.clone())), ("autoconnect", .Bool(false))]))
+        (WIFI.clone(), dbus.dict(wifi))
+        (WIFI_SECURITY.clone(), hotspot_security(password))
+        ("ipv4", dbus.dict([("method", .Str("shared"))]))
+        ("ipv6", dbus.dict([("method", .Str("ignore"))]))
+    ])
+}
+
+/// The saved settings of a hotspot with another password or band. Without a password in them,
+/// NetworkManager keeps the one it has.
+fn changed_hotspot(old: dbus.Value, password: Option<str>, band: Option<bolts.WifiBand>) -> dbus.Value {
+    let out: Vec<(str, dbus.Value)> = []
+    for e in old.entries() ?? [] {
+        let name = (e.key.str() ?? "").to_owned()
+        if name == WIFI_SECURITY && password.is_some() { continue }
+        if name == WIFI && band is .Some(b) {
+            let wifi: Vec<(str, dbus.Value)> = [("band", .Str(band_name(b)))]
+            for f in e.value.entries() ?? [] {
+                let key = (f.key.str() ?? "").to_owned()
+                // A channel belongs to its band.
+                if key != "band" && key != "channel" { wifi.push((key, f.value.inner().to_owned())) }
+            }
+            out.push((name, dbus.dict(wifi)))
+            continue
+        }
+        out.push((name, e.value.clone()))
+    }
+    if password is .Some(p) { out.push((WIFI_SECURITY.clone(), hotspot_security(p))) }
+    settings_of(out)
+}
+
+/// WPA2, which every device can join.
+priv fn hotspot_security(password: str) -> dbus.Value {
+    dbus.dict([("key-mgmt", .Str("wpa-psk")), ("proto", dbus.strs(["rsn"])), ("pairwise", dbus.strs(["ccmp"])), ("group", dbus.strs(["ccmp"])), ("psk", .Str(password.clone()))])
+}
+
+/// An `a{sa{sv}}`, as NetworkManager wants the settings of a connection.
+fn settings_of(move parts: Vec<(str, dbus.Value)>) -> dbus.Value {
+    .Dict { key: "s", value: "a{sv}", entries: [dbus.Entry { key: .Str(name.clone()), value: v.clone() } for (name, v) in parts] }
+}
+
+priv fn band_name(b: bolts.WifiBand) -> str { match b { .Ghz2 => "bg", .Ghz5 => "a" } }
+
+/// What the standard allows: 8 to 63 characters of ASCII. Others would work on some devices only.
+fn is_passphrase(p: str) -> bool {
+    let b: [u8] = p
+    b.len() >= 8 && b.len() <= 63 && !b.any({ c => c < 0x20 || c > 0x7e })
+}
+
+fn ssid_text(v: dbus.Value) -> str {
+    plain_name(if v.bytes() is .Some(b) { std.text.from_utf8_lossy(b) } else { (v.str() ?? "").to_owned() })
+}
+
+/// The name of a network, a connection or an interface, on one line and not very long.
+fn plain_name(raw: str) -> str {
+    let text = plain_line(raw)
+    text[0..text.floor_char_boundary(256)].clone()
+}
+
+fn net_kind_of(kind: str) -> bolts.NetKind {
+    match kind {
+        "802-11-wireless" => .Wifi
+        "802-3-ethernet" => .Ethernet
+        "vpn" | "wireguard" => .Vpn
+        _ => .Other
+    }
+}

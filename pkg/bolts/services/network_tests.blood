@@ -11,6 +11,10 @@ const NM_SAVED_CONN: str = "org.freedesktop.NetworkManager.Settings.Connection"
 const NM_ACTIVE: str = "org.freedesktop.NetworkManager.Connection.Active"
 const NM_DEVICE: str = "org.freedesktop.NetworkManager.Device"
 const NM_WIRELESS: str = "org.freedesktop.NetworkManager.Device.Wireless"
+const NM_WIRED: str = "org.freedesktop.NetworkManager.Device.Wired"
+const NM_VPN: str = "org.freedesktop.NetworkManager.VPN.Connection"
+const NM_IP4: str = "org.freedesktop.NetworkManager.IP4Config"
+const NM_IP6: str = "org.freedesktop.NetworkManager.IP6Config"
 const NM_AP: str = "org.freedesktop.NetworkManager.AccessPoint"
 
 fn empty_state() -> bolts.State {
@@ -50,6 +54,8 @@ struct FakeNm {
     fail_add_and_activate: Option<str> = .None
     /// If true, RequestScan does not reply (to test timeouts).
     hang_scan: bool = false
+    /// The most calls that waited for an answer at once.
+    most_open: u64 = 0
 }
 
 fn FakeNm.new() -> FakeNm fails { dbus.Ended } {
@@ -89,11 +95,16 @@ fn FakeNm.events(mut f: FakeNm) -> Vec<dbus.Event> fails { dbus.Ended, dbus.Inva
     let sent = f.bus.output().view_of().to_vec()
     f.bus.sent(sent.len())
     let at: u64 = 0
+    let open: u64 = 0
     while at < sent.len() {
         let size = dbus.Message.size(sent[at..])? ?? sent.len()
-        if dbus.Message.decode(sent[at..at + size])? is .Some(m) { f.answer(m)? }
+        if dbus.Message.decode(sent[at..at + size])? is .Some(m) {
+            if m.to != BUS { open += 1 }
+            f.answer(m)?
+        }
         at += size
     }
+    f.most_open = std.num.max(f.most_open, open)
     let out: Vec<dbus.Event> = []
     while f.bus.next()? is .Some(e) { out.push(e) }
     out
@@ -111,14 +122,16 @@ priv fn FakeNm.answer(mut f: FakeNm, m: dbus.Message) fails { dbus.Invalid } {
             else { err = .Some(("org.freedesktop.DBus.Error.NameHasNoOwner", "no owner")) }
         }
         "GetAll" => {
-            let found = false
+            let found = std.text.starts_with(m.path, "/many/")
+            if found { body.push(dbus.dict([("Ssid", .Bytes(std.bytes.of_str("Net ${m.path[6..]}"))), ("Strength", .Byte(50))])) }
             for (path, iface, props) in f.objects {
                 if path == m.path && iface == first { body.push(props.clone()); found = true; break }
             }
             if !found { err = .Some(("org.freedesktop.DBus.Error.UnknownObject", "missing ${m.path} $first")) }
         }
         "GetSettings" => {
-            let found = false
+            let found = std.text.starts_with(m.path, "/many/")
+            if found { body.push(saved_settings(m.path[6..], "Net ${m.path[6..]}", WIFI, std.num.parse_u64(m.path[6..]) ?? 0, [("ssid", .Bytes(std.bytes.of_str("Net ${m.path[6..]}")))], .None)) }
             for (path, settings) in f.saved_settings {
                 if path == m.path { body.push(settings.clone()); found = true; break }
             }
@@ -161,15 +174,18 @@ fn run(mut f: FakeNm, mut n: bolts.services.Network, now: u64) -> bool fails { d
     }
 }
 
-fn wifi_settings(ssid: str) -> dbus.Value {
-    dbus.Value.Dict {
-        key: "s", value: "a{sv}"
-        entries: [
-            dbus.Entry { key: .Str("connection"), value: dbus.dict([("type", .Str("802-11-wireless")), ("id", .Str(ssid.clone()))]) }
-            dbus.Entry { key: .Str("802-11-wireless"), value: dbus.dict([("ssid", .Bytes(std.bytes.of_str(ssid)))]) }
-        ]
-    }
+const WIFI: str = "802-11-wireless"
+const HOME: str = "aaaa-home"
+
+/// What `GetSettings` says. `key_mgmt` is there for a network with a password.
+fn saved_settings(uuid: str, id: str, kind: str, used: u64, move wifi: Vec<(str, dbus.Value)>, key_mgmt: Option<str>) -> dbus.Value {
+    let parts: Vec<(str, dbus.Value)> = [("connection", dbus.dict([("type", .Str(kind.clone())), ("id", .Str(id.clone())), ("uuid", .Str(uuid.clone())), ("timestamp", .Uint64(used))]))]
+    if !wifi.is_empty() { parts.push((WIFI.clone(), dbus.dict(move wifi))) }
+    if key_mgmt is .Some(k) { parts.push(("802-11-wireless-security", dbus.dict([("key-mgmt", .Str(k.clone()))]))) }
+    .Dict { key: "s", value: "a{sv}", entries: [dbus.Entry { key: .Str(name.clone()), value: v.clone() } for (name, v) in parts] }
 }
+
+fn wifi_settings(ssid: str) -> dbus.Value { saved_settings(HOME, ssid, WIFI, 0, [("ssid", .Bytes(std.bytes.of_str(ssid)))], .Some("wpa-psk")) }
 
 fn populate_typical(mut f: FakeNm) {
     f.owner = ":1.10"
@@ -184,13 +200,13 @@ fn populate_typical(mut f: FakeNm) {
     ])
     f.saved_settings.push(("/saved/home", wifi_settings("HomeWiFi")))
 
-    f.set_object("/ac/1", NM_ACTIVE, [("Id", .Str("HomeWiFi")), ("Type", .Str("802-11-wireless")), ("State", .Uint32(2)), ("SpecificObject", .Path("/ap/1"))])
+    f.set_object("/ac/1", NM_ACTIVE, [("Id", .Str("HomeWiFi")), ("Type", .Str("802-11-wireless")), ("State", .Uint32(2)), ("SpecificObject", .Path("/ap/1")), ("Devices", paths_val(["/dev/wlan0"]))])
     f.set_object("/ac/2", NM_ACTIVE, [("Id", .Str("Wired 1")), ("Type", .Str("802-3-ethernet")), ("State", .Uint32(2))])
     f.set_object("/ac/3", NM_ACTIVE, [("Id", .Str("Work VPN")), ("Type", .Str("wireguard")), ("Vpn", .Bool(true)), ("State", .Uint32(2))])
     f.set_object("/ac/4", NM_ACTIVE, [("Id", .Str("Dead")), ("Type", .Str("bridge")), ("State", .Uint32(4))])
 
     f.set_object("/dev/eth0", NM_DEVICE, [("DeviceType", .Uint32(1))])
-    f.set_object("/dev/wlan0", NM_DEVICE, [("DeviceType", .Uint32(2))])
+    f.set_object("/dev/wlan0", NM_DEVICE, [("DeviceType", .Uint32(2)), ("Interface", .Str("wlan0"))])
     f.set_object("/dev/wlan0", NM_WIRELESS, [
         ("AccessPoints", paths_val(["/ap/1", "/ap/2", "/ap/3", "/ap/4"]))
         ("ActiveAccessPoint", .Path("/ap/1"))
@@ -215,7 +231,7 @@ test "tracks enabled flags, active connections, and deduplicates Wi-Fi APs by SS
     let st = shown(n)
     assert st.enabled && st.wifi_enabled && !st.scanning && st.prompt is .None
     assert st.active == [
-        bolts.ActiveNet { id: "/ac/1", name: "HomeWiFi", kind: .Wifi, strength: .Some(60) }
+        bolts.ActiveNet { id: "/ac/1", name: "HomeWiFi", kind: .Wifi, strength: .Some(60), device: "wlan0" }
         bolts.ActiveNet { id: "/ac/2", name: "Wired 1", kind: .Ethernet, strength: .None }
         bolts.ActiveNet { id: "/ac/3", name: "Work VPN", kind: .Vpn, strength: .None }
     ]
@@ -345,7 +361,7 @@ test "untrusted and malformed D-Bus values are sanitized and bounded" {
     assert !st.enabled && st.wifi_enabled
     assert st.active == [bolts.ActiveNet { id: "/ac/other", name: "My Weird Net", kind: .Other, strength: .None }]
     assert st.wifi.len() == 1
-    assert st.wifi[0].ssid.len() == 1024
+    assert st.wifi[0].ssid.len() == 256
     assert st.wifi[0].strength == 100
     assert !st.wifi[0].secured
 }
@@ -370,6 +386,215 @@ test "missing NetworkManager leaves state empty and recovers on appearance and r
     f.own(":1.11")?
     assert run(mut f, mut n, 300)?
     assert shown(n).enabled && shown(n).wifi.len() == 3
+}
+
+test "cables, addresses, frequencies and what a VPN says" {
+    let f = FakeNm.new()?
+    populate_typical(mut f)
+    f.set_object(NM_PATH, NM, [
+        ("NetworkingEnabled", .Bool(true)), ("Devices", paths_val(["/dev/eth0", "/dev/eth1", "/dev/wlan0"]))
+        ("ActiveConnections", paths_val(["/ac/lo", "/ac/1", "/ac/2", "/ac/vpn"]))
+    ])
+    f.set_object("/ac/lo", NM_ACTIVE, [("Id", .Str("lo")), ("Type", .Str("loopback")), ("State", .Uint32(2))])
+    f.set_object("/dev/eth0", NM_DEVICE, [("DeviceType", .Uint32(1)), ("Interface", .Str("enp3s0"))])
+    f.set_object("/dev/eth0", NM_WIRED, [("Carrier", .Bool(true)), ("Speed", .Uint32(2500))])
+    f.set_object("/dev/eth1", NM_DEVICE, [("DeviceType", .Uint32(1)), ("Interface", .Str("enp4s0"))])
+    f.set_object("/dev/eth1", NM_WIRED, [("Carrier", .Bool(false)), ("Speed", .Uint32(1000))])
+    f.set_object("/ac/2", NM_ACTIVE, [
+        ("Id", .Str("Wired 1")), ("Uuid", .Str("bbbb-wired")), ("Type", .Str("802-3-ethernet")), ("State", .Uint32(2)), ("Devices", paths_val(["/dev/eth0"]))
+        ("Ip4Config", .Path("/ip4/1")), ("Ip6Config", .Path("/ip6/1"))
+    ])
+    f.set_object("/ip4/1", NM_IP4, [("AddressData", address_data(["192.168.1.7", "10.0.0.1"])), ("Gateway", .Str("192.168.1.1"))])
+    f.set_object("/ip6/1", NM_IP6, [("AddressData", address_data(["fe80::1", "2001:db8::7"])), ("Gateway", .Str("fe80::ff"))])
+    // The plugin's VPN names the device below it.
+    f.set_object("/ac/vpn", NM_ACTIVE, [("Id", .Str("Work")), ("Type", .Str("vpn")), ("Vpn", .Bool(true)), ("State", .Uint32(2)), ("Devices", paths_val(["/dev/eth0"])), ("Ip4Config", .Path("/"))])
+    f.set_object("/ac/vpn", NM_VPN, [("Banner", .Str("Welcome.\n\u{1b}Be nice.\n"))])
+    f.set_object("/ap/1", NM_AP, [("Ssid", .Bytes(std.bytes.of_str("HomeWiFi"))), ("Strength", .Byte(60)), ("Frequency", .Uint32(5180))])
+    let n = bolts.services.Network.new(mut f.bus)?
+    assert run(mut f, mut n, 0)?
+    let st = shown(n)
+    assert st.wired == [
+        bolts.WiredDevice { device: "enp3s0", carrier: true, speed_mbps: .Some(2500) }
+        bolts.WiredDevice { device: "enp4s0" }
+    ]
+    assert st.active == [
+        bolts.ActiveNet { id: "/ac/1", name: "HomeWiFi", kind: .Wifi, strength: .Some(60), device: "wlan0", frequency: .Some(5180) }
+        bolts.ActiveNet {
+            id: "/ac/2", name: "Wired 1", kind: .Ethernet, uuid: "bbbb-wired", device: "enp3s0", speed_mbps: .Some(2500)
+            ipv4: .Some("192.168.1.7"), ipv6: .Some("2001:db8::7"), gateway: .Some("192.168.1.1")
+        }
+        bolts.ActiveNet { id: "/ac/vpn", name: "Work", kind: .Vpn, vpn_banner: .Some("Welcome.\nBe nice.") }
+    ]
+
+    // The cable is pulled, and another address comes.
+    f.prop_changed("/dev/eth0", NM_WIRED, [("Carrier", .Bool(false))])?
+    f.set_object("/ip4/2", NM_IP4, [("AddressData", address_data(["no address", "172.16.0.9"])), ("Gateway", .Str("<b>"))])
+    f.prop_changed("/ac/2", NM_ACTIVE, [("Ip4Config", .Path("/ip4/2")), ("Ip6Config", .Path("/"))])?
+    assert run(mut f, mut n, 0)?
+    let st = shown(n)
+    assert st.wired[0] == bolts.WiredDevice { device: "enp3s0" }
+    assert st.active[1].ipv4 == .Some("172.16.0.9") && st.active[1].ipv6 is .None && st.active[1].gateway is .None
+}
+
+/// An `aa{sv}` as in `AddressData`.
+fn address_data(texts: [str]) -> dbus.Value {
+    .Array { of: "a{sv}", items: [dbus.dict([("address", .Str(t.clone())), ("prefix", .Uint32(24))]) for t in texts] }
+}
+
+/// The names of the calls since the last look.
+fn FakeNm.called(mut f: FakeNm) -> Vec<str> {
+    let out: Vec<str> = [if c.path == NM_PATH { c.member.clone() } else { "${c.member} ${c.path}" } for c in f.calls]
+    f.calls.clear()
+    out
+}
+
+test "saved connections are listed, started and forgotten" {
+    let f = FakeNm.new()?
+    populate_typical(mut f)
+    f.set_object(NM_SETTINGS_PATH, NM_SETTINGS, [("Connections", paths_val(["/saved/home", "/saved/vpn", "/saved/lo", "/saved/odd", "/saved/gone"]))])
+    f.saved_settings.push(("/saved/vpn", saved_settings("cccc-vpn", "Work\nVPN", "vpn", 1700, [], .None)))
+    f.saved_settings.push(("/saved/lo", saved_settings("dddd-lo", "lo", "loopback", 1800, [], .None)))
+    f.saved_settings.push(("/saved/odd", .Uint32(7)))
+    let n = bolts.services.Network.new(mut f.bus)?
+    assert run(mut f, mut n, 0)?
+    assert shown(n).saved == [bolts.SavedNet { uuid: "cccc-vpn", name: "Work VPN", kind: .Vpn }, bolts.SavedNet { uuid: HOME, name: "HomeWiFi", kind: .Wifi }]
+    assert n.wake_at() is .None
+
+    for uuid in ["cccc-vpn", "eeee-unknown", ""] { let _ = n.act(mut f.bus, .ConnectSaved { uuid: uuid.clone() }, 0) }
+    let _ = run(mut f, mut n, 0)?
+    assert f.calls[0].body == [.Path("/saved/vpn"), .Path("/"), .Path("/")]
+    assert f.called() == ["ActivateConnection"]
+    for uuid in ["cccc-vpn", "eeee-unknown", ""] { let _ = n.act(mut f.bus, .ForgetSaved { uuid: uuid.clone() }, 0) }
+    let _ = run(mut f, mut n, 0)?
+    assert f.called() == ["Delete /saved/vpn"]
+    f.prop_changed(NM_SETTINGS_PATH, NM_SETTINGS, [("Connections", paths_val(["/saved/home"]))])?
+    assert run(mut f, mut n, 0)? && shown(n).saved.len() == 1
+
+    // It gets another name.
+    f.saved_settings = [("/saved/home", saved_settings(HOME, "My home", WIFI, 0, [("ssid", .Bytes(std.bytes.of_str("HomeWiFi")))], .None))]
+    f.bus.feed(dbus.Message { kind: .Signal, serial: 1, sender: f.owner.clone(), path: "/saved/home", interface: NM_SAVED_CONN.clone(), member: "Updated" }.encode(.Little)?.view_of())
+    assert run(mut f, mut n, 0)? && shown(n).saved[0].name == "My home"
+    assert f.called() == []
+}
+
+test "a hotspot always has a password" {
+    let f = FakeNm.new()?
+    populate_typical(mut f)
+    // Two radios: the first one is in use.
+    let can: u32 = 0x20 | 0x40 | 0x100 | 0x200
+    f.set_object(NM_PATH, NM, [("Devices", paths_val(["/dev/wlan0", "/dev/wlan1", "/dev/wlan2"])), ("ActiveConnections", paths_val(["/ac/1"]))])
+    f.set_object("/dev/wlan0", NM_DEVICE, [("DeviceType", .Uint32(2)), ("ActiveConnection", .Path("/ac/1"))])
+    f.set_object("/dev/wlan0", NM_WIRELESS, [("WirelessCapabilities", .Uint32(can | 0x400))])
+    f.set_object("/dev/wlan1", NM_DEVICE, [("DeviceType", .Uint32(2)), ("ActiveConnection", .Path("/"))])
+    f.set_object("/dev/wlan1", NM_WIRELESS, [("WirelessCapabilities", .Uint32(can))])
+    // This one can only do WEP, which protects nothing.
+    f.set_object("/dev/wlan2", NM_DEVICE, [("DeviceType", .Uint32(2)), ("ActiveConnection", .Path("/"))])
+    f.set_object("/dev/wlan2", NM_WIRELESS, [("WirelessCapabilities", .Uint32(0x47))])
+    f.set_object(NM_SETTINGS_PATH, NM_SETTINGS, [("Connections", paths_val(["/saved/mine", "/saved/open", "/saved/wep", "/saved/client"]))])
+    f.saved_settings = [
+        ("/saved/mine", saved_settings("mine", "Mine", WIFI, 1, access_point("Mine"), .Some("wpa-psk")))
+        ("/saved/open", saved_settings("open", "Open", WIFI, 1, access_point("Open"), .None))
+        ("/saved/wep", saved_settings("wep", "Wep", WIFI, 1, access_point("Wep"), .Some("none")))
+        ("/saved/client", saved_settings("client", "Client", WIFI, 1, [("ssid", .Bytes(std.bytes.of_str("Client")))], .Some("wpa-psk")))
+    ]
+    let n = bolts.services.Network.new(mut f.bus)?
+    let _ = run(mut f, mut n, 0)?
+
+    let long = std.text.repeat("x", 64)
+    let refused: Vec<(str, Option<str>)> = [
+        ("New", .None), ("Open", .None), ("Wep", .None), ("Client", .None), ("", .Some("long enough")), (std.text.repeat("s", 33), .Some("long enough"))
+        ("New", .Some("")), ("New", .Some("seven77")), ("New", .Some(long)), ("New", .Some("line\nbreak")), ("Open", .Some("short"))
+    ]
+    for (ssid, password) in refused {
+        for band in [Option<bolts.WifiBand>.None, .Some(.Ghz2)] { let _ = n.act(mut f.bus, .StartHotspot { ssid: ssid.clone(), password: password.clone(), band }, 0) }
+    }
+    // Nor by another way.
+    for uuid in ["open", "wep"] { let _ = n.act(mut f.bus, .ConnectSaved { uuid: uuid.clone() }, 0) }
+    let _ = run(mut f, mut n, 0)?
+    assert f.called() == []
+
+    // A new one.
+    let _ = n.act(mut f.bus, .StartHotspot { ssid: "New", password: .Some("correct horse"), band: .Some(.Ghz5) }, 0)
+    assert !std.json.encode(shown(n)).contains("correct horse")
+    let _ = run(mut f, mut n, 0)?
+    let made = f.calls[0].body[0].clone()
+    // Only this radio has the band.
+    assert f.calls[0].body[1..] == [.Path("/dev/wlan0"), .Path("/")] && f.called() == ["AddAndActivateConnection"]
+    let wifi = made.get(WIFI) ?? { fail std.NotFound {} }
+    assert wifi.get("mode") is .Some(v) && v.str() == .Some("ap")
+    assert wifi.get("band") is .Some(v) && v.str() == .Some("a")
+    let security = made.get("802-11-wireless-security") ?? { fail std.NotFound {} }
+    assert security.get("key-mgmt") is .Some(v) && v.str() == .Some("wpa-psk")
+    assert security.get("psk") is .Some(v) && v.str() == .Some("correct horse")
+    assert made.get("ipv4") is .Some(ip) && ip.get("method") is .Some(v) && v.str() == .Some("shared")
+
+    // The saved one, with its own password.
+    let _ = n.act(mut f.bus, .StartHotspot { ssid: "Mine" }, 0)
+    let _ = run(mut f, mut n, 0)?
+    assert f.calls[0].body == [.Path("/saved/mine"), .Path("/dev/wlan1"), .Path("/")] && f.called() == ["ActivateConnection"]
+    // On another band, without touching the password.
+    let _ = n.act(mut f.bus, .StartHotspot { ssid: "Mine", band: .Some(.Ghz2) }, 0)
+    let _ = run(mut f, mut n, 0)?
+    let changed = f.calls[0].body[0].clone()
+    assert f.called() == ["Update2 /saved/mine", "ActivateConnection"]
+    assert changed.get(WIFI) is .Some(w) && w.get("band") is .Some(b) && b.str() == .Some("bg") && w.get("channel") is .None && w.get("mode") is .Some(_)
+    assert changed.get("802-11-wireless-security") is .Some(sec) && sec.get("psk") is .None
+    // An open one gets a password before it starts.
+    let _ = n.act(mut f.bus, .StartHotspot { ssid: "Open", password: .Some("correct horse") }, 0)
+    let _ = run(mut f, mut n, 0)?
+    assert f.calls[0].body[0].get("802-11-wireless-security") is .Some(sec) && sec.get("psk") is .Some(p) && p.str() == .Some("correct horse")
+    assert f.called() == ["Update2 /saved/open", "ActivateConnection"]
+
+    // While it runs, it isn't a network to join.
+    f.set_object("/ac/hot", NM_ACTIVE, [("Id", .Str("Mine")), ("Uuid", .Str("mine")), ("Type", .Str(WIFI.clone())), ("State", .Uint32(2)), ("Devices", paths_val(["/dev/wlan1"])), ("SpecificObject", .Path("/ap/own"))])
+    f.set_object("/ap/own", NM_AP, [("Ssid", .Bytes(std.bytes.of_str("Mine"))), ("Frequency", .Uint32(2437))])
+    f.prop_changed("/dev/wlan1", NM_WIRELESS, [("Mode", .Uint32(3)), ("ActiveAccessPoint", .Path("/ap/own")), ("AccessPoints", paths_val(["/ap/own", "/ap/3"]))])?
+    f.prop_changed(NM_PATH, NM, [("ActiveConnections", paths_val(["/ac/1", "/ac/hot"]))])?
+    assert run(mut f, mut n, 0)?
+    let st = shown(n)
+    assert st.active[1].hotspot && st.active[1].frequency == .Some(2437) && st.active[1].strength is .None && !st.active[0].hotspot
+    assert [w.ssid.clone() for w in st.wifi] == ["Cafe5G"]
+    let _ = n.act(mut f.bus, .StopHotspot, 0)
+    let _ = run(mut f, mut n, 0)?
+    assert f.calls[0].body == [.Path("/ac/hot")] && f.called() == ["DeactivateConnection"]
+}
+
+fn access_point(ssid: str) -> Vec<(str, dbus.Value)> { [("mode", .Str("ap")), ("channel", .Uint32(44)), ("ssid", .Bytes(std.bytes.of_str(ssid)))] }
+
+test "thousands of saved networks and access points stay within limits" {
+    let f = FakeNm.new()?
+    f.owner = ":1.10"
+    let many: Vec<str> = ["/many/$i" for i in 0..5000u64]
+    f.set_object(NM_PATH, NM, [("Devices", paths_val(["/dev/w"]))])
+    f.set_object("/dev/w", NM_DEVICE, [("DeviceType", .Uint32(2))])
+    f.set_object("/dev/w", NM_WIRELESS, [("AccessPoints", paths_val(many)), ("ActiveAccessPoint", .Path("/many/4999"))])
+    f.set_object(NM_SETTINGS_PATH, NM_SETTINGS, [("Connections", paths_val(many))])
+    let n = bolts.services.Network.new(mut f.bus)?
+    assert run(mut f, mut n, 0)?
+    let st = shown(n)
+    // The one in use is among them.
+    assert st.wifi.len() == 128 && st.wifi[0].connected && st.wifi[0].ssid == "Net 4999"
+    // Saved, though it isn't in the list.
+    assert st.wifi[1].saved && st.saved.len() == 256 && st.saved[0].name == "Net 4095" && !st.saved.any({ s => s.name == st.wifi[1].ssid })
+    // The bus would refuse more than 128.
+    assert f.most_open <= 50
+}
+
+test "objects that never answer don't block the others for good" {
+    let f = FakeNm.new()?
+    populate_typical(mut f)
+    let n = bolts.services.Network.new(mut f.bus)?
+    // Everything up to the first calls about objects, which get lost.
+    for _ in 0..2 { for e in f.events()? { let _ = n.handle(mut f.bus, e, 0) } }
+    f.bus.sent(f.bus.output().len())
+    assert n.wake_at() == .Some(5_000_000_000)
+    let _ = n.wake(mut f.bus, 5_000_000_000)
+    assert n.wake_at() is .None
+    f.prop_changed(NM_PATH, NM, [("Devices", paths_val(["/dev/wlan0", "/dev/late"]))])?
+    f.set_object("/dev/late", NM_DEVICE, [("DeviceType", .Uint32(1)), ("Interface", .Str("late"))])
+    f.set_object("/dev/late", NM_WIRED, [("Carrier", .Bool(true))])
+    assert run(mut f, mut n, 6_000_000_000)?
+    assert shown(n).wired == [bolts.WiredDevice { device: "late", carrier: true }]
 }
 
 // --- Private dbus-daemon integration test ---

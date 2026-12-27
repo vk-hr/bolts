@@ -11,7 +11,7 @@ const USAGE: str = "usage: bolts COMMAND [--config DIR]
   check   builds the config once and prints what is wrong with it
   init    writes an example config, unless there is one
   lock    locks the session with the standalone ext_session_lock_v1 screen
-  ctl     sends a control action to the running shell (volume, mute, brightness, toggle, inhibit, lock, emit, action)
+  ctl     sends a control action to the running shell (volume, mute, brightness, toggle, inhibit, dnd, lock, emit, action)
 
 The config is in $$XDG_CONFIG_HOME/bolts unless you name another folder."
 
@@ -22,6 +22,7 @@ const CTL_USAGE: str = "usage: bolts ctl SUBCOMMAND
   brightness [+|-]N%  set or step screen brightness (0..100%)
   toggle ID           toggle an overlay by id (e.g. launcher)
   inhibit [on|off|toggle]  inhibit compositor idle timers (default: toggle)
+  dnd [on|off|toggle]  do not disturb: notifications without toasts (default: toggle)
   lock                lock the session (starts bolts lock)
   emit TARGET [PAYLOAD]  send a custom IPC event to the running config
   action JSON         send a raw JSON bolts.Action"
@@ -99,6 +100,12 @@ fn parse_ctl(args: [str]) -> CtlParse {
             } else {
                 .Error("inhibit expects optional on, off, or toggle")
             }
+        }
+        "dnd" => match if args.len() == 1 { "toggle" } else if args.len() == 2 { args[1].clone() } else { "" } {
+            "toggle" => .Action(.ToggleDnd)
+            "on" => .Action(.SetDnd { enabled: true })
+            "off" => .Action(.SetDnd { enabled: false })
+            _ => .Error("dnd expects optional on, off, or toggle")
         }
         "lock" => {
             if args.len() != 1 { return .Error("lock takes no arguments") }
