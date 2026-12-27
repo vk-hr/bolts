@@ -40,11 +40,13 @@ flowchart LR
     wl["Wayland Compositor"] -->|pointer, keyboard, IME, clipboard, idle| loop
     gfx -->|layer-shell / xdg-popup| wl
 
-    subgraph lock["Standalone Lock Process (bolts lock — no config code)"]
+    subgraph lock["Standalone Lock Process (bolts lock, never loads the bar)"]
         direction TB
-        lockmain["bolts.lock (reads settings.toml only)"]
+        lockmain["bolts.lock (settings.toml, and lock/lock.blood if there is one)"]
+        pictures["bolts-pictures helper: one child per picture, with seccomp"]
         pam["PAM Worker Thread (explicit_bzero)"]
         lockmain <-->|"auth request / pipe fd"| pam
+        lockmain <-->|"paths / pixels in shared memory"| pictures
     end
 
     loop -.->|"spawn on Lock / idle / sleep / lid"| lockmain
@@ -124,8 +126,9 @@ flowchart LR
 
 ## Lock screen
 
-The lock screen is a separate program that uses `ext_session_lock_v1`. It reads `settings.toml` for colors and fonts, and loads no config code.
+The lock screen is a separate program that uses `ext_session_lock_v1`. It reads `settings.toml` and never loads the bar. A [lock screen of your own](config.md#custom-lock-screen-locklockblood) in `lock/lock.blood` is the only code of yours that it runs. That code gets facts to draw, never the password or a way to unlock, and the built-in screen takes over if it crashes, hangs or draws something wrong.
 
+- Battery and players come from D-Bus straight into the lock process, with limits. A helper without any secret decodes pictures, one child each. See [security](specs/security.md).
 - Under the protocol, the session stays locked if the lock client dies. Running it via [`bolts-lock.service`](systemd/bolts-lock.service) lets systemd restart it cleanly if needed.
 - It runs in its own systemd unit (or detached process), so restarting the supervisor or shell never stops it.
 - Only a PAM success for the current lock unlocks it. No action or `bolts ctl` command can.
