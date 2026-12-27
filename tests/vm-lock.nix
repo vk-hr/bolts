@@ -2,8 +2,10 @@
 # `ext_session_lock_v1` invariants, dynamic outputs, `bolts ctl lock` / `inhibit`,
 # `polkitd` agent registration, and `systemd-logind` session lock / sleep inhibitor.
 # Session 3 covers the optional custom `lock/lock.blood` screen and its automatic fail-safe fallback.
+# Session 4 is in vm-lock-custom.nix, for a virtual machine of its own. Nix runs both at the same time.
 { pkgs, bolts, nixosModule }:
-pkgs.testers.runNixOSTest {
+let
+sessions = pkgs.testers.runNixOSTest {
   name = "bolts-lock";
 
   nodes.machine = { pkgs, ... }: {
@@ -134,7 +136,7 @@ pkgs.testers.runNixOSTest {
     )
     as_alice(f"{env1} wtype -s 50 'wrong-password' -k Return")
     time.sleep(1.5)
-    machine.succeed("pgrep -u alice -f 'bolts lock'")
+    machine.succeed("pgrep -u alice -x bolts")
     assert green_pct(rt1, wd1, sock1, "HEADLESS-1") < 0.1, "Desktop leaked after wrong password!"
 
     # 2. Monitor added while locked: create HEADLESS-2 and verify it is also locked (never shows #00ff00).
@@ -375,7 +377,7 @@ pkgs.testers.runNixOSTest {
     assert green_pct(rt3, wd3, sock3, "HEADLESS-1") < 0.1, "Desktop leaked behind the custom lock!"
     as_alice(f"{env3} wtype -s 50 'wrong-password' -k Return")
     time.sleep(1.5)
-    machine.succeed("pgrep -u alice -f 'bolts lock'")
+    machine.succeed("pgrep -u alice -x bolts")
     assert green_pct(rt3, wd3, sock3, "HEADLESS-1") < 0.1, "Desktop leaked after wrong password on custom lock!"
     assert color_pct("HEADLESS-1", "#0000ff") > 80.0, "Custom lock vanished after a wrong password"
     as_alice(f"{env3} swaymsg create_output")
@@ -412,7 +414,7 @@ pkgs.testers.runNixOSTest {
         on_fail=lambda: lock_log("lock3b"),
     )
     time.sleep(0.5)
-    machine.succeed("pgrep -u alice -f 'bolts lock'")
+    machine.succeed("pgrep -u alice -x bolts")
     assert green_pct(rt3, wd3, sock3, "HEADLESS-1") < 0.1, "Desktop leaked after the custom lock crashed!"
     assert green_pct(rt3, wd3, sock3, "HEADLESS-2") < 0.1, "HEADLESS-2 leaked after the custom lock crashed!"
     assert color_pct("HEADLESS-1", "#0000ff") < 1.0, "Built-in lock screen did not replace the crashed custom one"
@@ -439,10 +441,15 @@ pkgs.testers.runNixOSTest {
     )
     assert "500 ms" in lock_log("lock3c"), f"Expected a watchdog diagnostic:\n{lock_log('lock3c')}"
     time.sleep(0.5)
-    machine.succeed("pgrep -u alice -f 'bolts lock'")
+    machine.succeed("pgrep -u alice -x bolts")
     assert green_pct(rt3, wd3, sock3, "HEADLESS-1") < 0.1, "Desktop leaked after the custom lock hung!"
     assert green_pct(rt3, wd3, sock3, "HEADLESS-2") < 0.1, "HEADLESS-2 leaked after the custom lock hung!"
     assert color_pct("HEADLESS-1", "#0000ff") < 1.0, "Built-in lock screen did not replace the hung custom one"
     finish_unlock("lock3c")
   '';
+};
+in
+pkgs.linkFarm "bolts-lock-tests" {
+  inherit sessions;
+  custom = import ./vm-lock-custom.nix { inherit pkgs bolts nixosModule; };
 }

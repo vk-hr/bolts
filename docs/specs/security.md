@@ -13,17 +13,41 @@ Standalone library wrapping `libpam` ([decision 8](../decisions/0008-pam.md)). N
 
 ## Lock screen (`pkg/bolts/lock`, `bolts lock`)
 
-Separate process. **Never depends on `bolts.host`, `bolts.library`, or user config code.**
+Separate process. **Never depends on `bolts.host`, `bolts.library`, `bolts.services`, or the user's bar.** The one code of the user that it may run is `lock/lock.blood`, see [below](#custom-lock-screen).
 
-- Reads only `settings.toml` (`[theme]` and `[lock]`: `background`, `pam_service`).
+- Reads only `settings.toml` (`[theme]` and `[lock]`), and the files that `[lock]` names.
 - Refuses to lock (exits non-zero without calling `ext_session_lock_manager_v1.lock`) if `pam.service_exists(pam_service)` is false.
-- Binds `ext_session_lock_manager_v1`, `wl_compositor`, `wl_output`, `wl_seat` (`wl_keyboard`), `wp_fractional_scale_v1`, `wp_viewporter`.
+- Binds `ext_session_lock_manager_v1`, `wl_compositor`, `wl_output`, `wl_seat` (`wl_keyboard`, `wl_pointer`), `wp_cursor_shape_manager_v1`, `wp_fractional_scale_v1`, `wp_viewporter`.
 - Creates an `ext_session_lock_surface_v1` for every existing monitor AND every monitor added while locked; cleans up when a monitor leaves.
-- Draws immediately on every surface `configure` so the compositor confirms `locked`.
+- Draws on every surface `configure` so the compositor confirms `locked`. After that it draws again only when the compositor asks for a frame, so that a monitor that is off can't hold up typing.
 - Only a PAM `Ok` result for the current lock session calls `lock.unlock_and_destroy()`. No `bolts.Action`, no `bolts ctl` command, and no signal can unlock it.
 - Killing `bolts lock`, `bolts run`, or the shell while locked leaves the compositor locked (`ext_session_lock_v1` invariant: desktop is never revealed).
 - Password buffer in `bolts.lock` is wiped with `explicit_bzero` after every submit, on Escape/Ctrl+U, and on exit.
-- Ignores Enter while a PAM check is in flight and shows `"Wrong password"` on failure.
+- Other programs of the user can't read its memory or files, and it leaves no core dump (`PR_SET_DUMPABLE` is 0, from before the password can be typed).
+- Ignores Enter while a PAM check is in flight and shows `"Wrong password"` on failure. Shows Caps Lock, and the keyboard's layout if there are several.
+
+### Battery, players and pictures
+
+They come from outside, so nothing about them may hold up or decide anything. Each round of the main loop does PAM, then drawing, then Wayland's events, and these last. Nothing connects to a bus or opens a picture before the screen is locked and drawn.
+
+| Process | Has | Reads from others |
+|---|---|---|
+| `bolts lock` | The password, PAM, Wayland, the GPU, both buses, the custom lock | Messages of UPower and of media players, sizes and pixels from the helper, commands of the custom lock |
+| `bolts-pictures`, the helper | No secrets: it is forked before there are any | The lock's requests |
+| One child of it for each picture | The file, and memory. seccomp takes everything else away | The picture: PNG or JPEG |
+| `blood`, only while it compiles a changed `lock.blood` | What the user has | `lock.blood` |
+
+- Buses (`bus.blood`, `follow.blood`): connecting, reading and writing never block, and there is a limit for messages in one round. A bus that misbehaves is dropped, and tried again later. Values that don't have the right type count as missing, and text is cut and cleaned.
+- Pictures (`loader.c`): a file has to be a regular one of a limited size. Its child has a limit for memory (320 MiB and the file's size) and time (1 s for covers, 3 s for pictures of the user, 10 s for the wallpaper). The lock checks the size of what it gets, and never opens or decodes a picture itself.
+- Clicks and media keys can cause only `Context.media`: `PlayPause`, `Next` or `Previous` of a player that is shown, at most 10 in 5 seconds. `media_controls = false` switches that off.
+
+### Custom lock screen
+
+`lock/lock.blood` is a library in the process of the lock screen. It is the user's own code, and is protected against mistakes, not against malice.
+
+- It gets a `LockState` as text, and returns commands and media zones as text (`kit.blood`). A password, PAM or a way to unlock isn't in there.
+- Each call has 500 ms, a stack of its own for signals, and ends on a crash or trap (`guard.c`).
+- Its answer is checked as a whole: numbers, counts, sizes, clips, that each slot has a picture on this monitor, and that each zone names a player that is shown. One mistake, and the built-in screen is there until it is unlocked. Nothing that was typed is lost.
 
 ## Polkit agent (`bolts.services.Polkit`)
 
@@ -45,6 +69,7 @@ Off unless `services.polkit_agent = true` in `settings.toml`.
 ## Done when
 
 - [x] Virtual machine tests ([`tests/vm-lock.nix`](../../tests/vm-lock.nix)) cover wrong password, right password, crash while locked, monitor added while locked, `logind` sleep delay inhibitor, `loginctl lock-session`, `--ready-fd`, and `polkitd` agent registration
+- [x] [`tests/vm-lock-custom.nix`](../../tests/vm-lock-custom.nix) covers a custom lock with battery, a player and pictures, clicks and media keys, every kind of broken frame while typing, and a frozen or dead bus, player and helper while locking, typing and unlocking
 - [x] Killing any Bolts process while locked never shows the desktop
 - [x] A dedicated security review has audited only Milestone 4's code (all 14 findings fixed)
 - [ ] Tested in a nested session before a real one
