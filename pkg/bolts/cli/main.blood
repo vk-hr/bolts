@@ -179,7 +179,7 @@ priv fn parse_percent_arg(raw: str, max: u32) -> PercentArg {
 }
 
 pub fn main() -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Unix
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Unix
 } {
     // Libraries are called by address.
     provide { std.Unsafe } {
@@ -193,7 +193,7 @@ pub fn main() -> u8 needs {
 priv fn start() -> u8 needs {
     bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.lock.Native, bolts.greeter.Native, bolts.gfx.Native
     bolts.windows.Native, pam.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Unix
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Unix
 } {
     let args = std.os.args()
     if args == ["--help"] || args == ["help"] { std.sys.Stdio.eprintln(USAGE); return 0 }
@@ -286,15 +286,13 @@ priv fn root() -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoE
     std.path.join(std.path.parent(bin) ?? "/", "share/bolts")
 }
 
-priv fn options(config: str, name: str, cache: str, root: str) -> bolts.supervisor.Options needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn options(config: str, cache: str, root: str) -> bolts.supervisor.Options needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let own = std.path.join(root, "blood")
     let compiler = if std.sys.Fs.exists(own)? { own } else { "blood" }
-    let shell: Vec<str> = [std.sys.Process.self_path()?, "shell", "--config", config.clone()]
-    if name != "" { shell.push("--name"); shell.push(name.clone()) }
     bolts.supervisor.Options {
         config: config.clone(), cache: cache.clone()
         build: [compiler, "build", "--dev", "--emit", "cdylib", bolts.glue.ENTRY.clone()]
-        shell
+        shell: [std.sys.Process.self_path()?, "shell", "--config", config.clone()]
     }
 }
 
@@ -312,7 +310,9 @@ priv fn run(config: str, name: str) -> u8 needs {
     if path.len() >= std.os.UNIX_PATH_MAX { return failed("$path is too long for a socket. Use a shorter name.") }
     let from = root()?
     let cache = cache(name)?
-    bolts.supervisor.run(options(config, name, cache, from)?, Sources.read(from)?) catch {
+    let options = options(config, cache, from)?
+    if name != "" { options.shell.push("--name"); options.shell.push(name.clone()) }
+    bolts.supervisor.run(options, Sources.read(from)?) catch {
         std.sys.IoError { kind: .WouldBlock, .. } => return failed(if name == "" { "a shell without a name is already running. `--name NAME` starts one beside it." } else { "a shell called $name is already running" })
         e => fail e
     }
@@ -325,7 +325,7 @@ priv fn check(config: str, name: str) -> u8 needs {
 } fails { std.sys.IoError } {
     let from = root()?
     // A folder of its own, because `run` may be using the other one.
-    let options = options(config, name, std.path.join(cache(name)?, "check"), from)?
+    let options = options(config, std.path.join(cache(name)?, "check"), from)?
     let problems = bolts.host.check_settings(config)
     if bolts.supervisor.check(options, Sources.read(from)?)? is .Some(output) { problems.push(output) }
     if problems.is_empty() { std.sys.Stdio.eprintln("The config is fine."); return 0 }

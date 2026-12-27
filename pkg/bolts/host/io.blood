@@ -149,7 +149,7 @@ fn IoRuntime.flush(mut rt: IoRuntime) needs { Native } {
         if !open || (rt.children[i].stdin_ends && rt.children[i].stdin.is_empty()) { rt.children[i].drop_stdin() }
     }
     // A socket that is gone says so when it is read, after its last lines.
-    for i in 0..rt.sockets.len() { let _ = rt.sockets[i].out.flush(rt.sockets[i].fd, true) }
+    for s in mut rt.sockets { let _ = s.out.flush(s.fd, true) }
     for i in 0..rt.listeners.len() {
         for k in 0..rt.listeners[i].clients.len() { let _ = rt.listeners[i].clients[k].out.flush(rt.listeners[i].clients[k].fd, true) }
     }

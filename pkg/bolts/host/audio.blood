@@ -232,7 +232,7 @@ priv fn clamp_audio_step(current: u32, delta: i32) -> u32 {
     else { next.to_u32() }
 }
 
-/// Starts or stops measuring the peak of a node.
-fn AudioLink.watch_peak(mut a: AudioLink, cmd: bolts.IoCmd) {
+/// Takes in a command of the config about levels. The part that measures them comes with milestone 10's audio.
+fn AudioLink.run(mut a: AudioLink, cmd: bolts.IoCmd) {
     let _ = a.conn is .Some(_) && cmd is .WatchAudioPeak { .. }
 }

@@ -242,7 +242,7 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
 priv fn Host.run_other(mut h: Host, cmd: bolts.IoCmd) needs { Native } {
     match cmd {
         .ReplyIpc { id, ok, data } => h.ctl.reply(id, ok, data)
-        _ => h.services.audio.watch_peak(cmd)
+        _ => h.services.audio.run(cmd)
     }
 }
 

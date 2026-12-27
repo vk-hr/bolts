@@ -87,7 +87,7 @@ fn CtlServer.none() -> CtlServer { CtlServer {} }
 
 /// Opens the control socket at `path`, and makes its folder if there is none.
 fn CtlServer.open(path: str) -> CtlServer needs { Native, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
-    make_private_folder(std.path.parent(path) ?? "/")
+    ensure_private_folder(std.path.parent(path) ?? "/")
     match listen_at(path) {
         .Ok((fd, socket)) => CtlServer { socket: .Some(socket.clone()), fd }
         .Err(why) => { std.sys.Stdio.eprintln("bolts ctl won't work: $why"); CtlServer.none() }
@@ -178,7 +178,7 @@ priv fn CtlServer.handle(mut s: CtlServer, i: u64, end: u64, mut actions: std.Ve
     let line = std.bytes.Bytes.new()
     line.push_bytes(s.clients[i].buf.view_of()[0..end])
     s.clients[i].buf.clear()
-    let call = try { Option.Some(std.json.decode_bytes<CtlRequest>(line.view_of())?) } catch { _ => Option<CtlRequest>.None }
+    let call = try { Option.Some(std.json.decode_bytes<CtlRequest>(line.view_of())?) } catch { std.json.Bad { .. } => Option<CtlRequest>.None }
     if call is .Some(.Call { target, payload, timeout_ms }) {
         if timeout_ms < CALL_MIN_MS || timeout_ms > CALL_MAX_MS { s.clients[i].fail_with("the timeout has to be from $CALL_MIN_MS to $CALL_MAX_MS ms", false); return }
         let id = s.next_call
@@ -255,7 +255,7 @@ priv fn CtlClient.fail_with(mut c: CtlClient, error: str, answered: bool) {
 }
 
 priv fn is_json(text: str) -> bool {
-    try { let _ = std.json.decode_value_bytes(std.bytes.of_str(text), 64)?; true } catch { _ => false }
+    try { let _ = std.json.decode_value_bytes(std.bytes.of_str(text), 64)?; true } catch { std.json.Bad { .. } => false }
 }
 
 priv fn find_newline(bytes: [u8]) -> Option<u64> {

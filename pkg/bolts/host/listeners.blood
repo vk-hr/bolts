@@ -27,12 +27,12 @@ struct SocketFile { path: str, dev: u64, inode: u64 }
 /// The folder for this user's Bolts sockets, `$XDG_RUNTIME_DIR/bolts`. Only the user can enter it.
 fn runtime_folder() -> Option<str> needs { Native, std.sys.Env, std.sys.Fs } {
     let dir = std.path.join(std.sys.Env.var_non_empty("XDG_RUNTIME_DIR")?, "bolts")
-    make_private_folder(dir)
+    ensure_private_folder(dir)
     .Some(dir)
 }
 
 /// If this fails, nobody can listen in there, and that has a message.
-fn make_private_folder(dir: str) needs { Native, std.sys.Fs } {
+fn ensure_private_folder(dir: str) needs { Native, std.sys.Fs } {
     if !(std.sys.Fs.exists(dir) ?? false) { std.sys.Fs.create_dir_mode(dir, 0o700) ?? () }
     let _ = Native.chmod("$dir\0", 0o700)
 }
