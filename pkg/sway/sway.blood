@@ -1,4 +1,5 @@
-/// Sway/i3 IPC binary framing, encoders, streaming reader, and workspace/window state.
+/// Sway/i3 IPC binary framing, encoders, streaming reader, and state of workspaces, windows
+/// and the keyboard layout.
 /// Pure Sans-I/O: feed bytes from `$SWAYSOCK` or `$I3SOCK` into [[Reader]] and pass decoded
 /// packets to [[State]].
 namespace sway
@@ -13,6 +14,7 @@ pub const GET_WORKSPACES: u32 = 1
 pub const SUBSCRIBE: u32 = 2
 pub const GET_OUTPUTS: u32 = 3
 pub const GET_TREE: u32 = 4
+pub const GET_INPUTS: u32 = 100
 
 /// High bit set on asynchronous event packets.
 pub const EVENT_BIT: u32 = 0x8000_0000
@@ -20,6 +22,7 @@ pub const EVENT_WORKSPACE: u32 = 0x8000_0000
 pub const EVENT_OUTPUT: u32 = 0x8000_0001
 pub const EVENT_WINDOW: u32 = 0x8000_0003
 pub const EVENT_SHUTDOWN: u32 = 0x8000_0006
+pub const EVENT_INPUT: u32 = 0x8000_0015
 
 /// Returns true when `kind` has the i3/Sway event bit set.
 pub fn is_event(kind: u32) -> bool {
@@ -78,6 +81,11 @@ pub fn encode_get_outputs() -> Vec<u8> {
 
 pub fn encode_get_tree() -> Vec<u8> {
     encode_frame(GET_TREE, "")
+}
+
+/// Only Sway answers this, not i3.
+pub fn encode_get_inputs() -> Vec<u8> {
+    encode_frame(GET_INPUTS, "")
 }
 
 /// Encodes a `SUBSCRIBE` request for the given event names (e.g. `["workspace", "window"]`).
@@ -156,12 +164,28 @@ pub struct Workspace {
     pub urgent: bool = false
 }
 
+/// A place among all outputs and a size, in logical pixels.
+@derive(std.Json, Eq, Show, Copy, Default)
+pub struct Rect {
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub width: i64 = 0
+    pub height: i64 = 0
+}
+
 /// A Sway/i3 leaf window (container).
 @derive(std.Json, Eq, Show)
 pub struct Window {
     pub id: u64
     pub name: Option<str> = .None
+    /// The class of an X11 window.
     pub app_id: Option<str> = .None
+    pub pid: Option<i64> = .None
+    /// With its borders, but not its title. `.None` until Sway has placed it.
+    pub rect: Option<Rect> = .None
+    pub floating: bool = false
+    pub sticky: bool = false
+    pub xwayland: bool = false
     pub focused: bool = false
     pub fullscreen: bool = false
     pub workspace: Option<str> = .None
@@ -193,6 +217,9 @@ pub struct WindowEvent {
     pub container: WindowContainer
 }
 
+@derive(std.Json)
+priv struct WindowProperties { class: Option<str> }
+
 /// Recursive node subset for `GET_TREE` replies.
 @derive(std.Json)
 priv struct TreeNode {
@@ -202,6 +229,11 @@ priv struct TreeNode {
     app_id: Option<str>
     focused: bool = false
     fullscreen_mode: u32 = 0
+    pid: Option<i64>
+    rect: Option<Rect>
+    sticky: bool = false
+    shell: Option<str>
+    window_properties: Option<WindowProperties>
     nodes: Vec<TreeNode> = []
     floating_nodes: Vec<TreeNode> = []
 }
@@ -237,10 +269,16 @@ priv fn collect_windows(node: TreeNode, output: Option<str>, workspace: Option<s
     let cur_workspace = if node.node_type == "workspace" { non_empty_opt(node.name) } else { workspace }
 
     if (node.node_type == "con" || node.node_type == "floating_con") && node.nodes.is_empty() && node.floating_nodes.is_empty() {
+        let class: Option<str> = if node.window_properties is .Some(p) { p.class.clone() } else { .None }
         out.push(Window {
             id: node.id
             name: node.name.clone()
-            app_id: node.app_id.clone()
+            app_id: if node.app_id is .Some(_) { node.app_id.clone() } else { class }
+            pid: node.pid
+            rect: node.rect
+            floating: node.node_type == "floating_con"
+            sticky: node.sticky
+            xwayland: node.shell == .Some("xwayland")
             focused: node.focused
             fullscreen: node.fullscreen_mode != 0
             workspace: cur_workspace.clone()
@@ -257,12 +295,72 @@ priv fn collect_windows(node: TreeNode, output: Option<str>, workspace: Option<s
     }
 }
 
-/// Workspaces and windows kept up to date from replies and events.
-@derive(Eq, Show, Default)
+/// An input device, for its keyboard layout. Sway names layouts like libxkbcommon: `English (US)`.
+@derive(std.Json, Eq, Show)
+pub struct Input {
+    pub identifier: str = ""
+    @std.Json(rename: "type") pub kind: str = ""
+    pub xkb_active_layout_name: Option<str>
+}
+
+/// An `input` event payload.
+@derive(std.Json, Eq, Show)
+pub struct InputEvent {
+    pub change: str
+    pub input: Input
+}
+
+/// Whether something has to be asked for again. While an answer is on its way nothing more is asked, so
+/// that many events lead to few questions.
+@derive(Eq, Show, Copy)
+pub enum Freshness { Fresh, Stale, Asked, AskedTooEarly }
+
+priv fn Freshness.spoil(f: Freshness) -> Freshness { match f { .Fresh | .Stale => .Stale, .Asked | .AskedTooEarly => .AskedTooEarly } }
+priv fn Freshness.answered(f: Freshness) -> Freshness { if f is .AskedTooEarly { .Stale } else { .Fresh } }
+
+/// Workspaces, windows and the keyboard layout, kept up to date from replies and events.
+///
+/// Events leave much out, such as which other windows moved. After applying what has arrived, send what
+/// [[State.questions]] returns.
+@derive(Eq, Show)
 pub struct State {
     pub workspaces: Vec<Workspace> = []
     pub focused_window: Option<Window> = .None
     pub windows: Vec<Window> = []
+    /// Of the keyboard whose layout changed last. Until one does, of the first.
+    pub keyboard_layout: Option<str> = .None
+    /// The identifier of that keyboard.
+    pub keyboard: Option<str> = .None
+    pub tree: Freshness = .Fresh
+    pub inputs: Freshness = .Fresh
+}
+
+/// The first thing to send on a new connection. The events come first, so that no change is missed.
+pub fn encode_hello() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in [encode_subscribe(["workspace", "window", "input"]), encode_get_workspaces(), encode_get_tree(), encode_get_inputs()] {
+        for b in part { out.push(b) }
+    }
+    out
+}
+
+/// Requests for what the events since the last call left out.
+pub fn State.questions(mut s: State) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if s.tree is .Stale { s.tree = .Asked; out.push(encode_get_tree()) }
+    if s.inputs is .Stale { s.inputs = .Asked; out.push(encode_get_inputs()) }
+    out
+}
+
+priv fn State.use_inputs(mut s: State, move inputs: Vec<Input>) {
+    inputs.retain { i => i.kind == "keyboard" && i.xkb_active_layout_name is .Some(_) }
+    let same = inputs.find_index { i => s.keyboard == .Some(i.identifier.clone()) }
+    s.keyboard = .None
+    s.keyboard_layout = .None
+    if inputs.is_empty() { return }
+    let i = same ?? 0
+    s.keyboard = .Some(inputs[i].identifier.clone())
+    s.keyboard_layout = inputs[i].xkb_active_layout_name.clone()
 }
 
 /// Applies a decoded [[Packet]] (replies to `GET_WORKSPACES`/`GET_TREE`, or `workspace`/`window` events).
@@ -278,7 +376,17 @@ pub fn State.apply_packet(mut s: State, packet: Packet) fails { std.json.Bad } {
 pub fn State.apply_frame(mut s: State, kind: u32, payload: str) fails { std.json.Bad } {
     if kind == GET_WORKSPACES {
         s.workspaces = decode_workspaces(payload)?
+    } else if kind == GET_INPUTS {
+        s.inputs = s.inputs.answered()
+        s.use_inputs(std.json.decode<Vec<Input>>(payload)?)
+    } else if kind == EVENT_INPUT {
+        let ev = std.json.decode<InputEvent>(payload)?
+        if ev.change == "xkb_layout" && ev.input.xkb_active_layout_name is .Some(name) {
+            s.keyboard = .Some(ev.input.identifier.clone())
+            s.keyboard_layout = .Some(name.clone())
+        } else if ev.change != "libinput_config" { s.inputs = s.inputs.spoil() }
     } else if kind == GET_TREE {
+        s.tree = s.tree.answered()
         let wins = decode_windows_from_tree(payload)?
         s.focused_window = .None
         for w in wins {
@@ -290,9 +398,12 @@ pub fn State.apply_frame(mut s: State, kind: u32, payload: str) fails { std.json
         s.windows = move wins
     } else if kind == EVENT_WORKSPACE {
         let ev = std.json.decode<WorkspaceEvent>(payload)?
+        s.tree = s.tree.spoil()
         s.apply_workspace_event(move ev)
     } else if kind == EVENT_WINDOW {
         let ev = std.json.decode<WindowEvent>(payload)?
+        // Some programs change their title many times a second.
+        if ev.change != "title" && ev.change != "mark" { s.tree = s.tree.spoil() }
         s.apply_window_event(move ev)
     }
 }

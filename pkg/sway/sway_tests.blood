@@ -206,7 +206,7 @@ test "GET_TREE extracts all tiled and floating leaf windows with workspace, outp
     assert s.windows == [
         sway.Window { id: 10, name: .Some("vim"), app_id: .Some("foot"), focused: true, fullscreen: false, workspace: .Some("1:code"), output: .Some("DP-1") }
         sway.Window { id: 11, name: .Some("docs"), app_id: .Some("firefox"), focused: false, fullscreen: true, workspace: .Some("1:code"), output: .Some("DP-1") }
-        sway.Window { id: 12, name: .Some("Calculator"), app_id: .Some("calc"), focused: false, fullscreen: false, workspace: .Some("1:code"), output: .Some("DP-1") }
+        sway.Window { id: 12, name: .Some("Calculator"), app_id: .Some("calc"), floating: true, focused: false, fullscreen: false, workspace: .Some("1:code"), output: .Some("DP-1") }
         sway.Window { id: 13, name: .Some("mpv"), app_id: .Some("mpv"), focused: false, fullscreen: true, workspace: .Some("2:media"), output: .Some("HDMI-A-1") }
     ]
     assert s.focused_window == .Some(s.windows[0].clone())
@@ -254,4 +254,57 @@ test "validated window command encoders produce injection-free frames" {
 
     let mv = sway.encode_move_window_to_workspace(42, 3)
     assert std.bytes.to_str(mv[14..])? == "[con_id=42] move container to workspace number 3"
+}
+
+const KEYBOARD: str = r#"{"identifier":"0:0:wlr_virtual_keyboard_v1","name":"wlr_virtual_keyboard_v1","type":"keyboard","xkb_layout_names":["English (US)","German"],"xkb_active_layout_index":0,"xkb_active_layout_name":"English (US)"}"#
+
+const FRENCH: str = r#"{"identifier":"b","type":"keyboard","xkb_active_layout_name":"French"}"#
+
+test "the layout is that of the first keyboard, until one changes" {
+    let s = sway.State {}
+    s.apply_frame(sway.GET_INPUTS, "[{\"type\":\"pointer\"},$KEYBOARD,${FRENCH}]")?
+    assert s.keyboard_layout == .Some("English (US)")
+    s.apply_frame(sway.EVENT_INPUT, r#"{"change":"xkb_layout","input":{"identifier":"b","type":"keyboard","xkb_active_layout_name":"Polish"}}"#)?
+    assert s.keyboard_layout == .Some("Polish")
+    assert s.questions().is_empty()
+
+    // When it is unplugged, another counts. While one is plugged in, Sway names no layout.
+    s.apply_frame(sway.EVENT_INPUT, r#"{"change":"removed","input":{"identifier":"b","type":"keyboard","xkb_layout_names":[null],"xkb_active_layout_name":null}}"#)?
+    assert s.questions() == [sway.encode_get_inputs()]
+    s.apply_frame(sway.GET_INPUTS, "[$KEYBOARD]")?
+    assert s.keyboard_layout == .Some("English (US)")
+    s.apply_frame(sway.GET_INPUTS, "[]")?
+    assert s.keyboard_layout is .None
+}
+
+test "many events lead to one question, and one more if something happens before the answer" {
+    let s = sway.State {}
+    let event = r#"{"change":"move","container":{"id":5}}"#
+    s.apply_frame(sway.EVENT_WINDOW, r#"{"change":"title","container":{"id":5}}"#)?
+    assert s.questions().is_empty()
+    s.apply_frame(sway.EVENT_WINDOW, event)?
+    s.apply_frame(sway.EVENT_WINDOW, event)?
+    assert s.questions() == [sway.encode_get_tree()]
+    s.apply_frame(sway.EVENT_WINDOW, event)?
+    assert s.questions().is_empty()
+    s.apply_frame(sway.GET_TREE, "{}")?
+    assert s.questions() == [sway.encode_get_tree()]
+    s.apply_frame(sway.GET_TREE, "{}")?
+    assert s.questions().is_empty()
+}
+
+test "details of windows in a tree recorded from sway 1.12" {
+    let s = sway.State {}
+    s.apply_frame(sway.GET_TREE, provide { std.sys.Host } { std.sys.Fs.read_text("pkg/sway/testdata/tree.json")? })?
+    assert s.windows.len() == 2
+    let (tiled, floating) = (s.windows[0].clone(), s.windows[1].clone())
+    assert tiled.app_id == .Some("term-a") && !tiled.floating && !tiled.sticky && tiled.pid is .Some(_)
+    assert tiled.rect == .Some(sway.Rect { x: 0, y: 25, width: 1280, height: 695 })
+    assert floating.app_id == .Some("term-b") && floating.floating && floating.sticky && !floating.xwayland
+    assert floating.rect is .Some(r) && r.width == 400
+}
+
+test "an X11 window has a class" {
+    let w = sway.decode_windows_from_tree(r#"{"nodes":[{"id":1,"type":"con","name":"x","app_id":null,"shell":"xwayland","window_properties":{"class":"Steam","title":"x"}}]}"#)?
+    assert w.len() == 1 && w[0].xwayland && w[0].app_id == .Some("Steam")
 }
