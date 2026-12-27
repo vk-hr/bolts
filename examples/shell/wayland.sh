@@ -118,6 +118,7 @@ pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
 }
 K
 }
+act() { "$bolts" ctl action "$1" || fail "ctl action $1"; }
 show() { "$bolts" ctl emit show "$1" || fail "ctl emit show $1"; }
 hide() { "$bolts" ctl emit hide "$1" || fail "ctl emit hide $1"; }
 # painted TITLE COLOUR: a window in one colour. `repaint` gives it another.
@@ -193,8 +194,17 @@ wayland() {
   sleep 0.3; shortcut_rests "but not while it inhibits them"
   "$bolts" ctl toggle keys; shortcut_works "and works once it is closed"
 
+  # Actions on windows. The window is on workspace 2, because the other monitor has 1.
+  painted Painted 00A000; until_true 5 tree_is True Painted '["focused"]' || fail "no second window"
+  local id; id=$(tree Listening '["id"]')
+  act "{\"FocusToplevel\":{\"id\":\"sway:$id\"}}"; until_true 5 tree_is True Listening '["focused"]' && ok "an action focuses a window" || fail "not focused"
+  act "{\"SetToplevelFullscreen\":{\"id\":\"sway:$id\",\"fullscreen\":true}}"; until_true 5 tree_is 1 Listening '["fullscreen_mode"]' && ok "makes it fullscreen" || fail "not fullscreen"
+  act "{\"SetToplevelFullscreen\":{\"id\":\"sway:$id\",\"fullscreen\":false}}"; until_true 5 tree_is 0 Listening '["fullscreen_mode"]' && ok "and takes it back" || fail "still fullscreen"
+  act "{\"MoveToplevelToWorkspace\":{\"id\":\"sway:$id\",\"workspace\":1}}"; until_true 5 tree_is 1 Listening workspace && ok "moves it to another workspace" || fail "on $(tree Listening workspace)"
+  act "{\"CloseToplevel\":{\"id\":\"sway:$id\"}}"; until_true 5 tree_is "" Listening '["id"]' && ok "and closes it" || fail "still open"
+
   # An animation of a second, from red to blue.
-  swaymsg -q '[app_id="Listening"] kill'; show moving; colour "a red box" FF0000 720 60
+  swaymsg -q '[app_id="Painted"] kill'; show moving; colour "a red box" FF0000 720 60
   local c between=0; mark; show blue
   for _ in 1 2 3 4 5 6 7 8; do c=$(grim -g "720,60 1x1" - | magick - -format '%[hex:p{0,0}]' info:); [[ $c =~ ^(FF0000|0000FF) ]] || between=$((between + 1)); done
   [ $between -ge 2 ] && ok "turns blue over time ($between of 8 pictures in between)" || fail "no steps in between"
@@ -252,12 +262,29 @@ previews() {
   kill -TERM "$supervisor"; wait "$supervisor"; grep -qE 'error|Error' <(grep 'wl_display#1' "$here/log") && fail "a protocol error"; ok "without a protocol error"
 }
 
+# The same with a compositor that only has the older protocol, for monitors.
+previews_old() {
+  debug=1; in_sway_with_pointer
+  python3 examples/windows/without.py ext_image_copy_capture_manager_v1 old & pointer="$pointer $!"
+  trap 'kill $pointer; kill -9 ${supervisor:-} 2>/dev/null; kill $compositor' EXIT
+  until_true 5 test -S "$here/old" || fail "no proxy"
+  showing; WAYLAND_DISPLAY=old start; bar "a bar on a poorer sway"
+  local x=660 a; show named; colour "a preview of a monitor" 204060 $x 110
+  a=$(asks 'zwlr_screencopy_manager_v1.*capture_output\('); [ "$a" -ge 1 ] && ok "with the older protocol" || fail "without it"
+  swaymsg -q output HEADLESS-2 bg '#C08000' solid_color; colour "it follows it" C08000 $x 110; shot previews-old
+  sleep 1; a=$(requests); sleep 3; [ $(($(requests) - a)) -le 0 ] && ok "and rests" || fail "$(($(requests) - a)) requests in 3 s"
+  swaymsg -q output HEADLESS-2 disable; sleep 1; swaymsg -q output HEADLESS-2 bg '#00C0C0' solid_color; swaymsg -q output HEADLESS-2 enable
+  colour "and goes on after its monitor was away" 00C0C0 $x 110
+  hide named; colour "without the panel" 204060 $x 110; sleep 0.5
+  [ "$(asks 'zwlr_screencopy_manager_v1.*capture_output\(')" = "$(asks 'zwlr_screencopy_frame_v1.*destroy\(')" ] && ok "nothing is captured" || fail "a picture is still asked for"
+  grep -q 'wl_display#1.error' "$here/log" && fail "a protocol error"; grep -q 'ended with' "$here/log" && fail "the shell ended"; ok "all in one shell"
+}
+
 # --- niri ---
 
 # window TITLE FIELD: what niri says about a window
 window() { niri msg --json windows | python3 -c 'import json, sys; [print(eval("w" + sys.argv[2])) for w in json.load(sys.stdin) if w["title"] == sys.argv[1]]' "$@"; }
 window_is() { [ "$(window "$2" "$3")" = "$1" ]; }
-act() { "$bolts" ctl action "$1" || fail "ctl action $1"; }
 
 wayland_niri() {
   local width height; debug=1
@@ -354,3 +381,14 @@ rest_bare() { rest true; }
 rest_moved() { moved() { show moving; colour "a red box" FF0000 720 60; show blue; colour "turns blue" 0000FF 720 60; }; rest moved; }
 rest_still() { still() { show previews; colour "a preview" 00A000 660 300; colour "and another" 204060 660 450; }; rest still; }
 rest_hidden() { hidden() { show previews; colour "a preview" 00A000 660 300; hide previews; colour "is hidden" 00A000 660 450; }; rest hidden; }
+# A preview of a window that never rests, which costs most.
+rest_busy() {
+  local shell a before; in_sway_with_pointer; showing; start; bar "a bar on sway"
+  painted Painted 00A000; show previews; colour "a preview" 00A000 660 300; shell=$(shell_pid)
+  (while :; do repaint Painted 00A000; sleep 0.03; repaint Painted 0000A0; sleep 0.03; done) & local busy=$!
+  sleep 5; before=$(awk '/VmRSS/ { print $2 }' "/proc/$shell/status"); a=$(cpu "$shell"); sleep 40; kill $busy
+  local after; after=$(awk '/VmRSS/ { print $2 }' "/proc/$shell/status")
+  echo "      a preview of 1200 by 750 pixels, 15 times a second: $((($(cpu "$shell") - a) / 400)) % CPU; load $(cut -d' ' -f1-3 /proc/loadavg)"
+  echo "      memory: $before kB, 40 s later $after kB, GPU $(gpu "$shell") kB"
+  [ $((after - before)) -lt 4000 ] && ok "without using more and more" || fail "uses more and more"
+}
