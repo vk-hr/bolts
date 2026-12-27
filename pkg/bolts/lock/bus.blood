@@ -1,0 +1,182 @@
+/// A connection to a message bus that can't hold up or fill up the lock screen. Whatever the bus
+/// does, the worst is that there is no connection.
+namespace bolts.lock
+
+/// Longest message in bytes. A longer one is skipped. A player that puts its cover into the message
+/// goes past this.
+priv const BUS_MESSAGE: u64 = 262_144
+/// Most values in a message, or names on the bus. Each takes some 400 bytes of memory.
+priv const BUS_VALUES: u64 = 1024
+/// Most bytes read in one [[Bus.step]].
+priv const BUS_READ: u64 = 16_384
+/// Most bytes read in one [[BUS_WINDOW]].
+const BUS_WINDOW_BYTES: u64 = 262_144
+priv const BUS_WINDOW: u64 = 1000
+/// After this many full windows in a row, the connection is closed for [[BUS_RETRY_MAX]].
+const BUS_FULL_WINDOWS: u32 = 10
+/// Most bytes that may wait to be sent.
+priv const BUS_WAITING: u64 = 65_536
+/// How long the bus may take to let us in, and how long it may read nothing of what we send.
+const BUS_TIMEOUT: u64 = 2000
+/// Pauses between attempts to connect. Each is twice the one before.
+priv const BUS_RETRY: u64 = 1000
+const BUS_RETRY_MAX: u64 = 60_000
+/// Most sockets tried from an address.
+priv const BUS_PATHS: u64 = 4
+
+/// All times are in milliseconds of a clock that never goes back.
+struct Bus {
+    priv paths: Vec<str>
+    priv fd: i32 = -1
+    connection: dbus.Connection
+    /// Whether the bus has let us in.
+    priv joined: bool = false
+    priv since: u64 = 0
+    /// Since when the bus has taken nothing of what waits, or 0.
+    priv stalled: u64 = 0
+    priv retry_at: u64 = 0
+    priv pause: u64 = BUS_RETRY
+    priv window: u64 = 0
+    priv window_bytes: u64 = 0
+    priv full_windows: u32 = 0
+    /// Nothing is read before this.
+    priv quiet_until: u64 = 0
+}
+
+/// What [[Bus.step]] found.
+struct BusNews {
+    events: Vec<dbus.Event> = []
+    /// The bus let us in. `events` came after that.
+    joined: bool = false
+    /// There was a connection, and now there isn't.
+    lost: bool = false
+}
+
+/// Doesn't connect yet. An address without a usable socket is a bus that is never there.
+fn Bus.new(address: str) -> Bus {
+    let paths = dbus.socket_paths(address) catch { dbus.Invalid { .. } => [] }
+    let usable: Vec<str> = []
+    for p in paths { if p.starts_with("/") && usable.len() < BUS_PATHS { usable.push(p.clone()) } }
+    Bus { paths: move usable, connection: dbus.Connection.new() }
+}
+
+fn Bus.is_joined(b: Bus) -> bool { b.joined }
+
+/// What to wait for. Its descriptor is negative while there is nothing.
+fn Bus.wait(b: Bus, now: u64) -> PollWait {
+    if b.fd < 0 || now < b.quiet_until { return PollWait { fd: -1 } }
+    PollWait { fd: b.fd, write: !b.connection.output().is_empty() }
+}
+
+/// When it needs [[Bus.step]] even if nothing arrives.
+fn Bus.wake_at(b: Bus) -> u64 {
+    if b.paths.is_empty() { return std.u64.MAX }
+    if b.fd < 0 { return b.retry_at }
+    let at = std.u64.MAX
+    if !b.joined { at = b.since + BUS_TIMEOUT }
+    if b.stalled != 0 { at = std.num.min(at, b.stalled + BUS_TIMEOUT) }
+    if b.quiet_until != 0 { at = std.num.min(at, b.quiet_until) }
+    at
+}
+
+/// Connects if it is time to, and reads some of what has arrived.
+fn Bus.step(mut b: Bus, now: u64) -> BusNews needs { Native } {
+    let news = BusNews {}
+    if b.paths.is_empty() { return news }
+    if b.fd < 0 {
+        if now >= b.retry_at { b.connect(now) }
+        return news
+    }
+    if now < b.quiet_until { return news }
+    b.quiet_until = 0
+    if now.saturating_sub(b.window) >= BUS_WINDOW {
+        if b.window_bytes < BUS_WINDOW_BYTES { b.full_windows = 0 }
+        b.window = now
+        b.window_bytes = 0
+    }
+    let was_joined = b.joined
+    let room = std.num.min(BUS_READ, BUS_WINDOW_BYTES - b.window_bytes)
+    let bytes: Vec<u8> = Vec.zeroed_u8(room)
+    let n = Native.bus_recv(b.fd, mut bytes, room)
+    let over = n < 0
+    if n > 0 {
+        b.window_bytes += n.to_u64()
+        b.connection.feed(bytes[..n.to_u64()])
+        try {
+            while b.connection.next()? is .Some(e) {
+                if e is .Connected { .. } { b.joined = true; news.joined = true }
+                news.events.push(e)
+            }
+        } catch { dbus.Ended { .. } => over = true }
+        if b.window_bytes >= BUS_WINDOW_BYTES {
+            b.quiet_until = b.window + BUS_WINDOW
+            b.full_windows += 1
+            if b.full_windows >= BUS_FULL_WINDOWS { over = true }
+        }
+    }
+    if !b.joined && now.saturating_sub(b.since) >= BUS_TIMEOUT { over = true }
+    if over {
+        b.drop(now)
+        return BusNews { lost: was_joined }
+    }
+    news
+}
+
+/// Sends what waits, as far as the bus takes it. Returns false if that ended the connection.
+fn Bus.flush(mut b: Bus, now: u64) -> bool needs { Native } {
+    if b.fd < 0 { return true }
+    let waiting = b.connection.output().len()
+    if waiting == 0 { b.stalled = 0; return true }
+    let n = Native.bus_send(b.fd, b.connection.output().view_of(), waiting)
+    if n > 0 { b.connection.sent(n.to_u64()) }
+    if n > 0 || b.stalled == 0 { b.stalled = std.num.max(now, 1) }
+    if n > 0 && n.to_u64() == waiting { b.stalled = 0; return true }
+    if n < 0 || now.saturating_sub(b.stalled) >= BUS_TIMEOUT || b.connection.output().len() > BUS_WAITING {
+        let was_joined = b.joined
+        b.drop(now)
+        return !was_joined
+    }
+    true
+}
+
+/// Ends the connection, and tries again after a pause.
+fn Bus.drop(mut b: Bus, now: u64) needs { Native } {
+    close_fd(b.fd)
+    b.fd = -1
+    b.connection = dbus.Connection.new()
+    // During a flood, answers can be late too, and then the connection ends for that reason.
+    if b.full_windows > 0 { b.pause = BUS_RETRY_MAX }
+    // One that worked for a while may come back soon.
+    else if b.joined && now.saturating_sub(b.since) >= BUS_RETRY_MAX { b.pause = BUS_RETRY }
+    b.joined = false
+    b.stalled = 0
+    b.quiet_until = 0
+    b.full_windows = 0
+    b.retry_at = now + b.pause
+    b.pause = std.num.min(b.pause * 2, BUS_RETRY_MAX)
+}
+
+fn Bus.close(mut b: Bus) needs { Native } {
+    close_fd(b.fd)
+    b.fd = -1
+    b.paths = []
+}
+
+priv fn Bus.connect(mut b: Bus, now: u64) needs { Native } {
+    for path in b.paths {
+        b.fd = Native.bus_connect("$path\0")
+        if b.fd >= 0 { break }
+    }
+    if b.fd < 0 {
+        b.retry_at = now + b.pause
+        b.pause = std.num.min(b.pause * 2, BUS_RETRY_MAX)
+        return
+    }
+    b.connection = dbus.Connection.new()
+    b.connection.max_message = BUS_MESSAGE
+    b.connection.max_values = BUS_VALUES
+    b.since = now
+    b.window = now
+    b.window_bytes = 0
+    let _ = b.flush(now)
+}
