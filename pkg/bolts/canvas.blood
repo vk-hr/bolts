@@ -445,10 +445,11 @@ priv fn Canvas.double_click(mut c: Canvas) -> Option<u32> {
     let first = std.mem.replace(mut c.pressed, .None)
     if top.on.double is .Some(target) && first is .Some(p) && p.is_doubled_by(now) {
         c.doubled = true
-        return .Some(target)
+        .Some(target)
+    } else {
+        c.pressed = .Some(now)
+        .None
     }
-    c.pressed = .Some(now)
-    .None
 }
 
 priv fn Canvas.send(mut c: Canvas, e: ui.Input) -> Vec<Click> {
@@ -540,9 +541,9 @@ priv fn put(items: Vec<Item>, l: Look, stacked: bool, mut v: ui.View<u32>) {
     let marks = l.way is .Sheet && items.any { i => i.label.checked is .Some(_) }
     for item in items {
         let around = item.margin()
-        if !stacked && around == 0.0 { put_one(item, l, marks, mut v); continue }
+        if !stacked && around == 0.0 { lay_item(item, l, marks, mut v); continue }
         let (w, h): (ui.Sizing, ui.Sizing) = if stacked { (.Fill, .Fill) } else if item.takes_the_row(l.way) { (.Fill, .Hug) } else { (.Hug, .Hug) }
-        v.col(item.box_key(), ui.Box { w, h, align: .Center, justify: .Center, pad: ui.Insets.all(around) }) { mut v => put_one(item, l, marks, mut v) }
+        v.col(item.box_key(), ui.Box { w, h, align: .Center, justify: .Center, pad: ui.Insets.all(around) }) { mut v => lay_item(item, l, marks, mut v) }
     }
 }
 
@@ -606,7 +607,10 @@ priv fn apply_style(base: ui.Style, over: Option<bolts.Style>) -> ui.Style {
     }
 }
 
-priv fn put_one(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
+/// Its name matters. Blood sorts functions into object files by name, and every edit of a config compiles
+/// the one with `shell.shell` again. As `put_one` this large function was in there too, and every build
+/// took 60 ms longer.
+priv fn lay_item(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
     let label = item.label
     let letters = l.letters.with(item.style).font(l.theme, l.faces)
     if item.align() is .Some(a) { letters = ui.Font.aligned(letters.size_pt, letters.face, match a { .Start => .Left, .Center => .Center, .End => .Right }) }

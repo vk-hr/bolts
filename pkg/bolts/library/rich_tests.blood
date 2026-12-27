@@ -189,7 +189,7 @@ priv fn media(fonts: bolts.gfx.Fonts) -> bool needs { Native, DriverEnv, bolts.g
 }
 
 /// What goes wrong: fonts that aren't there, too many of them, odd numbers, and endless loops.
-priv fn fallbacks(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, std.Malformed, bolts.glue.Error } {
+priv fn fallbacks(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, bolts.glue.Error } {
     let bold = (std.sys.Env.var("BOLTS_TEST_FONT") ?? "").replace("Sans.ttf", "Sans-Bold.ttf")
     let deep = "p.text(\"too deep\")"
     for _ in 0..40 { deep = "p.stack { mut p => $deep }" }

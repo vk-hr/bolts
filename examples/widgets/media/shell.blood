@@ -6,7 +6,7 @@ namespace shell
 @derive(std.Json)
 pub struct State { on_cover: bool = false }
 
-priv const BIG: bolts.Style = bolts.Style { font_size: .Some(22.0) }
+priv const BIG: bolts.Style = bolts.Style { font_size: .Some(18.0) }
 
 pub enum Msg { OnCover(bool) }
 
@@ -51,7 +51,7 @@ fn card(t: bolts.Player, my: State, mut p: bolts.Panel<Msg>) {
 }
 
 fn controls(t: bolts.Player, mut p: bolts.Panel<Msg>) {
-    let look = bolts.Style { bg: .Some(bolts.settings.Color { red: 0, green: 0, blue: 0 }), opacity: .Some(0.85), radius: .Some(12.0), width: .Some(220.0) }
+    let look = bolts.Style { bg: .Some(bolts.settings.Color { red: 0, green: 0, blue: 0 }), opacity: .Some(0.85), radius: .Some(12.0), width: .Some(236.0) }
     p.styled("controls", look) { mut p =>
         p.row { mut b =>
             b.button(bolts.Label { text: "◀◀", enabled: t.can_previous, style: BIG }, .PreviousTrack { player: t.id.clone() })

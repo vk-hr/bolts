@@ -55,6 +55,7 @@ priv fn reacts_in(items: Vec<Item>, inside: ui.Id, stacked: bool, wanted: ui.Id)
 }
 
 /// A press of the left button, to find out whether the next one makes it a double click.
+@derive(Copy)
 struct Pressed { at: u64, x: f32, y: f32, on: ui.Id }
 
 fn Pressed.is_doubled_by(first: Pressed, second: Pressed) -> bool {
