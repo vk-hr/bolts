@@ -1,4 +1,4 @@
-"""Clients for the config in try_talk.sh: door.py SOCKET, or door.py SOCKET stay to connect until the shell hangs up."""
+"""Clients for the config in talk.sh: door.py SOCKET, or door.py SOCKET stay to connect until the shell hangs up."""
 import socket, sys
 
 

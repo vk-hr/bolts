@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
 # Runs `bolts` in compositors that nobody can see, and uses it only from outside: it edits files, clicks, and looks at
 # the screen. Usage, from the repository root:
-#   nix shell nixpkgs#{cage,sway-unwrapped,foot,wlrctl,wtype,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
+#   nix shell nixpkgs#{cage,sway-unwrapped,labwc,foot,wlrctl,wtype,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
 #
-# Parts: use, crashes, popups, popups_away, ends, monitors, controls, talk, named, greeter, services, switches (without arguments all of them, four at a time), and on an idle
+# Parts: use, crashes, popups, popups_away, ends, monitors, controls, talk, named, greeter, services, switches, wayland, previews, previews_old, wayland_niri, wayland_labwc (without
+# arguments all of them, four at a time), how much CPU time rests take, at the same time: rest_bare, rest_moved, rest_still, rest_hidden, rest_busy, and on an idle
 # machine, one at a time: harm, speed, idle. The parts services, switches, harm and idle download programs the first time.
 # Set BOLTS to a finished program to try that one, such as `result/bin/bolts`.
-# Set SHOTS to a folder to keep screenshots of the popups.
+# Set SHOTS to a folder to keep screenshots, and LOGS to one to keep what Bolts and the compositors said.
 set -u
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 chmod 700 "$work"
-trap 'rm -rf "$work"' EXIT
+trap '[ -z "${LOGS:-}" ] || for d in "$work"/*/; do d=$(basename "$d"); cp "$work/$d/log" "$LOGS/$d.log"; cp "$work/$d/compositor.log" "$LOGS/$d-compositor.log"; done; rm -rf "$work"' EXIT
 if [ -n "${BOLTS:-}" ]; then
   bolts=$(realpath "$BOLTS")
 else
   bolts=$work/bolts
-  blood build bolts.cli.main --dev -o "$bolts" || exit 1
+  # Without optimizing, one large picture takes seconds.
+  mode=--dev; [[ " $* " =~ \ (harm|speed|idle|rest_[a-z]+)\  ]] && mode=--release
+  blood build bolts.cli.main $mode -o "$bolts" || exit 1
   export BOLTS_ROOT=$PWD
 fi
 unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY NIRI_SOCKET SWAYSOCK
@@ -32,6 +35,7 @@ until_true() {
 }
 socket() { WAYLAND_DISPLAY=$(cd "$here" && ls -d wayland-[0-9] 2>/dev/null | sed -n "$1p"); [ -n "$WAYLAND_DISPLAY" ]; }
 
+# in_niri [MORE]: with more lines for its config
 in_niri() {
   cat > "$here/niri.kdl" <<'K'
 hotkey-overlay { skip-at-startup; }
@@ -42,6 +46,7 @@ animations { off; }
 workspace "chat"
 workspace "web"
 K
+  echo "${1:-}" >> "$here/niri.kdl"
   cage -- niri -c "$here/niri.kdl" > "$here/compositor.log" 2>&1 &
   compositor=$!
   # cage waits for niri to leave, so end niri first.
@@ -113,7 +118,8 @@ click() { wlrctl pointer move -5000 -5000; wlrctl pointer move -5000 -5000; wlrc
 
 # The default theme.
 background=181818 panel=282828 red=AB4642
-bar() { colour "$1" $background 400 16 "${2:-15}"; }
+# The first build takes long while others keep the machine busy.
+bar() { colour "$1" $background 400 16 "${2:-40}"; }
 problem() { colour "$1" $red 1 45; }
 no_problem() { colour "$1" 204060 1 45; }
 edit() { sed -i "$1" "$config/shell/shell.blood"; }
@@ -262,7 +268,8 @@ popups() {
   open_clock "a click on the clock opens a popup"
   grep -q 'xdg_popup#.*grab(' "$here/log" && ok "with a grab" || fail "no grab"
   sleep 0.3; [ -n "${SHOTS:-}" ] && grim "$SHOTS/popup.png"
-  colour "it ends inside the monitor" 212121 $((width - 1)) 70
+  # Its edge. Today's date decides how wide it is, and an odd width ends in the middle of a real pixel.
+  colour "it ends inside the monitor" '212121|313131' $((width - 1)) 70
   mark; click 200 300; closed "a click outside closes it"; expect "because niri says so" 'xdg_popup#.*popup_done' 1
   open_clock "it opens again"
   wtype -k Escape; closed "Escape closes it"
@@ -679,10 +686,11 @@ K
   grep -q 'ended with' "$here/log" && fail "the shell ended"; ok "all in one shell"
 }
 
-. examples/shell/try_talk.sh
+. examples/shell/wayland.sh
+. examples/shell/talk.sh
 
 parts=("$@")
-[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors controls talk named greeter services switches)
+[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors controls talk named greeter services switches wayland previews previews_old wayland_niri wayland_labwc)
 if [[ " ${parts[*]} " =~ \ (services|switches|harm|idle)\  ]]; then
   programs=$(nix build --no-link --print-out-paths --impure --expr "import $PWD/examples/shell/programs.nix") || exit 1
 fi
