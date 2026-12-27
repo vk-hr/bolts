@@ -1,0 +1,39 @@
+createworkspace>>1
+createworkspacev2>>1,1
+movewindow>>58d58dfd5780,1
+movewindowv2>>58d58dfd5780,1,1
+workspace>>1
+workspacev2>>1,1
+destroyworkspace>>3
+destroyworkspacev2>>3,3
+windowtitle>>58d58dee4a30
+windowtitlev2>>58d58dee4a30,One, two; 'three'
+openwindow>>58d58dee4a30,1,term-c,One, two; 'three'
+activewindow>>term-c,One, two; 'three'
+activewindowv2>>58d58dee4a30
+fullscreen>>1
+fullscreen>>0
+fullscreen>>1
+fullscreen>>0
+createworkspace>>it's, mail
+createworkspacev2>>it's, mail,it's, mail
+movewindow>>58d58dfd5780,it's, mail
+movewindowv2>>58d58dfd5780,it's, mail,it's, mail
+activewindow>>term-b,Second
+activewindowv2>>58d58dfd5780
+workspace>>it's, mail
+workspacev2>>it's, mail,it's, mail
+movewindow>>58d58dee4a30,it's, mail
+movewindowv2>>58d58dee4a30,it's, mail,it's, mail
+destroyworkspace>>1
+destroyworkspacev2>>1,1
+createworkspace>>special:magic
+createworkspacev2>>special:magic,special:magic
+movewindow>>58d58dee4a30,special:magic
+movewindowv2>>58d58dee4a30,special:magic,special:magic
+activelayout>>wl_keyboard,German
+createworkspace>>1
+createworkspacev2>>1,1
+monitoradded>>SECOND
+monitoraddedv2>>1,SECOND,
+activelayout>>wl_keyboard,English (US)

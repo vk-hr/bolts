@@ -1,0 +1,38 @@
+[{
+    "address": "it's, mail",
+    "type": "normal",
+    "name": "it's, mail",
+    "monitor": "WAYLAND-1",
+    "monitorID": 0,
+    "windows": 1,
+    "hasfullscreen": false,
+    "lastwindow": "0x58d58dfd5780",
+    "lastwindowtitle": "Second",
+    "ispersistent": false,
+    "tiledLayout": "dwindle"
+},{
+    "address": "special:magic",
+    "type": "special",
+    "name": "special:magic",
+    "monitor": "WAYLAND-1",
+    "monitorID": 0,
+    "windows": 1,
+    "hasfullscreen": false,
+    "lastwindow": "0x0",
+    "lastwindowtitle": "",
+    "ispersistent": false,
+    "tiledLayout": "dwindle"
+},{
+    "address": "1",
+    "id": 1,
+    "type": "normal",
+    "name": "1",
+    "monitor": "SECOND",
+    "monitorID": 1,
+    "windows": 0,
+    "hasfullscreen": false,
+    "lastwindow": "0x0",
+    "lastwindowtitle": "",
+    "ispersistent": false,
+    "tiledLayout": "dwindle"
+}]
