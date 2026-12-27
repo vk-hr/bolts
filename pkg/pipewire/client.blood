@@ -38,6 +38,9 @@ pub struct Node {
     pub balance: f32 = 0.0
     /// Owning PipeWire device global ID (`device.id`), if any.
     pub device_id: Option<u32> = .None
+    /// The part of that device it plays on or records from (`card.profile.device`), if any. Routes name
+    /// it as their `device`.
+    pub card_device: Option<i32> = .None
 }
 
 /// A PipeWire device profile (`SPA_PARAM_EnumProfile` / `SPA_PARAM_Profile`).
@@ -119,6 +122,13 @@ pub enum Event {
     Error { id: u32, seq: i32, code: i32, message: str }
 }
 
+/// As many channels as PipeWire allows (`SPA_AUDIO_MAX_CHANNELS`).
+priv const MAX_CHANNELS: u64 = 128
+/// The most profiles or routes of a device that are kept, and of the numbers that a route lists.
+priv const MAX_LISTED: u64 = 128
+/// More parameters than a device has.
+priv const MAX_DEVICE_PARAMS: u64 = 64
+
 @derive(std.Json)
 priv struct DefaultName {
     pub name: str
@@ -158,6 +168,16 @@ pub fn socket_path(runtime_dir: Option<str>, pw_runtime_dir: Option<str>, remote
     .Some(std.path.join(dir, name))
 }
 
+@derive(Copy)
+priv struct Renewal {
+    device: u32
+    param: u32
+    /// Of the question.
+    seq: i32
+    /// Of the sync after it. When that is done and nothing came, the list is empty.
+    end: u32
+}
+
 /// Pure-state PipeWire native protocol connection.
 pub struct Connection {
     reader: FrameReader
@@ -169,6 +189,10 @@ pub struct Connection {
     synced: bool
     nodes: Map<u32, Node>
     devices: Map<u32, Device>
+    /// What each device last said about its parameters: `(device, parameter)` to flags.
+    param_flags: Map<(u32, u32), i32>
+    /// The lists that were asked for again. The old ones stay until the first answer.
+    renewals: Vec<Renewal> = []
     links: Map<u32, LinkInfo>
     proxy_to_global: Map<u32, u32>
     global_to_proxy: Map<u32, u32>
@@ -195,6 +219,7 @@ pub fn Connection.new(app_name: str) -> Connection {
         synced: false
         nodes: Map.new()
         devices: Map.new()
+        param_flags: Map.new()
         links: Map.new()
         proxy_to_global: Map.new()
         global_to_proxy: Map.new()
@@ -329,20 +354,7 @@ pub fn Connection.set_device_profile(mut c: Connection, device_id: u32, profile_
 /// Returns `false` if `device_id` is not a currently bound audio device.
 pub fn Connection.set_device_route(mut c: Connection, device_id: u32, route_idx: i32, route_device: i32) -> bool {
     let .Some(proxy_id) = c.device_global_to_proxy.lookup(device_id) else { return false }
-    let obj = Pod.Object {
-        object_type: SPA_TYPE_OBJECT_PARAM_ROUTE
-        object_id: SPA_PARAM_ROUTE
-        props: [
-            PodProp { key: SPA_PARAM_ROUTE_INDEX, flags: 0, value: .Int(route_idx) }
-            PodProp { key: SPA_PARAM_ROUTE_DEVICE, flags: 0, value: .Int(route_device) }
-            PodProp { key: SPA_PARAM_ROUTE_SAVE, flags: 0, value: .Bool(true) }
-        ]
-    }
-    c.send_frame(proxy_id, DEVICE_METHOD_SET_PARAM, .Struct([
-        .Id(SPA_PARAM_ROUTE)
-        .Int(0)
-        obj
-    ]))
+    c.send_route(proxy_id, route_idx, route_device, .None)
     true
 }
 
@@ -416,7 +428,7 @@ pub fn Connection.default_source_name(c: Connection) -> Option<str> {
 /// preserving the existing relative channel volume ratios when known.
 /// Returns `false` if `id` is not a currently bound node.
 pub fn Connection.set_volume(mut c: Connection, id: u32, percent: u32) -> bool {
-    let .Some(proxy_id) = c.global_to_proxy.lookup(id) else { return false }
+    if !c.global_to_proxy.contains(id) { return false }
     let clamped = if percent > 150 { 150 } else { percent }
     let target_p = clamped.to_f32() / 100.0
     let linear = target_p * target_p * target_p
@@ -444,28 +456,26 @@ pub fn Connection.set_volume(mut c: Connection, id: u32, percent: u32) -> bool {
             vols.push(linear)
         }
     }
-    c.send_channel_vols(proxy_id, vols)
-    true
+    c.set_props(id, move PodProp { key: SPA_PROP_CHANNEL_VOLUMES, flags: 0, value: Pod.float_array(vols) })
 }
 
 /// Queues a `Node.SetParam(SPA_PARAM_Props)` request with explicit per-channel cubic percentages (`0..=150`).
 /// Returns `false` if `id` is not bound or `percents` is empty.
 pub fn Connection.set_channel_volumes(mut c: Connection, id: u32, percents: [u32]) -> bool {
-    let .Some(proxy_id) = c.global_to_proxy.lookup(id) else { return false }
+    if !c.global_to_proxy.contains(id) { return false }
     if percents.is_empty() { return false }
     let vols = Vec.with_capacity<f32>(percents.len())
     for p in percents {
         vols.push(volume_to_linear(p))
     }
-    c.send_channel_vols(proxy_id, vols)
-    true
+    c.set_props(id, move PodProp { key: SPA_PROP_CHANNEL_VOLUMES, flags: 0, value: Pod.float_array(vols) })
 }
 
 /// Queues a `Node.SetParam(SPA_PARAM_Props)` request adjusting L/R balance (`-1.0..=1.0`) while
 /// preserving the peak channel level. NaN/Inf are sanitized to `0.0` and out-of-range values clamped.
 /// Returns `false` if `id` is not a currently bound node.
 pub fn Connection.set_balance(mut c: Connection, id: u32, balance: f32) -> bool {
-    let .Some(proxy_id) = c.global_to_proxy.lookup(id) else { return false }
+    if !c.global_to_proxy.contains(id) { return false }
     let .Some(node) = c.nodes.lookup(id) else { return false }
     let b = sanitize_balance(balance)
     let peak_pct = if !node.channel_volumes.is_empty() {
@@ -494,42 +504,48 @@ pub fn Connection.set_balance(mut c: Connection, id: u32, balance: f32) -> bool 
         let ch_p = peak_p * scale
         vols.push(ch_p * ch_p * ch_p)
     }
-    c.send_channel_vols(proxy_id, vols)
-    true
+    c.set_props(id, move PodProp { key: SPA_PROP_CHANNEL_VOLUMES, flags: 0, value: Pod.float_array(vols) })
 }
 
-priv fn Connection.send_channel_vols(mut c: Connection, proxy_id: u32, vols: Vec<f32>) {
-    let props_obj = Pod.Object {
-        object_type: SPA_TYPE_OBJECT_PROPS
-        object_id: SPA_PARAM_PROPS
-        props: [
-            PodProp { key: SPA_PROP_CHANNEL_VOLUMES, flags: 0, value: Pod.float_array(vols) }
-        ]
-    }
-    c.send_frame(proxy_id, NODE_METHOD_SET_PARAM, .Struct([
-        .Id(SPA_PARAM_PROPS)
-        .Int(0)
-        props_obj
-    ]))
-}
-
-/// Queues a `Node.SetParam(SPA_PARAM_Props)` request to set mute on `id`.
-/// Returns `false` if `id` is not a currently bound node.
-pub fn Connection.set_mute(mut c: Connection, id: u32, muted: bool) -> bool {
+/// Sends `SPA_PARAM_Props` for a node. A sound card keeps the volume of its nodes itself, in the route that
+/// is active, and tells the node. Setting it on such a node would add a second volume in software that
+/// the card doesn't know and nobody saves.
+priv fn Connection.set_props(mut c: Connection, id: u32, move prop: PodProp) -> bool {
     let .Some(proxy_id) = c.global_to_proxy.lookup(id) else { return false }
-    let props_obj = Pod.Object {
-        object_type: SPA_TYPE_OBJECT_PROPS
-        object_id: SPA_PARAM_PROPS
-        props: [
-            PodProp { key: SPA_PROP_MUTE, flags: 0, value: .Bool(muted) }
-        ]
+    let object = Pod.Object { object_type: SPA_TYPE_OBJECT_PROPS, object_id: SPA_PARAM_PROPS, props: [prop] }
+    if c.route_of(id) is .Some((device_proxy, route, card_device)) {
+        c.send_route(device_proxy, route, card_device, .Some(object))
+    } else {
+        c.send_frame(proxy_id, NODE_METHOD_SET_PARAM, .Struct([.Id(SPA_PARAM_PROPS), .Int(0), object]))
     }
-    c.send_frame(proxy_id, NODE_METHOD_SET_PARAM, .Struct([
-        .Id(SPA_PARAM_PROPS)
-        .Int(0)
-        props_obj
-    ]))
     true
+}
+
+/// The proxy of a node's device, with the index and the device of the route that the node uses.
+priv fn Connection.route_of(c: Connection, id: u32) -> Option<(u32, i32, i32)> {
+    let node = c.nodes.lookup(id)?
+    let device_id = node.device_id?
+    let card_device = node.card_device?
+    let device = c.devices.lookup(device_id)?
+    let proxy = c.device_global_to_proxy.lookup(device_id)?
+    for r in device.active_routes { if r.device == card_device { return .Some((proxy, r.index, card_device)) } }
+    .None
+}
+
+priv fn Connection.send_route(mut c: Connection, proxy_id: u32, route: i32, card_device: i32, props: Option<Pod>) {
+    let fields: Vec<PodProp> = [
+        PodProp { key: SPA_PARAM_ROUTE_INDEX, flags: 0, value: .Int(route) }
+        PodProp { key: SPA_PARAM_ROUTE_DEVICE, flags: 0, value: .Int(card_device) }
+    ]
+    if props is .Some(object) { fields.push(PodProp { key: SPA_PARAM_ROUTE_PROPS, flags: 0, value: object.clone() }) }
+    fields.push(PodProp { key: SPA_PARAM_ROUTE_SAVE, flags: 0, value: .Bool(true) })
+    let route_object = Pod.Object { object_type: SPA_TYPE_OBJECT_PARAM_ROUTE, object_id: SPA_PARAM_ROUTE, props: fields }
+    c.send_frame(proxy_id, DEVICE_METHOD_SET_PARAM, .Struct([.Id(SPA_PARAM_ROUTE), .Int(0), route_object]))
+}
+
+/// Queues a request to mute `id` or not. Returns `false` if `id` is not a currently bound node.
+pub fn Connection.set_mute(mut c: Connection, id: u32, muted: bool) -> bool {
+    c.set_props(id, move PodProp { key: SPA_PROP_MUTE, flags: 0, value: .Bool(muted) })
 }
 
 /// Queues a `Metadata.SetProperty` request to switch the default audio sink to node `id`.
@@ -603,6 +619,7 @@ priv fn Connection.handle_core(mut c: Connection, frame: Frame) -> Option<Event>
             if seq == c.initial_sync_seq {
                 c.synced = true
             }
+            c.end_renewals(seq)
             .Some(.Synced { seq })
         }
         CORE_EVENT_PING => {
@@ -646,6 +663,7 @@ priv fn Connection.handle_registry(mut c: Connection, frame: Frame) -> Option<Ev
                     .Some(raw) => parse_u32_str(raw)
                     .None => .None
                 }
+                let card_device = card_device_of(props)
                 let node = Node {
                     id: global_id
                     kind
@@ -656,6 +674,7 @@ priv fn Connection.handle_registry(mut c: Connection, frame: Frame) -> Option<Ev
                     muted: false
                     channels: 0
                     device_id
+                    card_device
                 }
                 if c.nodes.len() >= 256 && !c.nodes.contains(global_id) { return .None }
                 c.nodes.insert(global_id, move node)
@@ -774,6 +793,10 @@ priv fn Connection.handle_registry(mut c: Connection, frame: Frame) -> Option<Ev
                     let _ = c.device_proxy_to_global.remove(proxy_id)
                     c.send_frame(ID_CORE, CORE_METHOD_DESTROY, .Struct([.Int(proxy_id.to_i32())]))
                 }
+                for param in [SPA_PARAM_ENUM_PROFILE, SPA_PARAM_PROFILE, SPA_PARAM_ENUM_ROUTE, SPA_PARAM_ROUTE] {
+                    let _ = c.param_flags.remove((global_id, param))
+                }
+                c.renewals.retain { x => x.device != global_id }
                 return .Some(.DeviceRemoved { id: global_id })
             }
             if c.links.remove(global_id).is_some() {
@@ -818,6 +841,10 @@ priv fn Connection.handle_node(mut c: Connection, global_id: u32, frame: Frame) 
                         changed = true
                     }
                 }
+                if card_device_of(props) is .Some(part) && node.card_device != .Some(part) {
+                    node.card_device = .Some(part)
+                    changed = true
+                }
                 if changed {
                     c.nodes.insert(global_id, move node)
                     return .Some(.NodeChanged { id: global_id })
@@ -850,6 +877,8 @@ priv fn Connection.handle_device(mut c: Connection, global_id: u32, frame: Frame
             if items.len() < 3 { return .None }
             let .Some(dev) = c.devices.lookup(global_id) else { return .None }
             let change_mask = items[1].as_i64() ?? 0
+            // Bit 1 = PW_DEVICE_CHANGE_MASK_PARAMS
+            if (change_mask & 2) != 0 && items.len() > 3 { c.renew(global_id, items[3]) }
             // Bit 0 = PW_DEVICE_CHANGE_MASK_PROPS
             if (change_mask & 1) != 0 {
                 let props = decode_dict(items[2].clone())?
@@ -881,6 +910,9 @@ priv fn Connection.handle_device(mut c: Connection, global_id: u32, frame: Frame
             let param_id = items[1].as_u32() ?? 0
             let .Some(dev) = c.devices.lookup(global_id) else { return .None }
             let .Object { object_type, props, .. } = items[4].clone() else { return .None }
+            let seq = items[0].as_i32() ?? 0
+            let renewed = c.renewals.find_index({ x => x.device == global_id && x.param == param_id && x.seq == seq })
+            if renewed is .Some(_) { c.renewals.retain { x => !(x.device == global_id && x.param == param_id) }; let _ = dev.forget(param_id) }
             let changed = match param_id {
                 SPA_PARAM_ENUM_PROFILE if object_type == SPA_TYPE_OBJECT_PARAM_PROFILE => {
                     if parse_device_profile(props) is .Some(profile) {
@@ -908,13 +940,59 @@ priv fn Connection.handle_device(mut c: Connection, global_id: u32, frame: Frame
                 }
                 _ => false
             }
-            if changed {
+            if changed || renewed is .Some(_) {
                 c.devices.insert(global_id, move dev)
                 return .Some(.DeviceChanged { id: global_id })
             }
             .None
         }
         _ => .None
+    }
+}
+
+/// Asks again for the lists that changed. `params` are the ids of the device's parameters with flags, which
+/// change with the contents. A subscription isn't enough: PipeWire never passes on the answers of a device
+/// that another program provides, and the session manager provides all sound cards.
+priv fn Connection.renew(mut c: Connection, device: u32, params: Pod) {
+    let .Struct(fields) = params else { return }
+    let proxy_id = c.device_global_to_proxy.lookup(device) ?? { return }
+    let asked: Vec<(u32, i32)> = []
+    loop (i: u64 = 1) {
+        if i + 1 >= fields.len() || i > MAX_DEVICE_PARAMS * 2 { break }
+        if fields[i].as_u32() is .Some(param) && fields[i + 1].as_i32() is .Some(flags) && (param == SPA_PARAM_ENUM_PROFILE || param == SPA_PARAM_PROFILE || param == SPA_PARAM_ENUM_ROUTE || param == SPA_PARAM_ROUTE) {
+            let before = c.param_flags.lookup((device, param))
+            c.param_flags.insert((device, param), flags)
+            // The first ones were asked for when the device appeared.
+            if before is .Some(old) && old != flags && !asked.any({ x => x.0 == param }) {
+                let seq = c.next_seq.to_i32()
+                c.send_frame(proxy_id, DEVICE_METHOD_ENUM_PARAMS, .Struct([.Int(seq), .Id(param), .Int(0), .Int(MAX_LISTED.to_i32()), .None]))
+                asked.push((param, seq))
+            }
+        }
+        continue(i + 2)
+    }
+    if asked.is_empty() { return }
+    let end = c.sync()
+    c.renewals.retain { x => x.device != device || !asked.any({ y => y.0 == x.param }) }
+    for (param, seq) in asked { c.renewals.push(Renewal { device, param, seq, end }) }
+}
+
+/// Everything that was asked before the sync `end` has been answered. What had no answer is empty now.
+priv fn Connection.end_renewals(mut c: Connection, end: u32) {
+    for x in c.renewals {
+        if x.end != end { continue }
+        if c.devices.lookup(x.device) is .Some(dev) && dev.forget(x.param) { c.devices.insert(x.device, move dev) }
+    }
+    c.renewals.retain { x => x.end != end }
+}
+
+/// Empties one of the lists. Returns whether there was something in it.
+priv fn Device.forget(mut d: Device, param: u32) -> bool {
+    match param {
+        SPA_PARAM_ENUM_PROFILE => { let had = !d.profiles.is_empty(); d.profiles = []; had }
+        SPA_PARAM_ENUM_ROUTE => { let had = !d.routes.is_empty(); d.routes = []; had }
+        SPA_PARAM_ROUTE => { let had = !d.active_routes.is_empty(); d.active_routes = []; had }
+        _ => false
     }
 }
 
@@ -992,6 +1070,11 @@ priv fn Connection.find_node_by_name(c: Connection, kind: NodeKind, name: str) -
     .None
 }
 
+priv fn card_device_of(props: Map<str, str>) -> Option<i32> {
+    let n = parse_u32_str(props.lookup("card.profile.device")?)?
+    if n <= std.i32.MAX.to_u32() { .Some(n.to_i32()) } else { .None }
+}
+
 priv fn classify_media_class(mc: str) -> Option<NodeKind> {
     match mc {
         "Audio/Sink" | "Audio/Sink/Virtual" => .Some(.Sink)
@@ -1017,6 +1100,7 @@ priv fn apply_props_to_node(mut node: Node, props: Vec<PodProp>) -> bool {
             }
             SPA_PROP_CHANNEL_MAP => {
                 if prop.value.as_id_array() is .Some(ids) {
+                    ids.truncate(MAX_CHANNELS)
                     let names = Vec.with_capacity<str>(ids.len())
                     for ch_id in ids {
                         names.push(spa_channel_name(ch_id))
@@ -1030,6 +1114,7 @@ priv fn apply_props_to_node(mut node: Node, props: Vec<PodProp>) -> bool {
             SPA_PROP_CHANNEL_VOLUMES => {
                 if prop.value.as_f32_array() is .Some(vols) && !vols.is_empty() {
                     has_channel_vols = true
+                    vols.truncate(MAX_CHANNELS)
                     if apply_channel_vols(mut node, vols) {
                         changed = true
                     }
@@ -1037,6 +1122,7 @@ priv fn apply_props_to_node(mut node: Node, props: Vec<PodProp>) -> bool {
             }
             SPA_PROP_SOFT_VOLUMES => {
                 if prop.value.as_f32_array() is .Some(vols) && !vols.is_empty() {
+                    vols.truncate(MAX_CHANNELS)
                     soft_vols = .Some(vols)
                 }
             }
@@ -1260,10 +1346,10 @@ priv fn parse_device_route(props: Vec<PodProp>) -> Option<DeviceRoute> {
                 if prop.value.as_u32() is .Some(v) { available = v != SPA_PARAM_AVAILABILITY_NO }
             }
             SPA_PARAM_ROUTE_PROFILES => {
-                if prop.value.as_i32_array() is .Some(arr) { profiles = move arr }
+                if prop.value.as_i32_array() is .Some(arr) { arr.truncate(MAX_LISTED); profiles = move arr }
             }
             SPA_PARAM_ROUTE_DEVICES => {
-                if prop.value.as_i32_array() is .Some(arr) { devices = move arr }
+                if prop.value.as_i32_array() is .Some(arr) { arr.truncate(MAX_LISTED); devices = move arr }
             }
             _ => ()
         }
@@ -1295,7 +1381,7 @@ priv fn upsert_profile(mut list: Vec<DeviceProfile>, move item: DeviceProfile) -
             return true
         }
     }
-    if list.len() >= 128 { return false }
+    if list.len() >= MAX_LISTED { return false }
     list.push(move item)
     true
 }
@@ -1308,7 +1394,7 @@ priv fn upsert_enum_route(mut list: Vec<DeviceRoute>, move item: DeviceRoute) ->
             return true
         }
     }
-    if list.len() >= 128 { return false }
+    if list.len() >= MAX_LISTED { return false }
     list.push(move item)
     true
 }
@@ -1321,7 +1407,7 @@ priv fn upsert_active_route(mut list: Vec<DeviceRoute>, move item: DeviceRoute) 
             return true
         }
     }
-    if list.len() >= 128 { return false }
+    if list.len() >= MAX_LISTED { return false }
     list.push(move item)
     true
 }

@@ -1,0 +1,81 @@
+/// Where a player is in its track.
+namespace bolts.services
+
+priv const SECOND_US: f64 = 1_000_000.0
+/// A year, in microseconds. Players send the greatest number there is when they mean "no idea".
+priv const MAX_TRACK_US: f64 = 31_536_000_000_000.0
+/// The clock wakes us a bit late or early, never by more than this. In seconds.
+priv const SLACK: f64 = 0.1
+
+/// MPRIS never says that the position changes. So this calculates it from the last known one, the time
+/// and the player's rate. It only counts on in [[Playhead.tick]], so that a config runs once a second
+/// for all players together.
+@derive(Copy)
+struct Playhead {
+    /// Microseconds since the start of the track at the time `at`. `None` until the player tells.
+    priv base: Option<f64> = .None
+    /// In nanoseconds, of the monotonic clock.
+    priv at: u64 = 0
+    /// How fast it goes now. 0.0 if it doesn't.
+    priv speed: f64 = 0.0
+    /// The whole seconds that the state has.
+    priv shown: u64 = 0
+}
+
+/// The player told where it is.
+fn Playhead.set(mut p: Playhead, position: f64, now: u64) {
+    p.base = .Some(sane(position, MAX_TRACK_US))
+    p.at = now
+    p.shown = p.seconds(now).to_u64()
+}
+
+/// Another track started. A player that never told its position doesn't start to tell it now.
+fn Playhead.restart(mut p: Playhead, now: u64) { if p.base is .Some(_) { p.set(0.0, now) } }
+
+/// It goes at this speed from now on: 1.0 is normal, 0.0 is paused.
+fn Playhead.go(mut p: Playhead, speed: f64, now: u64) {
+    if speed == p.speed { return }
+    if p.base is .Some(_) { p.base = .Some(p.seconds(now) * SECOND_US); p.at = now }
+    p.speed = speed
+}
+
+/// Counts on, once a second. Returns whether the shown position changed.
+fn Playhead.tick(mut p: Playhead, now: u64) -> bool {
+    if p.speed == 0.0 || p.base is .None { return false }
+    let exact = p.seconds(now)
+    let next = p.shown.to_f64() + 1.0
+    // Without this, a player that is close to a whole second would show some twice and skip others.
+    let shown = if p.speed == 1.0 && exact >= next - SLACK && exact < next + 1.0 + SLACK { p.shown + 1 } else { exact.to_u64() }
+    if shown == p.shown { return false }
+    p.shown = shown
+    true
+}
+
+/// How fast it goes, as [[Playhead.go]] was told.
+fn Playhead.speed_now(p: Playhead) -> f64 { p.speed }
+
+/// In whole seconds, at this moment.
+fn Playhead.exact(p: Playhead, now: u64) -> i64 { p.seconds(now).to_i64() }
+
+/// In whole seconds, and never past the end.
+fn Playhead.position(p: Playhead, length: Option<u64>) -> u64 { std.num.min(p.shown, length ?? p.shown) }
+
+priv fn Playhead.seconds(p: Playhead, now: u64) -> f64 {
+    let passed = now.saturating_sub(p.at).to_f64() / 1000.0 * p.speed
+    sane((p.base ?? 0.0) + passed, MAX_TRACK_US) / SECOND_US
+}
+
+/// How fast a player says that it plays, for one that does.
+fn speed_of(player: dbus.Remote) -> f64 {
+    let r = if player.get("Rate") is .Some(v) { v.f64() ?? 1.0 } else { 1.0 }
+    if std.f64.is_nan(r) { return 1.0 }
+    std.num.clamp(r, -100.0, 100.0)
+}
+
+/// The seconds of a `mpris:length`, if that makes sense.
+fn length_of(us: f64) -> Option<u64> {
+    if std.f64.is_nan(us) || us <= 0.0 || us > MAX_TRACK_US { return .None }
+    .Some(std.num.max(1, (us / SECOND_US).to_u64()))
+}
+
+priv fn sane(x: f64, most: f64) -> f64 { if std.f64.is_nan(x) || x < 0.0 { 0.0 } else { std.num.min(x, most) } }

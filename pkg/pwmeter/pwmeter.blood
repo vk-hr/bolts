@@ -19,10 +19,11 @@ pub struct Reading {
 
 /// PipeWire peak-meter FFI service. Provide it at the root: `provide { pwmeter.Native } { ... }`.
 pub extern service Native {
-    priv fn bolts_pwmeter_open() -> u64 = "bolts_pwmeter_open"
+    priv fn bolts_pwmeter_open(remote: [u8]) -> u64 = "bolts_pwmeter_open"
     priv fn bolts_pwmeter_close(ctx: u64) = "bolts_pwmeter_close"
     priv fn bolts_pwmeter_wakeup_fd(ctx: u64) -> i32 = "bolts_pwmeter_wakeup_fd"
-    priv fn bolts_pwmeter_watch(ctx: u64, node_id: u32, is_sink: i32) -> i32 = "bolts_pwmeter_watch"
+    priv fn bolts_pwmeter_lost(ctx: u64) -> i32 = "bolts_pwmeter_lost"
+    priv fn bolts_pwmeter_watch(ctx: u64, node_id: u32, is_sink: i32, keep_awake: i32) -> i32 = "bolts_pwmeter_watch"
     priv fn bolts_pwmeter_unwatch(ctx: u64, node_id: u32) -> i32 = "bolts_pwmeter_unwatch"
     priv fn bolts_pwmeter_read(
         ctx: u64
@@ -32,33 +33,52 @@ pub extern service Native {
     ) -> i32 = "bolts_pwmeter_read"
 }
 
-/// Real-time PipeWire peak meter managing up to [[MAX_STREAMS]] monitor streams on a
-/// `pw_thread_loop`.
+/// What kind of node to measure.
+@derive(Eq, Show, Copy)
+pub enum Source {
+    /// What an output plays.
+    Output
+    /// What an input records or a program plays. It may sleep while nobody else uses it, and its level is 0
+    /// then. With `keep_awake`, a microphone records for as long as it is watched.
+    Input { keep_awake: bool }
+}
+
+/// Measures up to [[MAX_STREAMS]] nodes, on a thread of its own.
 ///
-/// Always release resources with [[Meter.close]].
-pub linear struct Meter {
+/// Always release resources with [[Meter.close]]. A closed one measures nothing. A copy is the same meter, so
+/// don't use one after closing the other.
+@derive(Copy)
+pub struct Meter {
     priv ctx: u64
 }
 
-/// Connects to the local PipeWire daemon and starts the peak-meter thread loop.
-pub fn Meter.open() -> Meter needs { Native } fails { Error } {
-    let ctx = Native.bolts_pwmeter_open()
+/// Connects to a PipeWire daemon and starts the thread. `remote` is the path of its socket, or its name in
+/// the folder where PipeWire looks for sockets, such as `pipewire-0`.
+pub fn Meter.open(remote: str) -> Meter needs { Native } fails { Error } {
+    let ctx = Native.bolts_pwmeter_open(remote)
     if ctx == 0 { fail .OpenFailed }
     Meter { ctx }
 }
 
 /// Returns the non-blocking `eventfd` descriptor that becomes readable when peak levels change.
-/// Include this descriptor in `poll()` without polling on a timer.
+/// Then call [[Meter.read]].
 pub fn Meter.wakeup_fd(m: Meter) -> i32 needs { Native } {
     Native.bolts_pwmeter_wakeup_fd(m.ctx)
 }
 
-/// Starts monitoring peak audio levels for PipeWire node `node_id`.
+/// Whether the daemon is gone. The descriptor of [[Meter.wakeup_fd]] becomes readable then. Close this meter
+/// and open another one.
+pub fn Meter.is_lost(m: Meter) -> bool needs { Native } { Native.bolts_pwmeter_lost(m.ctx) != 0 }
+
+/// Starts measuring the node with this global id.
 ///
-/// Set `is_sink` to `true` for output sinks (captures monitor ports) and `false` for sources or
-/// playback streams. Returns `false` if all [[MAX_STREAMS]] slots are in use or connecting failed.
-pub fn Meter.watch(mut m: Meter, node_id: u32, is_sink: bool) -> bool needs { Native } {
-    Native.bolts_pwmeter_watch(m.ctx, node_id, if is_sink { 1 } else { 0 }) != 0
+/// A session manager such as WirePlumber has to run, because it makes the link.
+///
+/// Returns `false` if there are [[MAX_STREAMS]] already or it didn't work. If the node is watched already,
+/// nothing changes.
+pub fn Meter.watch(mut m: Meter, node_id: u32, source: Source) -> bool needs { Native } {
+    let (is_sink, keep_awake): (i32, i32) = match source { .Output => (1, 0), .Input { keep_awake } => (0, if keep_awake { 1 } else { 0 }) }
+    Native.bolts_pwmeter_watch(m.ctx, node_id, is_sink, keep_awake) != 0
 }
 
 /// Stops monitoring `node_id`. Returns `true` if the node was being watched.
@@ -83,8 +103,8 @@ pub fn Meter.read(m: Meter) -> Vec<Reading> needs { Native } {
     out
 }
 
-/// Stops the PipeWire thread loop, destroys all monitor streams, and closes the wakeup fd.
-pub fn Meter.close(move m: Meter) needs { Native } {
-    let Meter { ctx } = move m
-    Native.bolts_pwmeter_close(ctx)
+/// Stops everything, and closes the descriptor.
+pub fn Meter.close(mut m: Meter) needs { Native } {
+    Native.bolts_pwmeter_close(m.ctx)
+    m.ctx = 0
 }

@@ -3,9 +3,10 @@
 # the screen. Usage, from the repository root:
 #   nix shell nixpkgs#{cage,sway-unwrapped,labwc,hyprland,foot,wlrctl,wtype,grim,imagemagick,python3} -c nix develop -c examples/shell/try.sh [PART...]
 #
-# Parts: use, crashes, popups, popups_away, ends, monitors, controls, talk, named, greeter, services, switches, quiet, network, wayland, previews, previews_old, wayland_niri,
-# wayland_labwc, layouts, hyprland (without arguments all of them, four at a time), how much CPU time rests take, at the same time: rest_bare, rest_moved, rest_still, rest_hidden,
-# rest_busy, and on an idle machine, one at a time: harm, speed, idle. The parts services, switches, quiet, network, harm and idle download programs the first time.
+# Parts: use, crashes, popups, popups_away, ends, monitors, controls, talk, named, greeter, services, switches, sound, quiet, network, wayland, previews, previews_old,
+# wayland_niri, wayland_labwc, layouts, hyprland (without arguments all of them, four at a time), how much CPU time rests take, at the same time: rest_bare, rest_moved,
+# rest_still, rest_hidden, rest_busy, and on an idle machine, one at a time: harm, speed, idle, levels. The parts services, switches, sound, quiet, network, levels, harm and
+# idle download programs the first time.
 # Set BOLTS to a finished program to try that one, such as `result/bin/bolts`.
 # Set SHOTS to a folder to keep screenshots, and LOGS to one to keep what Bolts and the compositors said.
 set -u
@@ -19,7 +20,7 @@ if [ -n "${BOLTS:-}" ]; then
 else
   bolts=$work/bolts
   # Without optimizing, one large picture takes seconds.
-  mode=--dev; [[ " $* " =~ \ (harm|speed|idle|rest_[a-z]+)\  ]] && mode=--release
+  mode=--dev; [[ " $* " =~ \ (harm|speed|idle|levels|rest_[a-z]+)\  ]] && mode=--release
   blood build bolts.cli.main $mode -o "$bolts" || exit 1
   export BOLTS_ROOT=$PWD
 fi
@@ -688,6 +689,7 @@ K
 }
 
 . examples/shell/wayland.sh
+. examples/shell/sound.sh
 . examples/shell/compositors.sh
 . examples/shell/quiet.sh
 . examples/shell/talk.sh
@@ -697,8 +699,8 @@ twice=$(grep -ohE '^[a-z_]+\(\)' examples/shell/*.sh | sort | uniq -d)
 [ -z "$twice" ] || { echo "defined twice: $twice"; exit 1; }
 
 parts=("$@")
-[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors controls talk named greeter services switches quiet network wayland previews previews_old wayland_niri wayland_labwc layouts hyprland)
-if [[ " ${parts[*]} " =~ \ (services|switches|quiet|network|harm|idle)\  ]]; then
+[ $# = 0 ] && parts=(use crashes popups popups_away ends monitors controls talk named greeter services switches sound quiet network wayland previews previews_old wayland_niri wayland_labwc layouts hyprland)
+if [[ " ${parts[*]} " =~ \ (services|switches|sound|quiet|network|levels|harm|idle)\  ]]; then
   programs=$(nix build --no-link --print-out-paths --impure --expr "import $PWD/examples/shell/programs.nix") || exit 1
 fi
 pids=()

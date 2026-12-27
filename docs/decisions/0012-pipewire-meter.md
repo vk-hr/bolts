@@ -10,6 +10,13 @@ Live audio level meters require the data plane: negotiating `SPA_PARAM_EnumForma
 
 **Limits:**
 
-- Used only by `pkg/pwmeter`, which exposes 6 C symbols (`bolts_pwmeter_*`) and a `linear struct Meter` with zero `bolts.*` dependencies.
-- At most 8 concurrent passive monitor streams (`node.passive = "true"`, `node.dont-reconnect = "true"`, `resample.peaks = "true"`, mono `f32` at `1/25` rate).
-- Lock-free `on_process` callback publishing clamped `[0.0, 1.0]` peaks via atomics and signaling a rate-limited (`>= 40 ms`) non-blocking `eventfd` only when a peak moves by `>= 0.005` or decays to `0.0` (0% idle CPU when silent).
+- Used only by `bolts.host`. `pkg/pwmeter` exposes C symbols named `bolts_pwmeter_*` and `struct Meter`, and depends on nothing of `bolts.*`.
+- At most 8 streams (`node.dont-reconnect`, `resample.peaks`, mono `f32` at 25 samples per second). They are passive, so they don't keep hardware awake, except for an input that the config asks for.
+- `on_process` publishes clamped `[0.0, 1.0]` peaks with atomics and writes a non-blocking `eventfd` at most every 40 ms, only when a peak moves by `>= 0.005` or falls to `0.0` (no CPU time in silence).
+
+**Changed on 2026-12-27**, when it was joined to the host:
+
+- No real-time thread. The callback runs in the ordinary thread of `pw_thread_loop`, so the loop's lock keeps it away from a stream that is being destroyed, and the graph never waits for us.
+- No `node.rate`. It is a wish for the rate of the whole graph, and could change it for people with several allowed rates.
+- `Meter` is a plain struct instead of a linear one, because the host keeps it in an `Option`. `close` can be called twice.
+- It connects to the socket that it is given, and says when that connection is lost.

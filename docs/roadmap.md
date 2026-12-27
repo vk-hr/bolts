@@ -168,8 +168,8 @@ Finish end-to-end host/DSL plumbing for M5–M7 capabilities and close Wayland p
 Match Quickshell's depth across compositors, system services, and `bolts.io`.
 
 - [x] Compositor depth: Hyprland `GlobalShortcut` (`hyprland_global_shortcuts_v1`), `HyprlandFocusGrab` (`hyprland_focus_grab_v1`), full `HyprlandToplevel` metadata & arbitrary dispatchers; active XKB keyboard layout (`s.keyboard_layout`) across compositors
-- [ ] MPRIS depth: track `position`/`length`, `Seek`/`SetPosition`, player `volume`, `Shuffle`, `LoopStatus`, `Raise`/`Quit`
-- [ ] PipeWire depth: real-time audio peak/level monitoring (`AudioNode.peak`), per-channel volume/balance, and card/device profile & port switching (e.g., Bluetooth A2DP vs HFP)
+- [x] MPRIS depth: track `position`/`length`, `Seek`/`SetPosition`, player `volume`, `Shuffle`, `LoopStatus`, `Raise`/`Quit`
+- [x] PipeWire depth: real-time audio peak/level monitoring (`AudioNode.peak`), per-channel volume/balance, and card/device profile & port switching (e.g., Bluetooth A2DP vs HFP)
 - [x] Notifications & Network depth: Do-Not-Disturb (`s.dnd` + `SetDnd`/`ToggleDnd`), inline reply, `resident`/`transient`/`expireTimeout` metadata; wired/VPN/IP/frequency details and saved-profile/hotspot controls in NetworkManager
 - [x] `bolts.io` depth: listening Unix socket servers (`Cmds.listen_socket`), writing to running `Cmds.stream` child stdin (`Cmds.write_stdin`), and synchronous request/reply IPC (`bolts ctl call <target> [payload]` returning JSON from the config)
 

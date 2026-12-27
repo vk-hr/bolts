@@ -1,3 +1,4 @@
+/// With what PipeWire would send. `examples/shell/try.sh sound` does the same with a real one.
 namespace bolts.services
 
 priv fn empty_state_for_audio() -> bolts.State {
@@ -32,4 +33,122 @@ test "audio clamps step volume and clears OSD after timeout" {
     assert !a.act(.SetVolume { node: 99, percent: 80 }, 100)
     assert !a.act(.StepVolume { delta: 5 }, 100)
     assert !a.act(.ToggleMute { node: 0 }, 100)
+}
+
+priv fn thing(mut srv: std.bytes.Bytes, id: i32, kind: str, props: Vec<(str, str)>) {
+    pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL, 1, .Struct([.Int(id), .Int(0x1f8), .String(kind.clone()), .Int(3), pipewire.encode_dict(props)]), mut srv)
+}
+
+/// A parameter of the object that we call `proxy`. Each number is a key and its value.
+priv fn param(mut srv: std.bytes.Bytes, proxy: u32, object_type: u32, id: u32, move props: Vec<(u32, pipewire.Pod)>) {
+    let event = if object_type == pipewire.SPA_TYPE_OBJECT_PROPS { pipewire.NODE_EVENT_PARAM } else { pipewire.DEVICE_EVENT_PARAM }
+    let object = pipewire.Pod.Object { object_type, object_id: id, props: [pipewire.PodProp { key: k, flags: 0, value: v.clone() } for (k, v) in props] }
+    pipewire.encode_frame(proxy, event, 1, .Struct([.Int(0), .Id(id), .Int(0), .Int(1), object]), mut srv)
+}
+
+/// A card (40) with an output (50) on part 7 and an input (51) on part 8, another output (52) without a card,
+/// and a program that plays (60). We call them 3, 4, 5, 6 and 7.
+priv fn room() -> Audio fails { pipewire.Invalid } {
+    let srv = std.bytes.Bytes.new()
+    let node = pipewire.INTERFACE_NODE
+    thing(mut srv, 40, pipewire.INTERFACE_DEVICE, [("media.class", "Audio/Device"), ("device.name", "card"), ("device.description", "The\nCard")])
+    thing(mut srv, 50, node, [("media.class", "Audio/Sink"), ("node.name", "out"), ("device.id", "40"), ("card.profile.device", "7")])
+    thing(mut srv, 51, node, [("media.class", "Audio/Source"), ("node.name", "in"), ("device.id", "40"), ("card.profile.device", "8")])
+    thing(mut srv, 52, node, [("media.class", "Audio/Sink"), ("node.name", "virtual"), ("device.id", "999")])
+    thing(mut srv, 60, node, [("media.class", "Stream/Output/Audio"), ("node.name", "music"), ("application.name", "Music")])
+    param(mut srv, 4, pipewire.SPA_TYPE_OBJECT_PROPS, pipewire.SPA_PARAM_PROPS, [(pipewire.SPA_PROP_CHANNEL_VOLUMES, pipewire.Pod.float_array([1.0, 0.125]))])
+    for i in 1..=2 {
+        param(mut srv, 3, pipewire.SPA_TYPE_OBJECT_PARAM_PROFILE, pipewire.SPA_PARAM_ENUM_PROFILE, [(pipewire.SPA_PARAM_PROFILE_INDEX, .Int(i.to_i32())), (pipewire.SPA_PARAM_PROFILE_NAME, .String("profile $i"))])
+    }
+    param(mut srv, 3, pipewire.SPA_TYPE_OBJECT_PARAM_PROFILE, pipewire.SPA_PARAM_PROFILE, [(pipewire.SPA_PARAM_PROFILE_INDEX, .Int(1)), (pipewire.SPA_PARAM_PROFILE_NAME, .String("profile 1"))])
+    port(mut srv, pipewire.SPA_PARAM_ENUM_ROUTE, 0, [8], [1])
+    // On two parts, but only one of them has a node now.
+    port(mut srv, pipewire.SPA_PARAM_ENUM_ROUTE, 1, [6, 7], [1, 2])
+    // Another profile's.
+    port(mut srv, pipewire.SPA_PARAM_ENUM_ROUTE, 2, [7], [2])
+    port(mut srv, pipewire.SPA_PARAM_ROUTE, 1, [7], [1])
+    let a = Audio.new()
+    assert a.feed(srv.view_of())?
+    a.sent(a.output().len())
+    a
+}
+
+priv fn port(mut srv: std.bytes.Bytes, id: u32, index: i32, parts: Vec<i32>, profiles: Vec<i32>) {
+    let props: Vec<(u32, pipewire.Pod)> = [
+        (pipewire.SPA_PARAM_ROUTE_INDEX, .Int(index)), (pipewire.SPA_PARAM_ROUTE_DIRECTION, .Id(if index == 0 { 0 } else { 1 }))
+        (pipewire.SPA_PARAM_ROUTE_NAME, .String("port $index")), (pipewire.SPA_PARAM_ROUTE_DEVICES, pipewire.Pod.int_array(parts))
+        (pipewire.SPA_PARAM_ROUTE_PROFILES, pipewire.Pod.int_array(profiles))
+    ]
+    if id == pipewire.SPA_PARAM_ROUTE { props.push((pipewire.SPA_PARAM_ROUTE_DEVICE, .Int(parts[0]))) }
+    param(mut srv, 3, pipewire.SPA_TYPE_OBJECT_PARAM_ROUTE, id, move props)
+}
+
+priv fn seen(a: Audio) -> bolts.Audio { let s = empty_state_for_audio(); a.fill(mut s); s.audio }
+
+test "channels, balance, cards, profiles and the ports of the active profile" {
+    let audio = seen(room()?)
+    let out = audio.sinks[0].clone()
+    assert out.volume == 100 && out.channel_volumes == [100, 50] && out.balance == -0.5 && out.device_id == .Some(40)
+    // Its card is unknown.
+    assert audio.sinks[1].device_id is .None
+    assert audio.devices.len() == 1
+    let d = audio.devices[0].clone()
+    assert d.id == 40 && d.name == "card" && d.description == "The Card"
+    assert ["${p.index} ${p.name} ${p.active}" for p in d.profiles] == ["1 profile 1 true", "2 profile 2 false"]
+    assert ["${p.index} ${p.card_device} ${p.direction} ${p.active}" for p in d.ports] == ["0 8 AudioDirection.Input false", "1 7 AudioDirection.Output true"]
+}
+
+test "only what is there can be chosen" {
+    let a = room()?
+    let good: Vec<bolts.Action> = [
+        .SetChannelVolumes { node: 50, percents: [10, 20] }, .SetBalance { node: 50, balance: 0.5 }, .SetBalance { node: 60, balance: std.f32.NAN }
+        .SetAudioProfile { device: 40, profile: 2 }, .SetAudioPort { device: 40, port: 1, card_device: 7 }
+    ]
+    for action in good {
+        assert a.act(action, 0) && !a.output().is_empty()
+        a.sent(a.output().len())
+    }
+    let bad: Vec<bolts.Action> = [
+        .SetChannelVolumes { node: 50, percents: [10] }, .SetChannelVolumes { node: 50, percents: [] }, .SetChannelVolumes { node: 9, percents: [10, 20] }
+        .SetBalance { node: 9, balance: 0.5 }, .SetAudioProfile { device: 40, profile: 3 }, .SetAudioProfile { device: 50, profile: 1 }
+        .SetAudioPort { device: 40, port: 1, card_device: 6 }, .SetAudioPort { device: 40, port: 2, card_device: 7 }, .SetAudioPort { device: 9, port: 1, card_device: 7 }
+    ]
+    for action in bad { assert !a.act(action, 0) && a.output().is_empty() }
+}
+
+/// The nodes to measure, as `50`, or `51!` for one that is kept awake.
+priv fn wanted(a: Audio, defaults: bool, mut asked: Vec<u32>) -> Vec<str> {
+    ["${w.node}${if w.keep_awake { "!" } else { "" }}" for w in a.wanted_peaks(defaults, mut asked)]
+}
+
+test "what is measured: the defaults, and what the config asks for, at most 8" {
+    let a = room()?
+    let none: Vec<u32> = []
+    // There is no default yet.
+    assert wanted(a, true, mut none).is_empty()
+    // Unknown ones are forgotten.
+    let asked: Vec<u32> = [60, 9, 51, 40]
+    assert wanted(a, false, mut asked) == ["60", "51!"] && asked == [60, 51]
+    let srv = std.bytes.Bytes.new()
+    for i in 0..10 { thing(mut srv, 70 + i.to_i32(), pipewire.INTERFACE_NODE, [("media.class", "Audio/Sink"), ("node.name", "more $i")]) }
+    assert a.feed(srv.view_of())?
+    let many: Vec<u32> = [70 + i.to_u32() for i in 0..10]
+    assert wanted(a, false, mut many).len() == MAX_PEAKS
+}
+
+test "levels go straight to the state, in steps that one can see" {
+    let a = room()?
+    let s = empty_state_for_audio()
+    a.fill(mut s)
+    assert a.set_peaks([(50, 0.503), (60, 0.2), (9, 0.7)], mut s)
+    assert s.audio.sinks[0].peak == 0.5 && s.audio.sinks[1].peak == 0.0 && s.audio.streams[0].peak == 0.2
+    assert s.audio.sink is .Some(n) && n.peak == 0.5
+    // What the services would fill in is the same.
+    assert seen(a) == s.audio
+    // Too little to see.
+    assert !a.set_peaks([(50, 0.499), (60, 0.2), (9, 0.7)], mut s)
+    for bad in [std.f32.NAN, -1.0, 0.001] { let _ = a.set_peaks([(50, bad)], mut s); assert s.audio.sinks[0].peak == 0.0 }
+    assert a.set_peaks([(50, std.f32.INFINITY)], mut s) && s.audio.sinks[0].peak == 1.0
+    // No longer measured.
+    assert a.set_peaks([], mut s) && s.audio.sinks[0].peak == 0.0
 }

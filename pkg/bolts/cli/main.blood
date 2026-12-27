@@ -192,14 +192,14 @@ pub fn main() -> u8 needs {
     provide { std.Unsafe } {
         provide {
             bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.lock.Native, bolts.greeter.Native, bolts.gfx.Native
-            bolts.windows.Native, pam.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
+            bolts.windows.Native, pam.Native, pwmeter.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
         } { start() }
     }
 }
 
 priv fn start() -> u8 needs {
     bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.lock.Native, bolts.greeter.Native, bolts.gfx.Native
-    bolts.windows.Native, pam.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
+    bolts.windows.Native, pam.Native, pwmeter.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Unix
 } {
     let args = std.os.args()

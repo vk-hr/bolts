@@ -1,5 +1,6 @@
 /// Audio service over PipeWire (`pkg/pipewire`). Owns `audio` and audio `osd` in `bolts.State`.
-/// Does no I/O; the host drives the Unix socket via [[Audio.feed]], [[Audio.output]], [[Audio.sent]].
+/// Does no I/O; the host drives the Unix socket via [[Audio.feed]], [[Audio.output]], [[Audio.sent]],
+/// and measures what [[Audio.wanted_peaks]] says.
 namespace bolts.services
 
 priv const AUDIO_OSD_DURATION: u64 = 1_500_000_000
@@ -10,7 +11,21 @@ pub struct Audio {
     priv conn: pipewire.Connection
     priv osd: Option<bolts.Osd> = .None
     priv osd_until: Option<u64> = .None
+    /// How loud nodes are, by id. Those that aren't here are silent or aren't measured.
+    priv peaks: Vec<(u32, f32)> = []
 }
+
+/// A node to measure.
+@derive(Eq, Show, Copy)
+pub struct WantedPeak {
+    pub node: u32
+    pub is_sink: bool
+    /// Also when nobody else uses the node, which then runs because of us.
+    pub keep_awake: bool
+}
+
+/// As many as `pwmeter` measures at once.
+pub const MAX_PEAKS: u64 = 8
 
 pub fn Audio.new(app_name: str = "bolts") -> Audio {
     Audio { conn: pipewire.Connection.new(app_name) }
@@ -23,7 +38,8 @@ pub fn Audio.feed(mut a: Audio, bytes: [u8]) -> bool fails { pipewire.Invalid } 
     loop {
         let .Some(ev) = a.conn.next()? else { break }
         match ev {
-            .NodeChanged { .. } | .NodeRemoved { .. } | .DefaultChanged | .Synced { .. } => changed = true
+            .NodeChanged { .. } | .NodeRemoved { .. } | .DeviceChanged { .. } | .DeviceRemoved { .. }
+            | .LinkChanged { .. } | .LinkRemoved { .. } | .DefaultChanged | .Synced { .. } => changed = true
             _ => ()
         }
     }
@@ -42,7 +58,7 @@ pub fn Audio.fill(a: Audio, mut state: bolts.State) {
     let sink: Option<bolts.AudioNode> = .None
     for n in a.conn.sinks() {
         let is_default = default_sink_name is .Some(name) && name == n.name
-        let node = to_audio_node(n, is_default)
+        let node = a.shown_node(n, is_default)
         if is_default { sink = .Some(node.clone()) }
         sinks.push(node)
     }
@@ -52,25 +68,72 @@ pub fn Audio.fill(a: Audio, mut state: bolts.State) {
     let source: Option<bolts.AudioNode> = .None
     for n in a.conn.sources() {
         let is_default = default_source_name is .Some(name) && name == n.name
-        let node = to_audio_node(n, is_default)
+        let node = a.shown_node(n, is_default)
         if is_default { source = .Some(node.clone()) }
         sources.push(node)
     }
     if source is .None && !sources.is_empty() { source = .Some(sources[0].clone()) }
 
-    let streams: Vec<bolts.AudioStream> = []
-    for n in a.conn.streams() {
-        streams.push(bolts.AudioStream {
-            id: n.id
-            name: n.description.clone()
-            app: n.app.clone()
-            volume: n.volume
-            muted: n.muted
-        })
-    }
+    let streams: Vec<bolts.AudioStream> = [
+        bolts.AudioStream {
+            id: n.id, name: plain_line(n.description), app: plain_line(n.app), volume: n.volume, muted: n.muted
+            channel_volumes: n.channel_volumes.clone(), balance: n.balance, peak: a.peak_of(n.id)
+        }
+        for n in a.conn.streams()
+    ]
+    let links: Vec<bolts.AudioLink> = [
+        bolts.AudioLink { id: l.id, output_node: l.output_node, input_node: l.input_node }
+        for l in a.conn.links()
+    ]
 
-    state.audio = bolts.Audio { sink, source, sinks, sources, streams }
+    state.audio = bolts.Audio { sink, source, sinks, sources, streams, links, devices: a.shown_devices() }
     if a.osd is .Some(o) { state.osd = .Some(o.clone()) }
+}
+
+/// What to measure: the default output and input if `defaults`, and then those that the config `asked`
+/// for, at most [[MAX_PEAKS]] together. Nodes that aren't there are left out, and removed from `asked`,
+/// because PipeWire gives their ids to others.
+///
+/// A microphone that nobody uses only runs if the config asked for it. The setting alone doesn't start
+/// it, so that a level in the bar isn't the reason why the microphone is always on.
+pub fn Audio.wanted_peaks(a: Audio, defaults: bool, mut asked: Vec<u32>) -> Vec<WantedPeak> {
+    asked.retain { id => a.conn.node(id) is .Some(_) }
+    let out: Vec<WantedPeak> = []
+    if defaults {
+        if a.conn.default_sink() is .Some(n) { out.push(WantedPeak { node: n.id, is_sink: true, keep_awake: false }) }
+        if a.conn.default_source() is .Some(n) { out.push(WantedPeak { node: n.id, is_sink: false, keep_awake: asked.contains(n.id) }) }
+    }
+    for id in asked {
+        if out.len() >= MAX_PEAKS { break }
+        let n = a.conn.node(id) ?? { continue }
+        if !out.any({ w => w.node == id }) { out.push(WantedPeak { node: id, is_sink: n.kind == .Sink, keep_awake: n.kind == .Source }) }
+    }
+    out
+}
+
+/// Takes in how loud the measured nodes are, and puts it in the state. Returns whether that changed
+/// anything. Everything else in the state stays, so that this is cheap enough for 25 times a second.
+pub fn Audio.set_peaks(mut a: Audio, peaks: Vec<(u32, f32)>, mut state: bolts.State) -> bool {
+    // Nobody sees smaller steps, and each one draws the bar again.
+    let new: Vec<(u32, f32)> = [(id, step_of(peak)) for (id, peak) in peaks if step_of(peak) > 0.0]
+    if new == a.peaks { return false }
+    a.peaks = move new
+    if state.audio.sink.take() is .Some(n) { n.peak = a.peak_of(n.id); state.audio.sink = .Some(n) }
+    if state.audio.source.take() is .Some(n) { n.peak = a.peak_of(n.id); state.audio.source = .Some(n) }
+    for n in mut state.audio.sinks { n.peak = a.peak_of(n.id) }
+    for n in mut state.audio.sources { n.peak = a.peak_of(n.id) }
+    for n in mut state.audio.streams { n.peak = a.peak_of(n.id) }
+    true
+}
+
+priv fn step_of(peak: f32) -> f32 {
+    if std.f32.is_nan(peak) { return 0.0 }
+    std.f32.round(std.num.clamp(peak, 0.0, 1.0) * 100.0) / 100.0
+}
+
+priv fn Audio.peak_of(a: Audio, id: u32) -> f32 {
+    for (node, peak) in a.peaks { if node == id { return peak } }
+    0.0
 }
 
 /// Handles audio actions and updates the 1.5s OSD. Returns whether `fill` changes now.
@@ -107,6 +170,23 @@ pub fn Audio.act(mut a: Audio, action: bolts.Action, now: u64) -> bool {
             let .Some(n) = a.conn.node(id) else { return false }
             a.conn.set_mute(id, !n.muted)
         }
+        .SetChannelVolumes { node, percents } => {
+            let n = a.conn.node(node) ?? { return false }
+            // For another number of channels, PipeWire would guess.
+            if percents.len() != n.channel_volumes.len() { return false }
+            a.conn.set_channel_volumes(node, percents[..])
+        }
+        .SetBalance { node, balance } => a.conn.set_balance(node, balance)
+        .SetAudioProfile { device, profile } => {
+            let d = a.conn.device(device) ?? { return false }
+            d.profiles.any({ p => p.index == profile }) && a.conn.set_device_profile(device, profile)
+        }
+        .SetAudioPort { device, port, card_device } => {
+            let d = a.conn.device(device) ?? { return false }
+            a.ports_of(d).any({ p => p.index == port && p.card_device == card_device }) && a.conn.set_device_route(device, port, card_device)
+        }
+        .CreateAudioLink { output_node, input_node } => { a.conn.create_link(output_node, input_node); true }
+        .RemoveAudioLink { id } => { a.conn.destroy_link(id); true }
         _ => false
     }
 }
@@ -135,16 +215,61 @@ priv fn Audio.set_osd(mut a: Audio, node: pipewire.Node, percent: u32, muted: bo
     a.osd_until = .Some(now + AUDIO_OSD_DURATION)
 }
 
-priv fn to_audio_node(n: pipewire.Node, is_default: bool) -> bolts.AudioNode {
+priv fn Audio.shown_node(a: Audio, n: pipewire.Node, is_default: bool) -> bolts.AudioNode {
     bolts.AudioNode {
         id: n.id
         name: n.name.clone()
-        description: n.description.clone()
+        description: plain_line(n.description)
         volume: n.volume
         muted: n.muted
         default: is_default
+        peak: a.peak_of(n.id)
+        channel_volumes: n.channel_volumes.clone()
+        balance: n.balance
+        // It may be gone, or not be for sound.
+        device_id: if n.device_id is .Some(id) && a.conn.device(id) is .Some(_) { .Some(id) } else { .None }
     }
 }
+
+priv fn Audio.shown_devices(a: Audio) -> Vec<bolts.AudioDevice> {
+    [
+        bolts.AudioDevice {
+            id: d.id, name: d.name.clone(), description: plain_line(d.description)
+            profiles: [
+                bolts.AudioProfile { index: p.index, name: p.name.clone(), description: plain_line(p.description), available: p.available, active: d.active_profile == .Some(p.index) }
+                for p in d.profiles
+            ]
+            ports: a.ports_of(d)
+        }
+        for d in a.conn.devices()
+    ]
+}
+
+/// The ports that can be chosen in the active profile. PipeWire refuses the others.
+priv fn Audio.ports_of(a: Audio, d: pipewire.Device) -> Vec<bolts.AudioPort> {
+    let parts: Vec<i32> = []
+    for list in [a.conn.sinks(), a.conn.sources()] {
+        for n in list { if n.device_id == .Some(d.id) && n.card_device is .Some(part) && !parts.contains(part) { parts.push(part) } }
+    }
+    let out: Vec<bolts.AudioPort> = []
+    for r in d.routes {
+        if d.active_profile is .Some(profile) && !r.profiles.is_empty() && !r.profiles.contains(profile) { continue }
+        // The same port can be on several parts of a card. Only those with a node exist now.
+        let on: Vec<i32> = [part for part in r.devices if parts.contains(part)]
+        if on.is_empty() { on.push(if r.devices.is_empty() { r.device } else { r.devices[0] }) }
+        for part in on {
+            out.push(bolts.AudioPort {
+                index: r.index, card_device: part, direction: if r.direction == ROUTE_INPUT { .Input } else { .Output }
+                name: r.name.clone(), description: plain_line(r.description), available: r.available
+                active: d.active_routes.any({ x => x.index == r.index && x.device == part })
+            })
+        }
+    }
+    out
+}
+
+/// `SPA_DIRECTION_INPUT`: into the computer.
+priv const ROUTE_INPUT: u32 = 0
 
 priv fn clamp_step(current: u32, delta: i32) -> u32 {
     let next = current.to_i64() + delta.to_i64()

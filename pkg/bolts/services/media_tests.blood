@@ -6,12 +6,15 @@ const PLAYER: str = "org.mpris.MediaPlayer2.Player"
 const AT: str = "/org/mpris/MediaPlayer2"
 
 /// Handles everything there is. Returns whether the players changed.
-fn run(mut f: bolts.services.battery_tests.Fake, mut m: bolts.services.Media) -> bool fails { dbus.Ended, dbus.Invalid } {
+fn run(mut f: bolts.services.battery_tests.Fake, mut m: bolts.services.Media) -> bool fails { dbus.Ended, dbus.Invalid } { run_at(mut f, mut m, 0)? }
+
+/// The same, `ms` after the start.
+fn run_at(mut f: bolts.services.battery_tests.Fake, mut m: bolts.services.Media, ms: u64) -> bool fails { dbus.Ended, dbus.Invalid } {
     let changed = false
     loop {
         let events = f.events()?
         if events.is_empty() { return changed }
-        for e in events { if m.handle(mut f.bus, e, 0) { changed = true } }
+        for e in events { if m.handle(mut f.bus, e, ms * 1_000_000) { changed = true } }
     }
 }
 
@@ -64,6 +67,8 @@ test "a player as the specification wants it" {
     // MPRIS has no markup, so what looks like it is part of the title.
     assert player == bolts.Player {
         id: "mpv", name: "mpv", playback: .Playing, title: "Rock <b>&amp;</b> Roll", artist: "One, Two", album: "Album"
+        // It is shorter than a second, but there.
+        length: .Some(1)
         cover: bolts.Picture { id: 1 }, can_play: true, can_next: true, can_previous: true
     }
     assert load == [bolts.services.Load { id: 1, source: .File { path: "/music/a b.png" }, size: 128 }]
@@ -84,9 +89,11 @@ test "metadata with other types, or none" {
         let p = track([("xesam:title", sent.clone()), ("xesam:artist", sent.clone()), ("xesam:album", sent.clone())])?
         assert p.title == expected && p.artist == expected && p.album == expected
     }
-    // The length isn't used, so its type can be anything.
-    let lengths: Vec<dbus.Value> = [.Int32(5), .Uint64(std.u64.MAX), .Double(0.5), text("5")]
-    for length in lengths { assert track([("mpris:length", length.clone()), ("xesam:title", text("a"))])?.title == "a" }
+    let lengths: Vec<(dbus.Value, Option<u64>)> = [
+        (.Int64(61_999_999), .Some(61)), (.Int32(5_000_000), .Some(5)), (.Uint64(7_000_000), .Some(7)), (.Double(2_500_000.0), .Some(2)), (dbus.variant(.Uint32(3_000_000)), .Some(3)), (.Byte(5), .Some(1))
+        (.Int64(0), .None), (.Int64(-1), .None), (.Int64(std.i64.MAX), .None), (.Uint64(std.u64.MAX), .None), (.Double(std.f64.NAN), .None), (.Double(std.f64.INFINITY), .None), (text("5"), .None)
+    ]
+    for (sent, expected) in lengths { assert track([("mpris:length", sent.clone())])?.length == expected }
 }
 
 test "long text is cut, between characters" {
@@ -126,7 +133,7 @@ test "the one that last started playing is first, and the others keep their orde
         assert run(mut f, mut m)? && ids(m) == order
     }
     // Nothing that anyone sees.
-    f.change(":1.3", AT, PLAYER, [("PlaybackStatus", text("Stopped")), ("Volume", .Double(0.5))])?
+    f.change(":1.3", AT, PLAYER, [("PlaybackStatus", text("Stopped")), ("MinimumRate", .Double(0.5))])?
     assert !run(mut f, mut m)?
     // A new one that plays goes first, another one last.
     add(mut f, "d", ":1.4", "d", able("Playing"))
@@ -189,8 +196,11 @@ fn calls(move properties: Vec<(str, dbus.Value)>) -> Vec<str> fails { dbus.Ended
     ]
     for a in actions { assert !m.act(mut f.bus, a, 0) }
     assert !run(mut f, mut m)?
-    f.calls.clone()
+    told(f)
 }
+
+/// The calls, without the questions for the position.
+fn told(f: bolts.services.battery_tests.Fake) -> Vec<str> { [c.clone() for c in f.calls if !c.contains(" Get ")] }
 
 test "actions, only what the player can" {
     for status in ["Playing", "Paused", "Stopped"] { assert calls(able(status))? == [":1.5 PlayPause []", ":1.5 Next []", ":1.5 Previous []"] }
@@ -201,6 +211,159 @@ test "actions, only what the player can" {
     let fixed = able("Playing")
     fixed[1] = ("CanControl", .Bool(false))
     assert calls(move fixed)? == []
+}
+
+/// One player with these properties besides [[able]], `ms` 0. The answer to `Position` is an error.
+fn one(status: str, move more: Vec<(str, dbus.Value)>) -> (bolts.services.battery_tests.Fake, bolts.services.Media) fails { dbus.Ended, dbus.Invalid } {
+    let f = bolts.services.battery_tests.Fake.new()?
+    let properties = able(status)
+    properties.push(("CanSeek", .Bool(true)))
+    for p in more { properties.push(p.clone()) }
+    add(mut f, "mpv", ":1.5", "mpv", move properties)
+    let m = bolts.services.Media.new(mut f.bus)?
+    let _ = run(mut f, mut m)?;
+    (move f, move m)
+}
+
+fn position(m: bolts.services.Media) -> u64 { shown(m).0[0].position }
+
+/// Counts on at each of these times, in milliseconds, and returns the positions.
+fn count(mut m: bolts.services.Media, times: Vec<u64>) -> Vec<u64> {
+    let s = bolts.services.battery_tests.empty()
+    let pictures = bolts.services.Pictures.new()
+    m.fill(mut pictures, mut s)
+    let out: Vec<u64> = []
+    for ms in times {
+        m.tick(ms * 1_000_000, mut s)
+        out.push(s.players[0].position)
+        // What the services would fill in is the same.
+        assert position(m) == s.players[0].position
+    }
+    out
+}
+
+fn long_track(id: str) -> dbus.Value { dbus.dict([("mpris:trackid", .Path("/track/$id")), ("mpris:length", .Int64(100_000_000)), ("xesam:title", text("Track $id"))]) }
+
+test "the position counts on while it plays, once a second and never twice the same" {
+    let (f, m) = one("Playing", [("Position", .Int64(9_990_000)), ("Metadata", long_track("1"))])?
+    assert position(m) == 9 && shown(m).0[0].length == .Some(100)
+    // The clock wakes us a little early or late.
+    assert count(mut m, [1000, 2005, 2995, 4020, 5000]) == [10, 11, 12, 13, 14]
+    // Other changes don't move it. Then a wait of 20 s, as with a machine that is busy.
+    f.change(":1.5", AT, PLAYER, [("Volume", .Double(0.3))])?
+    assert run_at(mut f, mut m, 5900)? && position(m) == 14
+    assert count(mut m, [25_000]) == [34]
+    f.change(":1.5", AT, PLAYER, [("PlaybackStatus", text("Paused"))])?
+    assert run_at(mut f, mut m, 25_500)? && count(mut m, [26_000, 90_000]) == [34, 34]
+    f.change(":1.5", AT, PLAYER, [("PlaybackStatus", text("Playing"))])?
+    assert run_at(mut f, mut m, 100_000)? && count(mut m, [101_000, 102_000]) == [36, 37]
+    // It never goes past the end.
+    assert count(mut m, [500_000]) == [100]
+}
+
+test "Seeked, another track, a stop and other rates move the position" {
+    let (f, m) = one("Playing", [("Position", .Int64(50_000_000)), ("Metadata", long_track("1"))])?
+    f.signal(":1.5", AT, PLAYER, "Seeked", [.Int64(20_200_000)])?
+    assert run_at(mut f, mut m, 500)? && position(m) == 20 && count(mut m, [1000, 2000]) == [20, 21]
+    // Only from the player itself, and only what makes sense.
+    f.signal(":1.9", AT, PLAYER, "Seeked", [.Int64(1_000_000)])?
+    f.signal(":1.5", AT, PREFIX, "Seeked", [.Int64(1_000_000)])?
+    f.signal(":1.5", AT, PLAYER, "Seeked", [text("1000000")])?
+    f.signal(":1.5", AT, PLAYER, "Seeked", [])?
+    assert !run_at(mut f, mut m, 2000)? && position(m) == 21
+    for bad in [-5.0f64, std.f64.NAN, -std.f64.INFINITY] {
+        f.signal(":1.5", AT, PLAYER, "Seeked", [.Double(bad)])?
+        let _ = run_at(mut f, mut m, 2000)?
+        assert position(m) == 0
+    }
+    f.signal(":1.5", AT, PLAYER, "Seeked", [.Double(std.f64.INFINITY)])?
+    assert run_at(mut f, mut m, 2000)? && position(m) == 100
+    f.change(":1.5", AT, PLAYER, [("Metadata", long_track("2"))])?
+    assert run_at(mut f, mut m, 3000)? && position(m) == 0 && count(mut m, [4000, 5000]) == [1, 2]
+    f.change(":1.5", AT, PLAYER, [("Rate", .Double(2.0))])?
+    let _ = run_at(mut f, mut m, 5000)?
+    assert count(mut m, [6000, 7000]) == [4, 6]
+    // It says that it plays, but goes nowhere.
+    f.change(":1.5", AT, PLAYER, [("Rate", .Double(0.0))])?
+    let _ = run_at(mut f, mut m, 7000)?
+    assert count(mut m, [8000]) == [6]
+    f.change(":1.5", AT, PLAYER, [("PlaybackStatus", text("Stopped")), ("Rate", .Double(1.0))])?
+    assert run_at(mut f, mut m, 9000)? && position(m) == 0 && count(mut m, [10_000]) == [0]
+    // Some do tell it with a change.
+    f.change(":1.5", AT, PLAYER, [("PlaybackStatus", text("Playing")), ("Position", .Int64(33_000_000))])?
+    assert run_at(mut f, mut m, 11_000)? && position(m) == 33
+}
+
+test "the position is asked for when it can't be known, and not otherwise" {
+    let (f, m) = one("Playing", [("Position", .Int64(5_000_000)), ("Metadata", long_track("1"))])?
+    assert f.calls.is_empty()
+    let _ = count(mut m, [1000, 2000, 3000])
+    f.change(":1.5", AT, PLAYER, [("Volume", .Double(0.3))])?
+    let _ = run_at(mut f, mut m, 3000)?
+    assert f.calls.is_empty()
+    let changes: Vec<(str, dbus.Value)> = [("PlaybackStatus", text("Paused")), ("PlaybackStatus", text("Playing")), ("Rate", .Double(1.5)), ("Metadata", long_track("2"))]
+    for (name, value) in changes {
+        f.calls.clear()
+        f.change(":1.5", AT, PLAYER, [(name.clone(), value.clone())])?
+        let _ = run_at(mut f, mut m, 3000)?
+        assert f.calls == [":1.5 Get [$PLAYER, Position]"]
+    }
+    for action in [bolts.Action.Seek { player: "mpv", seconds: 5 }, .SetPosition { player: "mpv", seconds: 5 }] {
+        f.calls.clear()
+        let _ = m.act(mut f.bus, action, 0)
+        let _ = run_at(mut f, mut m, 3000)?
+        assert f.calls.len() == 2 && f.calls[1] == ":1.5 Get [$PLAYER, Position]"
+    }
+}
+
+test "a player that never tells its position is at 0" {
+    let (f, m) = one("Playing", [("Metadata", long_track("1"))])?
+    assert position(m) == 0 && count(mut m, [1000, 9000]) == [0, 0]
+    f.change(":1.5", AT, PLAYER, [("Metadata", long_track("2"))])?
+    let _ = run_at(mut f, mut m, 9000)?
+    assert count(mut m, [10_000]) == [0]
+}
+
+test "volume, shuffle and loop with odd values, or none" {
+    let volumes: Vec<(dbus.Value, Option<u32>)> = [
+        (.Double(0.5), .Some(50)), (.Double(0.0), .Some(0)), (.Double(1.254), .Some(125)), (.Int32(1), .Some(100)), (.Double(-1.0), .Some(0)), (.Double(std.f64.NAN), .Some(0)), (.Double(std.f64.INFINITY), .Some(1000)), (.Double(1.0e300), .Some(1000)), (text("1"), .None)
+    ]
+    for (sent, expected) in volumes { assert from([("Volume", sent.clone())])?.0.volume == expected }
+    assert from([("Shuffle", .Bool(true))])?.0.shuffle == .Some(true) && from([("Shuffle", .Bool(false))])?.0.shuffle == .Some(false) && from([("Shuffle", .Int32(1))])?.0.shuffle is .None
+    let loops: Vec<(dbus.Value, Option<bolts.LoopStatus>)> = [(text("None"), .Some(.Off)), (text("Track"), .Some(.Track)), (text("Playlist"), .Some(.Playlist)), (text("track"), .None), (.Bool(true), .None)]
+    for (sent, expected) in loops { assert from([("LoopStatus", sent.clone())])?.0.loop_status == expected }
+    let fixed = from([("CanControl", .Bool(false)), ("CanSeek", .Bool(true)), ("Volume", .Double(1.0)), ("Shuffle", .Bool(true)), ("LoopStatus", text("None"))])?.0
+    assert !fixed.can_seek && fixed.volume is .None && fixed.shuffle is .None && fixed.loop_status is .None
+}
+
+/// What the player is told after each of these actions.
+fn asked(mut f: bolts.services.battery_tests.Fake, mut m: bolts.services.Media, actions: Vec<bolts.Action>) -> Vec<str> fails { dbus.Ended, dbus.Invalid } {
+    f.calls.clear()
+    for a in actions { let _ = m.act(mut f.bus, a, 0); let _ = run(mut f, mut m)? }
+    told(f)
+}
+
+test "seeking, volume, shuffle and loop, only what the player can" {
+    let all: Vec<bolts.Action> = [
+        .Seek { player: "mpv", seconds: -10 }, .SetPosition { player: "mpv", seconds: 30 }, .SetPlayerVolume { player: "mpv", percent: 50 }
+        .SetShuffle { player: "mpv", shuffle: true }, .SetLoopStatus { player: "mpv", status: .Track }, .RaisePlayer { player: "mpv" }, .QuitPlayer { player: "mpv" }
+    ]
+    let (f, m) = one("Playing", [("Metadata", long_track("1")), ("Volume", .Double(1.0)), ("Shuffle", .Bool(false)), ("LoopStatus", text("None"))])?
+    // The fake only notes the words. For the numbers, see the test with a real bus.
+    assert asked(mut f, mut m, all)? == [":1.5 Seek []", ":1.5 SetPosition [/track/1, ]", ":1.5 Set [$PLAYER, Volume, ]", ":1.5 Set [$PLAYER, Shuffle, ]", ":1.5 Set [$PLAYER, LoopStatus, Track]"]
+    f.change(":1.5", AT, PREFIX, [("CanRaise", .Bool(true)), ("CanQuit", .Bool(true))])?
+    assert run(mut f, mut m)? && shown(m).0[0].can_raise && shown(m).0[0].can_quit
+    assert asked(mut f, mut m, [.RaisePlayer { player: "mpv" }, .QuitPlayer { player: "mpv" }])? == [":1.5 Raise []", ":1.5 Quit []"]
+    // Without a track that SetPosition can name, it seeks from where it is.
+    for id in [dbus.Value.Path("/org/mpris/MediaPlayer2/TrackList/NoTrack"), text("spotify:track:1"), .Int32(5)] {
+        f.change(":1.5", AT, PLAYER, [("Metadata", dbus.dict([("mpris:trackid", id.clone())]))])?
+        let _ = run(mut f, mut m)?
+        assert asked(mut f, mut m, [.SetPosition { player: "mpv", seconds: 30 }])? == [":1.5 Seek []"]
+    }
+    // Most players can do less.
+    f.change(":1.5", AT, PLAYER, [("CanControl", .Bool(false))])?
+    f.change(":1.5", AT, PREFIX, [("CanRaise", .Bool(false)), ("CanQuit", .Bool(false))])?
+    assert run(mut f, mut m)? && asked(mut f, mut m, all)? == []
 }
 
 /// Makes it a player.
@@ -228,6 +391,38 @@ needs { std.sys.Net } fails { std.sys.IoError, dbus.Ended, dbus.Invalid } {
         for e in shell.settle()? { if m.handle(mut shell.bus, e, 0) { changed = true } }
     }
     changed
+}
+
+/// What a real player is sent for these, with every value.
+test "a real bus: what a player hears, in numbers" {
+    provide { std.sys.Host } {
+        let d = bolts.services.battery_tests.Daemon.start()?
+        defer d.stop()
+        let player = d.join()?
+        defer player.leave()
+        player.bus.export(AT, dbus.Interface { name: PLAYER.clone(), methods: [dbus.Method { name: "Seek", takes: [("offset", "x")] }, dbus.Method { name: "SetPosition", takes: [("track", "o"), ("position", "x")] }], properties: [
+            dbus.Property { name: "CanSeek", value: .Bool(true) }, dbus.Property { name: "Metadata", value: long_track("1") }, dbus.Property { name: "Position", value: .Int64(40_000_000) }
+        ] })?
+        player.bus.request_name("$PREFIX.real", dbus.NameOptions {})?
+        let _ = player.settle()?
+        let shell = d.join()?
+        defer shell.leave()
+        let m = bolts.services.Media.new(mut shell.bus)?
+        let heard = ""
+        let hear = [
+            bolts.Action.Seek { player: "real", seconds: -10 }, .Seek { player: "real", seconds: std.i64.MIN }, .SetPosition { player: "real", seconds: 30 }
+            .SetPosition { player: "real", seconds: std.u64.MAX }
+        ]
+        for i in 0..5 + hear.len() {
+            if i >= 5 { let _ = m.act(mut shell.bus, hear[i - 5], 0) }
+            for e in shell.settle()? { let _ = m.handle(mut shell.bus, e, 0) }
+            for e in player.settle()? {
+                if e is .Call { message } { heard.push(" ${message.member} ${message.body[message.body.len() - 1].i64() ?? 0}"); player.bus.reply(message, [])? }
+            }
+            for e in shell.settle()? { let _ = m.handle(mut shell.bus, e, 0) }
+        }
+        assert heard == " Seek -10000000 Seek -31536000000000 SetPosition 30000000 SetPosition 100000000"
+    }
 }
 
 fn lines(m: bolts.services.Media) -> Vec<str> { ["${p.id} ${p.name} ${p.playback} ${p.title}" for p in shown(m).0] }

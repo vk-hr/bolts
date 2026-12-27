@@ -1,7 +1,8 @@
 """Stands in for programs that can't run in a test, and for ones that mean harm. It prints what it is told.
 
     stand upower                  a battery on the system bus. `percent NUMBER` on standard input changes it
-    stand player ID TITLE COVER   a media player with a file as its cover. `title TEXT` changes the title
+    stand player ID TITLE COVER   a media player with a file as its cover. `title TEXT` changes the title, which is
+                                  another track. It seeks, shuffles, loops, and has a volume and a length of 100 s
     stand notifications           a notification server
     stand network [COUNT]         NetworkManager with a cable, Wi-Fi, a saved VPN and a saved hotspot, and with so many
                                   more saved networks and access points. `carrier off` on standard input pulls the cable
@@ -31,7 +32,7 @@ def say(*words):
     print(*words, flush=True)
 
 
-def export(path, name, methods, properties, call=lambda name, values: None):
+def export(path, name, methods, properties, call=lambda name, values: None, writable=()):
     """Offers an object. `methods` are `NAME(TYPES)TYPES`, and `properties` can change later."""
     xml = f'<node><interface name="{name}">'
     for m in methods:
@@ -39,7 +40,10 @@ def export(path, name, methods, properties, call=lambda name, values: None):
         takes, returns = rest.split(")", 1)
         each = lambda types, way: "".join(f'<arg type="{t}" direction="{way}"/>' for t in types.split(",") if t)
         xml += f'<method name="{method}">{each(takes, "in")}{each(returns, "out")}</method>'
-    xml += "".join(f'<property name="{k}" type="{v.get_type_string()}" access="read"/>' for k, v in properties.items())
+    # One that is a function has another value each time.
+    value = lambda name: properties[name]() if callable(properties[name]) else properties[name]
+    access = lambda name: "readwrite" if name in writable else "read"
+    xml += "".join(f'<property name="{k}" type="{value(k).get_type_string()}" access="{access(k)}"/>' for k in properties)
     node = Gio.DBusNodeInfo.new_for_xml(xml + "</interface></node>")
 
     def called(_bus, _sender, _path, _interface, method, values, invocation):
@@ -48,7 +52,17 @@ def export(path, name, methods, properties, call=lambda name, values: None):
         if answer != "never":
             invocation.return_value(answer)
 
-    bus.register_object(path, node.interfaces[0], called, lambda _b, _s, _p, _i, name: properties[name], None)
+    def asked(_bus, _sender, _path, _interface, property):
+        if callable(properties[property]):
+            say("Get", property)
+        return value(property)
+
+    def written(_bus, _sender, _path, interface, property, new):
+        say("Set", property, new.unpack())
+        changed(path, interface, properties, **{property: new})
+        return True
+
+    bus.register_object(path, node.interfaces[0], called, asked, written)
 
 
 def changed(path, interface, properties, **new):
@@ -83,19 +97,42 @@ def upower():
 
 def player(id, title, cover):
     path, name = "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player"
+    int64 = lambda n: GLib.Variant("x", int(n))
+    track = 1
     about = lambda t: GLib.Variant("a{sv}", {
+        "mpris:trackid": GLib.Variant("o", f"/track/{track}"), "mpris:length": int64(100e6),
         "xesam:title": S(t), "xesam:artist": GLib.Variant("as", ["The Artists"]), "mpris:artUrl": S(f"file://{cover}"),
     })
     playing = {"PlaybackStatus": S("Playing"), "Metadata": about(title)}
-    playing |= {k: B(True) for k in ("CanControl", "CanPlay", "CanPause", "CanGoNext", "CanGoPrevious")}
+    playing |= {k: B(True) for k in ("CanControl", "CanPlay", "CanPause", "CanGoNext", "CanGoPrevious", "CanSeek")}
+    playing |= {"Volume": D(1.0), "Shuffle": B(False), "LoopStatus": S("None"), "Rate": D(1.0)}
+    # In microseconds, and when it was there.
+    base, since = 0.0, time.monotonic()
+    is_playing = lambda: playing["PlaybackStatus"].unpack() == "Playing"
+    position = lambda: min(base + (time.monotonic() - since) * 1e6 * is_playing(), 100e6)
+    playing["Position"] = lambda: int64(position())
 
-    def call(method, _):
+    def go(to):
+        nonlocal base, since
+        base, since = max(to, 0.0), time.monotonic()
+
+    def call(method, values):
         if method == "PlayPause":
-            changed(path, name, playing, PlaybackStatus=S("Paused" if playing["PlaybackStatus"].unpack() == "Playing" else "Playing"))
+            go(position())
+            changed(path, name, playing, PlaybackStatus=S("Paused" if is_playing() else "Playing"))
+        if method in ("Seek", "SetPosition"):
+            go(position() + values[0] if method == "Seek" else values[1])
+            bus.emit_signal(None, path, name, "Seeked", GLib.Variant("(x)", (int(base),)))
 
-    export(path, "org.mpris.MediaPlayer2", [], {"Identity": S(id)})
-    export(path, name, ["PlayPause()", "Play()", "Next()", "Previous()"], playing, call)
-    commands(lambda _, text: changed(path, name, playing, Metadata=about(text)))
+    def retitle(_, text):
+        nonlocal track
+        track += 1
+        go(0)
+        changed(path, name, playing, Metadata=about(text))
+
+    export(path, "org.mpris.MediaPlayer2", ["Raise()", "Quit()"], {"Identity": S(id), "CanRaise": B(True), "CanQuit": B(True)})
+    export(path, name, ["PlayPause()", "Play()", "Next()", "Previous()", "Seek(x)", "SetPosition(o,x)"], playing, call, ("Volume", "Shuffle", "LoopStatus"))
+    commands(retitle)
     own(f"org.mpris.MediaPlayer2.{id}")
 
 

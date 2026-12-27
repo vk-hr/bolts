@@ -1,5 +1,6 @@
 # The programs that the part `services` of try.sh talks to, from the nixpkgs in flake.lock: those of tray-list,
-# `notify-send`, mpv with MPRIS, `reply`, which uses KNotifications, and stand.py, which stands in for others.
+# `notify-send`, `reply`, which uses KNotifications, WirePlumber for the part `sound`, mpv with MPRIS, and stand.py, which
+# stands in for others.
 let
   lock = builtins.fromJSON (builtins.readFile ../../flake.lock);
   pkgs = import (fetchTree lock.nodes.nixpkgs.locked) { };
@@ -17,6 +18,7 @@ pkgs.symlinkJoin {
   paths = [
     (import ../tray-list/programs.nix)
     pkgs.libnotify
+    pkgs.wireplumber
     (pkgs.writeShellScriptBin "reply" ''
       export QT_PLUGIN_PATH=${qt}/${qt.qtPluginPrefix} QT_QPA_PLATFORM=offscreen XDG_DATA_DIRS=${reply}/share
       exec ${reply}/reply

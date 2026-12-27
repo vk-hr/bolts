@@ -1,3 +1,8 @@
+/* Threads: the caller's, and the loop's (`pw_thread_loop`), which runs every callback here. A stream is made
+ * and destroyed with the loop's lock held, so no callback runs meanwhile or later. Without
+ * PW_STREAM_FLAG_RT_PROCESS the loop is an ordinary thread, and the stream takes part in the graph
+ * asynchronously: nobody waits for it, however late it is. The caller reads levels without the lock, so those are
+ * atomic. */
 #define _GNU_SOURCE
 
 #include <errno.h>
@@ -35,6 +40,8 @@ struct bolts_pwmeter {
     struct pw_thread_loop *loop;
     struct pw_context *context;
     struct pw_core *core;
+    struct spa_hook core_listener;
+    _Atomic bool lost;
     int wake_fd;
     _Atomic int64_t last_notify_ns;
     struct peak_slot slots[MAX_PEAK_STREAMS];
@@ -76,6 +83,41 @@ static int64_t monotonic_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
+static void wake(struct bolts_pwmeter *m) {
+    uint64_t one = 1;
+    ssize_t wr = write(m->wake_fd, &one, sizeof(one));
+    (void)wr;
+}
+
+/* Whoever played may be gone, and then nothing is processed any more. The last level would stay. */
+static void on_state_changed(void *userdata, enum pw_stream_state old, enum pw_stream_state state, const char *error) {
+    struct peak_slot *slot = (struct peak_slot *)userdata;
+    (void)old;
+    (void)error;
+    if (state == PW_STREAM_STATE_STREAMING || !atomic_load_explicit(&slot->active, memory_order_acquire)) {
+        return;
+    }
+    atomic_store_explicit(&slot->last_sent_bits, 0, memory_order_relaxed);
+    if (atomic_exchange_explicit(&slot->peak_bits, 0, memory_order_acq_rel) != 0) {
+        wake(slot->owner);
+    }
+}
+
+static void on_core_error(void *userdata, uint32_t id, int seq, int res, const char *message) {
+    struct bolts_pwmeter *m = (struct bolts_pwmeter *)userdata;
+    (void)seq;
+    (void)message;
+    if (id == PW_ID_CORE && (res == -EPIPE || res == -ECONNRESET)) {
+        atomic_store_explicit(&m->lost, true, memory_order_release);
+        wake(m);
+    }
+}
+
+static const struct pw_core_events g_core_events = {
+    .version = PW_VERSION_CORE_EVENTS,
+    .error = on_core_error,
+};
+
 static void on_process(void *userdata) {
     struct peak_slot *slot = (struct peak_slot *)userdata;
     if (slot == NULL || slot->stream == NULL) {
@@ -88,13 +130,14 @@ static void on_process(void *userdata) {
     }
 
     float peak = 0.0f;
+    size_t n_samples = 0;
     struct spa_buffer *buf = pw_buf->buffer;
     if (buf != NULL && buf->n_datas > 0) {
         const struct spa_data *d = &buf->datas[0];
         if (d->data != NULL && d->chunk != NULL && d->chunk->offset < d->maxsize) {
             uint32_t avail = d->maxsize - d->chunk->offset;
             uint32_t bytes = d->chunk->size < avail ? d->chunk->size : avail;
-            size_t n_samples = bytes / sizeof(float);
+            n_samples = bytes / sizeof(float);
             const uint8_t *base = (const uint8_t *)d->data + d->chunk->offset;
             for (size_t i = 0; i < n_samples; i++) {
                 float sample = 0.0f;
@@ -111,7 +154,8 @@ static void on_process(void *userdata) {
     }
     pw_stream_queue_buffer(slot->stream, pw_buf);
 
-    if (!atomic_load_explicit(&slot->active, memory_order_acquire)) {
+    /* A cycle of the graph can be shorter than one of our 25 samples a second. That isn't silence. */
+    if (n_samples == 0 || !atomic_load_explicit(&slot->active, memory_order_acquire)) {
         return;
     }
 
@@ -138,18 +182,24 @@ static void on_process(void *userdata) {
             memory_order_acq_rel,
             memory_order_relaxed)) {
         atomic_store_explicit(&slot->last_sent_bits, peak_bits, memory_order_relaxed);
-        uint64_t one = 1;
-        ssize_t wr = write(slot->owner->wake_fd, &one, sizeof(one));
-        (void)wr;
+        wake(slot->owner);
     }
 }
 
 static const struct pw_stream_events g_stream_events = {
     .version = PW_VERSION_STREAM_EVENTS,
+    .state_changed = on_state_changed,
     .process = on_process,
 };
 
-void *bolts_pwmeter_open(void) {
+void *bolts_pwmeter_open(const uint8_t *remote, uint64_t remote_len) {
+    char name[4096];
+    if (remote_len == 0 || remote_len >= sizeof(name)) {
+        return NULL;
+    }
+    memcpy(name, remote, remote_len);
+    name[remote_len] = '\0';
+
     pthread_once(&g_pw_init_once, init_pipewire_once);
 
     struct bolts_pwmeter *m = (struct bolts_pwmeter *)calloc(1, sizeof(*m));
@@ -169,7 +219,9 @@ void *bolts_pwmeter_open(void) {
         return NULL;
     }
 
-    m->context = pw_context_new(pw_thread_loop_get_loop(m->loop), NULL, 0);
+    /* No real-time thread, so no need to ask RTKit for one over D-Bus. */
+    m->context = pw_context_new(
+        pw_thread_loop_get_loop(m->loop), pw_properties_new("module.rt", "false", NULL), 0);
     if (m->context == NULL) {
         pw_thread_loop_destroy(m->loop);
         close(m->wake_fd);
@@ -177,7 +229,7 @@ void *bolts_pwmeter_open(void) {
         return NULL;
     }
 
-    m->core = pw_context_connect(m->context, NULL, 0);
+    m->core = pw_context_connect(m->context, pw_properties_new(PW_KEY_REMOTE_NAME, name, NULL), 0);
     if (m->core == NULL) {
         pw_context_destroy(m->context);
         pw_thread_loop_destroy(m->loop);
@@ -185,6 +237,8 @@ void *bolts_pwmeter_open(void) {
         free(m);
         return NULL;
     }
+
+    pw_core_add_listener(m->core, &m->core_listener, &g_core_events, m);
 
     if (pw_thread_loop_start(m->loop) < 0) {
         pw_core_disconnect(m->core);
@@ -229,7 +283,12 @@ int32_t bolts_pwmeter_wakeup_fd(void *ctx) {
     return m->wake_fd;
 }
 
-int32_t bolts_pwmeter_watch(void *ctx, uint32_t node_id, int32_t is_sink) {
+int32_t bolts_pwmeter_lost(void *ctx) {
+    struct bolts_pwmeter *m = (struct bolts_pwmeter *)ctx;
+    return m == NULL || atomic_load_explicit(&m->lost, memory_order_acquire);
+}
+
+int32_t bolts_pwmeter_watch(void *ctx, uint32_t node_id, int32_t is_sink, int32_t keep_awake) {
     struct bolts_pwmeter *m = (struct bolts_pwmeter *)ctx;
     if (m == NULL) {
         return 0;
@@ -255,13 +314,18 @@ int32_t bolts_pwmeter_watch(void *ctx, uint32_t node_id, int32_t is_sink) {
     }
 
     struct pw_properties *props = pw_properties_new(
+        PW_KEY_NODE_NAME, "bolts-peak-meter",
         PW_KEY_MEDIA_TYPE, "Audio",
         PW_KEY_MEDIA_CATEGORY, "Capture",
         PW_KEY_MEDIA_ROLE, "Monitor",
         PW_KEY_STREAM_MONITOR, "true",
-        PW_KEY_NODE_PASSIVE, "true",
+        PW_KEY_NODE_PASSIVE, keep_awake != 0 ? "false" : "true",
         PW_KEY_NODE_DONT_RECONNECT, "true",
-        PW_KEY_NODE_RATE, "1/25",
+        /* Never another node than the one asked for, and no volume from an earlier time. */
+        "node.dont-fallback", "true",
+        "node.dont-move", "true",
+        "state.restore-props", "false",
+        "state.restore-target", "false",
         "resample.peaks", "true",
         NULL);
     if (props == NULL) {
@@ -285,6 +349,7 @@ int32_t bolts_pwmeter_watch(void *ctx, uint32_t node_id, int32_t is_sink) {
     atomic_store_explicit(&free_slot->peak_bits, 0, memory_order_relaxed);
     atomic_store_explicit(&free_slot->last_sent_bits, 0, memory_order_relaxed);
     atomic_store_explicit(&free_slot->active, true, memory_order_release);
+    /* No PW_KEY_NODE_RATE: it is a wish for the rate of the whole graph, and we have none. */
 
     pw_stream_add_listener(stream, &free_slot->listener, &g_stream_events, free_slot);
 
