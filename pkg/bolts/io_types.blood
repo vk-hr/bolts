@@ -32,6 +32,25 @@ pub enum IoCmd {
     SendSocket { id: str, data: str }
     /// Closes an open Unix socket registered under `id`.
     CloseSocket { id: str }
+    /// Writes `data` to the standard input of the `Stream` child `id`.
+    WriteStdin { id: str, data: str }
+    /// Closes the standard input of the `Stream` child `id`, after what is still to be written.
+    CloseStdin { id: str }
+    /// Listens on a Unix socket at `path` for this user's programs, and delivers [[IoEvent.SocketListening]].
+    ListenSocket { id: str, path: str }
+    /// Writes `data` to one client of the listener `id`.
+    SendSocketClient { id: str, client: u64, data: str }
+    /// Disconnects one client of the listener `id`.
+    CloseSocketClient { id: str, client: u64 }
+    /// Stops the listener `id` and disconnects its clients.
+    CloseListener { id: str }
+    /// Answers [[IoEvent.IpcCall]]. `data` is JSON, or empty for no result. If not `ok`, it is a
+    /// plain message that says what went wrong.
+    ReplyIpc { id: u64, ok: bool = true, data: str = "" }
+    /// Measures [[AudioNode.peak]] or [[AudioStream.peak]] of one node until [[IoCmd.UnwatchAudioPeak]].
+    WatchAudioPeak { node: u32 }
+    /// Stops measuring the peak of a node.
+    UnwatchAudioPeak { node: u32 }
 }
 
 /// An asynchronous I/O result or custom IPC message delivered back to the config's `on_io` handler.
@@ -48,6 +67,28 @@ pub enum IoEvent {
     SocketClosed { id: str }
     /// Delivered from `bolts ctl emit <target> <payload>`.
     Ipc { target: str, payload: str }
+    /// Delivered from `bolts ctl call <target> [payload]`, which waits for [[Cmds.reply_ipc]] with this `id`.
+    IpcCall { id: u64, target: str, payload: str }
+    /// The keys of a [[Shell.global_shortcut]] went down or up.
+    GlobalShortcut { id: str, pressed: bool }
+    /// The answer to [[Cmds.listen_socket]].
+    SocketListening { id: str, ok: bool, path: str }
+    /// A program connected to the listener `id`. `client` identifies it there.
+    SocketAccepted { id: str, client: u64 }
+    SocketClientLine { id: str, client: u64, line: str }
+    SocketClientClosed { id: str, client: u64 }
+}
+
+/// Keys that work while another program has the focus. See [[Shell.global_shortcut]].
+@derive(Eq, Show, std.Json)
+pub struct GlobalShortcut {
+    /// Identifies it, also in the compositor's config: there it is `app_id:id`.
+    pub id: str
+    pub app_id: str = "bolts"
+    /// What it does, for the user.
+    pub description: str
+    /// The keys it is meant for, such as `SUPER+D`. Only a hint: the compositor's config decides.
+    pub trigger: str = ""
 }
 
 /// Optional per-widget style overrides (Milestone 7).

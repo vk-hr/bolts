@@ -91,6 +91,7 @@ fn IoRuntime.run(mut rt: IoRuntime, cmd: bolts.IoCmd, now: u64) needs {
         .ConnectSocket { id, path } => rt.connect_unix(id, path)
         .SendSocket { id, data } => rt.send_unix(id, data)
         .CloseSocket { id } => rt.close_unix(id)
+        _ => ()
     }
 }
 

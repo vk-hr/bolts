@@ -101,3 +101,70 @@ fn m6_io(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Fs, std.sys.Process } f
     let saved = std.text.from_utf8_lossy(l.save())
     assert saved.contains("\"output\":\"Linux\"") && saved.contains("\"ipc\":\"ready\"") && saved.contains("\"ticks\":1")
 }
+
+priv const REMOTE_CONFIG: str = r#"namespace shell
+
+@derive(std.Json)
+pub struct State { pressed: u64 = 0, extra: bool = true }
+
+pub enum Msg { Never }
+
+pub fn update(mut _my: State, move msg: Msg, mut _cmds: bolts.Cmds<Msg>) { match msg { .Never => () } }
+
+pub fn on_io(mut my: State, move ev: bolts.IoEvent, mut cmds: bolts.Cmds<Msg>) {
+    match ev {
+        .GlobalShortcut { id, pressed } if id == "launcher" && pressed => { my.pressed += 1; my.extra = false }
+        .IpcCall { id, target, .. } if target == "count" => cmds.reply_ipc(id, "${my.pressed}")
+        .IpcCall { id, target, .. } => cmds.fail_ipc(id, "no $target here")
+        .SocketClientLine { id, client, line } => cmds.send_socket_client(id, client, line)
+        _ => ()
+    }
+}
+
+pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
+    // Once for each monitor, as a config easily does.
+    for out in s.outputs {
+        v.bar(out, .Top, 32) { mut b => b.text("${my.pressed}") }
+        v.global_shortcut(.{ id: "launcher", description: "Open the launcher", trigger: "SUPER+D" })
+        if my.extra { v.global_shortcut(bolts.GlobalShortcut { id: "extra", description: "Something else", app_id: "mine" }) }
+    }
+    v.toasts(s.primary(), .TopRight)
+}
+"#
+
+/// Shortcuts, calls that want an answer, clients of a socket, and the reply field of a notification.
+fn m10_remote(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, bolts.glue.Error } {
+    let l = Library.none()
+    let s = state()
+    s.outputs.push(bolts.Output { name: "DP-1", width: 1000, height: 800 })
+    let first = switch(mut l, build("m10_remote", file(REMOTE_CONFIG))?, fonts.handle(NORMAL), s)?
+    defer l.close()
+    let launcher = bolts.GlobalShortcut { id: "launcher", description: "Open the launcher", trigger: "SUPER+D" }
+    assert first.shortcuts == [launcher.clone(), bolts.GlobalShortcut { id: "extra", app_id: "mine", description: "Something else" }]
+
+    // They are in every answer, and those that the config stops describing are gone.
+    assert l.set_state(s)?.shortcuts == first.shortcuts
+    assert l.input("", .Io { event: .GlobalShortcut { id: "launcher", pressed: true } })?.shortcuts == [launcher]
+
+    let answer = l.input("", .Io { event: .IpcCall { id: 7, target: "count", payload: "" } })?
+    assert answer.io == [.ReplyIpc { id: 7, ok: true, data: "1" }]
+    let refused = l.input("", .Io { event: .IpcCall { id: 8, target: "x", payload: "" } })?
+    assert refused.io == [.ReplyIpc { id: 8, ok: false, data: "no x here" }]
+    let echo = l.input("", .Io { event: .SocketClientLine { id: "s", client: 3, line: "hi" } })?
+    assert echo.io == [.SendSocketClient { id: "s", client: 3, data: "hi" }]
+
+    // A toast doesn't take the focus by itself.
+    s.notifications = [bolts.Notification { id: 5, app: "chat", title: "Hello", unix: 0, toast: true, can_reply: true, reply_placeholder: "Write back" }]
+    let toast = "eDP-1:panel:toasts"
+    assert !l.set_state(s)?.text_input
+    assert l.draw(toast)?.words().contains("Write back")
+    let clicked = l.click(toast, "Write back")?
+    assert clicked.text_input && clicked.actions.is_empty()
+
+    let enter: bolts.boundary.Input = .Key { sym: bolts.boundary.KEY_RETURN, text: "" }
+    assert l.input(toast, enter)?.actions.is_empty()
+    let _ = l.input(toast, .TextCommit { text: "On my way" })?
+    assert l.input(toast, enter)?.actions == [.ReplyNotification { id: 5, text: "On my way" }]
+    // The field is empty again.
+    assert l.input(toast, enter)?.actions.is_empty()
+}

@@ -78,6 +78,9 @@ pub fn Bar.blur_region<Msg>(mut b: Bar<Msg>, regions: Vec<Rect>) {
 /// Overrides root background alpha (`0.0..=1.0`; defaults to `0.75` with `blur`, else `1.0`).
 pub fn Bar.bg_alpha<Msg>(mut b: Bar<Msg>, alpha: f32) { b.sheet.set_bg_alpha(alpha) }
 
+/// Keeps the focus on this bar, and closes its popups when the user clicks outside, where the compositor can.
+pub fn Bar.focus_grab<Msg>(mut b: Bar<Msg>, enabled: bool) { b.sheet.options.focus_grab = enabled }
+
 /// Text on one line.
 pub fn Bar.text<Msg, L: Labelled>(mut b: Bar<Msg>, text: L) {
     let l = Labelled.label(text)
@@ -209,6 +212,9 @@ pub fn Panel.blur_region<Msg>(mut p: Panel<Msg>, regions: Vec<Rect>) {
 /// Overrides root background alpha (`0.0..=1.0`; defaults to `0.75` with `blur`, else `1.0`).
 pub fn Panel.bg_alpha<Msg>(mut p: Panel<Msg>, alpha: f32) { p.sheet.set_bg_alpha(alpha) }
 
+/// Keeps the focus on this surface, and closes it when the user clicks outside, where the compositor can.
+pub fn Panel.focus_grab<Msg>(mut p: Panel<Msg>, enabled: bool) { p.sheet.options.focus_grab = enabled }
+
 /// Text that continues on the next line where it doesn't fit.
 pub fn Panel.text<Msg, L: Labelled>(mut p: Panel<Msg>, text: L) {
     let l = Labelled.label(text)
@@ -294,7 +300,8 @@ pub fn Panel.live_preview_fps<Msg>(mut p: Panel<Msg>, id: str, target: PreviewTa
 }
 
 /// A notification with its picture and buttons. Its edge says how urgent it is. A click on it does
-/// what the program offers for that, or else closes it.
+/// what the program offers for that, or else closes it. If the program takes an answer, there is a field
+/// for it, and Enter sends it.
 pub fn Panel.notification<Msg>(mut p: Panel<Msg>, n: Notification) { p.sheet.notification(n) }
 
 // Without closures, because the compiler takes those in generic code for ones that keep what they use.
@@ -315,6 +322,10 @@ priv fn Sheet.notification<Msg>(mut s: Sheet<Msg>, n: Notification) {
         let row = card.part("choices")
         for c in n.choices { row.press(Label { text: short(c.label, 30), tone: .Accent }, .Run(.ChooseNotification { id: n.id, key: c.key.clone() })) }
         card.join("choices", .Row, .None, move row)
+    }
+    if n.can_reply {
+        let hint = if n.reply_placeholder == "" { "Reply" } else { short(one_line(n.reply_placeholder), 60) }
+        card.text_field("reply ${n.id}", hint, false, .Some(.ReplyNotification { id: n.id, text: "" }))
     }
     s.join(key, .Card { tone }, place, move card)
 }
@@ -344,8 +355,8 @@ pub fn Panel.text_field<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, passw
 }
 
 /// An editable text field that runs `on_submit` when Enter is pressed. For `.ConnectWifi`, the
-/// field's text is attached as `password: .Some(text)` and cleared; for `.RespondBluetooth`, it is
-/// attached as `text` and cleared.
+/// field's text is attached as `password: .Some(text)` and cleared; for `.RespondBluetooth`
+/// and `.ReplyNotification`, it is attached as `text` and cleared.
 pub fn Panel.text_field_with<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, password: bool, move on_submit: Action) {
     p.sheet.text_field(id, placeholder, password, .Some(move on_submit))
 }
@@ -467,10 +478,14 @@ pub fn Action.closes_popup(a: Action) -> bool {
         | .SetIdleInhibit { .. } | .ToggleIdleInhibit | .SetPowerProfile { .. }
         | .CloseToplevel { .. } | .SetToplevelMinimized { .. } | .SetToplevelMaximized { .. }
         | .SetToplevelFullscreen { .. } | .MoveToplevelToWorkspace { .. }
-        | .CreateAudioLink { .. } | .RemoveAudioLink { .. } | .Emit { .. } => false
+        | .CreateAudioLink { .. } | .RemoveAudioLink { .. } | .Emit { .. }
+        | .Seek { .. } | .SetPosition { .. } | .SetPlayerVolume { .. } | .SetShuffle { .. } | .SetLoopStatus { .. }
+        | .ReplyNotification { .. } | .SetDnd { .. } | .ToggleDnd
+        | .SetChannelVolumes { .. } | .SetBalance { .. } | .SetAudioProfile { .. } | .SetAudioPort { .. }
+        | .ConnectSaved { .. } | .ForgetSaved { .. } | .StartHotspot { .. } | .StopHotspot | .HyprDispatch { .. } => false
         .FocusWorkspace { .. } | .Spawn { .. } | .OpenNotification { .. } | .ChooseNotification { .. }
         | .ActivateTray { .. } | .ChooseMenu { .. } | .LaunchApp { .. } | .CopyClipboard { .. } | .ToggleOverlay { .. } | .Lock
-        | .Suspend | .Hibernate | .Reboot | .PowerOff | .FocusToplevel { .. } => true
+        | .Suspend | .Hibernate | .Reboot | .PowerOff | .FocusToplevel { .. } | .RaisePlayer { .. } | .QuitPlayer { .. } => true
     }
 }
 

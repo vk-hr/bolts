@@ -69,12 +69,17 @@ pub struct SurfaceOptions {
     pub blur_regions: Option<Vec<Rect>> = .None
     /// Root background alpha override (`0.0..=1.0`). Defaults to `0.75` when `blur` is true, else `1.0`.
     pub bg_alpha: Option<f32> = .None
+    /// Keeps the focus on this surface, and closes it when the user clicks outside
+    /// (`hyprland_focus_grab_v1`).
+    pub focus_grab: bool = false
 }
 
 /// Describes the whole desktop. `Msg` is the config's own message type, if it has one.
 pub struct Shell<Msg = ()> {
     priv known: Known
     priv surfaces: Vec<bolts.boundary.Drawn<Msg>>
+    /// From [[Shell.global_shortcut]].
+    shortcuts: Vec<GlobalShortcut> = []
 }
 
 /// Collects what `update` or `on_io` asks for.
@@ -126,6 +131,37 @@ pub fn Cmds.send_socket<Msg>(mut c: Cmds<Msg>, id: str, data: str) { c.io.push(.
 
 /// Closes an open Unix socket registered under `id`.
 pub fn Cmds.close_socket<Msg>(mut c: Cmds<Msg>, id: str) { c.io.push(.CloseSocket { id: id.clone() }) }
+
+/// Writes `data` to the standard input of the program that `stream` started under `id`.
+pub fn Cmds.write_stdin<Msg>(mut c: Cmds<Msg>, id: str, data: str) { c.io.push(.WriteStdin { id: id.clone(), data: data.clone() }) }
+
+/// Closes the standard input of the program that `stream` started under `id`. Many finish then.
+pub fn Cmds.close_stdin<Msg>(mut c: Cmds<Msg>, id: str) { c.io.push(.CloseStdin { id: id.clone() }) }
+
+/// Listens on a Unix socket at `path` for this user's programs. Delivers [[IoEvent.SocketListening]],
+/// then [[IoEvent.SocketAccepted]] and [[IoEvent.SocketClientLine]] for each program.
+pub fn Cmds.listen_socket<Msg>(mut c: Cmds<Msg>, id: str, path: str) { c.io.push(.ListenSocket { id: id.clone(), path: path.clone() }) }
+
+/// Writes `data` to one client of the listener `id`.
+pub fn Cmds.send_socket_client<Msg>(mut c: Cmds<Msg>, id: str, client: u64, data: str) { c.io.push(.SendSocketClient { id: id.clone(), client, data: data.clone() }) }
+
+/// Disconnects one client of the listener `id`.
+pub fn Cmds.close_socket_client<Msg>(mut c: Cmds<Msg>, id: str, client: u64) { c.io.push(.CloseSocketClient { id: id.clone(), client }) }
+
+/// Stops the listener `id` and disconnects its clients.
+pub fn Cmds.close_listener<Msg>(mut c: Cmds<Msg>, id: str) { c.io.push(.CloseListener { id: id.clone() }) }
+
+/// Answers [[IoEvent.IpcCall]]. `data` is JSON, or empty for no result.
+pub fn Cmds.reply_ipc<Msg>(mut c: Cmds<Msg>, id: u64, data: str = "") { c.io.push(.ReplyIpc { id, data: data.clone() }) }
+
+/// Answers [[IoEvent.IpcCall]] with an error, which `bolts ctl call` prints.
+pub fn Cmds.fail_ipc<Msg>(mut c: Cmds<Msg>, id: u64, message: str) { c.io.push(.ReplyIpc { id, ok: false, data: message.clone() }) }
+
+/// Keeps [[AudioNode.peak]] or [[AudioStream.peak]] of one node up to date.
+pub fn Cmds.watch_audio_peak<Msg>(mut c: Cmds<Msg>, node: u32) { c.io.push(.WatchAudioPeak { node }) }
+
+/// Undoes [[Cmds.watch_audio_peak]].
+pub fn Cmds.unwatch_audio_peak<Msg>(mut c: Cmds<Msg>, node: u32) { c.io.push(.UnwatchAudioPeak { node }) }
 
 /// The first monitor. If none is connected it has no name, and nothing opens on it.
 pub fn State.primary(s: State) -> Output {
@@ -218,6 +254,14 @@ pub fn Shell.toasts<Msg>(mut v: Shell<Msg>, output: Output, corner: Corner) {
     let p = Panel<Msg> { sheet: Sheet.new<Msg>(std.mem.take(mut v.known), v.free_id("${output.name}:panel:toasts"), output.name, .Right) }
     for n in p.sheet.known.toasts.clone() { p.notification(Notification { body: short(n.body, 300), ..n.clone() }) }
     v.add(move p.sheet, .Panel { corner, width: 360 })
+}
+
+/// Keys that work while another program has the focus: `on_io` gets [[IoEvent.GlobalShortcut]]. It is
+/// there while the config describes it. Only Hyprland has these, and its config chooses the keys, as in
+/// `bind = SUPER, D, global, bolts:launcher`. A second one with the same `id` is left out.
+pub fn Shell.global_shortcut<Msg>(mut v: Shell<Msg>, shortcut: GlobalShortcut) {
+    if v.shortcuts.any({ s => s.id == shortcut.id }) { return }
+    v.shortcuts.push(shortcut.clone())
 }
 
 /// The current text in the text field with `id`, or `""` if it has none yet.

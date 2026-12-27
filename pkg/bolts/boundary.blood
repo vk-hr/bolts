@@ -3,7 +3,7 @@
 namespace bolts.boundary
 
 /// Goes up when the functions below change in a way that [[abi]] can't see.
-priv const VERSION: u64 = 10
+priv const VERSION: u64 = 11
 
 /// The face number that `State.theme.font` is registered under, with the renderer and for
 /// measuring. Without a font in the theme, text uses face 0.
@@ -86,6 +86,8 @@ pub struct Reply {
     pub previews: Vec<bolts.PreviewRequest> = []
     /// Whether any visible surface currently has an active opt-in animation needing frame ticks.
     pub has_animations: bool = false
+    /// All of them. Those that aren't here any more stop working.
+    pub shortcuts: Vec<bolts.GlobalShortcut> = []
 }
 
 @derive(Eq, Show, Copy, std.Json)
@@ -138,19 +140,33 @@ pub fn abi() -> u64 {
         toplevels: [bolts.Toplevel {
             id: "", title: "", app: "", focused: false
             maximized: true, minimized: true, fullscreen: true, output: .Some(""), workspace: .Some(0)
+            floating: true, pinned: true, xwayland: true, pid: .Some(0), x: .Some(0), y: .Some(0), width: .Some(0), height: .Some(0)
         }]
-        players: [bolts.Player { id: "", name: "", playback: .Playing }]
-        notifications: [bolts.Notification { id: 0, app: "", title: "", choices: [bolts.Choice { key: "", label: "" }], unix: 0 }]
+        players: [bolts.Player {
+            id: "", name: "", playback: .Playing
+            length: .Some(0), volume: .Some(0), shuffle: .Some(false), loop_status: .Some(.Playlist)
+        }]
+        notifications: [bolts.Notification { id: 0, app: "", title: "", choices: [bolts.Choice { key: "", label: "" }], unix: 0, timeout_ms: .Some(0) }]
         tray: [bolts.TrayItem { id: "", title: "", menu: [bolts.MenuItem { id: 0, label: "", checked: .Some(false) }] }]
         audio: bolts.Audio {
-            sink: .Some(bolts.AudioNode { id: 0, name: "", description: "", peak: 0.0 })
-            streams: [bolts.AudioStream { id: 0, name: "" }]
+            sink: .Some(bolts.AudioNode { id: 0, name: "", description: "", peak: 0.0, channel_volumes: [0], device_id: .Some(0) })
+            streams: [bolts.AudioStream { id: 0, name: "", channel_volumes: [0] }]
             links: [bolts.AudioLink { id: 0, output_node: 0, input_node: 0 }]
+            devices: [bolts.AudioDevice {
+                id: 0, name: "", description: ""
+                profiles: [bolts.AudioProfile { index: 0, name: "", description: "" }]
+                ports: [bolts.AudioPort { index: 0, card_device: 0, direction: .Output, name: "", description: "" }]
+            }]
         }
         network: bolts.Network {
-            active: [bolts.ActiveNet { id: "", name: "", kind: .Wifi, strength: .Some(0) }]
+            active: [bolts.ActiveNet {
+                id: "", name: "", kind: .Wifi, strength: .Some(0), ipv4: .Some(""), ipv6: .Some(""), gateway: .Some("")
+                frequency: .Some(0), speed_mbps: .Some(0), vpn_banner: .Some("")
+            }]
             wifi: [bolts.WifiNet { ssid: "" }]
             prompt: .Some(bolts.WifiPrompt { ssid: "", error: .Some("") })
+            wired: [bolts.WiredDevice { device: "", speed_mbps: .Some(0) }]
+            saved: [bolts.SavedNet { uuid: "", name: "", kind: .Vpn }]
         }
         bluetooth: bolts.Bluetooth {
             devices: [bolts.BtDevice { address: "", name: "", battery: .Some(0) }]
@@ -166,6 +182,7 @@ pub fn abi() -> u64 {
             bolts.Preview { target: .Output { name: "" }, picture: bolts.Picture { id: 1 }, width: 1, height: 1 }
             bolts.Preview { target: .Toplevel { id: "" }, picture: bolts.Picture { id: 2 }, width: 1, height: 1 }
         ]
+        keyboard_layout: .Some("")
         clock: bolts.Clock { unix: 0, offset: 0 }
         theme: bolts.settings.Theme { colors: [bolts.settings.Color { red: 0, green: 0, blue: 0 }] }
     }
@@ -185,6 +202,7 @@ pub fn abi() -> u64 {
         blur: true
         blur_regions: .Some([bolts.Rect { x: 0, y: 0, width: 1, height: 1 }])
         bg_alpha: .Some(0.75)
+        focus_grab: true
     }
     let layers: Vec<bolts.Layer> = [.Background, .Bottom, .Top, .Overlay]
     let zones: Vec<bolts.ExclusiveZone> = [.Auto, .None, .Ignore, .Size { pixels: 1 }]
@@ -209,6 +227,14 @@ pub fn abi() -> u64 {
             .SetToplevelFullscreen { id: "", fullscreen: false }, .MoveToplevelToWorkspace { id: "", workspace: 0 }
             .CreateAudioLink { output_node: 0, input_node: 0 }, .RemoveAudioLink { id: 0 }
             .Emit { target: "", payload: "" }
+            .Seek { player: "", seconds: 0 }, .SetPosition { player: "", seconds: 0 }, .SetPlayerVolume { player: "", percent: 0 }
+            .SetShuffle { player: "", shuffle: false }, .SetLoopStatus { player: "", status: .Off }, .RaisePlayer { player: "" }, .QuitPlayer { player: "" }
+            .ReplyNotification { id: 0, text: "" }, .SetDnd { enabled: false }, .ToggleDnd
+            .SetChannelVolumes { node: 0, percents: [0] }, .SetBalance { node: 0, balance: 0.0 }
+            .SetAudioProfile { device: 0, profile: 0 }, .SetAudioPort { device: 0, port: 0, card_device: 0 }
+            .ConnectSaved { uuid: "" }, .ForgetSaved { uuid: "" }
+            .StartHotspot { ssid: "", password: .Some(""), band: .Some(.Ghz5) }, .StopHotspot
+            .HyprDispatch { dispatcher: "", args: "" }
         ]
         text_input: true
         io: [
@@ -217,12 +243,17 @@ pub fn abi() -> u64 {
             .WatchFile { id: "", path: "" }, .UnwatchFile { id: "" }
             .After { id: "", ms: 0 }, .Every { id: "", ms: 0 }, .CancelTimer { id: "" }
             .ConnectSocket { id: "", path: "" }, .SendSocket { id: "", data: "" }, .CloseSocket { id: "" }
+            .WriteStdin { id: "", data: "" }, .CloseStdin { id: "" }
+            .ListenSocket { id: "", path: "" }, .SendSocketClient { id: "", client: 0, data: "" }
+            .CloseSocketClient { id: "", client: 0 }, .CloseListener { id: "" }
+            .ReplyIpc { id: 0, ok: true, data: "" }, .WatchAudioPeak { node: 0 }, .UnwatchAudioPeak { node: 0 }
         ]
         previews: [
             bolts.PreviewRequest { target: .Output { name: "" }, width: 1, height: 1, max_fps: 15 }
             bolts.PreviewRequest { target: .Toplevel { id: "" }, width: 1, height: 1, max_fps: 30 }
         ]
         has_animations: true
+        shortcuts: [bolts.GlobalShortcut { id: "", description: "" }]
     }
     let inputs: Vec<SurfaceInput> = [
         SurfaceInput { surface: "", input: .Enter { x: 0.0, y: 0.0 } }
@@ -231,6 +262,12 @@ pub fn abi() -> u64 {
         SurfaceInput { surface: "", input: .TextPreedit { text: "" } }
         SurfaceInput { surface: "", input: .ToggleOverlay { id: "" } }
         SurfaceInput { surface: "", input: .Io { event: .Ipc { target: "", payload: "" } } }
+        SurfaceInput { surface: "", input: .Io { event: .IpcCall { id: 0, target: "", payload: "" } } }
+        SurfaceInput { surface: "", input: .Io { event: .GlobalShortcut { id: "", pressed: false } } }
+        SurfaceInput { surface: "", input: .Io { event: .SocketListening { id: "", ok: false, path: "" } } }
+        SurfaceInput { surface: "", input: .Io { event: .SocketAccepted { id: "", client: 0 } } }
+        SurfaceInput { surface: "", input: .Io { event: .SocketClientLine { id: "", client: 0, line: "" } } }
+        SurfaceInput { surface: "", input: .Io { event: .SocketClientClosed { id: "", client: 0 } } }
         SurfaceInput { surface: "", input: .Tick { now_ns: 1 }, now_ns: 1 }
     ]
     let all = "$VERSION ${std.json.encode(state)} ${std.json.encode(reply)} ${std.json.encode(inputs)} ${std.json.encode(layers)} ${std.json.encode(zones)} ${ui.engine.abi_c_header()}"

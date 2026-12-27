@@ -48,16 +48,21 @@ test "ctl.sock creates mode 0600 socket, checks SO_PEERCRED UID, and dispatches 
         assert actions.is_empty()
 
         // Credential-bearing actions are rejected on ctl.sock.
-        {
+        let secret: Vec<bolts.Action> = [
+            .RespondPolkit { cookie: "c", accept: true, password: "pw" }
+            .ConnectWifi { ssid: "home", password: .Some("pw") }
+            .StartHotspot { ssid: "mine", password: .Some("pw") }
+        ]
+        for action in secret {
             let client = std.sys.Unix.connect(path)?
             defer std.sys.Net.close_quiet(move client)
             srv.accept_all(300)
-            let line = "${std.json.encode(bolts.Action.RespondPolkit { cookie: "c", accept: true, password: "pw" })}\n"
+            let line = "${std.json.encode(action)}\n"
             std.sys.Net.send(client, std.bytes.of_str(line))?
             srv.hear_clients([true], mut actions)
             let resp = std.bytes.Bytes.new()
             let _ = std.sys.Net.recv_upto(client, mut resp, 256)?
-            assert (resp.to_str() ?? "").starts_with("{\"ok\":false,\"error\":")
+            assert (resp.to_str() ?? "") == "{\"ok\":false,\"error\":\"credential actions are not accepted on ctl.sock\"}\n"
         }
         assert actions.is_empty()
 
