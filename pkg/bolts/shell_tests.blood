@@ -200,3 +200,19 @@ test "Toplevel extended state and management actions popup-close behavior" {
     assert !Action.SetToplevelFullscreen { id: "win-1", fullscreen: true }.closes_popup()
     assert !Action.MoveToplevelToWorkspace { id: "win-1", workspace: 3 }.closes_popup()
 }
+
+test "focus_grab is off unless a surface asks for it" {
+    let s = state("eDP-1")
+    let v = Shell.new<()>(s, [])
+    v.bar(s.primary(), .Top, 32) { mut b => b.focus_grab(true) }
+    v.panel("a", s.primary(), .TopLeft, 200) { mut p => p.focus_grab(true); p.text("a") }
+    v.panel("b", s.primary(), .TopLeft, 200) { mut p => p.text("b") }
+    assert [d.options.focus_grab for d in v.into_surfaces()] == [true, true, false]
+}
+
+test "showing a player's window or ending it closes the popup, and controlling it doesn't" {
+    assert Action.RaisePlayer { player: "mpv" }.closes_popup() && Action.QuitPlayer { player: "mpv" }.closes_popup()
+    assert !Action.Seek { player: "mpv", seconds: -10 }.closes_popup()
+    assert !Action.ReplyNotification { id: 1, text: "" }.closes_popup()
+    assert !Action.ToggleDnd.closes_popup()
+}

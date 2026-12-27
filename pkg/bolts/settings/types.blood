@@ -17,13 +17,15 @@ pub struct Theme {
     pub icons: Option<str> = .None
 }
 
-/// The services that take the place of another program, so each has to be switched on.
+/// What has to be switched on: services that take the place of another program, or that cost something.
 @derive(Eq, Show, Copy)
 pub struct Services {
     pub notifications: bool = false
     pub tray_watcher: bool = false
     pub clipboard_history: bool = false
     pub polkit_agent: bool = false
+    /// Measures how loud the default output and input are, all the time.
+    pub audio_peaks: bool = false
 }
 
 /// Settings for the standalone `bolts lock` screen (`[lock]` table).
@@ -31,6 +33,26 @@ pub struct Services {
 pub struct LockConfig {
     pub background: Option<str> = .None
     pub pam_service: str = "bolts"
+    /// The path of a picture of the user.
+    pub avatar: Option<str> = .None
+    pub show_battery: bool = true
+    /// What plays: title, artist and cover.
+    pub show_media: bool = true
+    /// Whether anyone at the locked screen can pause and skip.
+    pub media_controls: bool = true
+    /// Pictures for a custom lock screen: a name and a path each (`[lock.images]` table). At most 8.
+    pub images: Vec<(str, str)> = []
+}
+
+/// Settings for the login screen (`[greeter]` table).
+@derive(Eq, Show)
+pub struct GreeterConfig {
+    pub background: Option<str> = .None
+    pub default_user: Option<str> = .None
+    /// The name of a session, or of its file, such as `niri`.
+    pub default_session: Option<str> = .None
+    /// The only folder to look for sessions in. Without one, it is where the system has them.
+    pub sessions_dir: Option<str> = .None
 }
 
 /// Settings for idle, sleep and lid handling (`[idle]` table). 0 disables a timer.

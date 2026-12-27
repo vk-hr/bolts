@@ -6,6 +6,8 @@ const MAX_FILE: u64 = 65536
 /// More than fit on a screen.
 const MAX_PROBLEMS: u64 = 20
 const MAX_FONT_SIZE: i64 = 200
+const MAX_LOCK_IMAGES: u64 = 8
+const MAX_IMAGE_NAME: u64 = 32
 
 /// Something wrong in a file. `line` and `column` start at 1, and columns count characters.
 @derive(Eq, Show)
@@ -18,6 +20,7 @@ pub struct Reading {
     pub services: Services = Services {}
     pub lock: LockConfig = LockConfig {}
     pub idle: IdleConfig = IdleConfig {}
+    pub greeter: GreeterConfig = GreeterConfig {}
     /// The scheme file that the settings name, as written there. Read it and pass its text to
     /// [[read_scheme]] with this `theme`, which has the old colors until then.
     pub scheme: Option<str> = .None
@@ -33,10 +36,11 @@ pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
     let services = Services {}
     let lock = LockConfig {}
     let idle = IdleConfig {}
+    let greeter = GreeterConfig {}
     let scheme: Option<str> = .None
     for section in root {
         let name = section.key
-        if !(name == "theme" || name == "services" || name == "lock" || name == "idle") {
+        if !(name == "theme" || name == "services" || name == "lock" || name == "idle" || name == "greeter") {
             found.unknown([name.clone()])
             continue
         }
@@ -78,6 +82,7 @@ pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
                 "services.tray_watcher" => services.tray_watcher = found.yes_or_no(path, e.value, running.tray_watcher)
                 "services.clipboard_history" => services.clipboard_history = found.yes_or_no(path, e.value, running.clipboard_history)
                 "services.polkit_agent" => services.polkit_agent = found.yes_or_no(path, e.value, running.polkit_agent)
+                "services.audio_peaks" => services.audio_peaks = found.yes_or_no(path, e.value, running.audio_peaks)
                 "lock.background" => {
                     lock.background = plain_text(e.value)
                     if lock.background is .None { found.report(path, "must be the path of a file") }
@@ -88,6 +93,24 @@ pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
                     } else {
                         found.report(path, "must be a PAM service name")
                     }
+                }
+                "lock.avatar" => lock.avatar = found.path_of(path, e.value)
+                "lock.show_battery" => lock.show_battery = found.yes_or_no(path, e.value, true)
+                "lock.show_media" => lock.show_media = found.yes_or_no(path, e.value, true)
+                "lock.media_controls" => lock.media_controls = found.yes_or_no(path, e.value, true)
+                "lock.images" => lock.images = found.images(path, e.value)
+                "greeter.background" => greeter.background = found.path_of(path, e.value)
+                "greeter.default_user" => {
+                    greeter.default_user = plain_text(e.value)
+                    if greeter.default_user is .None { found.report(path, "must be the name of a user") }
+                }
+                "greeter.default_session" => {
+                    greeter.default_session = plain_text(e.value)
+                    if greeter.default_session is .None { found.report(path, "must be the name of a session") }
+                }
+                "greeter.sessions_dir" => {
+                    greeter.sessions_dir = plain_text(e.value)
+                    if greeter.sessions_dir is .None { found.report(path, "must be the path of a folder") }
                 }
                 "idle.lock_seconds" => {
                     if e.value is .Int { v } && v >= 0 && v <= 86_400 { idle.lock_seconds = v.to_u32() }
@@ -103,7 +126,7 @@ pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
             }
         }
     }
-    Reading { theme, services, lock, idle, scheme, problems: found.finish(text) }
+    Reading { theme, services, lock, idle, greeter, scheme, problems: found.finish(text) }
 }
 
 /// The line that sets `key` in the table `section` of `settings.toml`, or 1 without one. For problems
@@ -196,6 +219,34 @@ priv fn Found.yes_or_no(mut f: Found, path: Vec<str>, value: toml.Value, current
     if value is .Bool { v } { return v }
     f.report(path, "must be true or false")
     current
+}
+
+priv fn Found.path_of(mut f: Found, path: Vec<str>, value: toml.Value) -> Option<str> {
+    let out = plain_text(value)
+    if out is .None { f.report(path, "must be the path of a file") }
+    out
+}
+
+/// The names and paths in `[lock.images]`, without those that are wrong.
+priv fn Found.images(mut f: Found, path: Vec<str>, value: toml.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Table { entries } = value else { f.report(path, "must be a table"); return out }
+    for e in entries {
+        let at = path.clone()
+        at.push(e.key.clone())
+        if !is_image_name(e.key) { f.report(at, "the name must have 1 to $MAX_IMAGE_NAME of a-z, 0-9, _ and -"); continue }
+        let .Some(file) = f.path_of(at, e.value) else { continue }
+        if out.len() == MAX_LOCK_IMAGES { f.report(at, "there can be at most $MAX_LOCK_IMAGES images"); break }
+        out.push((e.key.clone(), file))
+    }
+    out
+}
+
+priv fn is_image_name(name: str) -> bool {
+    if name == "" || name.len() > MAX_IMAGE_NAME { return false }
+    let bytes: [u8] = name
+    for b in bytes { if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-') { return false } }
+    true
 }
 
 priv fn Found.unknown(mut f: Found, path: Vec<str>) { f.report(path, "unknown setting") }

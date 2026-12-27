@@ -44,6 +44,10 @@ pub struct State {
     pub idle_inhibited: bool = false
     /// Live compositor preview frames delivered by the host for currently requested targets.
     pub previews: Vec<Preview> = []
+    /// The active keyboard layout as the compositor names it, such as `English (US)`.
+    pub keyboard_layout: Option<str> = .None
+    /// Do not disturb: new notifications go to [[State.notifications]] without a toast.
+    pub dnd: bool = false
     pub clock: Clock
     pub theme: bolts.settings.Theme
 }
@@ -82,6 +86,17 @@ pub struct Toplevel {
     pub fullscreen: bool = false
     pub output: Option<str> = .None
     pub workspace: Option<u64> = .None
+    pub floating: bool = false
+    /// Shown on every workspace. Only Hyprland and Sway tell.
+    pub pinned: bool = false
+    /// An X11 program. Only Hyprland and Sway tell.
+    pub xwayland: bool = false
+    pub pid: Option<i64> = .None
+    /// Its place and size among all monitors, in logical pixels, if the compositor tells.
+    pub x: Option<i32> = .None
+    pub y: Option<i32> = .None
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
 }
 
 /// An individual UPower battery device (e.g. wireless mouse, headset, or laptop battery).
@@ -130,6 +145,10 @@ pub struct Battery {
 @derive(Eq, Show, Copy, std.Json)
 pub enum Playback { Playing, Paused, Stopped }
 
+/// What a player repeats.
+@derive(Eq, Show, Copy, std.Json)
+pub enum LoopStatus { Off, Track, Playlist }
+
 /// A program that plays music or video.
 @derive(Eq, Show, std.Json)
 pub struct Player {
@@ -145,6 +164,21 @@ pub struct Player {
     pub can_play: bool = false
     pub can_next: bool = false
     pub can_previous: bool = false
+    /// Seconds since the start of the track.
+    pub position: u64 = 0
+    /// Of the track, in seconds. `None` if the player doesn't tell, as for a live stream.
+    pub length: Option<u64> = .None
+    /// [[Action.Seek]] and [[Action.SetPosition]] do something now.
+    pub can_seek: bool = false
+    /// 100 is the player's full volume. `None` if it has none of its own.
+    pub volume: Option<u32> = .None
+    /// `None` if the player can't shuffle.
+    pub shuffle: Option<bool> = .None
+    /// `None` if the player can't repeat.
+    pub loop_status: Option<LoopStatus> = .None
+    /// [[Action.RaisePlayer]] shows its window.
+    pub can_raise: bool = false
+    pub can_quit: bool = false
 }
 
 @derive(Eq, Show, Copy, std.Json)
@@ -166,6 +200,16 @@ pub struct Notification {
     pub unix: i64
     /// It should be on screen now. If there are many, some wait for their turn.
     pub toast: bool = false
+    /// The program takes a written answer: see [[Action.ReplyNotification]].
+    pub can_reply: bool = false
+    /// What the program wants in the empty reply field. May be empty.
+    pub reply_placeholder: str = ""
+    /// It stays after one of its buttons was clicked.
+    pub resident: bool = false
+    /// The program doesn't want it kept once its toast is over.
+    pub transient: bool = false
+    /// How long the program wants it on screen. 0 is until it is closed, and `None` leaves it to Bolts.
+    pub timeout_ms: Option<u32> = .None
 }
 
 /// A button that the program wants on its notification.
@@ -220,6 +264,8 @@ pub struct Audio {
     pub sources: Vec<AudioNode> = []
     pub streams: Vec<AudioStream> = []
     pub links: Vec<AudioLink> = []
+    /// Sound cards, headsets and the like, with their profiles and ports.
+    pub devices: Vec<AudioDevice> = []
 }
 
 @derive(Eq, Show, Copy, std.Json)
@@ -238,8 +284,54 @@ pub struct AudioNode {
     pub volume: u32 = 0
     pub muted: bool = false
     pub default: bool = false
-    /// Normalized peak level (0.0 to 1.0) when peak monitoring is active.
+    /// How loud it is right now, 0.0 to 1.0. Only with `services.audio_peaks` or
+    /// [[Cmds.watch_audio_peak]].
     pub peak: f32 = 0.0
+    /// The volume of each channel, 0 to 150. For stereo, left is first.
+    pub channel_volumes: Vec<u32> = []
+    /// -1.0 is only left, 0.0 the middle, and 1.0 only right.
+    pub balance: f32 = 0.0
+    /// The [[AudioDevice.id]] it belongs to. Virtual ones have none.
+    pub device_id: Option<u32> = .None
+}
+
+/// A piece of sound hardware. It may have several outputs and inputs.
+@derive(Eq, Show, std.Json)
+pub struct AudioDevice {
+    pub id: u32
+    pub name: str
+    pub description: str
+    pub profiles: Vec<AudioProfile> = []
+    pub ports: Vec<AudioPort> = []
+}
+
+/// A way to use an [[AudioDevice]], such as stereo or surround. It decides which outputs and inputs exist.
+@derive(Eq, Show, std.Json)
+pub struct AudioProfile {
+    /// Identifies it within its device.
+    pub index: i32
+    pub name: str
+    pub description: str
+    pub available: bool = true
+    pub active: bool = false
+}
+
+@derive(Eq, Show, Copy, std.Json)
+pub enum AudioDirection { Output, Input }
+
+/// Where sound leaves or enters an [[AudioDevice]], such as speakers or a headphone jack.
+@derive(Eq, Show, std.Json)
+pub struct AudioPort {
+    /// Identifies it within its device, together with `card_device`.
+    pub index: i32
+    /// The part of the sound card it is on. [[Action.SetAudioPort]] needs it.
+    pub card_device: i32
+    pub direction: AudioDirection
+    pub name: str
+    pub description: str
+    /// False while nothing is plugged in.
+    pub available: bool = true
+    pub active: bool = false
 }
 
 @derive(Eq, Show, std.Json)
@@ -250,6 +342,10 @@ pub struct AudioStream {
     /// 0 to 150.
     pub volume: u32 = 100
     pub muted: bool = false
+    /// As in [[AudioNode]], and so are the next two.
+    pub channel_volumes: Vec<u32> = []
+    pub balance: f32 = 0.0
+    pub peak: f32 = 0.0
 }
 
 @derive(Eq, Show, Copy, std.Json)
@@ -261,6 +357,42 @@ pub struct ActiveNet {
     pub name: str
     pub kind: NetKind
     pub strength: Option<u32> = .None
+    /// The [[SavedNet.uuid]] it was started from. Empty if unknown.
+    pub uuid: str = ""
+    /// The interface, such as `wlan0`. Empty for some VPNs.
+    pub device: str = ""
+    /// Its first address, such as `192.168.1.7`, without the length of the prefix.
+    pub ipv4: Option<str> = .None
+    pub ipv6: Option<str> = .None
+    pub gateway: Option<str> = .None
+    /// Of Wi-Fi, in MHz.
+    pub frequency: Option<u32> = .None
+    /// Of a cable, in Mbit/s.
+    pub speed_mbps: Option<u32> = .None
+    /// This machine is the access point: see [[Action.StartHotspot]].
+    pub hotspot: bool = false
+    /// What the VPN's server says after login.
+    pub vpn_banner: Option<str> = .None
+}
+
+/// A network card with a socket for a cable.
+@derive(Eq, Show, std.Json)
+pub struct WiredDevice {
+    /// The interface, such as `enp3s0`.
+    pub device: str
+    /// A cable is plugged in, and something answers on it.
+    pub carrier: bool = false
+    /// In Mbit/s, while there is a carrier.
+    pub speed_mbps: Option<u32> = .None
+}
+
+/// A connection that NetworkManager has saved. Passwords never enter `State`.
+@derive(Eq, Show, std.Json)
+pub struct SavedNet {
+    /// Identifies it.
+    pub uuid: str
+    pub name: str
+    pub kind: NetKind
 }
 
 @derive(Eq, Show, std.Json)
@@ -271,6 +403,8 @@ pub struct WifiNet {
     pub secured: bool = false
     pub connected: bool = false
     pub saved: bool = false
+    /// In MHz. 0 if unknown.
+    pub frequency: u32 = 0
 }
 
 /// Set when connecting to a secured network needs a password.
@@ -288,7 +422,14 @@ pub struct Network {
     pub active: Vec<ActiveNet> = []
     pub wifi: Vec<WifiNet> = []
     pub prompt: Option<WifiPrompt> = .None
+    pub wired: Vec<WiredDevice> = []
+    /// Every saved connection, also those that aren't in reach.
+    pub saved: Vec<SavedNet> = []
 }
+
+/// The radio band of a hotspot.
+@derive(Eq, Show, Copy, std.Json)
+pub enum WifiBand { Ghz2, Ghz5 }
 
 @derive(Eq, Show, Copy, std.Json)
 pub enum BtPromptKind { Confirm, Pin, Passkey, Authorize }
@@ -390,12 +531,27 @@ pub enum Action {
     PlayPause { player: str }
     NextTrack { player: str }
     PreviousTrack { player: str }
+    /// Goes back or ahead by so many seconds.
+    Seek { player: str, seconds: i64 }
+    /// Goes to so many seconds after the start of the track.
+    SetPosition { player: str, seconds: u64 }
+    SetPlayerVolume { player: str, percent: u32 }
+    SetShuffle { player: str, shuffle: bool }
+    SetLoopStatus { player: str, status: LoopStatus }
+    /// Shows the player's window.
+    RaisePlayer { player: str }
+    QuitPlayer { player: str }
     /// Removes a notification for good, by [[Notification.id]].
     CloseNotification { id: u32 }
     /// What a click on the notification itself does.
     OpenNotification { id: u32 }
     /// By [[Choice.key]].
     ChooseNotification { id: u32, key: str }
+    /// Answers a notification that has [[Notification.can_reply]].
+    ReplyNotification { id: u32, text: str }
+    /// Do not disturb: see [[State.dnd]].
+    SetDnd { enabled: bool }
+    ToggleDnd
     /// What a click on a tray item does, by [[TrayItem.id]].
     ActivateTray { item: str }
     /// Has a tray item fill in its menu.
@@ -413,11 +569,28 @@ pub enum Action {
     SetDefaultSource { node: u32 }
     SetStreamVolume { id: u32, percent: u32 }
     ToggleStreamMute { id: u32 }
+    /// By the id of an [[AudioNode]] or [[AudioStream]], with a volume for each of its channels.
+    SetChannelVolumes { node: u32, percents: Vec<u32> }
+    /// By the id of an [[AudioNode]] or [[AudioStream]], from -1.0 (left) to 1.0 (right).
+    SetBalance { node: u32, balance: f32 }
+    /// By [[AudioDevice.id]] and [[AudioProfile.index]].
+    SetAudioProfile { device: u32, profile: i32 }
+    /// By [[AudioDevice.id]], [[AudioPort.index]] and [[AudioPort.card_device]].
+    SetAudioPort { device: u32, port: i32, card_device: i32 }
     /// NetworkManager controls.
     SetWifiEnabled { enabled: bool }
     ScanWifi
     ConnectWifi { ssid: str, password: Option<str> = .None }
     DisconnectNet { id: str }
+    /// Starts a saved connection, such as a VPN, by [[SavedNet.uuid]].
+    ConnectSaved { uuid: str }
+    /// Deletes a saved connection with its password, by [[SavedNet.uuid]].
+    ForgetSaved { uuid: str }
+    /// Makes this machine an access point. The password has 8 to 63 characters. Without one, Bolts uses
+    /// the hotspot that is saved under `ssid`, and does nothing if there is none: it never opens a
+    /// network that everyone can join. Without a `band`, NetworkManager chooses.
+    StartHotspot { ssid: str, password: Option<str> = .None, band: Option<WifiBand> = .None }
+    StopHotspot
     CancelWifiPrompt
     /// BlueZ controls.
     SetBluetoothPowered { powered: bool }
@@ -464,6 +637,8 @@ pub enum Action {
     SetToplevelFullscreen { id: str, fullscreen: bool }
     /// Moves a toplevel window to the workspace identified by [[Workspace.id]].
     MoveToplevelToWorkspace { id: str, workspace: u64 }
+    /// Runs one of Hyprland's dispatchers, such as `togglefloating`. Does nothing elsewhere.
+    HyprDispatch { dispatcher: str, args: str = "" }
     /// Creates or removes a PipeWire graph link between nodes.
     CreateAudioLink { output_node: u32, input_node: u32 }
     RemoveAudioLink { id: u32 }
