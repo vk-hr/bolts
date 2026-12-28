@@ -1,0 +1,4 @@
+animations { off; }
+hotkey-overlay { skip-at-startup; }
+output "winit" { background-color "#b6daf0"; }
+layout { background-color "#b6daf0"; }
