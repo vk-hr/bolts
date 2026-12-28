@@ -46,3 +46,104 @@ fn paint_bars(mut c: ui.canvas.Ctx, size: ui.Size, samples: Vec<f32>, ink: ui.Co
         if full > 0.0 { c.line(low, ui.canvas.Pt.new(x, size.h * (1.0 - full)), ui.canvas.StrokeStyle { width, ink }) }
     }
 }
+
+@derive(Copy)
+priv struct EdgeSpan { a: ui.canvas.Pt, b: ui.canvas.Pt }
+
+priv fn EdgeSpan.at(e: EdgeSpan, y: f32) -> f32 {
+    if y == e.a.y { return e.a.x }
+    if y == e.b.y { return e.b.x }
+    e.a.x + (e.b.x - e.a.x) * ((y - e.a.y) / (e.b.y - e.a.y))
+}
+
+/// The sign tells which side faces the fill. Count containing contours with a ray
+/// to the right, so reversing any single outline leaves the picture unchanged.
+priv fn inset(path: bolts.Path, index: u64) -> f32 {
+    let line = path.contours[index]
+    let first = line[0]
+    let area = 0.0f32
+    let hole = false
+    for j in 0..path.contours.len() {
+        let ring = path.contours[j]
+        for i in 0..ring.len() {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()])
+            if j == index {
+                area += (a.x - first.x) * (b.y - first.y) - (a.y - first.y) * (b.x - first.x)
+            } else if (a.y > first.y) != (b.y > first.y) && (EdgeSpan { a, b }).at(first.y) > first.x {
+                hole = !hole
+            }
+        }
+    }
+    if area == 0.0 { return 0.0 }
+    if (area > 0.0) != hole { 0.5 } else { -0.5 }
+}
+
+priv fn normal_of(a: ui.canvas.Pt, b: ui.canvas.Pt) -> ui.canvas.Pt {
+    let len = std.f32.max(a.dist(b), 1.0e-6)
+    ui.canvas.Pt.new((a.y - b.y) / len, (b.x - a.x) / len)
+}
+
+/// The Linux renderer gives triangles hard edges. Join the two offset outlines
+/// with a one-point alpha ramp. The solid fill shares the inner vertices exactly.
+priv fn fringe(line: [ui.canvas.Pt], by: f32, ink: ui.Color, clip: u32, mut frame: ui.engine.FrameBuffers) -> Vec<ui.canvas.Pt> {
+    let n = line.len()
+    let inner: Vec<ui.canvas.Pt> = []
+    let outer: Vec<ui.canvas.Pt> = []
+    for i in 0..n {
+        let b = line[i]
+        let (p, q) = (normal_of(line[(i + n - 1) % n], b), normal_of(b, line[(i + 1) % n]))
+        let k = by / std.f32.max(1.0 + p.x * q.x + p.y * q.y, 0.3)
+        let (dx, dy) = ((p.x + q.x) * k, (p.y + q.y) * k)
+        inner.push(b.translate(dx, dy))
+        outer.push(b.translate(-dx, -dy))
+    }
+    let clear = ui.Color.clear()
+    for i in 0..n {
+        let j = (i + 1) % n
+        let (a, b, c, d) = (outer[i], outer[j], inner[j], inner[i])
+        frame.tris.push(ui.engine.tri_inst(a.x, a.y, b.x, b.y, c.x, c.y, clear, clear, ink, 1.0, clip, 0))
+        frame.tris.push(ui.engine.tri_inst(a.x, a.y, c.x, c.y, d.x, d.y, clear, ink, ink, 1.0, clip, 0))
+    }
+    inner
+}
+
+/// Fill between successive pairs of crossings. A horizontal strip ends at every
+/// vertex, so each pair bounds a trapezoid even with holes or concave corners.
+pub fn fill_path(path: bolts.Path, ink: ui.Color, clip: u32, mut frame: ui.engine.FrameBuffers) {
+    let edges: Vec<EdgeSpan> = []
+    let levels: Vec<f32> = []
+    for i in 0..path.contours.len() {
+        let line = path.contours[i]
+        let n = line.len()
+        if n < 3 { continue }
+        if line[0] == line[n - 1] { n -= 1 }
+        let by = inset(path, i)
+        if by == 0.0 { continue }
+        let pts = fringe(line[0..n], by, ink, clip, mut frame)
+        for j in 0..n {
+            let (a, b) = (pts[j], pts[(j + 1) % n])
+            levels.push(a.y)
+            if a.y != b.y { edges.push(EdgeSpan { a, b }) }
+        }
+    }
+    levels.sort_by { a, b => if a < b { .Less } else if b < a { .Greater } else { .Equal } }
+    let spans: Vec<(f32, f32)> = []
+    for i in 1..levels.len() {
+        let (top, bottom) = (levels[i - 1], levels[i])
+        if top == bottom { continue }
+        spans.clear()
+        for e in edges {
+            if (e.a.y <= top) != (e.b.y <= top) { spans.push((e.at(top), e.at(bottom))) }
+        }
+        spans.sort_by { a, b =>
+            let (x, y) = (a.0 + a.1, b.0 + b.1)
+            if x < y { .Less } else if y < x { .Greater } else { .Equal }
+        }
+        for j in 0..spans.len() / 2 {
+            let (a, b) = spans[j * 2]
+            let (c, d) = spans[j * 2 + 1]
+            frame.tris.push(ui.engine.tri_solid(a, top, c, top, d, bottom, ink, 1.0, clip, 0))
+            frame.tris.push(ui.engine.tri_solid(a, top, d, bottom, b, bottom, ink, 1.0, clip, 0))
+        }
+    }
+}

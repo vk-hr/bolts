@@ -353,6 +353,7 @@ pub enum Target<Msg> {
 
 @derive(Eq, Show, Copy)
 pub enum Kind {
+    FillPath { ink: bolts.settings.Color }
     Text, Title, Spacer, Separator, Picture, Row, Column, Button
     Card { tone: bolts.Tone }
     Popup { open: bool }
@@ -404,6 +405,7 @@ pub struct Item {
     pub on: Option<Reacts> = .None
     /// Each from 0 to 1.
     pub samples: Vec<f32> = []
+    pub path: bolts.Path = bolts.Path {}
 }
 
 /// What kind of surface the config described, as far as it decides that.

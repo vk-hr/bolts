@@ -807,3 +807,51 @@ priv fn clean(text: str, lines: bool) -> str {
     }
     out.to_str() ?? ""
 }
+
+/// Fills a path on the outer bar in surface coordinates, without taking layout space.
+/// Use bg_alpha(0.0) on a dedicated bar for a transparent cutout. Input is independent.
+pub fn Bar.fill_path<Msg>(mut b: Bar<Msg>, move path: Path, ink: bolts.settings.Color) {
+    let key = b.sheet.next_key()
+    b.sheet.push(bolts.boundary.Item { key, kind: .FillPath { ink }, label: Label {}, target: .None, path: move path })
+}
+
+/// Closed, nonintersecting contours in logical pixels. Nested contours cut holes regardless
+/// of winding. Leave at least one point between edges for the antialiasing fringe.
+@derive(Eq, Show)
+pub struct Path {
+    contours: Vec<Vec<ui.canvas.Pt>> = []
+}
+
+/// Starts a contour. Each contour automatically closes back to its first point.
+pub fn Path.move_to(mut p: Path, x: f32, y: f32) {
+    p.contours.push([ui.canvas.Pt.new(x, y)])
+}
+
+pub fn Path.line_to(mut p: Path, x: f32, y: f32) {
+    if p.contours.is_empty() { return p.move_to(x, y) }
+    let i = p.contours.len() - 1
+    let last = p.contours[i].len() - 1
+    let end = ui.canvas.Pt.new(x, y)
+    if p.contours[i][last] != end { p.contours[i].push(end) }
+}
+
+/// A cubic Bézier from the current point through two control handles to (x, y).
+pub fn Path.cubic_to(mut p: Path, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+    if p.contours.is_empty() { return p.move_to(x, y) }
+    let i = p.contours.len() - 1
+    let start = p.contours[i][p.contours[i].len() - 1]
+    flatten(mut p, start, ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), ui.canvas.Pt.new(x, y), 0)
+}
+
+/// Split until both second differences are small. Unlike distance to the chord this
+/// also catches a curve that doubles back along a straight line.
+priv fn flatten(mut p: Path, a: ui.canvas.Pt, b: ui.canvas.Pt, c: ui.canvas.Pt, d: ui.canvas.Pt, depth: u32) {
+    let (ab, bc, cd) = (a.mid(b), b.mid(c), c.mid(d))
+    if depth == 8 || (a.mid(c).dist(b) <= 0.125 && b.mid(d).dist(c) <= 0.125) {
+        return p.line_to(d.x, d.y)
+    }
+    let (abc, bcd) = (ab.mid(bc), bc.mid(cd))
+    let mid = abc.mid(bcd)
+    flatten(mut p, a, ab, abc, mid, depth + 1)
+    flatten(mut p, mid, bcd, cd, d, depth + 1)
+}

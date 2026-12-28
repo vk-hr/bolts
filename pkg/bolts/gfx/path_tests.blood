@@ -1,0 +1,41 @@
+namespace bolts.gfx
+
+test "a clipped path has a smooth transparent opening at normal and fractional scales" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let path = bolts.Path {}
+        path.move_to(-2.0, -2.0)
+        path.line_to(66.0, -2.0)
+        path.line_to(66.0, 50.0)
+        path.line_to(-2.0, 50.0)
+        // Same winding as the outside. The arch reaches y = 8 at x = 32.
+        path.move_to(8.0, 32.0)
+        path.cubic_to(8.0, 0.0, 56.0, 0.0, 56.0, 32.0)
+        path.line_to(56.0, 40.0)
+        path.line_to(8.0, 40.0)
+        let f = ui.engine.FrameBuffers.empty()
+        f.clips.push(ui.engine.clip_rect(ui.Rect.new(4.0, 0.0, 56.0, 48.0)))
+        bolts.boundary.fill_path(path, ui.Color.srgb(255, 255, 255, 0.5), 0, mut f)
+        for scale in [Scale {}, Scale { in_120ths: 180 }] {
+            let size = Size { width: 64, height: 48 }
+            let r = open(size, scale, true)?
+            defer r.close()
+            r.draw(f, [])?
+            let img = picture(mut r)?
+            let w = img.w.to_u64()
+            let partial = 0u64
+            for y in 0..img.h.to_u64() {
+                for x in 0..w / 2 {
+                    let a = img.pixels[(y * w + x) * 4 + 3]
+                    let b = img.pixels[(y * w + w - 1 - x) * 4 + 3]
+                    assert std.num.max(a, b) - std.num.min(a, b) <= 1
+                    assert a <= 128
+                    if x < scale.pixels(4).to_u64() { assert a == 0 }
+                    else if y < scale.pixels(7).to_u64() || y >= scale.pixels(41).to_u64() { assert a >= 127 }
+                    else if x >= scale.pixels(24).to_u64() && y >= scale.pixels(12).to_u64() && y < scale.pixels(39).to_u64() { assert a == 0 }
+                    if a > 0 && a < 127 { partial += 1 }
+                }
+            }
+            assert partial > 12
+        }
+    }
+}

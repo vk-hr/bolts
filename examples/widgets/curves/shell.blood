@@ -1,0 +1,69 @@
+/// A click-through frame with three notches. Copy to the shell folder of a Bolts config.
+namespace shell
+
+pub fn shell(s: bolts.State, mut v: bolts.Shell) {
+    for out in s.outputs {
+        if out.width < 400 || out.height < 152 { continue }
+        let w = out.width.to_f32()
+        // Keep the bezel still when only the notch changes.
+        v.bar(out, .Top, 46) { mut b =>
+            b.pass_through(true)
+            b.exclusive_zone(.Ignore)
+            b.bg_alpha(0.0)
+            b.fill_path(notches(w), s.theme.bg())
+        }
+        v.bar(out, .Top, out.height) { mut b =>
+            b.pass_through(true)
+            b.exclusive_zone(.Ignore)
+            b.bg_alpha(0.0)
+            b.fill_path(frame(w, out.height.to_f32()), s.theme.bg())
+        }
+    }
+}
+
+priv fn frame(w: f32, h: f32) -> bolts.Path {
+    let p = bolts.Path {}
+    // Extend two points under each side notch so the antialiased edges never meet.
+    p.move_to(-1.0, 42.0)
+    p.line_to(36.0, 42.0)
+    p.line_to(36.0, 44.0)
+
+    // The opening runs down the left rail, across the bottom and up the right rail
+    // in screen coordinates. Round the inside corners with a 32 point radius.
+    p.cubic_to(18.33, 44.0, 4.0, 58.33, 4.0, 76.0)
+    p.line_to(4.0, h - 36.0)
+    p.cubic_to(4.0, h - 18.33, 18.33, h - 4.0, 36.0, h - 4.0)
+    p.line_to(w - 36.0, h - 4.0)
+    p.cubic_to(w - 18.33, h - 4.0, w - 4.0, h - 18.33, w - 4.0, h - 36.0)
+    p.line_to(w - 4.0, 76.0)
+    p.cubic_to(w - 4.0, 58.33, w - 18.33, 44.0, w - 36.0, 44.0)
+
+    p.line_to(w - 36.0, 42.0)
+    p.line_to(w + 1.0, 42.0)
+    p.line_to(w + 1.0, h + 1.0)
+    p.line_to(-1.0, h + 1.0)
+    p
+}
+
+priv fn notches(w: f32) -> bolts.Path {
+    let p = bolts.Path {}
+    p.move_to(-1.0, -1.0)
+    p.line_to(w + 1.0, -1.0)
+    p.line_to(w + 1.0, 44.0)
+    // Trace the two bridges from right to left.
+    bridge(mut p, w * 0.75, w * 0.5 + 80.0)
+    bridge(mut p, w * 0.5 - 80.0, w * 0.25)
+    p.line_to(-1.0, 44.0)
+    p
+}
+
+priv fn bridge(mut p: bolts.Path, right: f32, left: f32) {
+    p.line_to(right + 34.0, 44.0)
+    p.cubic_to(right + 25.2, 44.0, right + 18.0, 36.8, right + 18.0, 28.0)
+    p.line_to(right + 18.0, 20.0)
+    p.cubic_to(right + 18.0, 11.2, right + 9.9, 4.0, right, 4.0)
+    p.line_to(left, 4.0)
+    p.cubic_to(left - 9.9, 4.0, left - 18.0, 11.2, left - 18.0, 20.0)
+    p.line_to(left - 18.0, 28.0)
+    p.cubic_to(left - 18.0, 36.8, left - 25.2, 44.0, left - 34.0, 44.0)
+}
