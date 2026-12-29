@@ -525,3 +525,18 @@ test "real dbus-daemon: BlueZ ObjectManager, Agent1 pairing roundtrip, and resta
         assert agent_path2 == BT_AGENT_PATH && shown(svc).0.powered && shown(svc).0.devices.len() == 2
     }
 }
+
+test "powered-off adapter arrival and last removal change availability" {
+    let f = FakeBluez.new()?
+    f.owner = ":1.30"
+    f.objects = managed_objects([])
+    let b = bolts.services.Bluetooth.new(mut f.bus)?
+    let _ = run(mut f, mut b, 1000)?
+    assert !shown(b).0.available
+    f.emit_added("/org/bluez/hci0", [(BLUEZ_ADAPTER.clone(), [("Powered", .Bool(false))])])?
+    assert run(mut f, mut b, 2000)?
+    assert shown(b).0.available && !shown(b).0.powered
+    f.emit_removed("/org/bluez/hci0", [BLUEZ_ADAPTER.clone()])?
+    assert run(mut f, mut b, 3000)?
+    assert !shown(b).0.available
+}

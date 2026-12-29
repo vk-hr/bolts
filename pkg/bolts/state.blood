@@ -458,6 +458,8 @@ pub struct BtDevice {
 
 @derive(Eq, Show, std.Json)
 pub struct Bluetooth {
+    /// BlueZ reports an adapter, even when powered off.
+    pub available: bool = false
     pub powered: bool = false
     pub discovering: bool = false
     pub devices: Vec<BtDevice> = []

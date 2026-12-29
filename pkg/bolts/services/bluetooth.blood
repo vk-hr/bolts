@@ -73,6 +73,7 @@ priv struct ShownBtDevice {
 
 @derive(Eq)
 priv struct ShownBt {
+    available: bool = false
     powered: bool = false
     discovering: bool = false
     devices: Vec<ShownBtDevice> = []
@@ -192,6 +193,7 @@ pub fn Bluetooth.fill(b: Bluetooth, mut pictures: Pictures, mut state: bolts.Sta
         devices.push(move d)
     }
     state.bluetooth = bolts.Bluetooth {
+        available: b.shown.available
         powered: b.shown.powered
         discovering: b.shown.discovering
         devices
@@ -544,7 +546,7 @@ priv fn Bluetooth.read_state(b: Bluetooth) -> ShownBt {
         else { .Equal }
     }
     let prompt: Option<bolts.BtPrompt> = if b.prompt is .Some(p) { .Some(p.prompt.clone()) } else { .None }
-    ShownBt { powered, discovering, devices, prompt }
+    ShownBt { available: !b.adapters.is_empty(), powered, discovering, devices, prompt }
 }
 
 priv fn update_adapter(mut a: BtAdapter, props: dbus.Value) {

@@ -182,6 +182,7 @@ pub fn abi() -> u64 {
             error: .Some("")
         }
         bluetooth: bolts.Bluetooth {
+            available: true
             devices: [bolts.BtDevice { address: "", name: "", battery: .Some(0) }]
             prompt: .Some(bolts.BtPrompt { address: "", name: "", kind: .Confirm, code: .Some("") })
         }
