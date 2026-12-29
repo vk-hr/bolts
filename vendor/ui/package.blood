@@ -1,5 +1,5 @@
-/// `ui`: the retained UI toolkit, over the pure routing, document, handoff and render kernels; `tests`
-/// holds its tests; runnable examples live in the nested `ui.examples` package under `examples/`.
+/// `ui`: the retained UI toolkit, over the pure routing, document, handoff and render kernels;
+/// `*_tests.blood` files hold its tests; runnable examples live in the nested `ui.examples` package under `examples/`.
 /// `ffi` names the functions of the native window host. We provide none of them, and link the
 /// renderer through `ui_renderer` instead.
 Package {
@@ -16,5 +16,5 @@ Package {
         Dep { name: "ui.render_plan" },
         Dep { name: "ui.tokens" },
     ]
-    ffi: .Some { value: Ffi { symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*", "blood_win_*"] } }
+    ffi: .Some { value: Ffi { symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*", "blood_win_*", "blood_android_*"] } }
 }

@@ -6,7 +6,7 @@ Milestones 1 to 3, 5 to 7, and 9 to 11 are prototype quality (with security-sens
 
 | Work | Status |
 |---|---|
-| Toolchain & packaging | Blood `0.0.25` (via [`blood-nix`](https://github.com/grisetio/blood-nix) `v0.6.0`), NixOS & Home Manager modules (`nixosModules.default`, `homeManagerModules.default`) |
+| Toolchain & packaging | Blood `0.0.26` (via [`blood-nix`](https://github.com/grisetio/blood-nix) `v0.7.0`), NixOS & Home Manager modules (`nixosModules.default`, `homeManagerModules.default`) |
 | Milestones 1–3 (Bar, D-Bus, Controls) | Implemented and verified (prototype quality). [`examples/shell/shell.blood`](../examples/shell/shell.blood) is 238 lines (target: < 330) |
 | Milestone 4 (Security) | Implemented, independently security-audited (all 14 findings fixed), and verified in KVM NixOS VM (`nix build .#vm-lock-test`) — **production grade** |
 | Polish & remaining features | Completed: `wl_shm` copy fallback, `v.background` layer, `zwp_idle_inhibit_manager_v1` (`bolts ctl inhibit`), systemd session-ID fallback, architecture Mermaid diagrams |

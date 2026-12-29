@@ -15,7 +15,7 @@ rm -rf abi color gpu motion svg ui ui_renderer
   | while read -r file; do install -Dm644 "$from/pkg/$file" "$file"; done
 
 # The renderer is a package of its own, so that only what draws has to compile and link it.
-for file in linux/{wgpu_linux.c,text_linux.c,ui_linux.h,shaders_wgsl.h,shaders.wgsl.inc} \
+for file in linux/{wgpu_linux.c,text_linux.c,fc_linux.h,hb_linux.h,ui_linux.h,shaders_wgsl.h,shaders.wgsl.inc} \
   mac/ui_types.h ui_clips.h ui_host_abi.h ui_host_abi_gen.h ui_ime.h; do
   install -Dm644 "$from/pkg/ui/$file" "ui_renderer/$file"
 done

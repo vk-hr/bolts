@@ -53,7 +53,7 @@ pub fn Inbox.take(mut i: Inbox, header: Header, kinds: [Kind]) -> Vec<Arg> fails
     let used: u64 = 0
     for kind in kinds {
         if kind is .Fd {
-            if i.fds.get(used) is .Some(raw) { args.push(.Fd { raw: raw.to_owned() }) } else { fail broken("a descriptor is missing") }
+            if i.fds.get(used) is .Some(raw) { args.push(.Fd { raw }) } else { fail broken("a descriptor is missing") }
             used += 1
             continue
         }

@@ -83,7 +83,7 @@ priv const WORKSPACE: str = r#"Workspace { members: ["shell", "glue", "bolts", "
 priv const SHELL_PACKAGE: str = r#"Package {
     name: "shell"
     caps: []
-    deps: [Dep { name: "bolts", allow_ffi: true }]
+    deps: [Dep { name: "bolts", allow_ffi: true }, Dep { name: "bolts.settings" }]
 }
 "#
 
