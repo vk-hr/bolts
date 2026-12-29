@@ -304,6 +304,7 @@ fn Services.act(mut s: Services, action: bolts.Action, now: u64, current_brightn
         if bt.act(mut s.system.connection, action, now) { s.stale = true }
         s.bluetooth = .Some(bt)
     }
+    if s.battery is .Some(b) { let _ = b.act(mut s.system.connection, action) }
     if s.power_profiles.take() is .Some(pp) {
         if pp.act(mut s.system.connection, action) { s.stale = true }
         s.power_profiles = .Some(pp)

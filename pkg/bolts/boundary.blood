@@ -147,7 +147,7 @@ pub fn abi() -> u64 {
         workspaces: [bolts.Workspace { id: 0, index: 0 }]
         window: .Some(bolts.Window { title: "", app: "" })
         battery: .Some(bolts.Battery { percent: 0, charge: .Full, minutes: .Some(0) })
-        power_devices: [bolts.PowerDevice { id: "", name: "", kind: "", percent: 0, charge: .Waiting }]
+        power_devices: [bolts.PowerDevice { id: "", name: "", kind: "", percent: 0, charge: .Waiting, charge_threshold: .Some(bolts.ChargeThreshold { enabled: true, start: .Some(40), end: .Some(80) }) }]
         power_profiles: .Some(bolts.PowerProfiles { active: .Balanced, available: [.PowerSaver, .Balanced, .Performance], degraded: .Some("") })
         toplevels: [bolts.Toplevel {
             id: "", title: "", app: "", focused: false
@@ -238,7 +238,7 @@ pub fn abi() -> u64 {
             .CopyClipboard { id: 0 }, .ClearClipboard, .ToggleOverlay { id: "" }
             .Lock, .RespondPolkit { cookie: "", accept: false, password: "" }
             .SetIdleInhibit { active: false }, .ToggleIdleInhibit
-            .SetPowerProfile { profile: .Balanced }, .Suspend, .Hibernate, .Reboot, .PowerOff
+            .SetPowerProfile { profile: .Balanced }, .SetChargeThreshold { device: "", enabled: true }, .Suspend, .Hibernate, .Reboot, .PowerOff
             .FocusToplevel { id: "" }, .CloseToplevel { id: "" }
             .SetToplevelMinimized { id: "", minimized: false }, .SetToplevelMaximized { id: "", maximized: false }
             .SetToplevelFullscreen { id: "", fullscreen: false }, .MoveToplevelToWorkspace { id: "", workspace: 0 }

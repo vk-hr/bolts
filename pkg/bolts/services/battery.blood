@@ -112,6 +112,25 @@ pub fn Battery.fill(b: Battery, mut _pictures: Pictures, mut state: bolts.State)
     state.power_devices = b.shown_devices.clone()
 }
 
+/// Only target a currently displayed, supported device on the tracked owner.
+/// Wait for PropertiesChanged before reflecting the change in the shell.
+pub fn Battery.act(b: Battery, mut bus: dbus.Connection, action: bolts.Action) -> bool {
+    let .SetChargeThreshold { device, enabled } = action else { return false }
+    if b.owner == "" { return false }
+    for d in b.shown_devices {
+        if d.id != device { continue }
+        let .Some(limit) = d.charge_threshold else { return false }
+        if limit.enabled == enabled { return false }
+        let serial = bus.call(dbus.Call {
+            to: b.owner.clone(), path: d.id.clone(), interface: UPOWER_DEVICE.clone()
+            member: "EnableChargeThreshold", body: [.Bool(enabled)], start: false
+        }) catch { dbus.Invalid { .. } => return false }
+        bus.forget(serial)
+        return true
+    }
+    false
+}
+
 priv fn Battery.reset_devices(mut b: Battery, mut bus: dbus.Connection) {
     bus.forget(b.enumerating)
     b.enumerating = 0
@@ -186,9 +205,27 @@ priv fn read_power_device(path: str, device: dbus.Remote) -> Option<bolts.PowerD
         id: path.clone()
         name
         kind: power_device_kind(dev_type)
+        charge_threshold: if dev_type == 2 { read_threshold(device) } else { .None }
         percent
         charge
     })
+}
+
+priv fn read_threshold(device: dbus.Remote) -> Option<bolts.ChargeThreshold> {
+    if !device.get("ChargeThresholdSupported")?.bool()? { return .None }
+    let enabled = device.get("ChargeThresholdEnabled")?.bool()?
+    let settings = if device.get("ChargeThresholdSettingsSupported") is .Some(v) { v.u32() ?? 0 } else { 3u32 }
+    .Some(bolts.ChargeThreshold {
+        enabled
+        start: if settings & 1 != 0 { threshold_percent(device, "ChargeStartThreshold") } else { .None }
+        end: if settings & 2 != 0 { threshold_percent(device, "ChargeEndThreshold") } else { .None }
+    })
+}
+
+/// UPower uses UINT_MAX for a threshold the firmware controls.
+priv fn threshold_percent(device: dbus.Remote, name: str) -> Option<u32> {
+    let n = device.get(name)?.u32()?
+    if n <= 100 { .Some(n) } else { .None }
 }
 
 priv fn read_charge(device: dbus.Remote) -> bolts.Charge {

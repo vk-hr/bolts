@@ -372,3 +372,39 @@ test "tracks individual power_devices alongside aggregated battery and filters L
     assert shown(b) is .None
     assert shown_devices(b).is_empty()
 }
+
+test "charge limits follow UPower capabilities and only address a supported battery" {
+    let f = Fake.new()?
+    f.owners.push((UPOWER.clone(), ":1.5"))
+    let path = "/org/freedesktop/UPower/devices/battery_BAT0"
+    f.device_paths = [path.clone()]
+    let props = power_dev_props(2, true, "Laptop", "BAT0", 80.0, 2)
+    props.push(("ChargeThresholdSupported", .Bool(true)))
+    props.push(("ChargeThresholdEnabled", .Bool(false)))
+    props.push(("ChargeStartThreshold", .Uint32(std.u32.MAX)))
+    props.push(("ChargeEndThreshold", .Uint32(80)))
+    f.path_objects = [(":1.5", path.clone(), DEVICE.clone(), dbus.dict(move props))]
+    let b = bolts.services.Battery.new(mut f.bus)?
+    assert run(mut f, mut b)?
+    let enable = bolts.Action.SetChargeThreshold { device: path.clone(), enabled: true }
+    assert shown_devices(b)[0].charge_threshold == .Some(bolts.ChargeThreshold { enabled: false, end: .Some(80) })
+    assert !b.act(mut f.bus, .SetChargeThreshold { device: AT.clone(), enabled: true })
+    assert !b.act(mut f.bus, .SetChargeThreshold { device: path.clone(), enabled: false })
+    assert b.act(mut f.bus, enable)
+    let .Some(m) = dbus.Message.decode(f.bus.output().view_of())? else { assert false; return }
+    assert m.to == ":1.5" && m.path == path && m.interface == DEVICE
+    assert m.member == "EnableChargeThreshold" && m.signature() == "b" && m.body[0].bool() == .Some(true)
+    // The fake bus rejects unknown methods. Only a property change confirms success.
+    let _ = run(mut f, mut b)?
+    assert shown_devices(b)[0].charge_threshold == .Some(bolts.ChargeThreshold { enabled: false, end: .Some(80) })
+    f.change(":1.5", path, DEVICE, [("ChargeThresholdEnabled", .Bool(true)), ("ChargeThresholdSettingsSupported", .Uint32(4))])?
+    assert run(mut f, mut b)?
+    assert shown_devices(b)[0].charge_threshold == .Some(bolts.ChargeThreshold { enabled: true })
+    f.change(":1.5", path, DEVICE, [("ChargeThresholdSupported", .Bool(false))])?
+    assert run(mut f, mut b)?
+    assert shown_devices(b)[0].charge_threshold is .None
+    assert !b.act(mut f.bus, enable)
+    f.own(UPOWER, "")?
+    assert run(mut f, mut b)?
+    assert !b.act(mut f.bus, enable)
+}

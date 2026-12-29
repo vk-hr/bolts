@@ -563,7 +563,7 @@ pub fn Action.closes_popup(a: Action) -> bool {
         | .SetBluetoothPowered { .. } | .ScanBluetooth { .. } | .ConnectBluetooth { .. } | .DisconnectBluetooth { .. }
         | .PairBluetooth { .. } | .RemoveBluetooth { .. } | .RespondBluetooth { .. }
         | .SetBrightness { .. } | .StepBrightness { .. } | .ClearClipboard | .RespondPolkit { .. }
-        | .SetIdleInhibit { .. } | .ToggleIdleInhibit | .SetPowerProfile { .. }
+        | .SetIdleInhibit { .. } | .ToggleIdleInhibit | .SetPowerProfile { .. } | .SetChargeThreshold { .. }
         | .CloseToplevel { .. } | .SetToplevelMinimized { .. } | .SetToplevelMaximized { .. }
         | .SetToplevelFullscreen { .. } | .MoveToplevelToWorkspace { .. }
         | .CreateAudioLink { .. } | .RemoveAudioLink { .. } | .Emit { .. }

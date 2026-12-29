@@ -99,6 +99,14 @@ pub struct Toplevel {
     pub height: Option<u32> = .None
 }
 
+/// UPower's configured charge limit. Firmware may choose either percentage itself.
+@derive(Eq, Show, Copy, std.Json)
+pub struct ChargeThreshold {
+    pub enabled: bool
+    pub start: Option<u32> = .None
+    pub end: Option<u32> = .None
+}
+
 /// An individual UPower battery device (e.g. wireless mouse, headset, or laptop battery).
 @derive(Eq, Show, std.Json)
 pub struct PowerDevice {
@@ -107,6 +115,8 @@ pub struct PowerDevice {
     pub kind: str = ""
     pub percent: u32 = 0
     pub charge: Charge = .Waiting
+    /// Present for batteries reporting UPower threshold support and enabled state.
+    pub charge_threshold: Option<ChargeThreshold> = .None
 }
 
 @derive(Eq, Show, Copy, std.Json)
@@ -624,6 +634,8 @@ pub enum Action {
     ToggleIdleInhibit
     /// Switches the active `power-profiles-daemon` profile.
     SetPowerProfile { profile: PowerProfile }
+    /// Enable or disable the UPower charge limit on a specific PowerDevice.id.
+    SetChargeThreshold { device: str, enabled: bool }
     /// Session power actions via `org.freedesktop.login1.Manager`.
     Suspend
     Hibernate
