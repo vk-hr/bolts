@@ -317,3 +317,17 @@ test "a live preview keeps the shape of what it shows" {
     // A picture that isn't a preview fills the box.
     assert fitted(of, 5, box) == box
 }
+
+test "sheet radius and border change independently and reset on the same surface" {
+    let c = Canvas.open([], rich_test_state().theme, .Sheet, 240, 120)
+    let cases: Vec<(Option<u32>, Option<u32>)> = [(.Some(0u32), .Some(0u32)), (.Some(14), .Some(0)), (.Some(14), .Some(3)), (.None, .None)]
+    for (radius, width) in cases {
+        c.set_options(bolts.SurfaceOptions { sheet_radius: radius, sheet_border_width: width })
+        c.update_headless()
+        c.with_frame { f =>
+            let q = f.quads[0]
+            assert std.simd.f16x4.to_array(q.radii)[0].to_f32() == (radius ?? 10).to_f32()
+            assert std.simd.f16x4.to_array(q.border)[0].to_f32() == (width ?? 1).to_f32()
+        }
+    }
+}

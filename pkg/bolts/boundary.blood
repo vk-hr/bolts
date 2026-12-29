@@ -217,6 +217,7 @@ pub fn abi() -> u64 {
         blur: true
         blur_regions: .Some([bolts.Rect { x: 0, y: 0, width: 1, height: 1 }])
         bg_alpha: .Some(0.75)
+        sheet_radius: .Some(0), sheet_border_width: .Some(0)
         focus_grab: true
     }
     let layers: Vec<bolts.Layer> = [.Background, .Bottom, .Top, .Overlay]

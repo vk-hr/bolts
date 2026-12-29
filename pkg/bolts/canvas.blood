@@ -38,6 +38,8 @@ priv struct Look {
     fg_override: Option<bolts.settings.Color> = .None
     /// Root background alpha (`0.0..=1.0`; defaults to `0.75` when `blur` is enabled, else `1.0`).
     bg_alpha: f32 = 1.0
+    radius: u32 = CORNER
+    border_width: u32 = 1
     /// How large the pictures of live previews are, which keep their shape.
     previews: Vec<bolts.Preview> = []
     letters: Lettering
@@ -109,8 +111,6 @@ struct Canvas {
     priv highlighted: Option<u32> = .None
     /// Active motion preference (`.Instant` unless an item opts in via `style.animate_ms > 0`).
     priv motion: ui.MotionPref = .Instant
-    /// Root background alpha derived from `SurfaceOptions`.
-    priv bg_alpha: f32 = 1.0
     /// Last monotonic clock timestamp (ns) synchronized with `scene`.
     priv clock_ns: u64 = 0
 }
@@ -147,7 +147,8 @@ fn Canvas.update_headless(mut c: Canvas) {
 priv fn Canvas.current(c: Canvas, move items: Vec<Item>) -> Look {
     Look {
         items, theme: c.look.theme.clone(), way: c.look.way, width: c.width, highlighted: c.highlighted, scrolls: c.look.scrolls
-        bg_alpha: c.bg_alpha, previews: c.look.previews.clone(), letters: Lettering.of(c.look.theme), faces: c.look.faces.clone()
+        bg_alpha: c.look.bg_alpha, radius: c.look.radius, border_width: c.look.border_width
+        previews: c.look.previews.clone(), letters: Lettering.of(c.look.theme), faces: c.look.faces.clone()
     }
 }
 
@@ -176,10 +177,18 @@ priv fn root_bg_alpha(options: bolts.SurfaceOptions) -> f32 {
     else { raw }
 }
 
+/// Shared by sheet rendering and the compositor blur mask.
+pub fn sheet_radius(options: bolts.SurfaceOptions) -> u32 {
+    std.num.min(options.sheet_radius ?? CORNER, MAX_POINTS.to_u32())
+}
+
 fn Canvas.set_options(mut c: Canvas, options: bolts.SurfaceOptions) {
     let alpha = root_bg_alpha(options)
-    if c.bg_alpha == alpha { return }
-    c.bg_alpha = alpha
+    let radius = sheet_radius(options)
+    let width = std.num.min(options.sheet_border_width ?? 1, MAX_POINTS.to_u32())
+    if c.look.bg_alpha == alpha && c.look.radius == radius && c.look.border_width == width { return }
+    c.look.radius = radius
+    c.look.border_width = width
     c.look.bg_alpha = alpha
     c.lay_out_again()
 }
@@ -537,8 +546,8 @@ priv fn put_bar_contents(l: Look, mut v: ui.View<u32>) {
 /// A popup or panel: a frame with round corners.
 priv fn lay_out_sheet(l: Look, mut v: ui.View<u32>) {
     let frame = v.style(ui.Style {
-        bg: .Some(color_alpha(l.theme.bg(), l.bg_alpha)), pad: ui.Insets.all(FRAME), radius: CORNER.to_f32()
-        border: .Some(color(l.theme.colors[2])), border_w: 1.0
+        bg: .Some(color_alpha(l.theme.bg(), l.bg_alpha)), pad: ui.Insets.all(FRAME), radius: l.radius.to_f32()
+        border: if l.border_width == 0 { .None } else { .Some(color(l.theme.colors[2])) }, border_w: l.border_width.to_f32()
     })
     let box = ui.Box { style: frame, w: .Fill, h: .Fill, gap: 2.0 }
     if l.measuring is .Some(width) {
@@ -718,7 +727,7 @@ priv fn lay_item(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
                     v.spacer("below", .Hug, .Fill)
                 }
             } else {
-                let box_st = apply_style(ui.Style { bg: .Some(color(l.theme.colors[1])), radius: 6.0, border: .Some(color(l.theme.colors[2])), border_w: 1.0 }, item.style)
+                let box_st = apply_style(ui.Style { bg: .Some(color(l.theme.colors[1])), radius: 6.0, border: if l.border_width == 0 { .None } else { .Some(color(l.theme.colors[2])) }, border_w: l.border_width.to_f32() }, item.style)
                 v.rect(item.key, ui.Box { style: v.style(box_st), w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } })
             }
         }

@@ -71,6 +71,10 @@ pub struct SurfaceOptions {
     pub blur_regions: Option<Vec<Rect>> = .None
     /// Root background alpha override (`0.0..=1.0`). Defaults to `0.75` when `blur` is true, else `1.0`.
     pub bg_alpha: Option<f32> = .None
+    /// Sheet corner radius in logical pixels. Defaults to 10. Zero gives square corners.
+    pub sheet_radius: Option<u32> = .None
+    /// Sheet border width in logical pixels. Defaults to 1. Zero removes the border.
+    pub sheet_border_width: Option<u32> = .None
     /// For overlays, consume outside presses on this output and dismiss. Other
     /// surfaces require the Hyprland focus grab protocol.
     pub focus_grab: bool = false

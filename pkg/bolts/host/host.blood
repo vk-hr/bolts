@@ -374,7 +374,7 @@ priv fn same_blur(x: bolts.boundary.Surface) -> bolts.windows.BlurMode {
     if !x.options.blur { return .Off }
     if x.options.blur_regions is .Some(rects) { return .Regions(same_rects(rects)) }
     match x.place {
-        .Attached { width, height, .. } | .Panel { width, height, .. } | .Popup { width, height, .. } | .Overlay { width, height } => .Regions(rounded(width, height, bolts.boundary.CORNER))
+        .Attached { width, height, .. } | .Panel { width, height, .. } | .Popup { width, height, .. } | .Overlay { width, height } => .Regions(rounded(width, height, bolts.boundary.sheet_radius(x.options)))
         _ => .Full
     }
 }
