@@ -727,7 +727,7 @@ priv fn lay_item(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
                     v.spacer("below", .Hug, .Fill)
                 }
             } else {
-                let box_st = apply_style(ui.Style { bg: .Some(color(l.theme.colors[1])), radius: 6.0, border: if l.border_width == 0 { .None } else { .Some(color(l.theme.colors[2])) }, border_w: l.border_width.to_f32() }, item.style)
+                let box_st = apply_style(ui.Style { bg: .Some(color(l.theme.colors[1])), radius: 6.0, border: .Some(color(l.theme.colors[2])), border_w: 1.0 }, item.style)
                 v.rect(item.key, ui.Box { style: v.style(box_st), w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } })
             }
         }

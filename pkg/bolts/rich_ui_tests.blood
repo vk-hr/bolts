@@ -166,9 +166,12 @@ test "Canvas encodes Panel.preview image when picture.id != 0 and placeholder wh
     assert has_preview_img
 
     let c2 = Canvas.open(empty_items, s.theme, .Sheet, 320, 240)
+    c2.set_options(bolts.SurfaceOptions { sheet_border_width: .Some(0) })
     c2.update_headless()
     let empty_imgs = c2.with_frame { frame => frame.images.is_empty() }
     assert empty_imgs
+    // Removing the sheet border leaves the preview placeholder intact.
+    assert c2.with_frame { f => f.quads.any { q => std.simd.f16x4.to_array(q.border)[0].to_f32() == 1.0 } }
     let rect2 = c2.rect_of_key("=empty") ?? ui.Rect.zero()
     assert rect2.w == 160.0 && rect2.h == 90.0
 }
