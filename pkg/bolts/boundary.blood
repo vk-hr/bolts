@@ -389,6 +389,8 @@ pub const MAX_COLUMNS: u64 = 32
 /// What [[bolts.Panel.on]] reacts to besides a click: places in [[Drawn]]'s targets.
 @derive(Eq, Show)
 pub struct Reacts {
+    pub scroll_up: Option<u32> = .None
+    pub scroll_down: Option<u32> = .None
     pub middle: Option<u32> = .None
     pub right: Option<u32> = .None
     pub double: Option<u32> = .None

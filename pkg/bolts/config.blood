@@ -41,6 +41,7 @@ struct Config<My, Msg> {
     problems: Vec<str> = []
     /// Latest monotonic timestamp (ns) received from the host, to seed newly opened canvases.
     last_now_ns: u64 = 0
+    transitions: Vec<bolts.Transition> = []
 }
 
 /// The `State` of a config that has none.
@@ -99,6 +100,12 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
             for canvas in mut c.canvases { let _ = canvas.tick(at.host, t) }
         } else if c.drawn.find_index({ d => d.id == e.surface }) is .Some(i) {
             let _ = c.canvases[i].tick(at.host, t)
+        }
+        if c.moving(e.surface) {
+            for tr in mut c.transitions {
+                if tr.surface == e.surface && tr.value != tr.goal { tr.advance(t) }
+            }
+            c.refresh(at.host, draw)
         }
         if c.tooltip is .Some(tip) && tip.at != 0 && tip.at <= t {
             c.tooltip = .Some(Tooltip { shows: true, at: 0, ..tip.clone() })
@@ -424,8 +431,10 @@ priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, dr
 
 fn Config.build_surfaces<My: std.Clone, Msg>(mut c: Config<My, Msg>, draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) -> Vec<Drawn<Msg>> {
     let shell = bolts.Shell.new_with<Msg>(c.state, c.open, c.overlays, c.fields, c.focused_field)
+    shell.resume_transitions(std.mem.take(mut c.transitions))
     // Copies, because Blood would take what comes back for a view of what it was given.
     draw(c.state.clone(), c.my.clone(), mut shell)
+    c.transitions = shell.take_transitions()
     c.shortcuts = std.mem.take(mut shell.shortcuts)
     c.problems = if shell.left_out() { ["The config shows more than ${bolts.MAX_WIDGETS} widgets, or has them more than ${bolts.MAX_DEPTH} deep. The rest is left out."] } else { [] }
     let all = shell.into_surfaces()
@@ -844,12 +853,13 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
             .Window { .. } => .OnDemand
             .Panel { .. } | .Popup { .. } => if has_text_field(c.drawn[i].targets) { .OnDemand } else { .None }
         }
-        let animating = c.canvases[i].is_animating()
+        let moving = c.moving(c.drawn[i].id)
+        let animating = moving || c.canvases[i].is_animating()
         if animating { has_animations = true }
         for req in c.drawn[i].previews { add_preview_request(mut previews, req) }
         surfaces.push(Surface {
             id: c.drawn[i].id.clone(), output: c.drawn[i].output.clone(), place
-            redraw: c.canvases[i].needs_drawing(), keyboard, input_only: c.drawn[i].dismiss.is_some()
+            redraw: moving || c.canvases[i].needs_drawing(), keyboard, input_only: c.drawn[i].dismiss.is_some()
             options, animating
         })
     }
@@ -910,4 +920,8 @@ priv fn restore<My: std.Json>(saved: [u8], move fresh: My, mut reset: Vec<str>) 
         _ => ()
     }
     std.json.decode<My>(std.json.encode<std.json.Value>(good.finish())) catch { std.json.Bad { .. } => fresh }
+}
+
+fn Config.moving<My, Msg>(c: Config<My, Msg>, surface: str) -> bool {
+    c.transitions.any { t => t.surface == surface && t.value != t.goal }
 }

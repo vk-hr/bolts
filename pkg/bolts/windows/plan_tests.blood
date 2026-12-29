@@ -671,3 +671,25 @@ test "is_animating tracks animating state without emitting Wayland Change steps"
     let _ = p.closed(1)
     assert !p.is_animating(1)
 }
+
+test "a moving bar commits its mask with each frame including the last" {
+    let p = on_screen()
+    let b = bar("bar", "A")
+    b.animating = true
+    b.input_mask = .Some(.Empty)
+    p.want([b.clone()])
+    assert done(mut p) == [] && ready(p) == ["bar"]
+    p.drew(1)
+    b.animating = false
+    b.input_mask = .Some(.Full)
+    p.want([b.clone()])
+    assert done(mut p) == [] && ready(p) == []
+    p.presented(1)
+    assert ready(p) == ["bar"]
+    p.drew(1)
+    p.presented(1)
+    assert ready(p) == []
+    b.input_mask = .Some(.Empty)
+    p.want([b])
+    assert done(mut p) == ["change 1"]
+}

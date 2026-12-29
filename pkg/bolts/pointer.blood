@@ -2,7 +2,7 @@
 namespace bolts.boundary
 
 /// A widget under the pointer that reacts to it in some way.
-struct Spot { id: ui.Id, target: Option<u32>, on: Reacts }
+struct Spot { id: ui.Id, target: Option<u32>, on: Reacts, slider: bool }
 
 /// Where `ui` has a widget that is in `inside`. In a stack and with a margin, it is in a box of its own.
 fn Item.id(item: Item, inside: ui.Id, stacked: bool) -> ui.Id {
@@ -33,7 +33,7 @@ priv fn Canvas.look_under(c: Canvas, items: Vec<Item>, inside: ui.Id, stacked: b
         let id = item.id(inside, stacked)
         if item.cuts() && !c.is_on(id) { continue }
         let before = out.len()
-        if item.reacts() is .Some(on) && c.is_on(id) { out.push(Spot { id, target: item.target, on }) }
+        if item.reacts() is .Some(on) && c.is_on(id) { out.push(Spot { id, target: item.target, on, slider: item.kind is .Slider { .. } }) }
         if c.look_under(item.items, id, item.kind is .Stack, mut out) || out.len() > before { return true }
     }
     false

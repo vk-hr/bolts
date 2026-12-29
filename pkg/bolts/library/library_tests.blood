@@ -341,6 +341,7 @@ test "configs are built, used and replaced" {
         assert fonts.use_font(bolts.boundary.THEME_FACE, std.sys.Env.var("BOLTS_TEST_FONT") ?? "", ui.FACE_REGULAR)
         simple_bar(fonts)?
         example(fonts)?
+        moving_bar(fonts)?
         popups(fonts)?
         m3_widgets(fonts)?
         m6_io(fonts)?
@@ -375,4 +376,37 @@ pub fn table(which: u32) -> u64 { if which == 0 { provide { Own } { Own.abi().ra
             assert (try { let _ = load(bad, 0)?; false } catch { Error.NotLoaded { reason } => reason != "", _ => ? })
         }
     } }
+}
+
+/// Run the actual motion example against a controlled monotonic clock.
+priv fn moving_bar(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero, std.Malformed, bolts.glue.Error } {
+    let source = std.sys.Fs.read_text("examples/widgets/motion/shell.blood")?
+    let l = load(build("motion", file(source))?, fonts.handle(NORMAL))?
+    defer l.close()
+    let bar = "eDP-1:top"
+    let t: u64 = 10_000_000_000
+    let initial = l.open([], [], state())?
+    assert !initial.has_animations
+    let _ = l.input_at(bar, .Enter { x: 500.0, y: 24.0 }, t)?
+    let music = l.input_at(bar, .Scroll { dx: 0.0, dy: 1.0 }, t)?
+    assert music.has_animations && music.surfaces[0].animating
+    let _ = l.tick(bar, t)?
+    let half = l.tick(bar, t + 105_000_000)?
+    let mask = half.surfaces[0].options.input_regions ?? []
+    assert mask[0] == bolts.Rect { x: 345, y: 0, width: 310, height: 32 }
+    let frame = l.draw(bar)?
+    assert frame.words().contains("Music   ·   Paused")
+    // At the midpoint the edge is at 655, between the old 675 and new 635.
+    let _ = l.input_at(bar, .Motion { x: 660.0, y: 24.0 }, t + 106_000_000)?
+    let _ = l.input_at(bar, .Scroll { dx: 0.0, dy: -1.0 }, t + 106_000_000)?
+    assert l.draw(bar)?.words().contains("Music   ·   Paused")
+    let _ = l.input_at(bar, .Motion { x: 650.0, y: 24.0 }, t + 107_000_000)?
+    let back = l.input_at(bar, .Scroll { dx: 0.0, dy: -1.0 }, t + 107_000_000)?
+    assert back.surfaces[0].options.input_regions == half.surfaces[0].options.input_regions
+    let _ = l.tick(bar, t + 108_000_000)?
+    let end = l.tick(bar, t + 318_000_000)?
+    assert !end.has_animations && end.surfaces[0].options.input_regions == initial.surfaces[0].options.input_regions
+    let _ = l.draw(bar)?
+    let idle = l.tick(bar, t + 500_000_000)?
+    assert !idle.has_animations && !idle.surfaces[0].redraw
 }

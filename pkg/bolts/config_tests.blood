@@ -194,3 +194,63 @@ test "Panel.live_preview looks up State.previews and filters requests by surface
     assert reqs_open.len() == 2
     assert reqs_open[1] == bolts.PreviewRequest { target: out_target, width: 400, height: 180, max_fps: 24 }
 }
+
+test "unequal wings keep a bar control centered" {
+    let s = test_state()
+    let v = bolts.Shell.new<()>(s, [])
+    v.bar(s.primary(), .Top, 44) { mut b =>
+        b.column { mut p =>
+            p.grid([.Fill, .Auto, .Fill]) { mut p =>
+                p.styled("left", bolts.Style { width: .Some(220.0) }) { mut _p => }
+                p.styled("center", bolts.Style { width: .Some(120.0) }) { mut p =>
+                    p.on("wheel", bolts.On { tooltip: "center" }) { mut p => p.text("Clock") }
+                }
+                p.styled("right", bolts.Style { width: .Some(80.0) }) { mut _p => }
+            }
+        }
+    }
+    let c = Canvas.open(v.into_surfaces()[0].items, s.theme, .Along, 1000, 44)
+    c.update_headless()
+    for x in [439.0f32, 441.0, 559.0, 561.0] {
+        let _ = c.input_headless(.Motion { x, y: 22.0 })
+        assert !c.spots().is_empty() == (x > 440.0 && x < 560.0)
+    }
+}
+
+test "a bar shares interrupted geometry with its input mask" {
+    let s = test_state()
+    let c = Config<u32, ()> { state: s, my: 200, open: [], fields: Map.new(), drawn: [], canvases: [] }
+    for (goal, now, width) in [(200u32, 0u64, 200u32), (400, 1, 200), (400, 2, 200), (400, 102, 300), (100, 102, 300), (100, 104, 300), (100, 204, 200), (100, 304, 100)] {
+        for t in mut c.transitions { if t.value != t.goal { t.advance(now * 1_000_000) } }
+        c.my = goal
+        let d = c.build_surfaces { move state, move goal, mut v =>
+            v.bar(state.primary(), .Top, 44) { mut b =>
+                let w = b.transition("width", goal.to_f32(), 200)
+                b.input_mask([bolts.Rect { x: 0, y: 0, width: w.to_u32(), height: 44 }])
+                b.styled("content", bolts.Style { width: .Some(w) }) { mut _b => }
+            }
+        }
+        assert c.moving(d[0].id) == (width != goal)
+        assert d[0].options.input_regions == .Some([bolts.Rect { x: 0, y: 0, width, height: 44 }])
+        assert d[0].items[0].style == .Some(bolts.Style { width: .Some(width.to_f32()) })
+    }
+}
+
+test "overlay focus follows visible buttons and skips wheel handlers and disabled entries" {
+    let s = test_state()
+    let v = bolts.Shell.new_with<u32>(s, [], ["pages"], Map.new(), .None)
+    v.overlay("pages", s.primary(), 300) { mut p =>
+        p.send("First", 1)
+        p.on("cycle", bolts.On { scroll_up: .Send(99) }) { mut p =>
+            p.send(bolts.Label { text: "Unavailable", enabled: false }, 2)
+            p.send("Third", 3)
+        }
+        p.send("Last", 4)
+    }
+    let d = v.into_surfaces()[0]
+    let order: Vec<u32> = []
+    for t in navigable_targets(d) {
+        if d.targets[t.to_u64()] is .Send(n) { order.push(n) }
+    }
+    assert order == [1, 3, 4]
+}

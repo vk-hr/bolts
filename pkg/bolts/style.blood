@@ -61,6 +61,9 @@ pub enum Track {
 /// What happens when the user does something with what is in [[Panel.on]].
 pub struct On<Msg = ()> {
     pub click: Reaction<Msg> = .Nothing
+    /// One reaction per vertical wheel event. The innermost handler wins.
+    pub scroll_up: Reaction<Msg> = .Nothing
+    pub scroll_down: Reaction<Msg> = .Nothing
     pub middle: Reaction<Msg> = .Nothing
     pub right: Reaction<Msg> = .Nothing
     /// Two clicks at the same place within 0.4 seconds. The first one also counts for `click`.
@@ -78,4 +81,27 @@ pub enum Reaction<Msg = ()> {
     Run(Action)
     /// Goes to the config's `update`, like [[Bar.send]].
     Send(Msg)
+}
+
+/// A scalar shared by layout, painting and the surface's input mask. Only a
+/// compositor frame advances it. State updates can arrive after a long idle
+/// with no fresh timestamp, so anchor the curve on its first frame.
+struct Transition {
+    surface: str
+    id: str
+    from: f32
+    value: f32
+    goal: f32
+    duration: u64
+    start: Option<u64> = .None
+}
+
+fn Transition.advance(mut t: Transition, now: u64) {
+    let start = t.start ?? now
+    t.start = .Some(start)
+    let elapsed = now.saturating_sub(start)
+    if elapsed >= t.duration { t.value = t.goal; return }
+    let u = elapsed.to_f32() / t.duration.to_f32()
+    let a = u * u * (3.0 - 2.0 * u)
+    t.value = (1.0 - a) * t.from + a * t.goal
 }

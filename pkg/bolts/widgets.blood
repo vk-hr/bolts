@@ -569,6 +569,8 @@ pub fn Action.closes_popup(a: Action) -> bool {
 /// What widgets show without being told. It moves from one surface to the next, since copying it for
 /// each would add up.
 struct Known {
+    previous: Vec<Transition> = []
+    transitions: Vec<Transition> = []
     workspaces: Vec<Workspace> = []
     window: Option<Window> = .None
     tray: Vec<TrayItem> = []
@@ -705,9 +707,10 @@ priv fn Sheet.push<Msg>(mut s: Sheet<Msg>, move item: bolts.boundary.Item) {
 
 /// The numbers for what happens in [[Panel.on]]: that of a click, and the others.
 priv fn Sheet.reacts<Msg>(mut s: Sheet<Msg>, move on: On<Msg>) -> (Option<u32>, bolts.boundary.Reacts) {
-    let On { click, middle, right, double, enter, leave, tooltip } = move on
+    let On { click, scroll_up, scroll_down, middle, right, double, enter, leave, tooltip } = move on
     let click = s.reaction(move click)
     (click, bolts.boundary.Reacts {
+        scroll_up: s.reaction(move scroll_up), scroll_down: s.reaction(move scroll_down)
         middle: s.reaction(move middle), right: s.reaction(move right), double: s.reaction(move double)
         enter: s.reaction(move enter), leave: s.reaction(move leave), tooltip: clean(tooltip, true)
     })
@@ -858,4 +861,27 @@ priv fn flatten(mut p: Path, a: ui.canvas.Pt, b: ui.canvas.Pt, c: ui.canvas.Pt, 
     let mid = abc.mid(bcd)
     flatten(mut p, a, ab, abc, mid, depth + 1)
     flatten(mut p, mid, bcd, cd, d, depth + 1)
+}
+
+/// Current value of a bar dimension in logical pixels. Give each dimension
+/// a stable id within this surface. Its first appearance is immediate.
+/// A new goal starts from the last frame, even mid-transition. Use the
+/// result for both paint and input. Zero ms snaps, durations stop at 5 s.
+pub fn Bar.transition<Msg>(mut b: Bar<Msg>, id: str, target: f32, ms: u32) -> f32 {
+    let goal = bolts.boundary.points(.Some(target)) ?? 0.0
+    let duration = std.num.min(ms, bolts.boundary.MAX_ANIMATE_MS).to_u64() * 1_000_000
+    let from = goal
+    if duration != 0 {
+        for t in b.sheet.known.previous {
+            if t.surface != b.sheet.id || t.id != id { continue }
+            if t.goal == goal && t.duration == duration {
+                b.sheet.known.transitions.push(t.clone())
+                return t.value
+            }
+            from = t.value
+            break
+        }
+    }
+    b.sheet.known.transitions.push(Transition { surface: b.sheet.id.clone(), id: id.clone(), from, value: from, goal, duration })
+    from
 }

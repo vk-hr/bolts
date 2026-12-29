@@ -317,3 +317,6 @@ fn Shell.left_out<Msg>(v: Shell<Msg>) -> bool { v.known.left_out }
 fn Shell.into_surfaces<Msg>(move v: Shell<Msg>) -> Vec<bolts.boundary.Drawn<Msg>> { move v.surfaces }
 fn Cmds.new<Msg>() -> Cmds<Msg> { Cmds<Msg> { actions: [], io: [], messages: [] } }
 fn Cmds.into_parts<Msg>(move c: Cmds<Msg>) -> (Vec<Action>, Vec<IoCmd>) { (move c.actions, move c.io) }
+
+fn Shell.resume_transitions<Msg>(mut v: Shell<Msg>, move previous: Vec<Transition>) { v.known.previous = move previous }
+fn Shell.take_transitions<Msg>(mut v: Shell<Msg>) -> Vec<Transition> { std.mem.take(mut v.known.transitions) }

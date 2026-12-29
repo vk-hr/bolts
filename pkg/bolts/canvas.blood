@@ -253,7 +253,7 @@ fn Canvas.input_headless(mut c: Canvas, input: Input) -> Vec<Click> {
         .Leave => c.send(.Cancel)
         .Press { button: .Left } => c.send(.Down { x: c.x, y: c.y })
         .Release { button: .Left } => c.send(.Up { x: c.x, y: c.y })
-        .Scroll { dx, dy } => c.send(.Wheel { x: c.x, y: c.y, dx, dy })
+        .Scroll { dx, dy } => c.wheel(dx, dy)
         _ => []
     }
 }
@@ -416,7 +416,7 @@ fn Canvas.input(mut c: Canvas, host: u64, input: Input) -> Vec<Click> needs { ui
             if click is .Some(at) && c.middle_click() == click { [at] } else { [] }
         }
         .Dismissed | .Key { .. } | .TextCommit { .. } | .TextPreedit { .. } | .ToggleOverlay { .. } => []
-        .Scroll { dx, dy } => c.send(.Wheel { x: c.x, y: c.y, dx, dy })
+        .Scroll { dx, dy } => c.wheel(dx, dy)
         .Resize { width, height, fonts } => {
             c.sized = true
             if c.fonts != .Some(fonts) {
@@ -883,4 +883,18 @@ priv fn cut(text: str, room: f32, font: ui.Font, host: u64) -> str needs { ui.Wi
         if text_width("${text[0..ends[middle]].trim()}…", font, host) <= room { low = middle } else { high = middle - 1 }
     }
     if low == 0 { "" } else { "${text[0..ends[low]].trim()}…" }
+}
+
+priv fn Canvas.wheel(mut c: Canvas, dx: f32, dy: f32) -> Vec<Click> {
+    if dy != 0.0 {
+        let spots = c.spots()
+        for i in 0..spots.len() {
+            let s = spots[spots.len() - i - 1]
+            // The config handles slider steps before any enclosing handler.
+            if s.slider { return [] }
+            let handler = if dy < 0.0 { s.on.scroll_up } else { s.on.scroll_down }
+            if handler is .Some(target) { return [Click { target, right: false }] }
+        }
+    }
+    c.send(.Wheel { x: c.x, y: c.y, dx, dy })
 }

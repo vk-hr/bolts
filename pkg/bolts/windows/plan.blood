@@ -370,7 +370,11 @@ priv fn Plan.update(mut p: Plan) {
             if old.input_only != surface.input_only || old.transparent != surface.transparent || (!old.animating && surface.animating) {
                 p.shown[i].changed = true
             }
-            if surface_props_changed(old, surface) {
+            // Animation masks latch with the corresponding buffer in draw,
+            // including the final frame. A separate commit can expose stale pixels.
+            let frame_mask = surface.place is .Bar { .. } && (old.animating || surface.animating) && old.input_mask != surface.input_mask
+            if frame_mask { p.shown[i].changed = true }
+            if surface_props_changed(old, surface, frame_mask) {
                 p.todo.push(.Change { key: p.shown[i].key, surface: surface.clone() })
             }
         } else {
@@ -384,7 +388,7 @@ priv fn Plan.update(mut p: Plan) {
 }
 
 /// Whether Wayland-side surface configuration differs between `old` and `next`.
-priv fn surface_props_changed(old: Surface, next: Surface) -> bool {
+priv fn surface_props_changed(old: Surface, next: Surface, frame_mask: bool) -> bool {
     old.place != next.place
         || old.above != next.above
         || old.layer != next.layer
@@ -393,7 +397,7 @@ priv fn surface_props_changed(old: Surface, next: Surface) -> bool {
         || old.keyboard != next.keyboard
         || old.opacity != next.opacity
         || old.pass_through != next.pass_through
-        || old.input_mask != next.input_mask
+        || (!frame_mask && old.input_mask != next.input_mask)
         || old.blur != next.blur
         || old.inhibit_shortcuts != next.inhibit_shortcuts
         || old.focus_grab != next.focus_grab

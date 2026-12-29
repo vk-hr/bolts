@@ -22,6 +22,12 @@ send(3, 0, 0, 4)
 now = time.monotonic_ns() // 1000000 & 0xffffffff
 send(4, 1, now, int(sys.argv[1]), int(sys.argv[2]), 1280, 800)
 send(4, 4)
+if "--up" in sys.argv or "--down" in sys.argv:
+    time.sleep(.06)
+    send(4, 3, now + 60, 0, (-2560 if "--up" in sys.argv else 2560) & 0xffffffff)
+    send(4, 4)
+    time.sleep(.08)
+    sys.exit()
 for state in (() if "--move" in sys.argv else (1, 0)):
     time.sleep(.06)
     send(4, 2, (now + 60 * (2 - state)) & 0xffffffff, 272, state)

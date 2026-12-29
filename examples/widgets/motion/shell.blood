@@ -1,0 +1,98 @@
+/// Scroll the notch or click it to open the keyboard chooser.
+/// Switch directly with bolts ctl emit center music (or volume, calendar, notification).
+namespace shell
+
+@derive(std.Json)
+pub enum Page { Notification, Volume, Calendar, Music }
+
+@derive(std.Json)
+pub struct State { page: Page = .Calendar }
+
+pub enum Msg { Show(Page), Next, Previous }
+
+pub fn update(mut my: State, move msg: Msg, mut cmds: bolts.Cmds<Msg>) {
+    my.page = match msg {
+        .Show(page) => { cmds.run(.ToggleOverlay { id: "chooser" }); page }
+        .Next => match my.page { .Notification => .Volume, .Volume => .Calendar, .Calendar => .Music, .Music => .Notification }
+        .Previous => match my.page { .Notification => .Music, .Music => .Calendar, .Calendar => .Volume, .Volume => .Notification }
+    }
+}
+
+pub fn on_io(mut my: State, move event: bolts.IoEvent, mut cmds: bolts.Cmds<Msg>) {
+    if event is .Ipc { target, payload } && target == "center" {
+        my.page = match payload {
+            "notification" => .Notification
+            "volume" => .Volume
+            "calendar" => .Calendar
+            "music" => .Music
+            _ => return
+        }
+    }
+    if event is .IpcCall { id, target, .. } && target == "center" { cmds.reply_ipc(id, std.json.encode(my.page)) }
+}
+
+pub fn shell(s: bolts.State, my: State, mut v: bolts.Shell<Msg>) {
+    let out = s.primary()
+    if out.width < 840 { return }
+    let (label, goal) = match my.page {
+        .Notification => (if s.notifications.is_empty() { "Inbox   ·   All caught up" } else { bolts.short(s.notifications[0].title, 24) }, 416.0f32)
+        .Volume => (if s.audio.sink is .Some(a) { "Volume   ${a.volume}%" } else { "Volume   ·   Offline" }, 216.0f32)
+        .Calendar => (s.clock.format("%A   ·   %d %B"), 350.0f32)
+        .Music => (if s.players.is_empty() { "Music   ·   Paused" } else { bolts.short(s.players[0].title, 20) }, 270.0f32)
+    }
+    v.bar(out, .Top, 48) { mut b =>
+        b.bg_alpha(0.0)
+        b.exclusive_zone(.Ignore)
+        let half = (b.transition("width", goal, 210) * 0.5 + 0.5).to_u32()
+        let x = out.width / 2 - half
+        let width = half * 2
+        b.fill_path(notch(x.to_f32(), (x + width).to_f32()), s.theme.bg())
+        // The center accepts input. Leave the two status labels click-through.
+        let mask: Vec<bolts.Rect> = [bolts.Rect { x: x.to_i32(), y: 0, width, height: 32 }]
+        for i in 0..16 {
+            let dy = i.to_f32() + 0.5
+            let inset = (16.5 - std.f32.sqrt(256.0 - dy * dy)).to_u32()
+            mask.push(bolts.Rect { x: (x + inset).to_i32(), y: 32 + i.to_i32(), width: width - inset * 2, height: 1 })
+        }
+        b.input_mask(mask)
+        b.column { mut p =>
+            p.grid([.Fill, .Auto, .Fill]) { mut p =>
+                p.text(bolts.Label {
+                    text: if s.window is .Some(w) { bolts.short(w.title, 20) } else { "Desktop" }
+                    style: bolts.Style { width: .Some(190.0), bg: .Some(s.theme.bg()), pad: .Some(6.0) }
+                })
+                p.styled("notch", bolts.Style { width: .Some(width.to_f32()), clip: true }) { mut p =>
+                    p.on("cycle", bolts.On { click: .Run(.ToggleOverlay { id: "chooser" }), scroll_up: .Send(.Previous), scroll_down: .Send(.Next) }) { mut p =>
+                        p.text(bolts.Label { text: label.clone(), style: bolts.Style { height: .Some(48.0), align: .Some(.Center) } })
+                    }
+                }
+                p.row { mut row =>
+                    row.spacer()
+                    row.text(bolts.Label { text: s.clock.format("%H:%M"), style: bolts.Style {
+                        width: .Some(80.0), bg: .Some(s.theme.bg()), pad: .Some(6.0), align: .Some(.Center)
+                    } })
+                }
+            }
+        }
+    }
+    v.overlay("chooser", out, 280) { mut p =>
+        p.anchor(.Top)
+        p.margins(bolts.Margins { top: 52 })
+        p.focus_grab(true)
+        p.send("Notifications", .Show(.Notification))
+        p.send("Volume", .Show(.Volume))
+        p.send("Calendar", .Show(.Calendar))
+        p.send("Music", .Show(.Music))
+    }
+}
+
+priv fn notch(left: f32, right: f32) -> bolts.Path {
+    let p = bolts.Path {}
+    p.move_to(left, -1.0)
+    p.line_to(right, -1.0)
+    p.line_to(right, 32.0)
+    p.cubic_to(right, 40.84, right - 7.16, 48.0, right - 16.0, 48.0)
+    p.line_to(left + 16.0, 48.0)
+    p.cubic_to(left + 7.16, 48.0, left, 40.84, left, 32.0)
+    p
+}

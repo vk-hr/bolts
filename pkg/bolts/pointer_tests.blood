@@ -84,3 +84,21 @@ test "two clicks are a double click if they are close in time and place" {
         assert first.is_doubled_by(Pressed { at: first.at + ms * 1_000_000, x, y: 10.0, on: ui.key(on) }) == yes
     }
 }
+
+test "wheel routes by direction to the nearest handler and leaves sliders alone" {
+    let c = drawn { mut p =>
+        p.on("outer", bolts.On { scroll_up: .Send(()), scroll_down: .Send(()) }) { mut p =>
+            p.on("inner", bolts.On { scroll_up: .Send(()) }) { mut p => p.text("inside") }
+            p.volume_slider(1, 50)
+        }
+    }
+    let _ = c.input_headless(.Motion { x: 40.0, y: 12.0 })
+    assert c.input_headless(.Scroll { dx: 0.0, dy: -1.0 }) == [Click { target: 2, right: false }]
+    assert c.input_headless(.Scroll { dx: 0.0, dy: 1.0 }) == [Click { target: 1, right: false }]
+    assert c.input_headless(.Scroll { dx: 1.0, dy: 0.0 }).is_empty()
+    let _ = c.input_headless(.Motion { x: 40.0, y: 36.0 })
+    assert c.under_pointer() == .Some(3)
+    assert c.input_headless(.Scroll { dx: 0.0, dy: 1.0 }).is_empty()
+    let _ = c.input_headless(.Motion { x: 40.0, y: 300.0 })
+    assert c.input_headless(.Scroll { dx: 0.0, dy: 1.0 }).is_empty()
+}

@@ -53,6 +53,13 @@ wl_proxy_marshal_array_flags(struct wl_proxy *proxy, unsigned opcode,
                              union wl_argument *args) {
   typeof(&wl_proxy_marshal_array_flags) send_real =
       dlsym(RTLD_NEXT, "wl_proxy_marshal_array_flags");
+#ifdef TRACE_MOTION
+  if (opcode == WL_SURFACE_FRAME && !strcmp(wl_proxy_get_class(proxy), "wl_surface"))
+    fprintf(stderr, "frame,%u\n", wl_proxy_get_id(proxy));
+  if (opcode == WL_REGION_ADD && !strcmp(wl_proxy_get_class(proxy), "wl_region") &&
+      args[1].i == 0 && args[3].i == 32)
+    fprintf(stderr, "mask,%d,%d\n", args[0].i, args[2].i);
+#endif
   if (opcode == WL_SURFACE_COMMIT &&
       !strcmp(wl_proxy_get_class(proxy), "wl_surface")) {
     if (!presentation)

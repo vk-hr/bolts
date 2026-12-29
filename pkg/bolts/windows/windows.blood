@@ -834,6 +834,10 @@ pub fn Windows.draw(mut w: Windows, id: str, frame: ui.engine.FrameBuffers, text
     let (key, transparent) = (w.plan.shown[s].key, w.plan.shown[s].surface.transparent)
     let .Some(i) = w.windows.find_index({ x => x.key == key }) else { return }
     w.stop_reading()?
+    if w.plan.shown[s].surface.place is .Bar { .. } {
+        let mask = w.plan.shown[s].surface.effective_input_mask()
+        let _ = w.set_mask(i, move mask)?
+    }
     // A transparent input target needs no GPU renderer. Let the viewport
     // stretch one ARGB pixel. Without a viewport use the normal clear frame.
     if w.plan.shown[s].surface.input_only && w.windows[i].fractional.is_some() && w.globals.shm is .Some(shm) {
@@ -1116,18 +1120,19 @@ priv fn alpha_multiplier(opacity: f32) -> u32 {
     (opacity.to_f64() * std.u32.MAX.to_f64()).to_u32()
 }
 
+priv fn Windows.set_mask(mut w: Windows, i: u64, move mask: InputMask) -> bool fails { wayland.Error } {
+    if w.extras[i].input_mask == mask { return false }
+    apply_input_mask(w.globals.compositor, w.windows[i].surface, mask.clone(), mut w.conn)?
+    w.extras[i].input_mask = move mask
+    true
+}
+
 /// Applies `input_mask`/`pass_through`, `blur`, `opacity`, `inhibit_shortcuts`, and `focus_grab`
 /// changes to window `i`. Returns whether double-buffered surface state was modified (requiring a
 /// `wl_surface.commit`).
 priv fn Windows.apply_extras(mut w: Windows, i: u64, surface: Surface) -> bool fails { wayland.Error } {
     let wl_surface = w.windows[i].surface
-    let needs_commit = false
-    let next_mask = surface.effective_input_mask()
-    if w.extras[i].input_mask != next_mask {
-        apply_input_mask(w.globals.compositor, wl_surface, next_mask.clone(), mut w.conn)?
-        w.extras[i].input_mask = next_mask
-        needs_commit = true
-    }
+    let needs_commit = w.set_mask(i, surface.effective_input_mask())?
     if w.extras[i].blur_mode != surface.blur || (surface.blur != .Off && w.extras[i].blur_handle is .None) {
         let size = w.window_size(w.windows[i].key)
         let handle = w.extras[i].blur_handle
