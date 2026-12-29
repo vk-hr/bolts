@@ -1,0 +1,435 @@
+/// Comprehensive unit tests for `bolts.luau`: Convex & Island bars, sandboxed `require()`,
+/// closure dispatch + state mutation, runtime/syntax diagnostics, schema validation, and
+/// `luau-analyze --mode=strict`.
+namespace bolts.luau
+
+priv fn sample_state() -> bolts.State {
+    bolts.State {
+        outputs: [bolts.Output { name: "eDP-1", width: 1920, height: 1080 }]
+        workspaces: [
+            bolts.Workspace { id: 1, index: 1, name: .Some("1"), output: .Some("eDP-1"), active: true, focused: true }
+            bolts.Workspace { id: 2, index: 2, name: .Some("2"), output: .Some("eDP-1"), active: false, focused: false }
+        ]
+        window: .Some(bolts.Window { title: "Helix — bolts", app: "hx" })
+        audio: bolts.Audio {
+            sink: .Some(bolts.AudioNode { id: 42, name: "sink", description: "Speakers", volume: 65, muted: false, default: true })
+        }
+        clock: bolts.Clock { unix: 1_700_000_000, offset: 0 }
+        theme: bolts.settings.Theme.default()
+    }
+}
+
+priv extern service TestHostSyms {
+    @c_symbol("bolts_luau_test_reply") priv fn reply_ptr() -> std.ffi.Ptr<u8>
+    @c_symbol("bolts_luau_test_frame") priv fn frame_ptr() -> std.ffi.Ptr<u8>
+    @c_symbol("bolts_luau_test_measure") priv fn measure_ptr() -> std.ffi.Ptr<u8>
+    @c_symbol("bolts_luau_test_metrics") priv fn metrics_ptr() -> std.ffi.Ptr<u8>
+    @c_symbol("bolts_luau_test_use_font") priv fn use_font_ptr() -> std.ffi.Ptr<u8>
+}
+
+@export("bolts_luau_test_reply")
+pub fn test_reply(ctx: u64, bytes: [u8]) {
+    let s = std.text.from_utf8_lossy(bytes)
+    std.hot.with_box_mut<str, ()>(ctx, |mut out| { out = s.clone() })
+}
+
+@export("bolts_luau_test_frame")
+pub fn test_frame(
+    _ctx: u64, _quads: [ui.engine.QuadInst], _tris: [ui.engine.TriInst], _runs: [ui.engine.TextRun], _text: [u8]
+    _strokes: [ui.engine.StrokeInst], _icons: [ui.engine.IconRun], _images: [ui.engine.ImageInst], _clips: [ui.engine.ClipRect]
+) {}
+
+@export("bolts_luau_test_measure")
+pub fn test_measure(_fonts: u64, text: [u8], size: f32, _face: u64, _family: [u8]) -> f32 {
+    text.len().to_f32() * size * 0.5
+}
+
+@export("bolts_luau_test_metrics")
+pub fn test_metrics(_fonts: u64, size: f32, _face: u64, mut out: [f32]) -> u64 {
+    if out.len() >= 3 {
+        out[0] = size * 0.8
+        out[1] = size * 0.2
+        out[2] = size * 1.2
+    }
+    3
+}
+
+@export("blood_ui_measure_text")
+pub fn ui_measure_text(_host: u64, text: [u8], size: f32, _face: u64, _family: [u8]) -> f32 {
+    text.len().to_f32() * size * 0.5
+}
+
+@export("blood_ui_font_metrics")
+pub fn ui_font_metrics(_host: u64, size: f32, _face: u64, mut out: [f32]) -> u64 {
+    if out.len() >= 3 {
+        out[0] = size * 0.8
+        out[1] = size * 0.2
+        out[2] = size * 1.2
+    }
+    3
+}
+
+@export("bolts_luau_test_use_font")
+pub fn test_use_font(_fonts: u64, _face: u32, _name: [u8], _weight: u32) -> u32 { 1 }
+
+priv fn render_via_boundary(mut rt: LuauRuntime, state: bolts.State) -> bolts.boundary.Reply needs { Native, TestHostSyms, bolts.boundary.Calls, ui.WindowHost } fails { Error, std.json.Bad } {
+    let reply_box = std.hot.box_new<str>("")
+    let err_box = std.hot.box_new<Option<Error>>(.None)
+    let state_json = std.json.encode(state)
+    let popups_json = "[]"
+    let rt_ptr = rt.host
+    let rt_root = rt.root_dir.clone()
+
+    let host_fns: [u64; 6] = [
+        TestHostSyms.reply_ptr().raw()
+        TestHostSyms.frame_ptr().raw()
+        TestHostSyms.measure_ptr().raw()
+        TestHostSyms.metrics_ptr().raw()
+        0
+        TestHostSyms.use_font_ptr().raw()
+    ]
+    let handle = bolts.boundary.open<bolts.boundary.Nothing, u32>(
+        host_fns, reply_box, [], popups_json, state_json, bolts.boundary.Nothing {}
+    ) { move st, move _my, mut shell =>
+        let tmp = LuauRuntime { host: rt_ptr, root_dir: rt_root.clone() }
+        tmp.render(st, mut shell) catch {
+            e => std.hot.with_box_mut<Option<Error>, ()>(err_box, |mut slot| { slot = .Some(e.clone()) })
+        }
+    }
+    bolts.boundary.close<bolts.boundary.Nothing, u32>(handle)
+
+    let maybe_err = std.hot.box_take<Option<Error>>(err_box)
+    let reply_str = std.hot.box_take<str>(reply_box)
+    if maybe_err is .Some(e) { fail e }
+    std.json.decode<bolts.boundary.Reply>(reply_str)?
+}
+
+test "Convex-style bar and Island-style bar render into bolts.Shell<u32>" {
+    provide { std.Unsafe } {
+    provide { Native, TestHostSyms, bolts.boundary.Calls, ui.WindowHost } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+
+        let src = """
+bolts.run(function(state: State): { Surface }
+	local convex = bolts.surface({
+		id = "convex-bar",
+		place = "bar",
+		edge = "top",
+		height = 36,
+		bg_alpha = 0.0,
+		exclusive_zone = 36,
+		blur = false,
+		body = bolts.row({
+			id = "convex-root",
+			children = {
+				bolts.path("#1e1e2e", {
+					{ op = "move", x = 0, y = 0 },
+					{ op = "line", x = 1920, y = 0 },
+					{ op = "cubic", ax = 1900, ay = 36, bx = 20, by = 36, x = 0, y = 36 },
+				}),
+				bolts.workspaces({ id = "ws" }),
+				bolts.title({ id = "win" }),
+				bolts.spacer(),
+				bolts.box({
+					id = "pill",
+					style = { bg = "#1e1e2e", radius = 12, pad = 6 },
+					children = {
+						bolts.clock("%H:%M", { id = "clk", tone = "accent" }),
+						bolts.ring(0.65, { size = 18, tone = "accent" }),
+					},
+				}),
+				bolts.tray({ id = "tray" }),
+			},
+		}),
+	})
+
+	local island = bolts.surface({
+		id = "island-bar",
+		place = "bar",
+		edge = "top",
+		height = 34,
+		margins = { top = 8, right = 16, bottom = 0, left = 16 },
+		exclusive_zone = "none",
+		blur = true,
+		opacity = 0.92,
+		bg_alpha = 0.7,
+		radius = 14,
+		border_width = 1,
+		focus_grab = true,
+		body = bolts.row({
+			id = "island-root",
+			children = {
+				bolts.button("Menu", { id = "menu-btn", action = bolts.action.toggle_overlay("launcher") }),
+				bolts.sparkline({ 0.2, 0.5, 0.8 }, { width = 48, height = 18, tone = "accent" }),
+				bolts.bars({ 0.3, 0.7 }, { width = 32, height = 18, tone = "normal" }),
+				bolts.spacer(),
+				bolts.clock("%H:%M"),
+			},
+		}),
+	})
+
+	return { convex, island }
+end)
+"""
+        rt.eval("bars.luau", src)?
+
+        let state = sample_state()
+        let surfaces = rt.eval_surfaces(state)?
+        assert surfaces.len() == 2
+        assert surfaces[0].id == "convex-bar"
+        assert surfaces[0].exclusive_zone == .Some("size:36")
+        assert surfaces[0].body.children.len() == 6
+        assert surfaces[0].body.children[0].kind == "path"
+        assert surfaces[0].body.children[4].style is .Some(st) && st.bg == .Some("#1e1e2e") && st.radius == .Some(12.0)
+
+        assert surfaces[1].id == "island-bar"
+        assert surfaces[1].blur
+        assert surfaces[1].focus_grab
+        assert surfaces[1].margins == .Some(LuauMargins { top: 8, right: 16, bottom: 0, left: 16 })
+        assert surfaces[1].radius == .Some(14)
+        assert surfaces[1].border_width == .Some(1)
+
+        // Lower into real bolts.Shell<u32> through bolts.boundary.open and verify Reply.
+        let reply = render_via_boundary(mut rt, state)?
+        assert reply.surfaces.len() == 2
+        assert reply.surfaces[0].place == .Bar { edge: .Top, size: 36 }
+        assert reply.surfaces[0].options.bg_alpha == .Some(0.0)
+        assert reply.surfaces[0].options.exclusive_zone == .Size { pixels: 36 }
+        assert !reply.surfaces[0].options.blur
+
+        assert reply.surfaces[1].place == .Bar { edge: .Top, size: 34 }
+        assert reply.surfaces[1].options.blur
+        assert reply.surfaces[1].options.focus_grab
+        assert reply.surfaces[1].options.exclusive_zone == .None
+        assert reply.surfaces[1].options.margins == .Some(bolts.Margins { top: 8, right: 16, bottom: 0, left: 16 })
+        assert reply.surfaces[1].options.sheet_radius == .Some(14)
+        assert reply.surfaces[1].options.sheet_border_width == .Some(1)
+    }
+    }
+}
+
+test "multi-file require works inside root_dir and rejects escapes" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-luau-req-")?
+        defer { let _ = try dir.close() }
+
+        let helper_path = std.path.join(dir.path(), "helper.luau")
+        std.sys.write_text(helper_path, """
+local M = { loads = 0 }
+M.loads += 1
+function M.greet(name: string): string
+	return "Hello, " .. name .. " (" .. tostring(M.loads) .. ")"
+end
+return M
+""")?
+
+        let rt = LuauRuntime.new(dir.path())?
+        defer rt.close()
+
+        rt.eval("main.luau", """
+local h1 = require("./helper")
+local h2 = require("./helper")
+assert(h1 == h2, "require must cache modules")
+assert(io == nil, "io must not exist in sandbox")
+assert(os.execute == nil, "os.execute must not exist in sandbox")
+
+bolts.run(function(_state)
+	return {
+		bolts.surface({
+			id = "bar",
+			place = "bar",
+			edge = "top",
+			height = 28,
+			body = bolts.row({
+				children = { bolts.text(h1.greet("Bolts")) },
+			}),
+		}),
+	}
+end)
+""")?
+
+        let surfaces = rt.eval_surfaces(sample_state())?
+        assert surfaces[0].body.children[0].text == .Some("Hello, Bolts (1)")
+
+        let escape_err = try rt.eval("esc.luau", "local x = require('../escape')")
+        assert escape_err is .Err(e) && e.kind == .Runtime && e.message.contains("escapes config root")
+
+        let abs_err = try rt.eval("abs.luau", "local x = require('/etc/passwd')")
+        assert abs_err is .Err(e) && e.kind == .Runtime && e.message.contains("must be relative")
+    }
+}
+
+test "closure dispatch mutates Luau local state and returns decoded bolts.Action" {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+
+        rt.eval("stateful.luau", """
+local count = 0
+
+bolts.run(function(_state)
+	return {
+		bolts.surface({
+			id = "bar",
+			place = "bar",
+			edge = "top",
+			height = 30,
+			body = bolts.row({
+				children = {
+					bolts.button("Clicks: " .. tostring(count), {
+						id = "counter",
+						on_click = function(_arg)
+							count += 1
+							return bolts.action.toggle_mute()
+						end,
+					}),
+					bolts.box({
+						id = "vol",
+						events = {
+							on_scroll = function(dir)
+								if dir == "up" then
+									return bolts.action.step_volume(5)
+								else
+									return bolts.action.step_volume(-5)
+								end
+							end,
+						},
+						children = { bolts.text("Vol") },
+					}),
+				},
+			}),
+		}),
+	}
+end)
+""")?
+
+        let state = sample_state()
+        let first = rt.eval_surfaces(state)?
+        let btn = first[0].body.children[0]
+        assert btn.text == .Some("Clicks: 0")
+        let .Some(btn_ev) = btn.events else { assert false; return }
+        let .Some(click_id) = btn_ev.on_click else { assert false; return }
+
+        let vol_box = first[0].body.children[1]
+        let .Some(vol_ev) = vol_box.events else { assert false; return }
+        let .Some(up_id) = vol_ev.on_scroll_up else { assert false; return }
+        let .Some(down_id) = vol_ev.on_scroll_down else { assert false; return }
+
+        let click_actions = rt.dispatch(click_id, "")?
+        assert click_actions == [bolts.Action.ToggleMute { node: 0 }]
+
+        let up_actions = rt.dispatch(up_id, "")?
+        assert up_actions == [bolts.Action.StepVolume { delta: 5 }]
+
+        let down_actions = rt.dispatch(down_id, "")?
+        assert down_actions == [bolts.Action.StepVolume { delta: -5 }]
+
+        // Re-render observes mutated Luau local state.
+        let second = rt.eval_surfaces(state)?
+        assert second[0].body.children[0].text == .Some("Clicks: 1")
+    }
+}
+
+test "runtime nil-index error includes exact file:line and field name" {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+
+        let src = "local a = 1\nlocal b = 2\nlocal obj: any = nil\nlocal v = obj.missing_field\nreturn v\n"
+        let res = try rt.eval("broken.luau", src)
+        assert res is .Err(e) && e.kind == .Runtime && e.message.contains("broken.luau:4") && e.message.contains("missing_field")
+    }
+}
+
+test "syntax error includes exact line number" {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+
+        let src = "local a = 1\nlocal b = 2\nlocal c = )\n"
+        let res = try rt.eval("bad_syntax.luau", src)
+        assert res is .Err(e) && e.kind == .Syntax && e.message.contains("bad_syntax.luau:3")
+    }
+}
+
+test "schema validation reports path for invalid place, node kind, and color" {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+
+        rt.eval("bad_schema.luau", """
+bolts.run(function(_state)
+	return {
+		bolts.surface({
+			id = "bar",
+			place = "bar",
+			edge = "top",
+			height = 30,
+			body = bolts.row({
+				children = {
+					bolts.text("ok", { style = { bg = "not-a-color" } }),
+				},
+			}),
+		}),
+	}
+end)
+""")?
+        let res = try rt.eval_surfaces(sample_state())
+        assert res is .Err(e) && e.kind == .Schema && e.message.contains("surfaces[0].body.children[0].style.bg")
+    }
+}
+
+test "BOLTS_LUAU_PRELUDE and strict configs pass luau-analyze --mode=strict" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("bolts-luau-analyze-")?
+    defer { let _ = try dir.close() }
+
+    let prelude_path = std.path.join(dir.path(), "prelude.luau")
+    std.sys.write_text(prelude_path, BOLTS_LUAU_PRELUDE)?
+
+    let config_src = """
+--!strict
+local bolts = require("./prelude")
+
+local clicks = 0
+
+bolts.run(function(state: bolts.State): { bolts.Surface }
+	local title_text = if state.window ~= nil then state.window.title else "Desktop"
+	return {
+		bolts.surface({
+			id = "strict-bar",
+			place = "bar",
+			edge = "top",
+			height = 32,
+			margins = { top = 4, right = 8, bottom = 0, left = 8 },
+			exclusive_zone = 32,
+			blur = true,
+			body = bolts.row({
+				children = {
+					bolts.workspaces(),
+					bolts.text(title_text, { style = { fg = "#cdd6f4", pad = 4 } }),
+					bolts.spacer(),
+					bolts.button("Count: " .. tostring(clicks), {
+						on_click = function(_arg: string): bolts.ActionResult
+							clicks += 1
+							return bolts.action.toggle_dnd()
+						end,
+					}),
+					bolts.clock("%H:%M"),
+				},
+			}),
+		}),
+	}
+end)
+"""
+    let config_path = std.path.join(dir.path(), "strict_config.luau")
+    std.sys.write_text(config_path, config_src)?
+
+    let out1 = std.sys.Process.run(std.sys.Command { args: ["--mode=strict", prelude_path], ..std.sys.command("luau-analyze") })?
+    assert out1.stderr.is_empty()
+
+    let out2 = std.sys.Process.run(std.sys.Command { args: ["--mode=strict", config_path], ..std.sys.command("luau-analyze") })?
+    assert out2.stderr.is_empty()
+    }
+}

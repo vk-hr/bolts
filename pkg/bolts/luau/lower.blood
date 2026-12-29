@@ -1,0 +1,527 @@
+/// Validates decoded [[LuauSurface]] trees and lowers them into `bolts.Shell<u32>`.
+namespace bolts.luau
+
+/// Validates all surfaces and widget nodes, failing with a path-qualified [[Error]] on any schema violation.
+pub fn validate_surfaces(surfaces: Vec<LuauSurface>) fails { Error } {
+    for i in 0..surfaces.len() {
+        validate_surface(surfaces[i], "surfaces[$i]")?
+    }
+}
+
+priv fn validate_surface(s: LuauSurface, path: str) fails { Error } {
+    if s.id.is_empty() {
+        fail Error { kind: .Schema, message: "$path.id must not be empty" }
+    }
+    match s.place {
+        "bar" | "panel" | "overlay" | "attached" | "background" => ()
+        other => fail Error { kind: .Schema, message: "$path.place: unknown place '$other'" }
+    }
+    if s.edge is .Some(e) { let _ = parse_edge(e, "$path.edge")? }
+    if s.corner is .Some(c) { let _ = parse_corner(c, "$path.corner")? }
+    if s.layer is .Some(l) { let _ = parse_layer(l, "$path.layer")? }
+    if s.exclusive_zone is .Some(z) { let _ = parse_exclusive_zone(z, "$path.exclusive_zone")? }
+    validate_node(s.body, "$path.body")?
+}
+
+priv fn validate_node(n: LuauNode, path: str) fails { Error } {
+    match n.kind {
+        "box" | "row" | "col" | "grid" | "scroll" | "spacer" | "text" | "button"
+        | "separator" | "progress" | "ring" | "sparkline" | "bars" | "slider"
+        | "field" | "workspaces" | "title" | "clock" | "tray" | "path" => ()
+        other => fail Error { kind: .Schema, message: "$path.kind: unknown node kind '$other'" }
+    }
+    if n.tone is .Some(t) { let _ = parse_tone(t, "$path.tone")? }
+    if n.style is .Some(st) { let _ = convert_style(st, "$path.style")? }
+    if n.action is .Some(act) { let _ = act.to_bolts("$path.action")? }
+    if n.ink is .Some(hex) { let _ = parse_color(hex, "$path.ink")? }
+    for i in 0..n.cols.len() {
+        let _ = parse_track(n.cols[i], "$path.cols[$i]")?
+    }
+    for i in 0..n.cmds.len() {
+        match n.cmds[i].op {
+            "move" | "line" | "cubic" => ()
+            other => fail Error { kind: .Schema, message: "$path.cmds[$i].op: unknown path op '$other'" }
+        }
+    }
+    if n.slider_kind is .Some(sk) {
+        match sk {
+            "volume" | "stream" | "brightness" => ()
+            other => fail Error { kind: .Schema, message: "$path.slider_kind: unknown slider kind '$other'" }
+        }
+    }
+    for i in 0..n.children.len() {
+        validate_node(n.children[i], "$path.children[$i]")?
+    }
+}
+
+/// Lowers validated surfaces into `shell`. Call [[validate_surfaces]] first.
+pub fn lower_surfaces(surfaces: Vec<LuauSurface>, state: bolts.State, mut shell: bolts.Shell<u32>) {
+    for s in surfaces {
+        let out = resolve_output(state, s.output)
+        if out.name.is_empty() { continue }
+        let opts = build_surface_options(s)
+        match s.place {
+            "bar" => {
+                let edge = parse_edge_unchecked(s.edge ?? "top")
+                let size = s.height ?? s.width ?? 32
+                shell.bar(out, edge, size) { mut b =>
+                    b.options(opts)
+                    lower_bar_node(mut b, s.body, state, out, "root")
+                }
+            }
+            "panel" => {
+                let corner = parse_corner_unchecked(s.corner ?? "top_right")
+                let width = s.width ?? 320
+                shell.panel(s.id, out, corner, width) { mut p =>
+                    p.options(opts)
+                    lower_panel_node(mut p, s.body, state, out, "root")
+                }
+            }
+            "attached" => {
+                let edge = parse_edge_unchecked(s.edge ?? "top")
+                let width = s.width ?? 320
+                let attached_opts = bolts.SurfaceOptions { anchor: .Some(edge), ..opts }
+                shell.panel(s.id, out, .TopLeft, width) { mut p =>
+                    p.options(attached_opts)
+                    lower_panel_node(mut p, s.body, state, out, "root")
+                }
+            }
+            "overlay" => {
+                let width = s.width ?? 480
+                shell.overlay(s.id, out, width) { mut p =>
+                    p.options(opts)
+                    lower_panel_node(mut p, s.body, state, out, "root")
+                }
+            }
+            "background" => {
+                shell.background(s.id, out) { mut p =>
+                    p.options(opts)
+                    lower_panel_node(mut p, s.body, state, out, "root")
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn resolve_output(state: bolts.State, wanted: Option<str>) -> bolts.Output {
+    if wanted is .Some(name) && !name.is_empty() {
+        for o in state.outputs {
+            if o.name == name { return o.clone() }
+        }
+        return bolts.Output { name: "", width: 0, height: 0 }
+    }
+    state.primary()
+}
+
+priv fn build_surface_options(s: LuauSurface) -> bolts.SurfaceOptions {
+    let input_regions: Option<Vec<bolts.Rect>> = if s.input_regions.is_empty() {
+        .None
+    } else {
+        .Some([bolts.Rect { x: r.x, y: r.y, width: r.width, height: r.height } for r in s.input_regions])
+    }
+    let layer: Option<bolts.Layer> = if s.layer is .Some(l) { .Some(parse_layer_unchecked(l)) } else { .None }
+    let margins: Option<bolts.Margins> = if s.margins is .Some(m) {
+        .Some(bolts.Margins { top: m.top, right: m.right, bottom: m.bottom, left: m.left })
+    } else {
+        .None
+    }
+    let ez = if s.exclusive_zone is .Some(z) { parse_exclusive_zone_unchecked(z) } else { bolts.ExclusiveZone.Auto }
+    bolts.SurfaceOptions {
+        opacity: s.opacity ?? 1.0
+        pass_through: s.pass_through
+        input_regions
+        layer
+        margins
+        exclusive_zone: ez
+        blur: s.blur
+        bg_alpha: s.bg_alpha
+        sheet_radius: s.radius
+        sheet_border_width: s.border_width
+        focus_grab: s.focus_grab
+    }
+}
+
+priv fn build_on(ev: LuauEvents, skip_click: bool) -> bolts.On<u32> {
+    bolts.On<u32> {
+        click: if !skip_click && ev.on_click is .Some(id) { .Send(id) } else { .Nothing }
+        right: if ev.on_right is .Some(id) { .Send(id) } else { .Nothing }
+        middle: if ev.on_middle is .Some(id) { .Send(id) } else { .Nothing }
+        scroll_up: if ev.on_scroll_up is .Some(id) { .Send(id) } else if ev.on_scroll is .Some(id) { .Send(id) } else { .Nothing }
+        scroll_down: if ev.on_scroll_down is .Some(id) { .Send(id) } else if ev.on_scroll is .Some(id) { .Send(id) } else { .Nothing }
+        enter: if ev.on_enter is .Some(id) { .Send(id) } else { .Nothing }
+        leave: if ev.on_leave is .Some(id) { .Send(id) } else { .Nothing }
+        tooltip: ev.tooltip.clone() ?? ""
+    }
+}
+
+priv fn has_any_event(ev: LuauEvents, skip_click: bool) -> bool {
+    (!skip_click && ev.on_click is .Some(_))
+        || ev.on_right is .Some(_)
+        || ev.on_middle is .Some(_)
+        || ev.on_scroll is .Some(_)
+        || ev.on_scroll_up is .Some(_)
+        || ev.on_scroll_down is .Some(_)
+        || ev.on_enter is .Some(_)
+        || ev.on_leave is .Some(_)
+        || (ev.tooltip is .Some(t) && !t.is_empty())
+}
+
+priv fn node_label(n: LuauNode, text: str) -> bolts.Label {
+    let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Normal }
+    let style = if n.style is .Some(st) { convert_style_unchecked(st) } else { bolts.Style {} }
+    let tooltip = if n.events is .Some(ev) { ev.tooltip.clone() ?? "" } else { "" }
+    bolts.Label { text: text.clone(), tone, style, tooltip }
+}
+
+priv fn lower_bar_node(mut b: bolts.Bar<u32>, n: LuauNode, state: bolts.State, out: bolts.Output, fallback_id: str) {
+    let nid = n.id ?? fallback_id
+    let has_ev = n.events is .Some(ev) && has_any_event(ev, n.kind == "button")
+    if has_ev {
+        let ev = n.events ?? LuauEvents {}
+        let on = build_on(ev, n.kind == "button")
+        let inner = LuauNode { events: .None, ..n.clone() }
+        b.on(nid, move on) { mut inner_b =>
+            lower_bar_node_plain(mut inner_b, inner, state, out, "$nid.in")
+        }
+        return
+    }
+    lower_bar_node_plain(mut b, n, state, out, nid)
+}
+
+priv fn lower_bar_node_plain(mut b: bolts.Bar<u32>, n: LuauNode, state: bolts.State, out: bolts.Output, nid: str) {
+    match n.kind {
+        "row" | "box" => {
+            if n.style is .Some(st) {
+                let style = convert_style_unchecked(st)
+                b.styled(nid, style) { mut inner =>
+                    for i in 0..n.children.len() {
+                        lower_bar_node(mut inner, n.children[i], state, out, "$nid.$i")
+                    }
+                }
+            } else {
+                for i in 0..n.children.len() {
+                    lower_bar_node(mut b, n.children[i], state, out, "$nid.$i")
+                }
+            }
+        }
+        "col" | "grid" | "scroll" => {
+            b.column { mut p => lower_panel_node(mut p, n, state, out, nid) }
+        }
+        "spacer" => b.spacer()
+        "text" => b.text(node_label(n, n.text ?? ""))
+        "clock" => {
+            let formatted = state.clock.format(n.format ?? "%H:%M")
+            b.text(node_label(n, formatted))
+        }
+        "button" => {
+            let lbl = node_label(n, n.text ?? "")
+            if n.events is .Some(ev) && ev.on_click is .Some(cb_id) {
+                b.send(lbl, cb_id)
+            } else if n.action is .Some(act) {
+                let a = act.to_bolts("action") catch { Error { .. } => return }
+                b.button(lbl, move a)
+            } else {
+                b.text(lbl)
+            }
+        }
+        "ring" => {
+            let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
+            b.ring(n.value ?? 0.0, n.size ?? 18, tone)
+        }
+        "sparkline" => {
+            let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
+            b.sparkline(n.points, n.width ?? 48, n.height ?? 18, tone)
+        }
+        "bars" => {
+            let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
+            b.bars(n.points, n.width ?? 48, n.height ?? 18, tone)
+        }
+        "workspaces" => b.workspaces(out)
+        "title" => b.title()
+        "tray" => b.tray()
+        "path" => {
+            let ink = parse_color_unchecked(n.ink ?? "#ffffff")
+            let p = bolts.Path {}
+            for cmd in n.cmds {
+                match cmd.op {
+                    "move" => p.move_to(cmd.x, cmd.y)
+                    "line" => p.line_to(cmd.x, cmd.y)
+                    "cubic" => p.cubic_to(cmd.ax, cmd.ay, cmd.bx, cmd.by, cmd.x, cmd.y)
+                    _ => ()
+                }
+            }
+            b.fill_path(move p, ink)
+        }
+        "separator" | "progress" | "slider" | "field" => {
+            b.column { mut p => lower_panel_node(mut p, n, state, out, nid) }
+        }
+        _ => ()
+    }
+}
+
+priv fn lower_panel_node(mut p: bolts.Panel<u32>, n: LuauNode, state: bolts.State, out: bolts.Output, fallback_id: str) {
+    let nid = n.id ?? fallback_id
+    let has_ev = n.events is .Some(ev) && has_any_event(ev, n.kind == "button")
+    if has_ev {
+        let ev = n.events ?? LuauEvents {}
+        let on = build_on(ev, n.kind == "button")
+        let inner = LuauNode { events: .None, ..n.clone() }
+        p.on(nid, move on) { mut inner_p =>
+            lower_panel_node_plain(mut inner_p, inner, state, out, "$nid.in")
+        }
+        return
+    }
+    lower_panel_node_plain(mut p, n, state, out, nid)
+}
+
+priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolts.State, out: bolts.Output, nid: str) {
+    match n.kind {
+        "col" | "box" => {
+            if n.style is .Some(st) {
+                let style = convert_style_unchecked(st)
+                p.styled(nid, style) { mut inner =>
+                    for i in 0..n.children.len() {
+                        lower_panel_node(mut inner, n.children[i], state, out, "$nid.$i")
+                    }
+                }
+            } else {
+                for i in 0..n.children.len() {
+                    lower_panel_node(mut p, n.children[i], state, out, "$nid.$i")
+                }
+            }
+        }
+        "row" => {
+            p.row { mut r =>
+                if n.style is .Some(st) {
+                    let style = convert_style_unchecked(st)
+                    r.styled(nid, style) { mut inner =>
+                        for i in 0..n.children.len() {
+                            lower_bar_node(mut inner, n.children[i], state, out, "$nid.$i")
+                        }
+                    }
+                } else {
+                    for i in 0..n.children.len() {
+                        lower_bar_node(mut r, n.children[i], state, out, "$nid.$i")
+                    }
+                }
+            }
+        }
+        "grid" => {
+            let tracks: Vec<bolts.Track> = [parse_track_unchecked(c) for c in n.cols]
+            p.grid(tracks) { mut g =>
+                for i in 0..n.children.len() {
+                    lower_panel_node(mut g, n.children[i], state, out, "$nid.$i")
+                }
+            }
+        }
+        "scroll" => {
+            p.scroll(nid, n.max_height ?? 320.0) { mut sc =>
+                for i in 0..n.children.len() {
+                    lower_panel_node(mut sc, n.children[i], state, out, "$nid.$i")
+                }
+            }
+        }
+        "text" => p.text(node_label(n, n.text ?? ""))
+        "clock" => {
+            let formatted = state.clock.format(n.format ?? "%H:%M")
+            p.text(node_label(n, formatted))
+        }
+        "button" => {
+            let lbl = node_label(n, n.text ?? "")
+            if n.events is .Some(ev) && ev.on_click is .Some(cb_id) {
+                p.send(lbl, cb_id)
+            } else if n.action is .Some(act) {
+                let a = act.to_bolts("action") catch { Error { .. } => return }
+                p.button(lbl, move a)
+            } else {
+                p.text(lbl)
+            }
+        }
+        "separator" => p.separator()
+        "progress" => {
+            let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
+            p.progress(n.value ?? 0.0, tone)
+        }
+        "ring" => {
+            let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
+            p.ring(n.value ?? 0.0, n.size ?? 24, tone)
+        }
+        "sparkline" => {
+            let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
+            p.sparkline(n.points, n.width ?? 120, n.height ?? 32, tone)
+        }
+        "bars" => {
+            let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
+            p.bars(n.points, n.width ?? 120, n.height ?? 32, tone)
+        }
+        "slider" => {
+            let val = (n.value ?? 0.0).to_u32()
+            match n.slider_kind ?? "volume" {
+                "volume" => p.volume_slider(n.node_id ?? 0, val)
+                "stream" => p.stream_slider(n.node_id ?? 0, val)
+                "brightness" => p.brightness_slider(val)
+                _ => ()
+            }
+        }
+        "field" => p.text_field(nid, n.placeholder ?? "", n.password)
+        "spacer" | "workspaces" | "title" | "tray" | "path" => {
+            p.row { mut r => lower_bar_node(mut r, n, state, out, nid) }
+        }
+        _ => ()
+    }
+}
+
+// --- Parsers (checked for validation + unchecked after validation) ---
+
+priv fn parse_edge(s: str, path: str) -> bolts.Edge fails { Error } {
+    match s {
+        "top" => .Top
+        "bottom" => .Bottom
+        "left" => .Left
+        "right" => .Right
+        other => fail Error { kind: .Schema, message: "$path: unknown edge '$other'" }
+    }
+}
+
+priv fn parse_edge_unchecked(s: str) -> bolts.Edge {
+    parse_edge(s, "") catch { Error { .. } => .Top }
+}
+
+priv fn parse_corner(s: str, path: str) -> bolts.Corner fails { Error } {
+    match s {
+        "top_left" => .TopLeft
+        "top_right" => .TopRight
+        "bottom_left" => .BottomLeft
+        "bottom_right" => .BottomRight
+        other => fail Error { kind: .Schema, message: "$path: unknown corner '$other'" }
+    }
+}
+
+priv fn parse_corner_unchecked(s: str) -> bolts.Corner {
+    parse_corner(s, "") catch { Error { .. } => .TopRight }
+}
+
+priv fn parse_layer(s: str, path: str) -> bolts.Layer fails { Error } {
+    match s {
+        "background" => .Background
+        "bottom" => .Bottom
+        "top" => .Top
+        "overlay" => .Overlay
+        other => fail Error { kind: .Schema, message: "$path: unknown layer '$other'" }
+    }
+}
+
+priv fn parse_layer_unchecked(s: str) -> bolts.Layer {
+    parse_layer(s, "") catch { Error { .. } => .Top }
+}
+
+priv fn parse_exclusive_zone(s: str, path: str) -> bolts.ExclusiveZone fails { Error } {
+    if s == "auto" { return .Auto }
+    if s == "none" { return .None }
+    if s == "ignore" { return .Ignore }
+    if s.starts_with("size:") {
+        let num = std.num.parse_u64(s[5..s.len()]) catch {
+            std.Malformed { .. } => fail Error { kind: .Schema, message: "$path: invalid exclusive_zone '$s'" }
+            std.Overflow { .. } => fail Error { kind: .Schema, message: "$path: exclusive_zone overflow '$s'" }
+        }
+        return .Size { pixels: num.to_u32() }
+    }
+    fail Error { kind: .Schema, message: "$path: unknown exclusive_zone '$s'" }
+}
+
+priv fn parse_exclusive_zone_unchecked(s: str) -> bolts.ExclusiveZone {
+    parse_exclusive_zone(s, "") catch { Error { .. } => .Auto }
+}
+
+priv fn parse_tone(s: str, path: str) -> bolts.Tone fails { Error } {
+    match s {
+        "normal" => .Normal
+        "muted" => .Muted
+        "accent" => .Accent
+        "urgent" => .Urgent
+        other => fail Error { kind: .Schema, message: "$path: unknown tone '$other'" }
+    }
+}
+
+priv fn parse_tone_unchecked(s: str) -> bolts.Tone {
+    parse_tone(s, "") catch { Error { .. } => .Normal }
+}
+
+priv fn parse_track(s: str, path: str) -> bolts.Track fails { Error } {
+    match s {
+        "auto" => .Auto
+        "fill" => .Fill
+        other => fail Error { kind: .Schema, message: "$path: unknown grid track '$other'" }
+    }
+}
+
+priv fn parse_track_unchecked(s: str) -> bolts.Track {
+    parse_track(s, "") catch { Error { .. } => .Fill }
+}
+
+priv fn parse_align(s: str, path: str) -> bolts.Align fails { Error } {
+    match s {
+        "start" => .Start
+        "center" => .Center
+        "end" => .End
+        other => fail Error { kind: .Schema, message: "$path: unknown align '$other'" }
+    }
+}
+
+priv fn parse_weight(s: str, path: str) -> bolts.Weight fails { Error } {
+    match s {
+        "regular" => .Regular
+        "medium" => .Medium
+        "semibold" => .Semibold
+        "bold" => .Bold
+        other => fail Error { kind: .Schema, message: "$path: unknown font_weight '$other'" }
+    }
+}
+
+priv fn parse_color(hex: str, path: str) -> bolts.settings.Color fails { Error } {
+    let digits = if hex.starts_with("#") { hex[1..hex.len()] } else { hex }
+    if digits.len() != 6 {
+        fail Error { kind: .Schema, message: "$path: expected #rrggbb color, got '$hex'" }
+    }
+    let bytes = std.enc.hex_decode_vec(digits) catch {
+        std.Malformed { .. } => fail Error { kind: .Schema, message: "$path: invalid hex color '$hex'" }
+    }
+    bolts.settings.Color { red: bytes[0], green: bytes[1], blue: bytes[2] }
+}
+
+priv fn parse_color_unchecked(hex: str) -> bolts.settings.Color {
+    parse_color(hex, "") catch { Error { .. } => bolts.settings.Color { red: 255, green: 255, blue: 255 } }
+}
+
+priv fn convert_style(st: LuauStyle, path: str) -> bolts.Style fails { Error } {
+    let align: Option<bolts.Align> = if st.align is .Some(a) { .Some(parse_align(a, "$path.align")?) } else { .None }
+    let bg: Option<bolts.settings.Color> = if st.bg is .Some(c) { .Some(parse_color(c, "$path.bg")?) } else { .None }
+    let hover_bg: Option<bolts.settings.Color> = if st.hover_bg is .Some(c) { .Some(parse_color(c, "$path.hover_bg")?) } else { .None }
+    let fg: Option<bolts.settings.Color> = if st.fg is .Some(c) { .Some(parse_color(c, "$path.fg")?) } else { .None }
+    let border: Option<bolts.settings.Color> = if st.border is .Some(c) { .Some(parse_color(c, "$path.border")?) } else { .None }
+    let font_weight: Option<bolts.Weight> = if st.font_weight is .Some(w) { .Some(parse_weight(w, "$path.font_weight")?) } else { .None }
+    bolts.Style {
+        pad: st.pad
+        margin: st.margin
+        width: st.width
+        height: st.height
+        gap: st.gap
+        align
+        radius: st.radius
+        bg
+        hover_bg
+        fg
+        border
+        opacity: st.opacity
+        clip: st.clip
+        font: st.font.clone()
+        font_size: st.font_size
+        font_weight
+        animate_ms: st.animate_ms
+    }
+}
+
+priv fn convert_style_unchecked(st: LuauStyle) -> bolts.Style {
+    convert_style(st, "") catch { Error { .. } => bolts.Style {} }
+}

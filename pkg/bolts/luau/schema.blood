@@ -1,0 +1,239 @@
+/// Universal typed schema decoded from Luau configs.
+namespace bolts.luau
+
+/// Category of failure produced by [[LuauRuntime]].
+@derive(Eq, Show, Copy)
+pub enum ErrorKind {
+    Syntax
+    Runtime
+    Schema
+    Io
+}
+
+/// Error returned when loading, rendering, or dispatching a Luau config.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+/// Layer-shell margins in logical pixels.
+@derive(Eq, Show, Copy, std.Json)
+pub struct LuauMargins {
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+    pub left: i32 = 0
+}
+
+/// Axis-aligned rectangle in surface-local logical pixels.
+@derive(Eq, Show, Copy, std.Json)
+pub struct LuauRect {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+/// Per-widget style overrides decoded from Luau.
+@derive(Eq, Show, std.Json)
+pub struct LuauStyle {
+    pub pad: Option<f32> = .None
+    pub margin: Option<f32> = .None
+    pub width: Option<f32> = .None
+    pub height: Option<f32> = .None
+    pub gap: Option<f32> = .None
+    pub align: Option<str> = .None
+    pub radius: Option<f32> = .None
+    pub bg: Option<str> = .None
+    pub hover_bg: Option<str> = .None
+    pub fg: Option<str> = .None
+    pub border: Option<str> = .None
+    pub opacity: Option<f32> = .None
+    pub clip: bool = false
+    pub font: Option<str> = .None
+    pub font_size: Option<f32> = .None
+    pub font_weight: Option<str> = .None
+    pub animate_ms: u32 = 0
+}
+
+/// Pointer/tooltip event callback IDs registered by the Luau prelude.
+@derive(Eq, Show, std.Json)
+pub struct LuauEvents {
+    pub on_click: Option<u32> = .None
+    pub on_right: Option<u32> = .None
+    pub on_middle: Option<u32> = .None
+    pub on_scroll: Option<u32> = .None
+    pub on_scroll_up: Option<u32> = .None
+    pub on_scroll_down: Option<u32> = .None
+    pub on_enter: Option<u32> = .None
+    pub on_leave: Option<u32> = .None
+    pub tooltip: Option<str> = .None
+}
+
+/// One vector path command for `kind = "path"` (`Bar.fill_path`).
+@derive(Eq, Show, std.Json)
+pub struct LuauPathCmd {
+    pub op: str
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub ax: f32 = 0.0
+    pub ay: f32 = 0.0
+    pub bx: f32 = 0.0
+    pub by: f32 = 0.0
+}
+
+/// Declarative action descriptor returned from Luau closures or attached to buttons.
+@derive(Eq, Show, std.Json)
+pub struct LuauAction {
+    pub kind: str
+    pub id: Option<str> = .None
+    pub num_id: Option<u64> = .None
+    pub node: Option<u32> = .None
+    pub percent: Option<u32> = .None
+    pub delta: Option<i32> = .None
+    pub enabled: Option<bool> = .None
+    pub command: Vec<str> = []
+    pub target: Option<str> = .None
+    pub payload: Option<str> = .None
+    pub item: Option<str> = .None
+    pub player: Option<str> = .None
+    pub seconds: Option<i64> = .None
+    pub dispatcher: Option<str> = .None
+    pub args: Option<str> = .None
+}
+
+/// Universal primitive widget node decoded from Luau.
+@derive(Eq, Show, std.Json)
+pub struct LuauNode {
+    pub kind: str
+    pub id: Option<str> = .None
+    pub style: Option<LuauStyle> = .None
+    pub events: Option<LuauEvents> = .None
+    pub children: Vec<LuauNode> = []
+    pub text: Option<str> = .None
+    pub tone: Option<str> = .None
+    pub value: Option<f32> = .None
+    pub max: Option<u32> = .None
+    pub size: Option<u32> = .None
+    pub cols: Vec<str> = []
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub max_height: Option<f32> = .None
+    pub points: Vec<f32> = []
+    pub format: Option<str> = .None
+    pub placeholder: Option<str> = .None
+    pub password: bool = false
+    pub slider_kind: Option<str> = .None
+    pub node_id: Option<u32> = .None
+    pub ink: Option<str> = .None
+    pub cmds: Vec<LuauPathCmd> = []
+    pub action: Option<LuauAction> = .None
+}
+
+/// Top-level surface descriptor decoded from Luau.
+@derive(Eq, Show, std.Json)
+pub struct LuauSurface {
+    pub id: str
+    pub output: Option<str> = .None
+    pub place: str
+    pub edge: Option<str> = .None
+    pub corner: Option<str> = .None
+    pub layer: Option<str> = .None
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub margins: Option<LuauMargins> = .None
+    pub exclusive_zone: Option<str> = .None
+    pub focus_grab: bool = false
+    pub blur: bool = false
+    pub opacity: Option<f32> = .None
+    pub bg_alpha: Option<f32> = .None
+    pub radius: Option<u32> = .None
+    pub border_width: Option<u32> = .None
+    pub pass_through: bool = false
+    pub input_regions: Vec<LuauRect> = []
+    pub body: LuauNode
+}
+
+/// Argument envelope sent to `__bolts_dispatch` in Luau.
+@derive(Eq, Show, std.Json)
+struct DispatchRequest {
+    id: u32
+    arg: str
+}
+
+/// Converts a [[LuauAction]] into a typed [[bolts.Action]], failing with a clear path on invalid fields.
+pub fn LuauAction.to_bolts(a: LuauAction, path: str) -> bolts.Action fails { Error } {
+    match a.kind {
+        "focus_workspace" => {
+            let .Some(id) = a.num_id else { fail Error { kind: .Schema, message: "$path.num_id required for focus_workspace" } }
+            .FocusWorkspace { id }
+        }
+        "step_volume" => {
+            let .Some(delta) = a.delta else { fail Error { kind: .Schema, message: "$path.delta required for step_volume" } }
+            .StepVolume { delta }
+        }
+        "set_volume" => {
+            let .Some(percent) = a.percent else { fail Error { kind: .Schema, message: "$path.percent required for set_volume" } }
+            .SetVolume { node: a.node ?? 0, percent }
+        }
+        "toggle_mute" => .ToggleMute { node: a.node ?? 0 }
+        "step_brightness" => {
+            let .Some(delta) = a.delta else { fail Error { kind: .Schema, message: "$path.delta required for step_brightness" } }
+            .StepBrightness { delta }
+        }
+        "set_brightness" => {
+            let .Some(percent) = a.percent else { fail Error { kind: .Schema, message: "$path.percent required for set_brightness" } }
+            .SetBrightness { percent }
+        }
+        "toggle_overlay" => {
+            let .Some(id) = a.id else { fail Error { kind: .Schema, message: "$path.id required for toggle_overlay" } }
+            .ToggleOverlay { id: id.clone() }
+        }
+        "set_dnd" => {
+            let .Some(enabled) = a.enabled else { fail Error { kind: .Schema, message: "$path.enabled required for set_dnd" } }
+            .SetDnd { enabled }
+        }
+        "toggle_dnd" => .ToggleDnd
+        "lock" => .Lock
+        "launch" => {
+            let .Some(id) = a.id else { fail Error { kind: .Schema, message: "$path.id required for launch" } }
+            .LaunchApp { id: id.clone() }
+        }
+        "spawn" => {
+            if a.command.is_empty() { fail Error { kind: .Schema, message: "$path.command must be non-empty for spawn" } }
+            .Spawn { command: a.command.clone() }
+        }
+        "clear_clipboard" => .ClearClipboard
+        "activate_tray" => {
+            let .Some(item) = a.item else { fail Error { kind: .Schema, message: "$path.item required for activate_tray" } }
+            .ActivateTray { item: item.clone() }
+        }
+        "emit" => {
+            let .Some(target) = a.target else { fail Error { kind: .Schema, message: "$path.target required for emit" } }
+            .Emit { target: target.clone(), payload: a.payload.clone() ?? "" }
+        }
+        "play_pause" => {
+            let .Some(player) = a.player else { fail Error { kind: .Schema, message: "$path.player required for play_pause" } }
+            .PlayPause { player: player.clone() }
+        }
+        "next_track" => {
+            let .Some(player) = a.player else { fail Error { kind: .Schema, message: "$path.player required for next_track" } }
+            .NextTrack { player: player.clone() }
+        }
+        "previous_track" => {
+            let .Some(player) = a.player else { fail Error { kind: .Schema, message: "$path.player required for previous_track" } }
+            .PreviousTrack { player: player.clone() }
+        }
+        "toggle_idle_inhibit" => .ToggleIdleInhibit
+        "hypr_dispatch" => {
+            let .Some(dispatcher) = a.dispatcher else { fail Error { kind: .Schema, message: "$path.dispatcher required for hypr_dispatch" } }
+            .HyprDispatch { dispatcher: dispatcher.clone(), args: a.args.clone() ?? "" }
+        }
+        "suspend" => .Suspend
+        "hibernate" => .Hibernate
+        "reboot" => .Reboot
+        "power_off" => .PowerOff
+        other => fail Error { kind: .Schema, message: "$path.kind: unknown action '$other'" }
+    }
+}

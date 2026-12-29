@@ -51,11 +51,53 @@
         '';
       };
 
+      # Luau static libraries and headers built from nixpkgs' pinned luau package.
+      luau-static = pkgs.luau.overrideAttrs (old: {
+        cmakeFlags = [ "-DLUAU_BUILD_TESTS:BOOL=OFF" ];
+        doCheck = false;
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/lib" "$out/include/Luau"
+          install -Dm644 libLuau.VM.a libLuau.Compiler.a libLuau.Bytecode.a libLuau.Ast.a libLuau.Common.a "$out/lib/"
+          install -Dm644 ../VM/include/*.h "$out/include/"
+          install -Dm644 ../Compiler/include/*.h "$out/include/"
+          install -Dm644 ../Common/include/Luau/*.h "$out/include/Luau/"
+          runHook postInstall
+        '';
+      });
+
+      # Thin C++ -> extern "C" shim compiled into libbolts_luau.a alongside Luau static archives.
+      luau-lib = pkgs.stdenv.mkDerivation {
+        pname = "bolts-luau-lib";
+        inherit (pkgs.luau) version;
+        src = ./pkg/bolts/luau/shim;
+        buildInputs = [ luau-static ];
+        buildPhase = ''
+          runHook preBuild
+          "$CXX" -std=c++17 -O2 -fPIC -Wall -Wextra -isystem "${luau-static}/include" -c bolts_luau.cpp -o bolts_luau.o
+          "$AR" rcs libbolts_luau.a bolts_luau.o
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/lib" "$out/include"
+          install -Dm644 libbolts_luau.a "$out/lib/"
+          cp -r "${luau-static}/lib/"*.a "$out/lib/"
+          cp -r "${luau-static}/include/"* "$out/include/"
+          runHook postInstall
+        '';
+        setupHook = pkgs.writeText "luau-setup-hook.sh" ''
+          export NIX_CFLAGS_COMPILE+=" -isystem @out@/include"
+          export NIX_LDFLAGS+=" -L@out@/lib"
+        '';
+      };
+
       libraries = [
         blood-ui
         pkgs.fribidi
         pkgs.linux-pam
         pipewire-lib
+        luau-lib
       ];
 
       # A bus for tests. It starts no services, and everyone may do everything on it.
@@ -137,7 +179,7 @@
       devShells.${system}.default = bloodLib.mkDevShell {
         src = self;
         buildInputs = libraries;
-        packages = [ pkgs.dbus ];
+        packages = [ pkgs.dbus pkgs.luau ];
         env = testEnv;
         shellHook = skillHook;
       };
@@ -151,7 +193,7 @@
           entry = "bolts.cli.main";
           release = false;
           doCheck = true;
-          nativeCheckInputs = [ pkgs.dbus ];
+          nativeCheckInputs = [ pkgs.dbus pkgs.luau ];
           buildInputs = libraries;
           env = testEnv // {
             # Fontconfig has no other fonts here.

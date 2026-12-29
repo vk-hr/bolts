@@ -1,0 +1,97 @@
+/// Sandboxed Luau config runtime hosting a Luau VM, prelude, render pipeline, and callback dispatch.
+namespace bolts.luau
+
+/// Owns a sandboxed Luau VM rooted at `root_dir`.
+///
+/// Always call [[LuauRuntime.close]] when finished to release the underlying VM.
+pub struct LuauRuntime {
+    priv host: u64
+    pub root_dir: str
+}
+
+/// Creates a new sandboxed Luau VM rooted at `root_dir` and evaluates [[BOLTS_LUAU_PRELUDE]].
+pub fn LuauRuntime.new(root_dir: str) -> LuauRuntime needs { Native } fails { Error } {
+    let host = Native.bolts_luau_new(root_dir)
+    if host == 0 {
+        fail Error { kind: .Runtime, message: "failed to initialize Luau VM" }
+    }
+    let rt = LuauRuntime { host, root_dir: root_dir.clone() }
+    let rc = Native.bolts_luau_load_prelude(rt.host, BOLTS_LUAU_PRELUDE)
+    if rc != 0 {
+        let msg = read_last_err(rt.host)
+        let kind = if rc == 1 { ErrorKind.Syntax } else { ErrorKind.Runtime }
+        rt.close()
+        fail Error { kind, message: msg }
+    }
+    rt
+}
+
+/// Evaluates Luau source `src` under chunk name `chunkname` inside the sandboxed VM.
+pub fn LuauRuntime.eval(mut r: LuauRuntime, chunkname: str, src: str) needs { Native } fails { Error } {
+    if r.host == 0 {
+        fail Error { kind: .Runtime, message: "LuauRuntime is closed" }
+    }
+    let rc = Native.bolts_luau_eval(r.host, chunkname, src)
+    if rc == 0 { return }
+    let msg = read_last_err(r.host)
+    let kind = if rc == 1 { ErrorKind.Syntax } else { ErrorKind.Runtime }
+    fail Error { kind, message: msg }
+}
+
+/// Calls `__bolts_render(state)` in Luau and returns the validated universal surface descriptors.
+pub fn LuauRuntime.eval_surfaces(mut r: LuauRuntime, state: bolts.State) -> Vec<LuauSurface> needs { Native } fails { Error } {
+    if r.host == 0 {
+        fail Error { kind: .Runtime, message: "LuauRuntime is closed" }
+    }
+    let state_json = std.json.encode<bolts.State>(state)
+    let rc = Native.bolts_luau_call_json(r.host, "__bolts_render", state_json)
+    if rc != 0 {
+        let msg = read_last_err(r.host)
+        let kind = if rc == 3 { ErrorKind.Schema } else { ErrorKind.Runtime }
+        fail Error { kind, message: msg }
+    }
+    let out_json = read_last_out(r.host)?
+    let surfaces = std.json.decode<Vec<LuauSurface>>(out_json) catch {
+        b => fail Error { kind: .Schema, message: "invalid surface tree: ${std.text.show(b)}" }
+    }
+    validate_surfaces(surfaces)?
+    Native.bolts_luau_gc_step(r.host, 64)
+    surfaces
+}
+
+/// Renders the current Luau config for `state` into `shell` and runs an incremental GC step.
+pub fn LuauRuntime.render(mut r: LuauRuntime, state: bolts.State, mut shell: bolts.Shell<u32>) needs { Native } fails { Error } {
+    let surfaces = r.eval_surfaces(state)?
+    lower_surfaces(surfaces, state, mut shell)
+}
+
+/// Dispatches a registered Luau closure `cb_id` with `arg` and decodes any returned `bolts.Action`s.
+pub fn LuauRuntime.dispatch(mut r: LuauRuntime, cb_id: u32, arg: str) -> Vec<bolts.Action> needs { Native } fails { Error } {
+    if r.host == 0 {
+        fail Error { kind: .Runtime, message: "LuauRuntime is closed" }
+    }
+    let req_json = std.json.encode(DispatchRequest { id: cb_id, arg: arg.clone() })
+    let rc = Native.bolts_luau_call_json(r.host, "__bolts_dispatch", req_json)
+    if rc != 0 {
+        let msg = read_last_err(r.host)
+        let kind = if rc == 3 { ErrorKind.Schema } else { ErrorKind.Runtime }
+        fail Error { kind, message: msg }
+    }
+    let out_json = read_last_out(r.host)?
+    let raw = std.json.decode<Vec<LuauAction>>(out_json) catch {
+        b => fail Error { kind: .Schema, message: "invalid action list: ${std.text.show(b)}" }
+    }
+    let actions: Vec<bolts.Action> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        actions.push(raw[i].to_bolts("actions[$i]")?)
+    }
+    actions
+}
+
+/// Releases the underlying Luau VM. Safe to call multiple times.
+pub fn LuauRuntime.close(mut r: LuauRuntime) needs { Native } {
+    if r.host != 0 {
+        Native.bolts_luau_free(r.host)
+        r.host = 0
+    }
+}

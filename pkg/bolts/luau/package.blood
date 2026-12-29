@@ -1,0 +1,17 @@
+/// `bolts.luau`: sandboxed Luau config runtime, universal widget schema, and lowering into `bolts.Shell<u32>`.
+Package {
+    name: "bolts.luau"
+    caps: []
+    test_caps: [.Env, .Fs, .Process]
+    deps: [
+        Dep { name: "bolts", allow_ffi: true }
+        Dep { name: "bolts.settings" }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["bolts_luau_*", "bolts_luau_test_*", "blood_ui_measure_text", "blood_ui_font_metrics"]
+        linux: Link {
+            libs: ["bolts_luau", "Luau.Compiler", "Luau.Bytecode", "Luau.Ast", "Luau.VM", "Luau.Common", "stdc++", "m"]
+        }
+    }
+}

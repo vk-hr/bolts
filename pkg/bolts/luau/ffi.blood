@@ -1,0 +1,34 @@
+/// FFI bindings to `libbolts_luau.a` (Luau VM + Compiler + JSON bridge).
+namespace bolts.luau
+
+/// Native Luau VM service. Provide it at the root: `provide { bolts.luau.Native } { ... }`.
+pub extern service Native {
+    priv fn bolts_luau_new(root_dir: [u8]) -> u64 = "bolts_luau_new"
+    priv fn bolts_luau_free(host: u64) = "bolts_luau_free"
+    priv fn bolts_luau_eval(host: u64, chunk: [u8], src: [u8]) -> i32 = "bolts_luau_eval"
+    priv fn bolts_luau_load_prelude(host: u64, src: [u8]) -> i32 = "bolts_luau_load_prelude"
+    priv fn bolts_luau_call_json(host: u64, fn_name: [u8], arg_json: [u8]) -> i32 = "bolts_luau_call_json"
+    priv fn bolts_luau_last_out_len(host: u64) -> u64 = "bolts_luau_last_out_len"
+    priv fn bolts_luau_last_out_copy(host: u64, @ptr mut dst: [u8], cap: u64) -> u64 = "bolts_luau_last_out_copy"
+    priv fn bolts_luau_last_err_len(host: u64) -> u64 = "bolts_luau_last_err_len"
+    priv fn bolts_luau_last_err_copy(host: u64, @ptr mut dst: [u8], cap: u64) -> u64 = "bolts_luau_last_err_copy"
+    priv fn bolts_luau_gc_step(host: u64, kb: i32) = "bolts_luau_gc_step"
+}
+
+fn read_last_out(host: u64) -> str needs { Native } fails { Error } {
+    let n = Native.bolts_luau_last_out_len(host)
+    if n == 0 { return "" }
+    let buf: Vec<u8> = Vec.filled<u8>(n, 0)
+    let copied = Native.bolts_luau_last_out_copy(host, mut buf, n)
+    std.text.from_utf8_slice(buf[0..copied]) catch {
+        std.Malformed { .. } => fail Error { kind: .Schema, message: "invalid utf-8 in Luau JSON output" }
+    }
+}
+
+fn read_last_err(host: u64) -> str needs { Native } {
+    let n = Native.bolts_luau_last_err_len(host)
+    if n == 0 { return "" }
+    let buf: Vec<u8> = Vec.filled<u8>(n, 0)
+    let copied = Native.bolts_luau_last_err_copy(host, mut buf, n)
+    std.text.from_utf8_slice(buf[0..copied]) catch { std.Malformed { .. } => "invalid utf-8 in Luau error" }
+}
