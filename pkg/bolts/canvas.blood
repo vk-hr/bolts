@@ -141,7 +141,6 @@ fn Canvas.update_headless(mut c: Canvas) {
     c.changed = true
     let look = c.current(c.look.items.clone())
     let _ = c.scene.step_with(look, mut c.encoder, ui.TestText.default_fractional(), lay_out)
-    c.paint_paths()
 }
 
 /// What it shows now, with these items.
@@ -360,15 +359,6 @@ fn Canvas.update(mut c: Canvas, host: u64) needs { ui.WindowHost } {
     let text = c.text(host)
     let cut = c.current(if c.look.way is .Sheet { c.look.items.clone() } else { cut_titles(c.look, host, c.width) })
     let _ = c.scene.step_host_text_with(cut, mut c.encoder, text, lay_out)
-    c.paint_paths()
-}
-
-priv fn Canvas.paint_paths(mut c: Canvas) {
-    for item in c.look.items {
-        if item.kind is .FillPath { ink } {
-            fill_path(item.path, color(ink), ui.engine.NO_CLIP, mut c.encoder.frame)
-        }
-    }
 }
 
 fn Canvas.draw(mut c: Canvas, host: u64, ctx: u64, to: u64) needs { ui.WindowHost, Calls } {
@@ -528,7 +518,20 @@ priv fn lay_out(l: Look, mut v: ui.View<u32>) {
     let pad = if l.way is .Upright { ui.Insets.xy(0.0, SIDE) } else { ui.Insets.xy(SIDE, 0.0) }
     let bar = v.style(ui.Style { bg: .Some(color_alpha(l.theme.bg(), l.bg_alpha)), pad })
     let box = ui.Box { style: bar, w: .Fill, h: .Fill, align: .Center, gap: GAP }
-    if l.way is .Upright { v.col(ROOT, box) { mut v => put(l.items, l, false, mut v) } } else { v.row(ROOT, box) { mut v => put(l.items, l, false, mut v) } }
+    if l.way is .Upright { v.col(ROOT, box) { mut v => put_bar_contents(l, mut v) } } else { v.row(ROOT, box) { mut v => put_bar_contents(l, mut v) } }
+}
+
+/// Attach triangles to the root before emitting children so ui assigns
+/// overlapping widget backgrounds to a later draw band.
+priv fn put_bar_contents(l: Look, mut v: ui.View<u32>) {
+    for item in l.items {
+        if item.kind is .FillPath { ink } {
+            let paths = ui.engine.FrameBuffers.empty()
+            fill_path(item.path, color(ink), ui.engine.NO_CLIP, mut paths)
+            v.tris(paths.tris)
+        }
+    }
+    put(l.items, l, false, mut v)
 }
 
 /// A popup or panel: a frame with round corners.

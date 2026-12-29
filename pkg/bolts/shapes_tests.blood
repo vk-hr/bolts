@@ -37,3 +37,25 @@ test "a bar can redraw a path without retaining the previous fill" {
     c.update_headless()
     assert c.with_frame({ f => f.tris.is_empty() })
 }
+
+test "a bar path sits behind overlapping widget backgrounds even when declared last" {
+    let s = bolts.State { theme: bolts.settings.Theme.default(), clock: bolts.Clock { unix: 0, offset: 0 } }
+    let v = bolts.Shell.new<()>(s, [])
+    v.bar(bolts.Output { name: "A", width: 640, height: 480 }, .Top, 44) { mut b =>
+        b.bg_alpha(0.0)
+        b.styled("badge", bolts.Style { width: .Some(40.0), height: .Some(24.0), bg: .Some(s.theme.accent()) }) { mut _row => }
+        let p = bolts.Path {}
+        p.move_to(0.0, 0.0)
+        p.line_to(640.0, 0.0)
+        p.line_to(640.0, 44.0)
+        p.line_to(0.0, 44.0)
+        b.fill_path(move p, s.theme.bg())
+    }
+    let bar = v.into_surfaces()[0]
+    let c = Canvas.open(bar.items, s.theme, .Along, 640, 44)
+    c.set_options(bar.options)
+    c.update_headless()
+    assert c.with_frame { f =>
+        !f.tris.is_empty() && f.quads.any { q => q.flags & ui.engine.QUAD_DRAW_BAND_MASK != 0 }
+    }
+}

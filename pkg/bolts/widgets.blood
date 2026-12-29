@@ -814,7 +814,7 @@ priv fn clean(text: str, lines: bool) -> str {
 }
 
 /// Fills a path on the outer bar in surface coordinates, without taking layout space.
-/// Use bg_alpha(0.0) to leave cutouts transparent. Text on this bar draws above the
+/// Use bg_alpha(0.0) to leave cutouts transparent. Widgets on this bar draw above the
 /// fill. Keep a static full-output bezel on its own bar when animating a small notch
 /// so that resizing the notch only redraws its strip. Input is independent.
 pub fn Bar.fill_path<Msg>(mut b: Bar<Msg>, move path: Path, ink: bolts.settings.Color) {
