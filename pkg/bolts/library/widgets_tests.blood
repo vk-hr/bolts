@@ -26,6 +26,11 @@ pub fn shell(s: bolts.State, mut v: bolts.Shell) {
             p.button(app.name, .LaunchApp { id: app.id.clone() })
         }
     }
+    v.overlay("drawer", out, 420) { mut p =>
+        p.anchor(.Bottom)
+        p.focus_grab(true)
+        p.text_field("query", "Find", false)
+    }
     v.overlay("wifi", out, 360) { mut p =>
         p.password_field("wifi-pw", "Password...", .ConnectWifi { ssid: "HomeNet" })
     }
@@ -90,6 +95,25 @@ fn m3_widgets(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Fs, std.sys.Proces
     assert [x.id.clone() for x in r_btn.surfaces] == ["eDP-1:top", ov.clone()]
     let r_esc = l.input(ov, .Key { sym: bolts.boundary.KEY_ESCAPE, text: "" })?
     assert [x.id.clone() for x in r_esc.surfaces] == ["eDP-1:top"]
+
+    // The outside target is below the drawer, has no keyboard focus and
+    // disappears with it. Removal must not move the grab to a new primary.
+    let drawer = l.input("", .ToggleOverlay { id: "drawer" })?
+    assert drawer.surfaces.len() == 3 && drawer.text_input
+    let outside = drawer.surfaces[1]
+    assert outside.input_only && outside.keyboard == .None && outside.options.layer == .Some(.Overlay)
+    let panel = drawer.surfaces[2]
+    assert panel.place is .Attached { edge: .Bottom, width: 420, .. }
+    assert panel.keyboard == .Exclusive && panel.options.layer == .Some(.Overlay)
+    let _ = l.input(panel.id, .Key { sym: 97, text: "a" })?
+    assert l.draw(panel.id)?.words().contains("a|")
+    let closed = l.input(outside.id, .Press { button: .Left })?
+    assert !closed.text_input && closed.surfaces.len() == 1
+    let _ = l.input("", .ToggleOverlay { id: "drawer" })?
+    assert !l.draw(panel.id)?.words().contains("a|")
+    let moved = l.set_state(bolts.State { outputs: [bolts.Output { name: "DP-2", width: 900, height: 700 }], ..s.clone() })?
+    assert !moved.text_input && moved.surfaces.len() == 1
+    assert l.set_state(s)?.surfaces.len() == 1
 
     // Escape dismisses popups, and Up/Down/Enter activates popup buttons.
     let pop = l.click("eDP-1:top", "Menu")?

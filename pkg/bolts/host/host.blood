@@ -321,6 +321,7 @@ fn wanted(surfaces: Vec<bolts.boundary.Surface>, problems: u64, s: bolts.State) 
             exclusive_zone: same_exclusive_zone(x.options.exclusive_zone)
             transparent: !(x.place is .Bar { .. }) || x.options.blur || (x.options.bg_alpha ?? 1.0) < 1.0
             keyboard: same_keyboard(x.keyboard)
+            input_only: x.input_only
             opacity: x.options.opacity
             pass_through: x.options.pass_through
             input_mask: .Some(same_input_mask(x.options))
@@ -373,7 +374,7 @@ priv fn same_blur(x: bolts.boundary.Surface) -> bolts.windows.BlurMode {
     if !x.options.blur { return .Off }
     if x.options.blur_regions is .Some(rects) { return .Regions(same_rects(rects)) }
     match x.place {
-        .Panel { width, height, .. } | .Popup { width, height, .. } | .Overlay { width, height } => .Regions(rounded(width, height, bolts.boundary.CORNER))
+        .Attached { width, height, .. } | .Panel { width, height, .. } | .Popup { width, height, .. } | .Overlay { width, height } => .Regions(rounded(width, height, bolts.boundary.CORNER))
         _ => .Full
     }
 }
@@ -412,6 +413,7 @@ priv fn same_place(p: bolts.boundary.Place, all: Vec<bolts.boundary.Surface>) ->
             gap: if all.any({ s => s.id == parent && s.place is .Popup { .. } }) { 0 } else { GAP }
             at: bolts.windows.Area { x: button.x, y: button.y, width: button.width, height: button.height }
         }
+        .Attached { edge, width, height } => .Attached { edge: same_edge(edge), width, height }
         .Overlay { width, height } => .Overlay { width, height }
         .Background => .Background
         .Window { title, width, height } => .Window { title: title.clone(), width, height }

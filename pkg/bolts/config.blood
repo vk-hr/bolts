@@ -70,7 +70,13 @@ pub fn open<My: std.Json + std.Clone + std.Storable, Msg: std.Clone + std.Storab
 pub fn set_state<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(handle: u64, ctx: u64, state: [u8], draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) needs { Calls, ui.WindowHost } {
     let at = handles(handle)
     let c = std.hot.box_take<Config<My, Msg>>(at.config)
-    c.state = read_state(state)
+    let next = read_state(state)
+    for d in c.drawn {
+        if d.shape is .Overlay { overlay_id, .. } && !next.outputs.any({ o => o.name == d.output }) {
+            c.close_overlay(overlay_id)
+        }
+    }
+    c.state = move next
     c.refresh(at.host, draw)
     c.answer(host_of(at), ctx, [], [], [])
     std.hot.box_put<Config<My, Msg>>(at.config, move c)
@@ -243,6 +249,7 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
                 }
                 match e.input {
                     .Press { button } => {
+                        if c.drawn[i].dismiss is .Some(id) { c.close_overlay(id) }
                         let under: Option<str> = .None
                         if c.canvases[i].under_pointer() is .Some(t) {
                             match c.drawn[i].targets[t.to_u64()] {
@@ -516,6 +523,7 @@ priv fn Config.toggle_overlay<My, Msg>(mut c: Config<My, Msg>, id: str) {
     } else {
         c.close_all_overlays()
         c.open.clear()
+        c.focused_field = .None
         c.overlays.push(id.clone())
         c.nav_surface = .None
         c.nav_index = .None
@@ -812,12 +820,15 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
         let options = c.drawn[i].options.clone()
         let place: Place = match c.drawn[i].shape {
             .Bar { edge, size, .. } => .Bar { edge, size }
-            .Panel { corner, .. } => .Panel { corner, width, height }
+            .Panel { corner, .. } => if options.anchor is .Some(edge) { .Attached { edge, width, height } } else { .Panel { corner, width, height } }
             .Popup { parent, side, .. } => {
                 let button = if c.place(parent) is .Some(p) { c.button(p, c.drawn[i].id, side) } else { Area { x: 0, y: 0, width: 1, height: 1 } }
                 .Popup { parent: parent.clone(), button, side, width, height }
             }
-            .Overlay { .. } => .Overlay { width, height }
+            .Overlay { .. } => if options.anchor is .Some(edge) {
+                if options.layer.is_none() { options.layer = .Some(.Overlay) }
+                .Attached { edge, width, height }
+            } else { .Overlay { width, height } }
             .Background { .. } => .Background
             .Window { title, width: w, height: h } => .Window { title: title.clone(), width: w, height: h }
             .Tooltip { parent } => {
@@ -838,7 +849,7 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
         for req in c.drawn[i].previews { add_preview_request(mut previews, req) }
         surfaces.push(Surface {
             id: c.drawn[i].id.clone(), output: c.drawn[i].output.clone(), place
-            redraw: c.canvases[i].needs_drawing(), keyboard
+            redraw: c.canvases[i].needs_drawing(), keyboard, input_only: c.drawn[i].dismiss.is_some()
             options, animating
         })
     }

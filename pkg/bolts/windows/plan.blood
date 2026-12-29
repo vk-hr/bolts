@@ -137,6 +137,8 @@ pub enum Place {
     /// somewhere else: see [[Event.Dismissed]]. Only one popup can be open, and one popup of that, and
     /// so on. Of others, only the first counts.
     Popup { parent: str, at: Area, side: Edge, width: u32, height: u32, gap: u32 }
+    /// A fixed-size surface centered along one edge.
+    Attached { edge: Edge, width: u32, height: u32 }
     /// Centered on the output on the overlay layer (e.g. launcher or modal).
     Overlay { width: u32, height: u32 }
     /// Full-output surface behind normal windows on the background layer (e.g. wallpaper or desktop widgets).
@@ -164,6 +166,8 @@ pub struct Surface {
     pub exclusive_zone: ExclusiveZone = .Auto
     /// Whether what is behind it shows where nothing is drawn.
     pub transparent: bool = false
+    /// A transparent input target behind a grabbed overlay.
+    pub input_only: bool = false
     /// How this layer surface receives keyboard focus. Ignored for popups.
     pub keyboard: KeyboardInteractivity = .None
     /// Surface opacity multiplier in `[0.0, 1.0]` via `wp_alpha_modifier_v1`.
@@ -363,7 +367,7 @@ priv fn Plan.update(mut p: Plan) {
             if old == surface { continue }
             p.shown[i].surface = surface.clone()
             if p.shown[i].closed { continue }
-            if old.transparent != surface.transparent || (!old.animating && surface.animating) {
+            if old.input_only != surface.input_only || old.transparent != surface.transparent || (!old.animating && surface.animating) {
                 p.shown[i].changed = true
             }
             if surface_props_changed(old, surface) {
@@ -417,6 +421,7 @@ priv fn Place.inside(p: Place, o: Output) -> Place {
             parent: parent.clone(), side, width: within(width, o.width), height: within(height, o.height), gap
             at: Area { width: std.num.max(at.width, 1), height: std.num.max(at.height, 1), ..at }
         }
+        .Attached { edge, width, height } => .Attached { edge, width: within(width, o.width), height: within(height, o.height) }
         .Overlay { width, height } => .Overlay { width: within(width, o.width), height: within(height, o.height) }
         .Background => .Background
         .Window { title, width, height } => .Window { title: title.clone(), width: within(width, o.width), height: within(height, o.height) }
@@ -449,7 +454,7 @@ fn Plan.configure(mut p: Plan, key: u64, width: u32, height: u32) {
     let (w, h) = match s.place {
         .Bar { edge: .Top | .Bottom, size, .. } => (output.width, size)
         .Bar { size, .. } => (size, output.height)
-        .Corner { width: wide, height: high, .. } | .Popup { width: wide, height: high, .. } | .Overlay { width: wide, height: high } | .Window { width: wide, height: high, .. } => (wide, high)
+        .Attached { width: wide, height: high, .. } | .Corner { width: wide, height: high, .. } | .Popup { width: wide, height: high, .. } | .Overlay { width: wide, height: high } | .Window { width: wide, height: high, .. } => (wide, high)
         .Background => (output.width, output.height)
     }
     let size = bolts.gfx.Size { width: if width == 0 { w } else { width }, height: if height == 0 { h } else { height } }

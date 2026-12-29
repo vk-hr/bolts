@@ -496,6 +496,24 @@ test "explicit Layer, Margins, and ExclusiveZone wire to zwlr_layer_surface_v1 a
         // set_margin (opcode 3) = (top=4, right=8, bottom=12, left=16)
         assert has_message(reqs, [layer_id, 24 << 16 | 3, 4u32, 8u32, 12u32, 16u32])
 
+        // Each attached panel has a single anchor. The bar above reserves its
+        // own space, and no panel requests a second reservation.
+        for (edge, bits) in [(Edge.Top, 1u32), (.Bottom, 2u32), (.Left, 4u32), (.Right, 8u32)] {
+            w.want([s.clone(), Surface {
+                id: "drawer", output: "DP-1", place: .Attached { edge, width: 420, height: 200 }
+                keyboard: .Exclusive, layer: .Some(.Overlay)
+            }])
+            assert w.prepare()?
+            w.finish(false)?
+            let sent = read_words(theirs)?
+            let .Layer { layer: panel } = w.windows[1].role else { assert false; return }
+            let id = panel.id.raw.to_u32()
+            assert has_message(sent, [id, 12 << 16 | 1, bits])
+            assert has_message(sent, [id, 16 << 16, 420u32, 200u32])
+            assert has_message(sent, [id, 12 << 16 | 2, 0u32])
+            assert has_message(sent, [id, 12 << 16 | 4, 1u32])
+        }
+
         // Update layer to Overlay (3) and exclusive_zone to Ignore (-1) on v4 -> keeps same layer surface!
         let old_key = w.windows[0].key
         w.want([Surface { layer: .Some(.Overlay), exclusive_zone: .Ignore, ..s }])

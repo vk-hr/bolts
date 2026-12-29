@@ -206,6 +206,9 @@ pub fn Bar.title<Msg>(mut b: Bar<Msg>) {
 
 // --- Popups and panels ---
 
+/// Center a panel or overlay on one edge. Use margins for the gap from that edge.
+pub fn Panel.anchor<Msg>(mut p: Panel<Msg>, edge: Edge) { p.sheet.options.anchor = .Some(edge) }
+
 /// Replaces all surface options on this panel, popup, overlay, background, or window at once.
 pub fn Panel.options<Msg>(mut p: Panel<Msg>, options: SurfaceOptions) { p.sheet.set_options(options) }
 
@@ -242,8 +245,7 @@ pub fn Panel.blur_region<Msg>(mut p: Panel<Msg>, regions: Vec<Rect>) {
 /// Overrides root background alpha (`0.0..=1.0`; defaults to `0.75` with `blur`, else `1.0`).
 pub fn Panel.bg_alpha<Msg>(mut p: Panel<Msg>, alpha: f32) { p.sheet.set_bg_alpha(alpha) }
 
-/// Keeps the keyboard on this surface until the user clicks outside, which also closes an overlay or a
-/// popup. Only Hyprland can do that.
+/// Dismiss an overlay on outside press. For popups this requires Hyprland.
 pub fn Panel.focus_grab<Msg>(mut p: Panel<Msg>, enabled: bool) { p.sheet.options.focus_grab = enabled }
 
 /// Text that continues on the next line where it doesn't fit.

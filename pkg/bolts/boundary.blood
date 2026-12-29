@@ -30,6 +30,8 @@ pub struct Surface {
     pub place: Place
     /// It looks different from when it was last drawn.
     pub redraw: bool
+    /// A transparent pointer target for compositors without native focus grabs.
+    pub input_only: bool = false
     pub keyboard: KeyboardFocus = .None
     /// Surface-level Wayland/compositor options (opacity, input/blur masks, layer, margins, exclusive zone, bg alpha).
     pub options: bolts.SurfaceOptions = bolts.SurfaceOptions {}
@@ -45,6 +47,8 @@ pub enum Place {
     Panel { corner: bolts.Corner, width: u32, height: u32 }
     /// On that `side` of `button`, which is on the surface `parent`. Parents come before it.
     Popup { parent: str, button: Area, side: bolts.Edge, width: u32, height: u32 }
+    /// Centered along one edge, with a fixed size on both axes.
+    Attached { edge: bolts.Edge, width: u32, height: u32 }
     /// Centered on the output on the overlay layer.
     Overlay { width: u32, height: u32 }
     /// Full-output layer behind normal windows.
@@ -56,6 +60,7 @@ pub enum Place {
 /// Whether both have the same size, as far as the config decides it.
 pub fn Place.same_size(a: Place, b: Place) -> bool {
     match (a, b) {
+        (.Attached { width, height, .. }, .Attached { width: w, height: h, .. }) => width == w && height == h
         (.Panel { width, height, .. }, .Panel { width: w, height: h, .. }) => width == w && height == h
         (.Popup { width, height, .. }, .Popup { width: w, height: h, .. }) => width == w && height == h
         (.Overlay { width, height }, .Overlay { width: w, height: h }) => width == w && height == h
@@ -194,12 +199,14 @@ pub fn abi() -> u64 {
         clock: bolts.Clock { unix: 0, offset: 0 }
         theme: bolts.settings.Theme { colors: [bolts.settings.Color { red: 0, green: 0, blue: 0 }] }
     }
-    let places: [Place; 6] = [
+    let places: [Place; 7] = [
         .Bar { edge: .Top, size: 0 }, .Panel { corner: .TopLeft, width: 0, height: 0 }
         .Popup { parent: "", button: Area { x: 0, y: 0, width: 0, height: 0 }, side: .Top, width: 0, height: 0 }
+        .Attached { edge: .Bottom, width: 0, height: 0 }
         .Overlay { width: 0, height: 0 }, .Background, .Window { title: "", width: 0, height: 0 }
     ]
     let opts = bolts.SurfaceOptions {
+        anchor: .Some(.Top)
         opacity: 0.5
         pass_through: true
         input_regions: .Some([bolts.Rect { x: 0, y: 0, width: 1, height: 1 }])
@@ -215,7 +222,7 @@ pub fn abi() -> u64 {
     let layers: Vec<bolts.Layer> = [.Background, .Bottom, .Top, .Overlay]
     let zones: Vec<bolts.ExclusiveZone> = [.Auto, .None, .Ignore, .Size { pixels: 1 }]
     let reply = Reply {
-        surfaces: [Surface { id: "", output: "", place: place.clone(), redraw: false, keyboard: .Exclusive, options: opts.clone(), animating: true } for place in places]
+        surfaces: [Surface { id: "", output: "", place: place.clone(), redraw: false, input_only: true, keyboard: .Exclusive, options: opts.clone(), animating: true } for place in places]
         actions: [
             .FocusWorkspace { id: 0 }, .Spawn { command: [] }, .PlayPause { player: "" }, .NextTrack { player: "" }, .PreviousTrack { player: "" }
             .CloseNotification { id: 0 }, .OpenNotification { id: 0 }, .ChooseNotification { id: 0, key: "" }
@@ -430,6 +437,8 @@ pub struct Drawn<Msg> {
     pub id: str
     pub output: str
     pub shape: Shape
+    /// An invisible surface that dismisses this overlay on press.
+    pub dismiss: Option<str> = .None
     pub items: Vec<Item>
     pub targets: Vec<Target<Msg>>
     pub options: bolts.SurfaceOptions = bolts.SurfaceOptions {}

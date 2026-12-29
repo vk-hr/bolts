@@ -162,6 +162,7 @@ priv struct WindowExtras {
     blur_mode: BlurMode = .Off
     blur_handle: Option<BlurHandle> = .None
     focus_grab: bool = false
+    reuse_renderer: bool = false
     /// The user clicked outside, which ended the grab. It returns when this opens again.
     grab_ended: bool = false
 }
@@ -423,7 +424,11 @@ pub fn Windows.scale(w: Windows) -> bolts.gfx.Scale { w.plan.scale() }
 /// output isn't connected open when it comes. Of surfaces with the same id, only the first counts.
 ///
 /// Call it at any time. It takes effect in the next [[Windows.prepare]].
-pub fn Windows.want(mut w: Windows, move surfaces: Vec<Surface>) { w.plan.want(move surfaces) }
+pub fn Windows.want(mut w: Windows, move surfaces: Vec<Surface>) {
+    // A native focus grab already reports outside clicks.
+    if w.globals.focus_grab.is_some() { surfaces.retain { s => !s.input_only } }
+    w.plan.want(move surfaces)
+}
 
 /// Asks for a new frame, because what the surface shows has changed.
 pub fn Windows.redraw(mut w: Windows, id: str) { w.plan.redraw(id) }
@@ -829,6 +834,15 @@ pub fn Windows.draw(mut w: Windows, id: str, frame: ui.engine.FrameBuffers, text
     let (key, transparent) = (w.plan.shown[s].key, w.plan.shown[s].surface.transparent)
     let .Some(i) = w.windows.find_index({ x => x.key == key }) else { return }
     w.stop_reading()?
+    // A transparent input target needs no GPU renderer. Let the viewport
+    // stretch one ARGB pixel. Without a viewport use the normal clear frame.
+    if w.plan.shown[s].surface.input_only && w.windows[i].fractional.is_some() && w.globals.shm is .Some(shm) {
+        if w.copy_pool.upload(key, 1, 1, [0, 0, 0, 0], shm, mut w.conn)? is .Some(buffer) {
+            w.attach_copy(i, ready[r], buffer, 1, 1)?
+            w.plan.drew(key)
+            return
+        }
+    }
     if w.present(i, ready[r], transparent, frame, text)? is .Some(problem) {
         w.close_drawing(key)
         // The answer comes after everything the compositor has to say about the window.
@@ -844,6 +858,14 @@ pub fn Windows.draw(mut w: Windows, id: str, frame: ui.engine.FrameBuffers, text
 /// when direct window presentation fails and `wl_shm` is available.
 priv fn Windows.present(mut w: Windows, i: u64, r: Ready, transparent: bool, frame: ui.engine.FrameBuffers, text: [u8]) -> Option<bolts.gfx.Error> needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error } {
     let window = w.windows[i]
+    // A transient grab can reopen several times a second. Reuse one
+    // offscreen renderer across grabs without keeping any Wayland surface,
+    // keyboard focus or input region alive. Plan keys start at one.
+    if w.extras[i].reuse_renderer && w.drawing(window.key).is_none() {
+        if w.drawing(0) is .Some(spare) { w.drawings[spare].key = window.key }
+        if w.present_copy(i, r, transparent, frame, text)?.is_none() { return .None }
+        w.close_drawing(window.key)
+    }
     let use_copy = w.force_copy || (w.drawing(window.key) is .Some(d) && w.drawings[d].copy)
     if !use_copy {
         match w.present_direct(i, r, transparent, frame, text)? {
@@ -899,13 +921,18 @@ priv fn Windows.present_copy(mut w: Windows, i: u64, r: Ready, transparent: bool
     let .Some(buffer) = w.copy_pool.upload(window.key, px.width, px.height, pixels, shm, mut w.conn)? else {
         return .Some(.NotDrawn)
     }
+    w.attach_copy(i, r, buffer, px.width, px.height)?
+    .None
+}
+
+priv fn Windows.attach_copy(mut w: Windows, i: u64, r: Ready, buffer: wayland.protocols.WlBuffer, width: u32, height: u32) needs { wayland.libwayland.Native } fails { wayland.Error } {
+    let window = w.windows[i]
     w.windows[i].frame = .Some(window.begin(mut w.conn, r)?)
     w.windows[i].frame_is_sync = false
     window.surface.attach(mut w.conn, .Some(buffer), 0, 0)?
-    window.surface.damage_buffer(mut w.conn, 0, 0, px.width.to_i32(), px.height.to_i32())?
+    window.surface.damage_buffer(mut w.conn, 0, 0, width.to_i32(), height.to_i32())?
     window.surface.commit(mut w.conn)?
     w.conn.submit()?
-    .None
 }
 
 priv fn Windows.upload_images(mut w: Windows, key: u64, frame: ui.engine.FrameBuffers) -> Option<bolts.gfx.Error> needs { bolts.gfx.Native } {
@@ -1139,6 +1166,9 @@ priv fn Windows.apply_extras(mut w: Windows, i: u64, surface: Surface) -> bool f
         w.windows[i].shortcut_inhibitor = .None
     }
     w.extras[i].focus_grab = surface.focus_grab
+    w.extras[i].reuse_renderer = surface.focus_grab && surface.keyboard == .Exclusive
+        && (surface.place is .Overlay { .. } | .Attached { .. })
+        && w.globals.shm.is_some() && w.globals.focus_grab.is_none()
     needs_commit
 }
 
@@ -1156,6 +1186,10 @@ priv fn lay_out(layer: wayland.protocols.ZwlrLayerSurfaceV1, mut conn: wayland.l
         }
         .Corner { corner, width, height, .. } => {
             let anchor = match corner { .TopLeft => top.with(left), .TopRight => top.with(right), .BottomLeft => bottom.with(left), .BottomRight => bottom.with(right) }
+            (anchor, width, height)
+        }
+        .Attached { edge, width, height } => {
+            let anchor = match edge { .Top => top, .Bottom => bottom, .Left => left, .Right => right }
             (anchor, width, height)
         }
         .Overlay { width, height } => (wayland.protocols.ZwlrLayerSurfaceV1.Anchor { bits: 0 }, width, height)
@@ -1259,7 +1293,10 @@ priv fn Windows.close_window(mut w: Windows, key: u64) needs { bolts.gfx.Native,
         w.ti_state.reset()
         w.ti_focus = .None
     }
-    w.close_drawing(key)
+    if extra.reuse_renderer && w.drawing(key) is .Some(d) && w.drawings[d].copy {
+        w.close_drawing(0)
+        if w.drawing(key) is .Some(current) { w.drawings[current].key = 0 }
+    } else { w.close_drawing(key) }
     w.copy_pool.close_surface(key, mut w.conn)?
     if std.mem.replace(mut w.focus_grab, .None) is .Some(fg) {
         if fg.keys.any({ k => k == key }) {

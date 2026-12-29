@@ -1,0 +1,36 @@
+/// Run as the shell config. Click Apps or run `bolts ctl toggle launcher`.
+namespace shell.attached
+
+pub fn shell(s: bolts.State, mut v: bolts.Shell) {
+    let out = s.primary()
+    v.bar(out, .Top, 32) { mut b =>
+        b.button("Apps", .ToggleOverlay { id: "launcher" })
+        b.spacer()
+        b.text(s.clock.format("%H:%M"))
+    }
+    // The top bar reserves 32 points. The panel starts immediately below it.
+    v.panel("center", out, .TopLeft, 260) { mut p =>
+        p.anchor(.Top)
+        p.pass_through(true)
+        p.text(s.clock.format("%A, %d %B"))
+    }
+    v.panel("left", out, .TopLeft, 160) { mut p =>
+        p.anchor(.Left)
+        p.input_mask([bolts.Rect { x: 0, y: 0, width: 100, height: 48 }])
+        p.button("Apps", .ToggleOverlay { id: "launcher" })
+    }
+    v.panel("right", out, .TopRight, 160) { mut p =>
+        p.anchor(.Right)
+        if s.audio.sink is .Some(sink) { p.button("Mute", .ToggleMute { node: sink.id }) } else { p.text("No output") }
+    }
+    let matches = bolts.filter_apps(s.apps, v.field_text("search"))
+    v.overlay("launcher", out, 460) { mut p =>
+        p.anchor(.Bottom)
+        p.focus_grab(true)
+        p.text_field("search", "Search applications…", false)
+        for app in matches[0..std.num.min(matches.len(), 6)] {
+            p.button(app.name, .LaunchApp { id: app.id.clone() })
+        }
+        if matches.is_empty() { p.text("No matching applications") }
+    }
+}
