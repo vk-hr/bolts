@@ -423,6 +423,19 @@ pub fn Panel.brightness_slider<Msg>(mut p: Panel<Msg>, percent: u32) {
     p.sheet.slider("brightness", percent, 100, 5, .Brightness)
 }
 
+/// Drag to seek in seconds, or scroll in five-second steps. Shows read-only
+/// progress if seeking is unavailable and nothing for an unknown duration.
+pub fn Panel.seek_slider<Msg>(mut p: Panel<Msg>, player: Player) {
+    let .Some(length) = player.length else { return }
+    if length == 0 { return }
+    let position = std.num.min(player.position, length)
+    if !player.can_seek || player.id.is_empty() || length > std.u32.MAX.to_u64() {
+        p.progress(position.to_f32() / length.to_f32(), .Muted)
+        return
+    }
+    p.sheet.slider("seek-${player.id}", position.to_u32(), length.to_u32(), 5, .Position { player: player.id.clone() })
+}
+
 /// An editable text field. Bolts remembers its buffer by `id`; read it with [[Panel.field_text]] or
 /// [[Shell.field_text]]. When `password` is true, characters are masked as `•`.
 pub fn Panel.text_field<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, password: bool) {
@@ -762,10 +775,10 @@ priv fn Sheet.popup<Msg>(mut s: Sheet<Msg>, key: str, label: Label, move click: 
     s.join_popup(key, label, move click, move opened, move p.sheet)
 }
 
-priv fn Sheet.slider<Msg>(mut s: Sheet<Msg>, id: str, value: u32, max: u32, step: u32, action: bolts.boundary.SliderAction) {
+priv fn Sheet.slider<Msg>(mut s: Sheet<Msg>, id: str, value: u32, max: u32, step: u32, move action: bolts.boundary.SliderAction) {
     let key = s.named_key(id)
     let clamped = std.num.min(value, max)
-    s.put(key, Label {}, .Slider { value: clamped, max }, .Some(.Slider { value: clamped, max, step, action }))
+    s.put(key, Label {}, .Slider { value: clamped, max }, .Some(.Slider { value: clamped, max, step, action: move action }))
 }
 
 priv fn Sheet.text_field<Msg>(mut s: Sheet<Msg>, id: str, placeholder: str, password: bool, move submit: Option<Action>) {

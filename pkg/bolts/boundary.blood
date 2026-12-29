@@ -332,10 +332,11 @@ fn use_font(host: u64, face: u8, name: str, weight: u8) -> bool needs { Calls } 
 }
 
 /// What a slider emits when its value changes.
-@derive(Eq, Show, Copy)
+@derive(Eq, Show)
 pub enum SliderAction {
     Volume { node: u32 }
     StreamVolume { id: u32 }
+    Position { player: str }
     Brightness
 }
 
@@ -344,6 +345,7 @@ pub fn SliderAction.to_action(a: SliderAction, value: u32) -> bolts.Action {
         .Volume { node } => .SetVolume { node, percent: value }
         .StreamVolume { id } => .SetStreamVolume { id, percent: value }
         .Brightness => .SetBrightness { percent: value }
+        .Position { player } => .SetPosition { player: player.clone(), seconds: value.to_u64() }
     }
 }
 

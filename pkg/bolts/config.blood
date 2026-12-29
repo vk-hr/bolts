@@ -22,8 +22,8 @@ struct Config<My, Msg> {
     nav_surface: Option<str> = .None
     /// Index among keyboard-navigable targets on `nav_surface`.
     nav_index: Option<u64> = .None
-    /// Slider currently being dragged: `(surface_id, target_index)`.
-    dragging: Option<(str, u32)> = .None
+    /// Keep a drag bound to the original surface, target, action and range across redraws.
+    dragging: Option<(str, u32, SliderAction, u32)> = .None
     /// Last value emitted during the current slider drag.
     drag_last: Option<u32> = .None
     /// The surfaces that show, each popup after its parent.
@@ -262,7 +262,7 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
                             match c.drawn[i].targets[t.to_u64()] {
                                 .Popup { id, .. } => under = .Some(id.clone())
                                 .Slider { max, action, .. } if button is .Left => {
-                                    c.dragging = .Some((e.surface.clone(), t))
+                                    c.dragging = .Some((e.surface.clone(), t, action.clone(), max))
                                     if c.canvases[i].slider_value(t, max) is .Some(val) {
                                         c.drag_last = .Some(val)
                                         cmds.run(action.to_action(val))
@@ -278,8 +278,8 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
                         press(mut c.open, e.surface, under)
                     }
                     .Motion { .. } => {
-                        if c.dragging is .Some((sid, t)) && sid == e.surface && t.to_u64() < c.drawn[i].targets.len() {
-                            if c.drawn[i].targets[t.to_u64()] is .Slider { max, action, .. } {
+                        if c.dragging is .Some((sid, t, original, limit)) && sid == e.surface && t.to_u64() < c.drawn[i].targets.len() {
+                            if c.drawn[i].targets[t.to_u64()] is .Slider { max, action, .. } && action == original && max == limit {
                                 if c.canvases[i].slider_value(t, max) is .Some(val) && c.drag_last != .Some(val) {
                                     c.drag_last = .Some(val)
                                     cmds.run(action.to_action(val))
@@ -295,7 +295,7 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
                         if c.canvases[i].under_pointer() is .Some(t) && c.drawn[i].targets[t.to_u64()] is .Slider { value, max, step, action } {
                             let dir: i32 = if dy < 0.0 || (dy == 0.0 && dx > 0.0) { 1 } else if dy > 0.0 || (dy == 0.0 && dx < 0.0) { -1 } else { 0 }
                             if dir != 0 {
-                                let next = if dir > 0 { std.num.min(value + step, max) } else { value.saturating_sub(step) }
+                                let next = if dir > 0 { std.num.min(value.saturating_add(step), max) } else { value.saturating_sub(step) }
                                 cmds.run(action.to_action(next))
                             }
                         }
