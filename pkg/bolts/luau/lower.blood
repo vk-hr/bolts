@@ -180,7 +180,12 @@ priv fn lower_bar_node(mut b: bolts.Bar<u32>, n: LuauNode, state: bolts.State, o
     if has_ev {
         let ev = n.events ?? LuauEvents {}
         let on = build_on(ev, n.kind == "button")
-        let inner = LuauNode { events: .None, ..n.clone() }
+        let inner_events: Option<LuauEvents> = if n.kind == "button" && ev.on_click is .Some(cb) {
+            .Some(LuauEvents { on_click: .Some(cb) })
+        } else {
+            .None
+        }
+        let inner = LuauNode { events: inner_events, ..n.clone() }
         b.on(nid, move on) { mut inner_b =>
             lower_bar_node_plain(mut inner_b, inner, state, out, "$nid.in")
         }
@@ -266,7 +271,12 @@ priv fn lower_panel_node(mut p: bolts.Panel<u32>, n: LuauNode, state: bolts.Stat
     if has_ev {
         let ev = n.events ?? LuauEvents {}
         let on = build_on(ev, n.kind == "button")
-        let inner = LuauNode { events: .None, ..n.clone() }
+        let inner_events: Option<LuauEvents> = if n.kind == "button" && ev.on_click is .Some(cb) {
+            .Some(LuauEvents { on_click: .Some(cb) })
+        } else {
+            .None
+        }
+        let inner = LuauNode { events: inner_events, ..n.clone() }
         p.on(nid, move on) { mut inner_p =>
             lower_panel_node_plain(mut inner_p, inner, state, out, "$nid.in")
         }

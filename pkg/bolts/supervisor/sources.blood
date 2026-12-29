@@ -20,6 +20,18 @@ pub trait Packager {
     fn package(p: Self, files: [SourceFile]) -> Vec<SourceFile> fails { Unusable };
 }
 
+/// Whether `<config>/shell/` holds a Luau entry point (`shell.luau` or `init.luau`).
+pub fn is_luau(config: str) -> bool needs { std.sys.Fs } {
+    let code = std.path.join(config, CODE)
+    (std.sys.Fs.exists(std.path.join(code, "shell.luau")) ?? false)
+        || (std.sys.Fs.exists(std.path.join(code, "init.luau")) ?? false)
+}
+
+/// Whether scanned files from `shell/` include a Luau entry point.
+priv fn has_luau_entry(found: [Found]) -> bool {
+    found.any({ f => f.path == "shell.luau" || f.path == "init.luau" })
+}
+
 /// Reads the user's files.
 priv fn read_sources(found: [Found]) -> Vec<SourceFile> needs { std.sys.Fs } fails { std.sys.IoError } {
     [SourceFile { path: f.path.clone(), bytes: std.sys.Fs.read(f.real)? } for f in found]

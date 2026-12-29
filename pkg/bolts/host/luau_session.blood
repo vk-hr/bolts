@@ -1,0 +1,340 @@
+/// In-process Luau config session and unified [[ConfigRunner]] over Blood `.so` libraries and Luau configs.
+namespace bolts.host
+
+priv struct LuauInbox {
+    reply: Vec<u8> = []
+    frame: bolts.library.Frame
+}
+
+@export("bolts_luau_host_reply")
+pub fn luau_host_reply(ctx: u64, bytes: [u8]) {
+    let _ = std.hot.try_with_box_mut<LuauInbox, ()>(ctx) { mut inbox => inbox.reply = bytes.to_vec() }
+}
+
+@export("bolts_luau_host_frame")
+pub fn luau_host_frame(
+    ctx: u64, quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], runs: [ui.engine.TextRun], text: [u8]
+    strokes: [ui.engine.StrokeInst], icons: [ui.engine.IconRun], images: [ui.engine.ImageInst], clips: [ui.engine.ClipRect]
+) {
+    let _ = std.hot.try_with_box_mut<LuauInbox, ()>(ctx) { mut inbox =>
+        let b = ui.engine.FrameBuffers.empty()
+        b.quads = quads.to_vec()
+        b.tris = tris.to_vec()
+        b.runs = runs.to_vec()
+        b.strokes = strokes.to_vec()
+        b.icons = icons.to_vec()
+        b.images = images.to_vec()
+        b.clips = clips.to_vec()
+        inbox.frame = bolts.library.Frame { buffers: move b, text: text.to_vec() }
+    }
+}
+
+priv struct LuauState {
+    rt: bolts.luau.LuauRuntime
+    err: Option<bolts.luau.Error> = .None
+}
+
+priv struct LuauSized {
+    surface: bolts.boundary.Surface
+    size: bolts.boundary.Input
+}
+
+/// Finds the Luau entry file (`shell.luau` or `init.luau`) inside `dir`.
+pub fn find_luau_entry(dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    for name in ["shell.luau", "init.luau"] {
+        let full = std.path.join(dir, name)
+        if std.sys.Fs.exists(full) ?? false {
+            return .Some((name.clone(), full))
+        }
+    }
+    .None
+}
+
+/// Owns a live sandboxed [[bolts.luau.LuauRuntime]] paired with an in-process `bolts.boundary` session.
+pub struct LuauSession {
+    priv state_box: u64
+    priv handle: u64
+    priv surfaces: Vec<bolts.boundary.Surface> = []
+    priv sizes: Vec<LuauSized> = []
+    pub dir: str
+}
+
+/// Opens a Luau config directory (`shell.luau` or `init.luau`), renders its initial surfaces,
+/// replays any matching remembered surface sizes, and draws every surface once.
+pub fn LuauSession.open(
+    dir: str, fonts: u64, state: bolts.State, prev_sizes: Vec<LuauSized> = []
+) -> (LuauSession, bolts.library.Switched) needs {
+    Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost, std.sys.Fs
+} fails { bolts.luau.Error } {
+    let .Some((entry_name, entry_path)) = find_luau_entry(dir) else {
+        fail bolts.luau.Error { kind: .Io, message: "$dir: no shell.luau or init.luau found" }
+    }
+    let src = std.sys.Fs.read_text(entry_path) catch {
+        std.sys.IoError { kind, path } => fail bolts.luau.Error { kind: .Io, message: "$path: ${kind.message()}" }
+        std.Malformed { .. } => fail bolts.luau.Error { kind: .Io, message: "$entry_path: invalid UTF-8" }
+    }
+    let rt = bolts.luau.LuauRuntime.new(dir)?
+    rt.eval(entry_name, src) catch {
+        e => { rt.close(); fail e }
+    }
+
+    let state_box = std.hot.box_new<LuauState>(LuauState { rt: move rt })
+    let host_fns: [u64; 6] = [
+        Native.luau_reply_ptr().raw()
+        Native.luau_frame_ptr().raw()
+        0
+        0
+        fonts
+        Native.use_font_ptr().raw()
+    ]
+    let ctx = std.hot.box_new<LuauInbox>(LuauInbox { frame: bolts.library.Frame { buffers: ui.engine.FrameBuffers.empty(), text: [] } })
+    let state_json = std.json.encode(state)
+    let handle = bolts.boundary.open<bolts.boundary.Nothing, u32>(
+        host_fns, ctx, [], "[]", state_json, bolts.boundary.Nothing {}
+    ) { move st, move _my, mut shell =>
+        std.hot.with_box_mut<LuauState, ()>(state_box) { mut ls =>
+            if ls.err is .Some(_) { return }
+            ls.rt.render(st, mut shell) catch { e => ls.err = .Some(e.clone()) }
+        }
+    }
+    let inbox = std.hot.box_into_inner<LuauInbox>(ctx)
+    let init_err = std.hot.with_box_mut<LuauState, Option<bolts.luau.Error>>(state_box) { mut ls => ls.err.take() }
+    if init_err is .Some(e) {
+        bolts.boundary.close<bolts.boundary.Nothing, u32>(handle)
+        std.hot.with_box_mut<LuauState, ()>(state_box) { mut ls => ls.rt.close() }
+        std.hot.box_drop<LuauState>(state_box)
+        fail e
+    }
+    let session = LuauSession { state_box, handle, dir: dir.clone() }
+    let reply = session.decode_reply(inbox.reply) catch {
+        e => { session.close(); fail e }
+    }
+
+    let out = bolts.library.Switched {
+        surfaces: []
+        actions: reply.actions.clone()
+        menus: []
+        reset: []
+        from_defaults: false
+    }
+    for s in reply.surfaces.clone() {
+        for old in prev_sizes {
+            if old.surface.id != s.id || !old.surface.place.same_size(s.place) { continue }
+            reply = session.input_at_raw(s.id, old.size, 0) catch {
+                e => { session.close(); fail e }
+            }
+            for a in reply.actions { out.actions.push(a.clone()) }
+        }
+    }
+    out.menus = reply.menus.clone()
+    out.previews = reply.previews.clone()
+    out.has_animations = reply.has_animations
+    out.shortcuts = reply.shortcuts.clone()
+    for s in reply.surfaces {
+        let frame = session.draw_raw(s.id)
+        out.surfaces.push(bolts.library.Drawn { frame, surface: bolts.boundary.Surface { redraw: false, ..s.clone() } })
+    }
+    (move session, move out)
+}
+
+/// Sends a new `bolts.State` to the Luau session and returns the updated [[bolts.boundary.Reply]].
+pub fn LuauSession.set_state(mut s: LuauSession, state: bolts.State) -> bolts.boundary.Reply needs {
+    bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
+} fails { bolts.luau.Error } {
+    if s.handle == 0 { fail bolts.luau.Error { kind: .Runtime, message: "Luau session is closed" } }
+    let state_box = s.state_box
+    let ctx = std.hot.box_new<LuauInbox>(LuauInbox { frame: bolts.library.Frame { buffers: ui.engine.FrameBuffers.empty(), text: [] } })
+    bolts.boundary.set_state<bolts.boundary.Nothing, u32>(s.handle, ctx, std.json.encode(state)) { move st, move _my, mut shell =>
+        std.hot.with_box_mut<LuauState, ()>(state_box) { mut ls =>
+            if ls.err is .Some(_) { return }
+            ls.rt.render(st, mut shell) catch { e => ls.err = .Some(e.clone()) }
+        }
+    }
+    let inbox = std.hot.box_into_inner<LuauInbox>(ctx)
+    if s.take_err() is .Some(e) { fail e }
+    s.decode_reply(inbox.reply)?
+}
+
+/// Sends a pointer, keyboard, resize, or tick event to the Luau session, dispatching any triggered
+/// Luau closures via [[bolts.luau.LuauRuntime.dispatch]] and collecting their returned `bolts.Action`s.
+pub fn LuauSession.input_at(mut s: LuauSession, surface: str, input: bolts.boundary.Input, now_ns: u64) -> bolts.boundary.Reply needs {
+    bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
+} fails { bolts.luau.Error } {
+    s.input_at_raw(surface, input, now_ns)?
+}
+
+priv fn LuauSession.input_at_raw(mut s: LuauSession, surface: str, input: bolts.boundary.Input, now_ns: u64) -> bolts.boundary.Reply needs {
+    bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
+} fails { bolts.luau.Error } {
+    if s.handle == 0 { fail bolts.luau.Error { kind: .Runtime, message: "Luau session is closed" } }
+    if input is .Resize { .. } { s.remember(surface, input) }
+    let state_box = s.state_box
+    let ctx = std.hot.box_new<LuauInbox>(LuauInbox { frame: bolts.library.Frame { buffers: ui.engine.FrameBuffers.empty(), text: [] } })
+    let bytes = std.json.encode(bolts.boundary.SurfaceInput { surface: surface.clone(), input: input.clone(), now_ns })
+    bolts.boundary.input<bolts.boundary.Nothing, u32>(
+        s.handle, ctx, bytes
+        { move st, move _my, mut shell =>
+            std.hot.with_box_mut<LuauState, ()>(state_box) { mut ls =>
+                if ls.err is .Some(_) { return }
+                ls.rt.render(st, mut shell) catch { e => ls.err = .Some(e.clone()) }
+            }
+        }
+        { mut _my, move cb_id, mut cmds =>
+            std.hot.with_box_mut<LuauState, ()>(state_box) { mut ls =>
+                if ls.err is .Some(_) { return }
+                let acts = ls.rt.dispatch(cb_id, "") catch { e => { ls.err = .Some(e.clone()); return } }
+                for a in acts { cmds.run(a.clone()) }
+            }
+        }
+        { mut _my, move _ev, mut _cmds => () }
+    )
+    let inbox = std.hot.box_into_inner<LuauInbox>(ctx)
+    if s.take_err() is .Some(e) { fail e }
+    s.decode_reply(inbox.reply)?
+}
+
+/// Advances opt-in animations and tooltip timers to `now_ns`.
+pub fn LuauSession.tick(mut s: LuauSession, surface: str, now_ns: u64) -> bolts.boundary.Reply needs {
+    bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
+} fails { bolts.luau.Error } {
+    s.input_at_raw(surface, .Tick { now_ns }, now_ns)?
+}
+
+/// Draws a surface and returns its encoded frame buffers and text.
+pub fn LuauSession.draw(mut s: LuauSession, surface: str) -> bolts.library.Frame needs {
+    bolts.boundary.Calls, ui.WindowHost
+} fails { bolts.luau.Error } {
+    if s.handle == 0 { fail bolts.luau.Error { kind: .Runtime, message: "Luau session is closed" } }
+    s.draw_raw(surface)
+}
+
+priv fn LuauSession.draw_raw(mut s: LuauSession, surface: str) -> bolts.library.Frame needs {
+    bolts.boundary.Calls, ui.WindowHost
+} {
+    let ctx = std.hot.box_new<LuauInbox>(LuauInbox { frame: bolts.library.Frame { buffers: ui.engine.FrameBuffers.empty(), text: [] } })
+    bolts.boundary.draw<bolts.boundary.Nothing, u32>(s.handle, ctx, surface)
+    let inbox = std.hot.box_into_inner<LuauInbox>(ctx)
+    move inbox.frame
+}
+
+/// Releases the `bolts.boundary` handle and the underlying Luau VM. Safe to call multiple times.
+pub fn LuauSession.close(mut s: LuauSession) needs { bolts.luau.Native } {
+    if s.handle != 0 {
+        bolts.boundary.close<bolts.boundary.Nothing, u32>(s.handle)
+        s.handle = 0
+    }
+    if s.state_box != 0 {
+        std.hot.with_box_mut<LuauState, ()>(s.state_box) { mut ls => ls.rt.close() }
+        std.hot.box_drop<LuauState>(s.state_box)
+        s.state_box = 0
+    }
+}
+
+priv fn LuauSession.take_err(s: LuauSession) -> Option<bolts.luau.Error> {
+    if s.state_box == 0 { return .None }
+    std.hot.with_box_mut<LuauState, Option<bolts.luau.Error>>(s.state_box) { mut ls => ls.err.take() }
+}
+
+priv fn LuauSession.decode_reply(mut s: LuauSession, bytes: [u8]) -> bolts.boundary.Reply fails { bolts.luau.Error } {
+    let r = std.json.decode_bytes<bolts.boundary.Reply>(bytes) catch {
+        std.json.Bad { .. } => fail bolts.luau.Error { kind: .Schema, message: "invalid reply from Luau session" }
+    }
+    s.surfaces = r.surfaces.clone()
+    s.sizes = [sz.clone() for sz in s.sizes if s.surfaces.any({ o => o.id == sz.surface.id })]
+    r
+}
+
+priv fn LuauSession.remember(mut s: LuauSession, id: str, size: bolts.boundary.Input) {
+    s.sizes = [sz.clone() for sz in s.sizes if sz.surface.id != id]
+    for surf in s.surfaces {
+        if surf.id == id { s.sizes.push(LuauSized { surface: surf.clone(), size: size.clone() }) }
+    }
+}
+
+/// Active desktop config backend: either a compiled Blood `.so` library or an in-process Luau session.
+pub enum ConfigRunner {
+    Blood(bolts.library.Library)
+    Luau(LuauSession)
+}
+
+pub fn ConfigRunner.none() -> ConfigRunner { .Blood(bolts.library.Library.none()) }
+
+pub fn ConfigRunner.set_state(mut r: ConfigRunner, state: bolts.State) -> bolts.boundary.Reply needs {
+    bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
+} fails { bolts.library.Error } {
+    let cur = std.mem.replace(mut r, ConfigRunner.none())
+    match cur {
+        .Blood(lib) => {
+            let res: Result<bolts.boundary.Reply, bolts.library.Error> = try { .Ok(lib.set_state(state)?) } catch { e => .Err(e) }
+            r = .Blood(move lib)
+            match res { .Ok(reply) => reply, .Err(e) => fail e }
+        }
+        .Luau(sess) => {
+            let res: Result<bolts.boundary.Reply, bolts.luau.Error> = try { .Ok(sess.set_state(state)?) } catch { e => .Err(e) }
+            r = .Luau(move sess)
+            match res { .Ok(reply) => reply, .Err(e) => fail .Crashed { message: e.message } }
+        }
+    }
+}
+
+pub fn ConfigRunner.input_at(mut r: ConfigRunner, surface: str, input: bolts.boundary.Input, now_ns: u64) -> bolts.boundary.Reply needs {
+    bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
+} fails { bolts.library.Error } {
+    let cur = std.mem.replace(mut r, ConfigRunner.none())
+    match cur {
+        .Blood(lib) => {
+            let res: Result<bolts.boundary.Reply, bolts.library.Error> = try { .Ok(lib.input_at(surface, input, now_ns)?) } catch { e => .Err(e) }
+            r = .Blood(move lib)
+            match res { .Ok(reply) => reply, .Err(e) => fail e }
+        }
+        .Luau(sess) => {
+            let res: Result<bolts.boundary.Reply, bolts.luau.Error> = try { .Ok(sess.input_at(surface, input, now_ns)?) } catch { e => .Err(e) }
+            r = .Luau(move sess)
+            match res { .Ok(reply) => reply, .Err(e) => fail .Crashed { message: e.message } }
+        }
+    }
+}
+
+pub fn ConfigRunner.tick(mut r: ConfigRunner, surface: str, now_ns: u64) -> bolts.boundary.Reply needs {
+    bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
+} fails { bolts.library.Error } {
+    let cur = std.mem.replace(mut r, ConfigRunner.none())
+    match cur {
+        .Blood(lib) => {
+            let res: Result<bolts.boundary.Reply, bolts.library.Error> = try { .Ok(lib.tick(surface, now_ns)?) } catch { e => .Err(e) }
+            r = .Blood(move lib)
+            match res { .Ok(reply) => reply, .Err(e) => fail e }
+        }
+        .Luau(sess) => {
+            let res: Result<bolts.boundary.Reply, bolts.luau.Error> = try { .Ok(sess.tick(surface, now_ns)?) } catch { e => .Err(e) }
+            r = .Luau(move sess)
+            match res { .Ok(reply) => reply, .Err(e) => fail .Crashed { message: e.message } }
+        }
+    }
+}
+
+pub fn ConfigRunner.draw(mut r: ConfigRunner, surface: str) -> bolts.library.Frame needs {
+    bolts.library.Native, bolts.boundary.Calls, ui.WindowHost
+} fails { bolts.library.Error } {
+    let cur = std.mem.replace(mut r, ConfigRunner.none())
+    match cur {
+        .Blood(lib) => {
+            let res: Result<bolts.library.Frame, bolts.library.Error> = try { .Ok(lib.draw(surface)?) } catch { e => .Err(e) }
+            r = .Blood(move lib)
+            match res { .Ok(frame) => frame, .Err(e) => fail e }
+        }
+        .Luau(sess) => {
+            let res: Result<bolts.library.Frame, bolts.luau.Error> = try { .Ok(sess.draw(surface)?) } catch { e => .Err(e) }
+            r = .Luau(move sess)
+            match res { .Ok(frame) => frame, .Err(e) => fail .Crashed { message: e.message } }
+        }
+    }
+}
+
+pub fn ConfigRunner.close(mut r: ConfigRunner) needs { bolts.library.Native, bolts.luau.Native } {
+    let prev = std.mem.replace(mut r, ConfigRunner.none())
+    match prev {
+        .Blood(lib) => lib.close()
+        .Luau(sess) => sess.close()
+    }
+}

@@ -268,3 +268,37 @@ test "Blood builds the config's library" {
         assert std.text.from_utf8_lossy(library.view_of()[1..4]) == "ELF"
     }
 }
+
+test "Luau config emits LoadLuau on startup and nested .luau edits without invoking any build command" {
+    provide { std.sys.Host, std.sys.ProcSys, bolts.supervisor.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts-luau-sup-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        std.sys.Fs.make_dir_all("$dir/config/shell/sub")?
+        std.sys.write_text("$dir/config/shell/shell.luau", "return {}\n")?
+        std.sys.write_text("$dir/config/shell/sub/widgets.luau", "return {}\n")?
+        std.sys.write_text("$dir/config/settings.toml", "quiet\n")?
+        std.sys.write_text("$dir/log", "")?
+
+        assert bolts.supervisor.is_luau("$dir/config")
+
+        let p = Place { dir: dir.clone(), seen: 0, compiler: "echo COMPILER_RAN >> \"$0\"; exit 1", shell: script("shell")? }
+        let s = bolts.supervisor.Supervisor.open(p.options(), Extra {})?
+        defer s.close()
+
+        p.expect(mut s, "start")?
+        p.expect(mut s, "luau 1 $dir/config/shell")?
+
+        // Edit top-level .luau file -> triggers LoadLuau build 2.
+        std.sys.write_text("$dir/config/shell/shell.luau", "-- v2\nreturn {}\n")?
+        p.expect(mut s, "luau 2 $dir/config/shell")?
+
+        // Edit nested .luau file -> triggers LoadLuau build 3.
+        std.sys.write_text("$dir/config/shell/sub/widgets.luau", "-- v3\nreturn {}\n")?
+        p.expect(mut s, "luau 3 $dir/config/shell")?
+
+        // Build command was never invoked and no .so was written to cache.
+        assert !p.log()?.contains("COMPILER_RAN")
+        assert p.libraries()?.is_empty()
+    }
+}

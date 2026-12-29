@@ -12,6 +12,9 @@ pub enum ToShell {
     /// Switch to this library. Answered with `Failed`, or with `Loaded` and later `Ready`. The next
     /// one is sent after `Failed` or `Ready`.
     Load { build: u64, library: str }
+    /// Switch to a Luau config folder (`shell.luau` or `init.luau`). Answered with `Failed`, or
+    /// with `Loaded` and `Ready`.
+    LoadLuau { build: u64, dir: str }
     /// The config doesn't compile. `output` is what the compiler said.
     BuildFailed { output: str }
     /// The shell before this one ended. `reason` says how, with the last it wrote to stderr.

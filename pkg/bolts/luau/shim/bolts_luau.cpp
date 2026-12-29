@@ -186,6 +186,14 @@ int bolts_require(lua_State* L) {
         luaL_errorL(L, "%s", err.c_str());
     }
 
+    if (clean_rel == "bolts" || clean_rel == "bolts.luau") {
+        lua_getglobal(L, "bolts");
+        if (lua_istable(L, -1)) {
+            return 1;
+        }
+        lua_pop(L, 1);
+    }
+
     std::string canonical;
     std::string display_rel;
     if (!resolve_module_file(host->root_dir, clean_rel, canonical, display_rel, err)) {

@@ -21,6 +21,9 @@ pub extern service Native {
     priv fn free(at: u64) = "free"
     priv fn read_bytes(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
     priv fn write_bytes(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
+    @c_symbol("bolts_luau_host_reply") priv fn luau_reply_ptr() -> std.ffi.Ptr<u8>
+    @c_symbol("bolts_luau_host_frame") priv fn luau_frame_ptr() -> std.ffi.Ptr<u8>
+    @c_symbol("bolts_use_font") priv fn use_font_ptr() -> std.ffi.Ptr<u8>
 }
 
 /// Overwrites `buf` with zeroes using `explicit_bzero` so sensitive bytes do not linger in memory.

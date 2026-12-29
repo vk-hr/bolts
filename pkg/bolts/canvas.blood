@@ -340,8 +340,11 @@ priv fn up(size: f32) -> u32 { std.num.max(std.f32.ceil(size - 0.01).to_u32(), 1
 
 /// How `ui` measures text for this surface.
 priv fn Canvas.text(c: Canvas, host: u64) -> ui.engine.HostText {
-    std.hot.with_box_mut<Host, ()>(host) { mut h => h.fonts = c.fonts ?? h.first_fonts }
-    ui.engine.HostText { handle: host, fontset_rev: c.fonts_changed }
+    let handle = std.hot.with_box_mut<Host, u64>(host) { mut h =>
+        h.fonts = c.fonts ?? h.first_fonts
+        if h.measure == 0 { h.fonts } else { host }
+    }
+    ui.engine.HostText { handle, fontset_rev: c.fonts_changed }
 }
 
 priv fn Canvas.set_size(mut c: Canvas, width: f32, height: f32) {
@@ -366,7 +369,7 @@ fn Canvas.update(mut c: Canvas, host: u64) needs { ui.WindowHost } {
     if !c.scene.wants_frame_now() { return }
     c.changed = true
     let text = c.text(host)
-    let cut = c.current(if c.look.way is .Sheet { c.look.items.clone() } else { cut_titles(c.look, host, c.width) })
+    let cut = c.current(if c.look.way is .Sheet { c.look.items.clone() } else { cut_titles(c.look, text.handle, c.width) })
     let _ = c.scene.step_host_text_with(cut, mut c.encoder, text, lay_out)
 }
 

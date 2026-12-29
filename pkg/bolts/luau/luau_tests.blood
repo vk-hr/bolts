@@ -433,3 +433,49 @@ end)
     assert out2.stderr.is_empty()
     }
 }
+
+test "require('./bolts') shares host prelude runtime state when bolts.luau exists on disk" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-luau-prelude-req-")?
+        defer { let _ = try dir.close() }
+
+        std.sys.write_text(std.path.join(dir.path(), "bolts.luau"), BOLTS_LUAU_PRELUDE)?
+        let rt = LuauRuntime.new(dir.path())?
+        defer rt.close()
+
+        rt.eval("shell.luau", """
+--!strict
+local bolts = require("./bolts")
+local n = 0
+bolts.run(function(_state: bolts.State): { bolts.Surface }
+	return {
+		bolts.surface({
+			id = "bar",
+			place = "bar",
+			edge = "top",
+			height = 30,
+			body = bolts.row({
+				children = {
+					bolts.button("N=" .. tostring(n), {
+						on_click = function(_arg: string): bolts.ActionResult
+							n += 1
+							return bolts.action.toggle_dnd()
+						end,
+					}),
+				},
+			}),
+		}),
+	}
+end)
+""")?
+
+        let s1 = rt.eval_surfaces(sample_state())?
+        assert s1.len() == 1
+        assert s1[0].body.children[0].text == .Some("N=0")
+        let .Some(ev) = s1[0].body.children[0].events else { assert false; return }
+        let .Some(cb) = ev.on_click else { assert false; return }
+        assert rt.dispatch(cb, "")? == [bolts.Action.ToggleDnd]
+        let s2 = rt.eval_surfaces(sample_state())?
+        assert s2[0].body.children[0].text == .Some("N=1")
+    }
+}

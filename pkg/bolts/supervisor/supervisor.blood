@@ -48,6 +48,8 @@ pub linear struct Supervisor<P: Packager> {
     priv shell: Option<RunningShell>
     /// What happened because of commands, and hasn't been handled yet.
     priv events: std.VecDeque<Event>
+    /// Build numbers that load a Luau config directory directly without compiling.
+    priv luau_builds: Set<u64>
 }
 
 /// Runs until SIGINT, SIGTERM or SIGHUP. It fails if even an empty shell keeps crashing.
@@ -82,9 +84,9 @@ pub fn Supervisor.open<P: Packager>(move options: Options, move packager: P) -> 
     std.sys.Fs.make_dir_all(cache)?
     let watcher = Watcher.open(options.config)?
     let lock = lock_cache(cache) catch { e => { watcher.close(); fail e } }
-    let good = read_good(cache, options.config)
+    let good: Option<u64> = if is_luau(options.config) { .None } else { read_good(cache, options.config) }
     let (rules, commands) = Rules.start(std.sys.Clock.now(), options.timing, good, good ?? 0)
-    let s = Supervisor { options, packager, rules, lock, watcher, build: .None, shell: .None, events: std.VecDeque.new() }
+    let s = Supervisor { options, packager, rules, lock, watcher, build: .None, shell: .None, events: std.VecDeque.new(), luau_builds: Set.new() }
     try {
         delete_builds(cache) { n => Option.Some(n) != good }?
         s.carry_out(commands)?
@@ -147,6 +149,7 @@ pub fn Supervisor.step<P: Packager>(mut s: Supervisor<P>, other: i32, timeout_ms
 
 /// How long to wait, in milliseconds: until the rules need the time, but not longer than `most`.
 priv fn Supervisor.patience<P: Packager>(s: Supervisor<P>, most: i32) -> i32 needs { std.sys.Clock } {
+    if !s.events.is_empty() { return 0 }
     let .Some(at) = s.rules.wake_at() else { return most }
     let now = std.sys.Clock.now()
     // Rounded up, so that it is time when we wake.
@@ -247,10 +250,21 @@ priv fn Supervisor.carry_out<P: Packager>(mut s: Supervisor<P>, commands: Vec<Co
     for c in commands {
         match c {
             .Build { build } => {
-                std.sys.Stdio.eprintln("bolts: building $build")
-                try { s.build = .Some(launch_build(s.options, s.packager, mut s.watcher, build)?) } catch {
-                    Unusable { message } => s.events.push_back(.BuildFailed { build, output: message })
-                    std.sys.IoError { kind, path } => s.events.push_back(.BuildFailed { build, output: "$path: ${kind.message()}" })
+                let scanned: Result<Vec<Found>, std.sys.IoError> = try { .Ok(s.watcher.scan()?) } catch { e => .Err(e) }
+                match scanned {
+                    .Err(std.sys.IoError { kind, path }) => s.events.push_back(.BuildFailed { build, output: "$path: ${kind.message()}" })
+                    .Ok(found) => {
+                        if has_luau_entry(found) {
+                            let _ = s.luau_builds.insert(build)
+                            s.events.push_back(.Built { build })
+                        } else {
+                            std.sys.Stdio.eprintln("bolts: building $build")
+                            try { s.build = .Some(launch_build_from(s.options, s.packager, found, build)?) } catch {
+                                Unusable { message } => s.events.push_back(.BuildFailed { build, output: message })
+                                std.sys.IoError { kind, path } => s.events.push_back(.BuildFailed { build, output: "$path: ${kind.message()}" })
+                            }
+                        }
+                    }
                 }
             }
             .StopBuild => if std.mem.replace(mut s.build, .None) is .Some(b) {
@@ -264,7 +278,13 @@ priv fn Supervisor.carry_out<P: Packager>(mut s: Supervisor<P>, commands: Vec<Co
                 sh.hung = true
                 s.shell = .Some(move sh)
             }
-            .Load { build } => s.tell(.Load { build, library: library(cache, build) })
+            .Load { build } => {
+                if s.luau_builds.contains(build) {
+                    s.tell(.LoadLuau { build, dir: std.path.join(s.options.config, CODE) })
+                } else {
+                    s.tell(.Load { build, library: library(cache, build) })
+                }
+            }
             .Tell { message } => {
                 match message {
                     .BuildFailed { output } => std.sys.Stdio.eprintln("bolts: the build failed\n$output")
@@ -273,17 +293,28 @@ priv fn Supervisor.carry_out<P: Packager>(mut s: Supervisor<P>, commands: Vec<Co
                 }
                 s.tell(message)
             }
-            .MarkGood { build } => { write_good(cache, s.options.config, build)?; delete_builds(cache) { n => n < build }? }
+            .MarkGood { build } => {
+                if !s.luau_builds.contains(build) {
+                    write_good(cache, s.options.config, build)?
+                    delete_builds(cache) { n => n < build }?
+                }
+            }
             .MarkBad { build } => {
                 std.sys.Stdio.eprintln("bolts: build $build is bad")
-                delete_builds(cache) { n => n == build }?
+                if !s.luau_builds.remove(build) {
+                    delete_builds(cache) { n => n == build }?
+                }
             }
         }
     }
 }
 
 priv fn launch_build<P: Packager>(options: Options, packager: P, mut watcher: Watcher, number: u64) -> RunningBuild needs { Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys } fails { std.sys.IoError, Unusable } {
-    let files = packager.package(read_sources(watcher.scan()?)?)?
+    launch_build_from(options, packager, watcher.scan()?, number)?
+}
+
+priv fn launch_build_from<P: Packager>(options: Options, packager: P, found: [Found], number: u64) -> RunningBuild needs { Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys } fails { std.sys.IoError, Unusable } {
+    let files = packager.package(read_sources(found)?)?
     let dir = std.path.join(options.cache, "build")
     write_sources(dir, files)?
     let command = options.build.clone()

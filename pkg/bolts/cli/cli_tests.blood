@@ -16,6 +16,13 @@ test "arguments" {
     // These have nothing to do with a shell.
     assert parse(["lock", "--name", "a"]) == .None
     assert parse(["init", "--name", "a"]) == .None
+    assert parse(["init"]) == .Some(Args { command: "init" })
+    assert parse(["init", "--luau"]) == .Some(Args { command: "init", luau: true })
+    assert parse(["init", "--luau", "--config", "x"]) == .Some(Args { command: "init", config: .Some("x"), luau: true })
+    assert parse(["init", "--config", "x", "--luau"]) == .Some(Args { command: "init", config: .Some("x"), luau: true })
+    assert parse(["init", "--luau", "--luau"]) == .None
+    assert parse(["run", "--luau"]) == .None
+    assert parse(["check", "--luau"]) == .None
     assert parse(["lock"]) == .Some(Args { command: "lock" })
     assert parse(["lock", "--config", "x"]) == .Some(Args { command: "lock", config: .Some("x") })
     assert parse(["lock", "--ready-fd", "4"]) == .Some(Args { command: "lock", ready_fd: .Some(4) })
@@ -99,4 +106,44 @@ test "every setting in the example is one" {
     let r = bolts.settings.read(std.bytes.of_str(std.text.join(lines, "\n")), bolts.settings.Theme.default(), bolts.settings.Services {})
     assert r.problems == []
     assert r.services.audio_peaks && r.greeter.default_user == .Some("ada") && r.lock.images == [("logo", "logo.png")] && r.lock.avatar == .Some("me.png")
+}
+
+test "bolts check validates examples/luau-shell and reports file:line on broken Luau configs" {
+    provide { std.sys.Host, bolts.luau.Native } {
+        assert check_luau_dir("examples/luau-shell") is .None
+
+        let dir = std.r#test.TempDir.with_prefix("bolts-cli-luau-bad-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), "local a = 1\nlocal b = )\n")?
+        let syn_err = check_luau_dir(dir.path())
+        assert syn_err is .Some(msg) && msg.contains("shell.luau:2")
+
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), "local x: any = nil\nlocal y = x.nope\n")?
+        let rt_err = check_luau_dir(dir.path())
+        assert rt_err is .Some(msg) && msg.contains("shell.luau:2") && msg.contains("nope")
+    }
+}
+
+test "bolts init --luau writes a strict starter that passes bolts check and luau-analyze" {
+    provide { std.sys.Host, bolts.luau.Native } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-cli-luau-init-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        init_luau_dir(dir.path())?
+        assert std.sys.Fs.exists(std.path.join(dir.path(), "settings.toml"))?
+        let shell_dir = std.path.join(dir.path(), "shell")
+        let prelude_path = std.path.join(shell_dir, "bolts.luau")
+        let entry_path = std.path.join(shell_dir, "shell.luau")
+        assert std.sys.Fs.exists(prelude_path)?
+        assert std.sys.Fs.exists(entry_path)?
+        assert bolts.supervisor.is_luau(dir.path())
+        assert check_luau_dir(shell_dir) is .None
+
+        let out = std.sys.Process.run(std.sys.Command {
+            args: ["--mode=strict", prelude_path, entry_path]
+            ..std.sys.command("luau-analyze")
+        })?
+        assert out.stderr.is_empty()
+    }
 }

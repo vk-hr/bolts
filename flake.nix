@@ -138,7 +138,7 @@
         postInstall = ''
           mkdir -p "$out/share/bolts/examples"
           cp -r pkg vendor "$out/share/bolts/"
-          cp -r examples/shell "$out/share/bolts/examples/"
+          cp -r examples/shell examples/luau-shell "$out/share/bolts/examples/"
           ln -s ${blood}/bin/blood "$out/share/bolts/blood"
         '';
         meta.mainProgram = "bolts";

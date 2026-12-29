@@ -17,6 +17,12 @@ while read -r line; do
       echo "{\"Loaded\":{\"build\":$build}}" >&0
       echo "{\"Ready\":{\"build\":$build}}" >&0
       log "drew $what" ;;
+    '{"LoadLuau"'*)
+      build=${line#*:*:}; build=${build%%,*}
+      dir=${line#*'"dir":"'}; dir=${dir%%'"'*}
+      echo "{\"Loaded\":{\"build\":$build}}" >&0
+      echo "{\"Ready\":{\"build\":$build}}" >&0
+      log "luau $build $dir" ;;
     '"SettingsChanged"')
       read -r what < "$1/settings.toml"
       if [ "$what" = crash ]; then echo 'trap: later' >&2; exit 101; fi ;;

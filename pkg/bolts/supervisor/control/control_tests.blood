@@ -16,6 +16,7 @@ fn read_all(text: [u8], size: u64) -> Vec<Result<bolts.control.ToShell, bolts.co
 test "every message to the shell survives, however the bytes are cut" {
     let messages: Vec<bolts.control.ToShell> = [
         .Load { build: 7, library: "/cache/shell-7.so" }
+        .LoadLuau { build: 8, dir: "/config/shell" }
         .BuildFailed { output: "shell.blood:3: \"no\"\n\u{1b}[31mæ\n" }
         .Crashed { reason: "exit code 101" }
         .SettingsChanged
@@ -39,6 +40,7 @@ test "every message from the shell survives" {
 
 test "the lines are the documented JSON" {
     assert bolts.control.ToShell.Load { build: 7, library: "/a.so" }.encode() == "{\"Load\":{\"build\":7,\"library\":\"/a.so\"}}\n"
+    assert bolts.control.ToShell.LoadLuau { build: 8, dir: "/cfg/shell" }.encode() == "{\"LoadLuau\":{\"build\":8,\"dir\":\"/cfg/shell\"}}\n"
     assert bolts.control.ToShell.SettingsChanged.encode() == "\"SettingsChanged\"\n"
 }
 

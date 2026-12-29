@@ -474,7 +474,7 @@ test "PreviewScheduler has zero slot or session leaks across 10 reloads and cras
 test "Host.take tracks has_animations and wanted_previews from Reply" {
     provide { std.sys.Host } {
         let h = Host {
-            config: "", library: bolts.library.Library.none(), actions: std.VecDeque.new(), io_cmds: std.VecDeque.new()
+            config: "", runner: ConfigRunner.none(), actions: std.VecDeque.new(), io_cmds: std.VecDeque.new()
             wm: WmLink.from_backend(.Wayland), services: Services.new(), io: IoRuntime.new(), inbox: bolts.control.Reader.new()
             state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
         }
@@ -490,7 +490,7 @@ test "Host.take tracks has_animations and wanted_previews from Reply" {
 test "what is wrong with a config's widgets shows once, and a click takes it away" {
     provide { std.sys.Host } {
         let h = Host {
-            config: "", library: bolts.library.Library.none(), actions: std.VecDeque.new(), io_cmds: std.VecDeque.new()
+            config: "", runner: ConfigRunner.none(), actions: std.VecDeque.new(), io_cmds: std.VecDeque.new()
             wm: WmLink.from_backend(.Wayland), services: Services.new(), io: IoRuntime.new(), inbox: bolts.control.Reader.new()
             state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
         }

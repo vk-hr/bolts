@@ -329,6 +329,7 @@ pub fn metrics(host: u64, size: f32, face: u64, mut out: [f32]) -> u64 needs { C
 /// Measures texts of this `face` with a font from now on. Returns whether there is such a font.
 fn use_font(host: u64, face: u8, name: str, weight: u8) -> bool needs { Calls } {
     let h = std.hot.with_box<Host, Host>(host, |h| h)
+    if h.use_font == 0 { return false }
     Calls.use_font(h.use_font, h.first_fonts, face.to_u32(), name, weight.to_u32()) != 0
 }
 

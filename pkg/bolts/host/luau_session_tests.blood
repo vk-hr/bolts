@@ -1,0 +1,181 @@
+/// Unit tests for [[LuauSession]] and [[ConfigRunner]]: rendering, frame drawing,
+/// pointer click/scroll closure dispatch + state mutation, and broken-reload recovery.
+namespace bolts.host
+
+priv fn luau_test_state() -> bolts.State {
+    bolts.State {
+        outputs: [bolts.Output { name: "eDP-1", width: 1920, height: 1080 }]
+        workspaces: [
+            bolts.Workspace { id: 1, index: 1, name: .Some("1"), output: .Some("eDP-1"), active: true, focused: true }
+        ]
+        window: .Some(bolts.Window { title: "Editor", app: "hx" })
+        audio: bolts.Audio {
+            sink: .Some(bolts.AudioNode { id: 1, name: "sink", description: "Speakers", volume: 50, muted: false, default: true })
+        }
+        clock: bolts.Clock { unix: 1_700_000_000, offset: 0 }
+        theme: bolts.settings.Theme.default()
+    }
+}
+
+priv fn frame_text_strings(f: bolts.library.Frame) -> Vec<str> {
+    [std.text.from_utf8_lossy(f.text[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]) for r in f.buffers.runs]
+}
+
+test "LuauSession opens, draws frames, dispatches click and scroll closures, and mutates state" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-host-luau-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        std.sys.write_text(std.path.join(dir.path(), "bolts.luau"), bolts.luau.BOLTS_LUAU_PRELUDE)?
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+--!strict
+local bolts = require("./bolts")
+
+local clicks = 0
+
+bolts.run(function(_state: bolts.State): { bolts.Surface }
+	return {
+		bolts.surface({
+			id = "bar",
+			place = "bar",
+			edge = "top",
+			height = 36,
+			body = bolts.row({
+				id = "root",
+				children = {
+					bolts.button("Clicks: " .. tostring(clicks), {
+						id = "btn",
+						events = {
+							on_scroll = function(dir: string): bolts.ActionResult
+								return bolts.action.step_volume(if dir == "up" then 5 else -5)
+							end,
+						},
+						on_click = function(_arg: string): bolts.ActionResult
+							clicks += 1
+							return bolts.action.toggle_mute()
+						end,
+					}),
+				},
+			}),
+		}),
+	}
+end)
+""")?
+
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let state = luau_test_state()
+
+        let (session, switched) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), state)?
+        let runner = ConfigRunner.Luau(move session)
+        defer runner.close()
+
+        assert switched.surfaces.len() == 1
+        let bar_id = switched.surfaces[0].surface.id.clone()
+        assert frame_text_strings(switched.surfaces[0].frame).any({ s => s == "Clicks: 0" })
+
+        // Resize the bar to 400x36 and find the button's drawn text run coordinates.
+        let _ = runner.input_at(bar_id, .Resize { width: 400, height: 36, fonts: fonts.handle(bolts.gfx.Scale {}) }, 1_000)?
+        let before_frame = runner.draw(bar_id)?
+        assert !before_frame.buffers.runs.is_empty()
+        let r = before_frame.buffers.runs[0].rect.to_array()
+        let cx = r[0] + r[2] * 0.5
+        let cy = r[1] + r[3] * 0.5
+
+        // Move pointer onto the button, click (press + release), verify ToggleMute action and mutated state.
+        let _ = runner.input_at(bar_id, .Enter { x: cx, y: cy }, 2_000)?
+        let _ = runner.input_at(bar_id, .Press { button: .Left }, 3_000)?
+        let click_reply = runner.input_at(bar_id, .Release { button: .Left }, 4_000)?
+        assert click_reply.actions == [bolts.Action.ToggleMute { node: 0 }]
+
+        let after_frame = runner.draw(bar_id)?
+        assert frame_text_strings(after_frame).any({ s => s == "Clicks: 1" })
+
+        // Scroll up on the button -> dispatches on_scroll("up") -> StepVolume { delta: 5 }.
+        let scroll_reply = runner.input_at(bar_id, .Scroll { dx: 0.0, dy: -1.0 }, 5_000)?
+        assert scroll_reply.actions == [bolts.Action.StepVolume { delta: 5 }]
+    }
+    }
+}
+
+test "LuauSession broken reload reports file:line via problems while keeping previous session alive" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-host-luau-reload-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        std.sys.write_text(std.path.join(dir.path(), "bolts.luau"), bolts.luau.BOLTS_LUAU_PRELUDE)?
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+--!strict
+local bolts = require("./bolts")
+bolts.run(function(_state: bolts.State): { bolts.Surface }
+	return {
+		bolts.surface({
+			id = "bar",
+			place = "bar",
+			edge = "top",
+			height = 32,
+			body = bolts.row({ children = { bolts.text("Good V1") } }),
+		}),
+	}
+end)
+""")?
+
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let state = luau_test_state()
+
+        let (session, switched) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), state)?
+        let h = Host {
+            config: dir.path(), runner: .Luau(move session), alive: true, actions: std.VecDeque.new(), io_cmds: std.VecDeque.new()
+            wm: WmLink.from_backend(.Wayland), services: Services.new(), io: IoRuntime.new(), inbox: bolts.control.Reader.new()
+            state: state.clone()
+        }
+        defer h.runner.close()
+        let bar_id = switched.surfaces[0].surface.id.clone()
+        assert frame_text_strings(switched.surfaces[0].frame).any({ s => s == "Good V1" })
+
+        // Break shell.luau on line 4 with a syntax error, attempt reload.
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), "local a = 1\nlocal b = 2\nlocal c = 3\nlocal broken = )\n")?
+        let failed_reload = try {
+            let (bad_sess, _) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), state)?
+            bad_sess.close()
+            ""
+        } catch {
+            e => {
+                h.report(first_lines("The new Luau config can't be used. The last one that worked stays.", e.message))
+                e.message.clone()
+            }
+        }
+        assert failed_reload.contains("shell.luau:4")
+        assert h.problems.lines().any({ l => l.contains("shell.luau:4") })
+
+        // Previous working LuauSession is still alive and renders "Good V1".
+        assert h.alive
+        let reply = h.runner.set_state(state)?
+        assert reply.surfaces.len() == 1
+        let still_good = h.runner.draw(bar_id)?
+        assert frame_text_strings(still_good).any({ s => s == "Good V1" })
+    }
+    }
+}
+
+test "examples/luau-shell loads and toggles quick-panel via LuauSession" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let state = luau_test_state()
+
+        let (session, switched) = LuauSession.open("examples/luau-shell", fonts.handle(bolts.gfx.Scale {}), state)?
+        let runner = ConfigRunner.Luau(move session)
+        defer runner.close()
+
+        assert switched.surfaces.len() == 1
+        let texts = frame_text_strings(switched.surfaces[0].frame)
+        assert texts.any({ s => s == "Panel" })
+        assert texts.any({ s => s == "Vol 50%" })
+    }
+    }
+}
