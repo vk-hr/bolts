@@ -4,6 +4,9 @@ namespace pwmeter
 /// Maximum number of concurrent peak-meter monitor streams per [[Meter]].
 pub const MAX_STREAMS: u64 = 8
 
+/// Number of logarithmically spaced frequency bands reported by [[Meter.read_spectrum]].
+pub const SPECTRUM_BANDS: u64 = 16
+
 /// Why opening a PipeWire peak meter failed.
 @derive(Eq, Show, Copy)
 pub enum Error {
@@ -31,6 +34,31 @@ pub extern service Native {
         @ptr mut out_peaks: [f32]
         max_n: i32
     ) -> i32 = "bolts_pwmeter_read"
+    priv fn bolts_pwmeter_watch_spectrum(ctx: u64, node_id: u32, is_sink: i32, keep_awake: i32) -> i32 = "bolts_pwmeter_watch_spectrum"
+    priv fn bolts_pwmeter_unwatch_spectrum(ctx: u64) -> i32 = "bolts_pwmeter_unwatch_spectrum"
+    priv fn bolts_pwmeter_read_spectrum(
+        ctx: u64
+        @ptr mut out_bands: [f32]
+        max_n: i32
+    ) -> i32 = "bolts_pwmeter_read_spectrum"
+    priv fn bolts_pwmeter_spectrum_fft(
+        @ptr samples: [f32]
+        n_samples: i32
+        sample_rate: u32
+        @ptr mut out_bands: [f32]
+        n_bands: i32
+    ) = "bolts_pwmeter_spectrum_fft"
+    priv fn bolts_pwmeter_spectrum_new(sample_rate: u32) -> u64 = "bolts_pwmeter_spectrum_new"
+    priv fn bolts_pwmeter_spectrum_free(state: u64) = "bolts_pwmeter_spectrum_free"
+    priv fn bolts_pwmeter_spectrum_feed(
+        state: u64
+        @ptr samples: [f32]
+        n_samples: i32
+        now_ns: i64
+        @ptr mut out_bands: [f32]
+        n_bands: i32
+    ) -> i32 = "bolts_pwmeter_spectrum_feed"
+    priv fn bolts_pwmeter_spectrum_is_paused(state: u64) -> i32 = "bolts_pwmeter_spectrum_is_paused"
 }
 
 /// What kind of node to measure.
@@ -99,6 +127,36 @@ pub fn Meter.read(m: Meter) -> Vec<Reading> needs { Native } {
         let p = peaks[i]
         let clamped = if std.f32.is_nan(p) || p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
         out.push(Reading { node_id: ids[i], peak: clamped })
+    }
+    out
+}
+
+/// Starts measuring a 16-band logarithmic FFT spectrum on the node with this global id.
+///
+/// Replacing an active spectrum node tears down the previous stream first. Calling again for the
+/// same node is a no-op that returns `true`.
+pub fn Meter.watch_spectrum(mut m: Meter, node_id: u32, source: Source) -> bool needs { Native } {
+    let (is_sink, keep_awake): (i32, i32) = match source { .Output => (1, 0), .Input { keep_awake } => (0, if keep_awake { 1 } else { 0 }) }
+    Native.bolts_pwmeter_watch_spectrum(m.ctx, node_id, is_sink, keep_awake) != 0
+}
+
+/// Stops monitoring the spectrum stream. Returns `true` if a spectrum stream was active.
+pub fn Meter.unwatch_spectrum(mut m: Meter) -> bool needs { Native } {
+    Native.bolts_pwmeter_unwatch_spectrum(m.ctx) != 0
+}
+
+/// Drains the wakeup `eventfd` and returns the latest [[SPECTRUM_BANDS]] normalized (`0.0..=1.0`)
+/// frequency bands, or an empty vector when no spectrum stream is active.
+pub fn Meter.read_spectrum(m: Meter) -> Vec<f32> needs { Native } {
+    let bands: Vec<f32> = [0.0 for _ in 0..SPECTRUM_BANDS]
+    let n = Native.bolts_pwmeter_read_spectrum(m.ctx, mut bands, SPECTRUM_BANDS.to_i32())
+    if n <= 0 { return [] }
+    let count = std.num.min(n.to_u64(), SPECTRUM_BANDS)
+    let out = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let v = bands[i]
+        let clamped = if std.f32.is_nan(v) || v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+        out.push(clamped)
     }
     out
 }
