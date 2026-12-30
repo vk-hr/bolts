@@ -1,0 +1,116 @@
+/// Exercise both sides of the desktop JSON boundary, without a host or service calls.
+namespace bolts.luau
+
+priv const DESKTOP: str = """
+--!strict
+local bolts = require("./bolts")
+local a = bolts.action
+
+bolts.run(function(s: bolts.State): { bolts.Surface }
+	if #s.players == 0 then
+		assert(s.osd == nil and s.battery == nil and s.power_profiles == nil)
+		assert(s.network.prompt == nil and s.bluetooth.prompt == nil and #s.notifications == 0)
+		return {}
+	end
+	local player = s.players[1]
+	assert(player.playback == "Playing" and player.loop_status == "Track" and player.length == nil)
+	assert(player.shuffle == false and player.cover.id == 8)
+	assert(s.battery and s.battery.charge == "Full" and s.battery.minutes == nil)
+	local device = s.power_devices[1]
+	local limit = device.charge_threshold
+	assert(limit and limit.enabled and limit.start == nil and limit["end"] == 80)
+	assert(s.power_profiles and s.power_profiles.active == "Balanced")
+	assert(s.osd and s.osd.kind == "Mic" and s.osd.muted)
+	local n = s.notifications[1]
+	assert(n.urgency == "Critical" and n.toast and not s.notifications[2].toast)
+	assert(s.network.active[1].kind == "Wifi" and s.network.active[1].ipv6 == nil)
+	assert(s.bluetooth.prompt and s.bluetooth.prompt.kind == "Authorize")
+	local output = s.previews[1].target.Output
+	assert(output and output.name == "DP-1")
+	assert(s.audio.streams[1].channel_volumes[2] == 70)
+	return { bolts.surface({
+		id = "desktop", place = "bar", edge = "top", height = 32,
+		body = bolts.button("Test", {
+			on_click = function(_arg: string): bolts.ActionResult
+				return {
+					a.seek(player.id, -5), a.set_loop_status(player.id, "Playlist"),
+					a.choose_notification(n.id, n.choices[1].key),
+					a.choose_menu(s.tray[1].id, s.tray[1].menu[1].id),
+					a.set_charge_threshold(device.id, false), a.set_power_profile("PowerSaver"),
+					a.connect_wifi(s.network.wifi[1].ssid), a.pair_bluetooth(s.bluetooth.devices[1].address),
+					a.set_channel_volumes(s.audio.streams[1].id, { 50, 60 }),
+					a.launch_app(s.apps[1].id), a.copy_clipboard(s.clipboard[1].id),
+					a.focus_toplevel(s.toplevels[1].id), a.set_idle_inhibit(true),
+				}
+			end,
+		}),
+	}) }
+end)
+"""
+
+test "desktop wire carries enum strings, optional fields, history and typed actions" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-desktop-")?
+        defer { let _ = try dir.close() }
+        std.sys.write_text(std.path.join(dir.path(), "bolts.luau"), BOLTS_LUAU_PRELUDE)?
+        let config = std.path.join(dir.path(), "desktop.luau")
+        std.sys.write_text(config, DESKTOP)?
+        let result = std.sys.Process.run(std.sys.Command { args: ["--mode=strict", config], ..std.sys.command("luau-analyze") })?
+        assert result.stderr.is_empty()
+        let rt = LuauRuntime.new(dir.path())?
+        defer rt.close()
+        rt.eval("desktop.luau", DESKTOP)?
+        let s = bolts.State { clock: bolts.Clock { unix: 1, offset: 0 }, theme: bolts.settings.Theme.default() }
+        assert rt.eval_surfaces(s)?.is_empty()
+        s.players = [bolts.Player { id: "music", name: "Player", playback: .Playing, loop_status: .Some(.Track), shuffle: .Some(false), cover: bolts.Picture { id: 8 } }]
+        s.battery = .Some(bolts.Battery { percent: 100, charge: .Full })
+        s.power_devices = [bolts.PowerDevice { id: "BAT", name: "Battery", charge_threshold: .Some(bolts.ChargeThreshold { enabled: true, end: .Some(80) }) }]
+        s.power_profiles = .Some(bolts.PowerProfiles {})
+        s.osd = .Some(bolts.Osd { kind: .Mic, label: "Mic", percent: 10, muted: true })
+        s.notifications = [
+            bolts.Notification { id: 9, app: "Mail", title: "New", unix: 2, urgency: .Critical, toast: true, choices: [bolts.Choice { key: "read", label: "Read" }] }
+            bolts.Notification { id: 8, app: "Mail", title: "Old", unix: 1 }
+        ]
+        s.network.active = [bolts.ActiveNet { id: "net", name: "Net", kind: .Wifi }]
+        s.network.wifi = [bolts.WifiNet { ssid: "Office" }]
+        s.bluetooth.prompt = .Some(bolts.BtPrompt { address: "bt", name: "Headset", kind: .Authorize })
+        s.bluetooth.devices = [bolts.BtDevice { address: "bt", name: "Headset" }]
+        s.previews = [bolts.Preview { target: .Output { name: "DP-1" }, picture: bolts.Picture {} }]
+        s.audio.streams = [bolts.AudioStream { id: 17, name: "Music", channel_volumes: [60, 70] }]
+        s.tray = [bolts.TrayItem { id: "tray", title: "Tray", menu: [bolts.MenuItem { id: -2, label: "Menu" }] }]
+        s.apps = [bolts.App { id: "app", name: "App" }]
+        s.clipboard = [bolts.ClipboardEntry { id: 5000000000, text: "test" }]
+        s.toplevels = [bolts.Toplevel { id: "win", title: "Window" }]
+        let surfaces = rt.eval_surfaces(s)?
+        let .Some(events) = surfaces[0].body.events else { assert false; return }
+        let .Some(click) = events.on_click else { assert false; return }
+        let expected: Vec<bolts.Action> = [
+            .Seek { player: "music", seconds: -5 }, .SetLoopStatus { player: "music", status: .Playlist }
+            .ChooseNotification { id: 9, key: "read" }, .ChooseMenu { item: "tray", id: -2 }
+            .SetChargeThreshold { device: "BAT", enabled: false }, .SetPowerProfile { profile: .PowerSaver }
+            .ConnectWifi { ssid: "Office" }, .PairBluetooth { address: "bt" }
+            .SetChannelVolumes { node: 17, percents: [50, 60] }
+            .LaunchApp { id: "app" }, .CopyClipboard { id: 5000000000 }
+            .FocusToplevel { id: "win" }, .SetIdleInhibit { active: true }
+        ]
+        assert rt.dispatch(click, "")? == expected
+    }
+}
+
+test "desktop actions reject missing, unsafe and unsupported payloads" {
+    let invalid = [
+        LuauAction { kind: "close_notification", num_id: .Some(4294967296) }
+        LuauAction { kind: "copy_clipboard", num_id: .Some(9007199254740992) }
+        LuauAction { kind: "set_position", player: .Some("p"), seconds: .Some(-1) }
+        LuauAction { kind: "set_brightness", percent: .Some(101) }
+        LuauAction { kind: "set_balance", node: .Some(4), balance: .Some(1.1) }
+        LuauAction { kind: "set_charge_threshold", device: .Some("BAT") }
+        LuauAction { kind: "connect_wifi", ssid: .Some("") }
+        LuauAction { kind: "respond_polkit" }
+    ]
+    for action in invalid {
+        let result = try action.to_bolts("actions[1]")
+        let .Err(err) = result else { assert false; return }
+        assert err.kind == .Schema && err.message.contains("actions[1]")
+    }
+}

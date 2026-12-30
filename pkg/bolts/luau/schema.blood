@@ -88,20 +88,46 @@ pub struct LuauPathCmd {
 @derive(Eq, Show, std.Json)
 pub struct LuauAction {
     pub kind: str
-    pub id: Option<str> = .None
     pub num_id: Option<u64> = .None
-    pub node: Option<u32> = .None
-    pub percent: Option<u32> = .None
-    pub delta: Option<i32> = .None
-    pub enabled: Option<bool> = .None
     pub command: Vec<str> = []
-    pub target: Option<str> = .None
-    pub payload: Option<str> = .None
-    pub item: Option<str> = .None
     pub player: Option<str> = .None
     pub seconds: Option<i64> = .None
+    pub percent: Option<u32> = .None
+    pub shuffle: Option<bool> = .None
+    pub status: Option<bolts.LoopStatus> = .None
+    pub key: Option<str> = .None
+    pub text: Option<str> = .None
+    pub enabled: Option<bool> = .None
+    pub item: Option<str> = .None
+    pub menu_id: Option<i32> = .None
+    pub node: Option<u32> = .None
+    pub delta: Option<i32> = .None
+    pub percents: Vec<u32> = []
+    pub balance: Option<f32> = .None
+    pub device_id: Option<u32> = .None
+    pub profile_index: Option<i32> = .None
+    pub port: Option<i32> = .None
+    pub card_device: Option<i32> = .None
+    pub ssid: Option<str> = .None
+    pub id: Option<str> = .None
+    pub uuid: Option<str> = .None
+    pub band: Option<bolts.WifiBand> = .None
+    pub powered: Option<bool> = .None
+    pub active: Option<bool> = .None
+    pub address: Option<str> = .None
+    pub accept: Option<bool> = .None
+    pub profile: Option<bolts.PowerProfile> = .None
+    pub device: Option<str> = .None
+    pub minimized: Option<bool> = .None
+    pub maximized: Option<bool> = .None
+    pub fullscreen: Option<bool> = .None
+    pub workspace: Option<u64> = .None
     pub dispatcher: Option<str> = .None
     pub args: Option<str> = .None
+    pub output_node: Option<u32> = .None
+    pub input_node: Option<u32> = .None
+    pub target: Option<str> = .None
+    pub payload: Option<str> = .None
 }
 
 /// Universal primitive widget node decoded from Luau.
@@ -172,78 +198,320 @@ struct DispatchRequest {
     arg: str
 }
 
+priv fn required<T: Copy>(value: Option<T>, field: str) -> T fails { Error } {
+    let .Some(v) = value else { fail Error { kind: .Schema, message: "$field required" } }
+    v.clone()
+}
+
+priv fn nonempty(value: Option<str>, field: str) -> str fails { Error } {
+    let .Some(v) = value else { fail Error { kind: .Schema, message: "$field required" } }
+    if v.is_empty() { fail Error { kind: .Schema, message: "$field must be non-empty" } }
+    v.clone()
+}
+
+priv fn small_id(a: LuauAction, path: str) -> u32 fails { Error } {
+    let id = required(a.num_id, "$path.num_id")?
+    if id > 4294967295 { fail Error { kind: .Schema, message: "$path.num_id out of range" } }
+    id.to_u32()
+}
+
+// Luau numbers cannot distinguish adjacent integers above this limit.
+priv const MAX_SAFE_INTEGER: u64 = 9007199254740991
+
 /// Converts a [[LuauAction]] into a typed [[bolts.Action]], failing with a clear path on invalid fields.
 pub fn LuauAction.to_bolts(a: LuauAction, path: str) -> bolts.Action fails { Error } {
     match a.kind {
         "focus_workspace" => {
-            let .Some(id) = a.num_id else { fail Error { kind: .Schema, message: "$path.num_id required for focus_workspace" } }
+            let id = required(a.num_id, "$path.num_id")?
+            if id > MAX_SAFE_INTEGER { fail Error { kind: .Schema, message: "$path.num_id out of range for focus_workspace" } }
             .FocusWorkspace { id }
         }
-        "step_volume" => {
-            let .Some(delta) = a.delta else { fail Error { kind: .Schema, message: "$path.delta required for step_volume" } }
-            .StepVolume { delta }
+        "spawn" => {
+            if a.command.is_empty() || a.command[0].is_empty() { fail Error { kind: .Schema, message: "$path.command requires an executable" } }
+            .Spawn { command: a.command.clone() }
         }
-        "set_volume" => {
-            let .Some(percent) = a.percent else { fail Error { kind: .Schema, message: "$path.percent required for set_volume" } }
-            .SetVolume { node: a.node ?? 0, percent }
+        "play_pause" => {
+            let player = nonempty(a.player, "$path.player")?
+            .PlayPause { player }
         }
-        "toggle_mute" => .ToggleMute { node: a.node ?? 0 }
-        "step_brightness" => {
-            let .Some(delta) = a.delta else { fail Error { kind: .Schema, message: "$path.delta required for step_brightness" } }
-            .StepBrightness { delta }
+        "next_track" => {
+            let player = nonempty(a.player, "$path.player")?
+            .NextTrack { player }
         }
-        "set_brightness" => {
-            let .Some(percent) = a.percent else { fail Error { kind: .Schema, message: "$path.percent required for set_brightness" } }
-            .SetBrightness { percent }
+        "previous_track" => {
+            let player = nonempty(a.player, "$path.player")?
+            .PreviousTrack { player }
         }
-        "toggle_overlay" => {
-            let .Some(id) = a.id else { fail Error { kind: .Schema, message: "$path.id required for toggle_overlay" } }
-            .ToggleOverlay { id: id.clone() }
+        "seek" => {
+            let player = nonempty(a.player, "$path.player")?
+            let seconds = required(a.seconds, "$path.seconds")?
+            if seconds > 9007199254740991 || seconds < -9007199254740991 { fail Error { kind: .Schema, message: "$path.seconds out of range for seek" } }
+            .Seek { player, seconds }
+        }
+        "set_position" => {
+            let player = nonempty(a.player, "$path.player")?
+            let seconds = required(a.seconds, "$path.seconds")?
+            if seconds > 9007199254740991 || seconds < 0 { fail Error { kind: .Schema, message: "$path.seconds out of range for set_position" } }
+            .SetPosition { player, seconds: seconds.to_u64() }
+        }
+        "set_player_volume" => {
+            let player = nonempty(a.player, "$path.player")?
+            let percent = required(a.percent, "$path.percent")?
+            if percent > 150 { fail Error { kind: .Schema, message: "$path.percent out of range for set_player_volume" } }
+            .SetPlayerVolume { player, percent }
+        }
+        "set_shuffle" => {
+            let player = nonempty(a.player, "$path.player")?
+            let shuffle = required(a.shuffle, "$path.shuffle")?
+            .SetShuffle { player, shuffle }
+        }
+        "set_loop_status" => {
+            let player = nonempty(a.player, "$path.player")?
+            let status = required(a.status, "$path.status")?
+            .SetLoopStatus { player, status }
+        }
+        "raise_player" => {
+            let player = nonempty(a.player, "$path.player")?
+            .RaisePlayer { player }
+        }
+        "quit_player" => {
+            let player = nonempty(a.player, "$path.player")?
+            .QuitPlayer { player }
+        }
+        "close_notification" => {
+            let id = small_id(a, path)?
+            .CloseNotification { id }
+        }
+        "open_notification" => {
+            let id = small_id(a, path)?
+            .OpenNotification { id }
+        }
+        "choose_notification" => {
+            let id = small_id(a, path)?
+            let key = nonempty(a.key, "$path.key")?
+            .ChooseNotification { id, key }
+        }
+        "reply_notification" => {
+            let id = small_id(a, path)?
+            let text = nonempty(a.text, "$path.text")?
+            .ReplyNotification { id, text }
         }
         "set_dnd" => {
-            let .Some(enabled) = a.enabled else { fail Error { kind: .Schema, message: "$path.enabled required for set_dnd" } }
+            let enabled = required(a.enabled, "$path.enabled")?
             .SetDnd { enabled }
         }
         "toggle_dnd" => .ToggleDnd
-        "lock" => .Lock
-        "launch" => {
-            let .Some(id) = a.id else { fail Error { kind: .Schema, message: "$path.id required for launch" } }
-            .LaunchApp { id: id.clone() }
+        "activate_tray" => {
+            let item = nonempty(a.item, "$path.item")?
+            .ActivateTray { item }
         }
-        "spawn" => {
-            if a.command.is_empty() { fail Error { kind: .Schema, message: "$path.command must be non-empty for spawn" } }
-            .Spawn { command: a.command.clone() }
+        "open_menu" => {
+            let item = nonempty(a.item, "$path.item")?
+            .OpenMenu { item }
+        }
+        "close_menu" => {
+            let item = nonempty(a.item, "$path.item")?
+            .CloseMenu { item }
+        }
+        "choose_menu" => {
+            let item = nonempty(a.item, "$path.item")?
+            let id = required(a.menu_id, "$path.menu_id")?
+            .ChooseMenu { item, id }
+        }
+        "set_volume" => {
+            let percent = required(a.percent, "$path.percent")?
+            if percent > 150 { fail Error { kind: .Schema, message: "$path.percent out of range for set_volume" } }
+            .SetVolume { percent, node: a.node ?? 0 }
+        }
+        "step_volume" => {
+            let delta = required(a.delta, "$path.delta")?
+            .StepVolume { delta }
+        }
+        "toggle_mute" => .ToggleMute { node: a.node ?? 0 }
+        "set_default_sink" => {
+            let node = required(a.node, "$path.node")?
+            .SetDefaultSink { node }
+        }
+        "set_default_source" => {
+            let node = required(a.node, "$path.node")?
+            .SetDefaultSource { node }
+        }
+        "set_stream_volume" => {
+            let id = small_id(a, path)?
+            let percent = required(a.percent, "$path.percent")?
+            if percent > 150 { fail Error { kind: .Schema, message: "$path.percent out of range for set_stream_volume" } }
+            .SetStreamVolume { id, percent }
+        }
+        "toggle_stream_mute" => {
+            let id = small_id(a, path)?
+            .ToggleStreamMute { id }
+        }
+        "set_channel_volumes" => {
+            let node = required(a.node, "$path.node")?
+            if a.percents.is_empty() { fail Error { kind: .Schema, message: "$path.percents required" } }
+            for p in a.percents { if p > 150 { fail Error { kind: .Schema, message: "$path.percents out of range for set_channel_volumes" } } }
+            .SetChannelVolumes { node, percents: a.percents.clone() }
+        }
+        "set_balance" => {
+            let node = required(a.node, "$path.node")?
+            let balance = required(a.balance, "$path.balance")?
+            if balance < -1.0 || balance > 1.0 { fail Error { kind: .Schema, message: "$path.balance out of range for set_balance" } }
+            .SetBalance { node, balance }
+        }
+        "set_audio_profile" => {
+            let device = required(a.device_id, "$path.device_id")?
+            let profile = required(a.profile_index, "$path.profile_index")?
+            .SetAudioProfile { device, profile }
+        }
+        "set_audio_port" => {
+            let device = required(a.device_id, "$path.device_id")?
+            let port = required(a.port, "$path.port")?
+            let card_device = required(a.card_device, "$path.card_device")?
+            .SetAudioPort { device, port, card_device }
+        }
+        "set_wifi_enabled" => {
+            let enabled = required(a.enabled, "$path.enabled")?
+            .SetWifiEnabled { enabled }
+        }
+        "scan_wifi" => .ScanWifi
+        "connect_wifi" => {
+            let ssid = nonempty(a.ssid, "$path.ssid")?
+            .ConnectWifi { ssid }
+        }
+        "disconnect_net" => {
+            let id = nonempty(a.id, "$path.id")?
+            .DisconnectNet { id }
+        }
+        "connect_saved" => {
+            let uuid = nonempty(a.uuid, "$path.uuid")?
+            .ConnectSaved { uuid }
+        }
+        "forget_saved" => {
+            let uuid = nonempty(a.uuid, "$path.uuid")?
+            .ForgetSaved { uuid }
+        }
+        "start_hotspot" => {
+            let ssid = nonempty(a.ssid, "$path.ssid")?
+            .StartHotspot { ssid, band: a.band }
+        }
+        "stop_hotspot" => .StopHotspot
+        "cancel_wifi_prompt" => .CancelWifiPrompt
+        "set_bluetooth_powered" => {
+            let powered = required(a.powered, "$path.powered")?
+            .SetBluetoothPowered { powered }
+        }
+        "scan_bluetooth" => {
+            let active = required(a.active, "$path.active")?
+            .ScanBluetooth { active }
+        }
+        "connect_bluetooth" => {
+            let address = nonempty(a.address, "$path.address")?
+            .ConnectBluetooth { address }
+        }
+        "disconnect_bluetooth" => {
+            let address = nonempty(a.address, "$path.address")?
+            .DisconnectBluetooth { address }
+        }
+        "pair_bluetooth" => {
+            let address = nonempty(a.address, "$path.address")?
+            .PairBluetooth { address }
+        }
+        "remove_bluetooth" => {
+            let address = nonempty(a.address, "$path.address")?
+            .RemoveBluetooth { address }
+        }
+        "respond_bluetooth" => {
+            let accept = required(a.accept, "$path.accept")?
+            .RespondBluetooth { accept }
+        }
+        "set_brightness" => {
+            let percent = required(a.percent, "$path.percent")?
+            if percent > 100 { fail Error { kind: .Schema, message: "$path.percent out of range for set_brightness" } }
+            .SetBrightness { percent }
+        }
+        "step_brightness" => {
+            let delta = required(a.delta, "$path.delta")?
+            .StepBrightness { delta }
+        }
+        "launch_app" | "launch" => {
+            let id = nonempty(a.id, "$path.id")?
+            .LaunchApp { id }
+        }
+        "copy_clipboard" => {
+            let id = required(a.num_id, "$path.num_id")?
+            if id > MAX_SAFE_INTEGER { fail Error { kind: .Schema, message: "$path.num_id out of range for copy_clipboard" } }
+            .CopyClipboard { id }
         }
         "clear_clipboard" => .ClearClipboard
-        "activate_tray" => {
-            let .Some(item) = a.item else { fail Error { kind: .Schema, message: "$path.item required for activate_tray" } }
-            .ActivateTray { item: item.clone() }
+        "toggle_overlay" => {
+            let id = nonempty(a.id, "$path.id")?
+            .ToggleOverlay { id }
         }
-        "emit" => {
-            let .Some(target) = a.target else { fail Error { kind: .Schema, message: "$path.target required for emit" } }
-            .Emit { target: target.clone(), payload: a.payload.clone() ?? "" }
-        }
-        "play_pause" => {
-            let .Some(player) = a.player else { fail Error { kind: .Schema, message: "$path.player required for play_pause" } }
-            .PlayPause { player: player.clone() }
-        }
-        "next_track" => {
-            let .Some(player) = a.player else { fail Error { kind: .Schema, message: "$path.player required for next_track" } }
-            .NextTrack { player: player.clone() }
-        }
-        "previous_track" => {
-            let .Some(player) = a.player else { fail Error { kind: .Schema, message: "$path.player required for previous_track" } }
-            .PreviousTrack { player: player.clone() }
+        "lock" => .Lock
+        "set_idle_inhibit" => {
+            let active = required(a.active, "$path.active")?
+            .SetIdleInhibit { active }
         }
         "toggle_idle_inhibit" => .ToggleIdleInhibit
-        "hypr_dispatch" => {
-            let .Some(dispatcher) = a.dispatcher else { fail Error { kind: .Schema, message: "$path.dispatcher required for hypr_dispatch" } }
-            .HyprDispatch { dispatcher: dispatcher.clone(), args: a.args.clone() ?? "" }
+        "set_power_profile" => {
+            let profile = required(a.profile, "$path.profile")?
+            .SetPowerProfile { profile }
+        }
+        "set_charge_threshold" => {
+            let device = nonempty(a.device, "$path.device")?
+            let enabled = required(a.enabled, "$path.enabled")?
+            .SetChargeThreshold { device, enabled }
         }
         "suspend" => .Suspend
         "hibernate" => .Hibernate
         "reboot" => .Reboot
         "power_off" => .PowerOff
+        "focus_toplevel" => {
+            let id = nonempty(a.id, "$path.id")?
+            .FocusToplevel { id }
+        }
+        "close_toplevel" => {
+            let id = nonempty(a.id, "$path.id")?
+            .CloseToplevel { id }
+        }
+        "set_toplevel_minimized" => {
+            let id = nonempty(a.id, "$path.id")?
+            let minimized = required(a.minimized, "$path.minimized")?
+            .SetToplevelMinimized { id, minimized }
+        }
+        "set_toplevel_maximized" => {
+            let id = nonempty(a.id, "$path.id")?
+            let maximized = required(a.maximized, "$path.maximized")?
+            .SetToplevelMaximized { id, maximized }
+        }
+        "set_toplevel_fullscreen" => {
+            let id = nonempty(a.id, "$path.id")?
+            let fullscreen = required(a.fullscreen, "$path.fullscreen")?
+            .SetToplevelFullscreen { id, fullscreen }
+        }
+        "move_toplevel_to_workspace" => {
+            let id = nonempty(a.id, "$path.id")?
+            let workspace = required(a.workspace, "$path.workspace")?
+            if workspace > MAX_SAFE_INTEGER { fail Error { kind: .Schema, message: "$path.workspace out of range for move_toplevel_to_workspace" } }
+            .MoveToplevelToWorkspace { id, workspace }
+        }
+        "hypr_dispatch" => {
+            let dispatcher = nonempty(a.dispatcher, "$path.dispatcher")?
+            .HyprDispatch { dispatcher, args: a.args.clone() ?? "" }
+        }
+        "create_audio_link" => {
+            let output_node = required(a.output_node, "$path.output_node")?
+            let input_node = required(a.input_node, "$path.input_node")?
+            .CreateAudioLink { output_node, input_node }
+        }
+        "remove_audio_link" => {
+            let id = small_id(a, path)?
+            .RemoveAudioLink { id }
+        }
+        "emit" => {
+            let target = nonempty(a.target, "$path.target")?
+            .Emit { target, payload: a.payload.clone() ?? "" }
+        }
         other => fail Error { kind: .Schema, message: "$path.kind: unknown action '$other'" }
     }
 }
