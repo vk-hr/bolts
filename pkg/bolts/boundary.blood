@@ -360,7 +360,7 @@ pub enum Target<Msg> {
     /// A horizontal slider from 0 to `max` in steps of `step`.
     Slider { value: u32, max: u32, step: u32, action: SliderAction }
     /// An editable text field identified by `id`.
-    TextField { id: str, password: bool, submit: Option<bolts.Action> }
+    TextField { id: str, password: bool, submit: Option<bolts.Action>, changed: Option<Msg> = .None, submitted: Option<Msg> = .None }
 }
 
 @derive(Eq, Show, Copy)

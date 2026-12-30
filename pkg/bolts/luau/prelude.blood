@@ -169,6 +169,20 @@ export type Action = {
 export type ActionResult = Action | { Action } | nil
 export type Callback = (arg: string) -> ActionResult
 
+export type IpcEvent = { target: string, payload: string }
+export type IpcReply = { ok: boolean, data: string }
+export type KeyEvent = { surface: string, sym: number, text: string, shift: boolean, ctrl: boolean, alt: boolean }
+export type DismissEvent = { surface: string }
+-- Pass these as the second argument to run. Surface names are the native IDs
+-- (for example eDP-1:overlay:launcher). Key events precede native editing and
+-- navigation. Use field.on_submit for Enter to avoid handling it twice.
+export type Handlers = {
+	on_ipc: ((event: IpcEvent) -> ActionResult)?,
+	on_ipc_call: ((event: IpcEvent) -> IpcReply)?,
+	on_key: ((event: KeyEvent) -> ActionResult)?,
+	on_dismiss: ((event: DismissEvent) -> ActionResult)?,
+}
+
 export type Events = {
 	on_click: Callback?,
 	on_right: Callback?,
@@ -210,6 +224,8 @@ export type Node = {
 	format: string?,
 	placeholder: string?,
 	password: boolean?,
+	on_change: Callback?,
+	on_submit: Callback?,
 	slider_kind: string?,
 	node_id: number?,
 	ink: string?,
@@ -241,6 +257,7 @@ export type Surface = {
 
 export type RenderFn = (state: State) -> { Surface }
 
+local _handlers: Handlers = {}
 local _render_fn: RenderFn? = nil
 local _callbacks: { [number]: Callback } = {}
 local _next_cb_id = 0
@@ -337,6 +354,8 @@ local function _serialize_node(node: Node): { [string]: any }
 		format = node.format,
 		placeholder = node.placeholder,
 		password = node.password,
+		on_change = if node.on_change then _reg_cb(node.on_change) else nil,
+		on_submit = if node.on_submit then _reg_cb(node.on_submit) else nil,
 		slider_kind = node.slider_kind,
 		node_id = node.node_id,
 		ink = node.ink,
@@ -510,7 +529,9 @@ export type ButtonOpts = { id: string?, tone: string?, style: Style?, events: Ev
 export type ProgressOpts = { id: string?, tone: string?, style: Style? }
 export type RingOpts = { id: string?, size: number?, tone: string?, style: Style? }
 export type SeriesOpts = { id: string?, width: number?, height: number?, tone: string? }
-export type FieldOpts = { placeholder: string?, password: boolean? }
+-- Both callbacks receive the full committed buffer. Enter with on_submit
+-- skips the default button activation. IME preedit does not trigger on_change.
+export type FieldOpts = { placeholder: string?, password: boolean?, on_change: Callback?, on_submit: Callback? }
 export type IdOpts = { id: string? }
 
 function bolts.text(text: string, opts: TextOpts?): Node
@@ -614,6 +635,8 @@ function bolts.field(id: string, opts: FieldOpts?): Node
 		id = id,
 		placeholder = o.placeholder,
 		password = o.password,
+		on_change = o.on_change,
+		on_submit = o.on_submit,
 	}
 end
 
@@ -649,7 +672,8 @@ function bolts.path(ink: string, cmds: { PathCmd }, opts: IdOpts?): Node
 	return { kind = "path", id = o.id, ink = ink, cmds = cmds }
 end
 
-function bolts.run(fn: RenderFn)
+function bolts.run(fn: RenderFn, handlers: Handlers?)
+	_handlers = handlers or {}
 	_render_fn = fn
 end
 
@@ -667,12 +691,36 @@ function bolts.__render(state: State): { { [string]: any } }
 	return out
 end
 
-function bolts.__dispatch(req: { id: number, arg: string }): { Action }
-	local cb = _callbacks[req.id]
-	if cb == nil then
-		return {}
+type Request = {
+	id: number,
+	arg: string,
+	ipc: IpcEvent?,
+	call: IpcEvent?,
+	key: KeyEvent?,
+	dismiss: DismissEvent?,
+}
+
+function bolts.__dispatch(req: Request): { Action } | IpcReply | nil
+	local res: ActionResult = nil
+	if req.call then
+		local fn = _handlers.on_ipc_call
+		if fn then return fn(req.call) end
+		return { ok = false, data = "Unhandled IPC call: " .. req.call.target }
+	elseif req.ipc then
+		local fn = _handlers.on_ipc
+		if fn then res = fn(req.ipc) end
+	elseif req.key then
+		local fn = _handlers.on_key
+		if not fn then return nil end
+		res = fn(req.key)
+	elseif req.dismiss then
+		local fn = _handlers.on_dismiss
+		if not fn then return nil end
+		res = fn(req.dismiss)
+	else
+		local cb = _callbacks[req.id]
+		if cb then res = cb(req.arg) end
 	end
-	local res = cb(req.arg)
 	if res == nil then
 		return {}
 	end

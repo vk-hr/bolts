@@ -89,6 +89,24 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
     update: |mut My, move Msg, mut bolts.Cmds<Msg>| -> ()
     on_io: |mut My, move bolts.IoEvent, mut bolts.Cmds<Msg>| -> ()
 ) needs { Calls, ui.WindowHost } {
+    input_with_events<My, Msg>(handle, ctx, bytes, draw, update, on_io, { move _event, mut _cmds => false })
+}
+
+/// Input delivered to a runtime that can bind callbacks with arguments.
+pub enum CallbackEvent<Msg> {
+    Key { surface: str, sym: u32, text: str, shift: bool, ctrl: bool, alt: bool }
+    Dismiss { surface: str }
+    Field { callback: Msg, text: str }
+}
+
+/// As [[input]], with a hook that reports whether a callback ran and needs a redraw.
+pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
+    handle: u64, ctx: u64, bytes: [u8]
+    draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()
+    update: |mut My, move Msg, mut bolts.Cmds<Msg>| -> ()
+    on_io: |mut My, move bolts.IoEvent, mut bolts.Cmds<Msg>| -> ()
+    notify: |move CallbackEvent<Msg>, mut bolts.Cmds<Msg>| -> bool
+) needs { Calls, ui.WindowHost } {
     let at = handles(handle)
     let e = std.json.decode_bytes<SurfaceInput>(bytes) catch { std.json.Bad { .. } => broken() }
     let c = std.hot.box_take<Config<My, Msg>>(at.config)
@@ -148,6 +166,9 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
         }
         .Key { sym, text, shift, ctrl, alt } => {
             c.hide_tooltip()
+            if c.keyboard_target(e.surface) is .Some(i) {
+                sent = notify(.Key { surface: c.drawn[i].id.clone(), sym, text: text.clone(), shift, ctrl, alt }, mut cmds)
+            }
             if sym == KEY_ESCAPE {
                 if !c.open.is_empty() {
                     c.open.truncate(c.open.len() - 1)
@@ -181,7 +202,9 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
                             }
                         }
                     }
-                    if submit_info is .Some((fid, action, shape)) {
+                    if c.field_event(i, true) is .Some(event) {
+                        sent = notify(move event, mut cmds) || sent
+                    } else if submit_info is .Some((fid, action, shape)) {
                         c.submit_field(fid, action, shape, mut cmds)
                         dirty = true
                     } else {
@@ -217,6 +240,7 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
                         c.fields.insert(fid.clone(), move f)
                         c.focused_field = .Some(fid.clone())
                         if text_changed {
+                            if c.field_event(i, false) is .Some(event) { sent = notify(move event, mut cmds) || sent }
                             c.nav_surface = .Some(target_surface.clone())
                             c.nav_index = .Some(0)
                         }
@@ -229,8 +253,11 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
             if c.keyboard_target(e.surface) is .Some(i) && c.active_field_on(i) is .Some(fid) {
                 let target_surface = c.drawn[i].id.clone()
                 let f = c.field_mut(fid)
+                let previous = f.text.clone()
                 f.commit(text)
+                let changed = previous != f.text
                 c.fields.insert(fid.clone(), move f)
+                if changed && c.field_event(i, false) is .Some(event) { sent = notify(move event, mut cmds) }
                 c.focused_field = .Some(fid.clone())
                 c.nav_surface = .Some(target_surface)
                 c.nav_index = .Some(0)
@@ -324,6 +351,15 @@ pub fn input<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(
             }
         }
         fired = c.point_away()
+    }
+    // Escape, outside presses and replacement overlays also dismiss a surface.
+    if c.overlays != before_overlays || e.input is .Dismissed {
+        for d in c.drawn {
+            if d.shape is .Overlay { overlay_id, .. } {
+                if !before_overlays.contains(overlay_id) || c.overlays.contains(overlay_id) { continue }
+            } else if !(e.input is .Dismissed) || d.id != e.surface { continue }
+            sent = notify(.Dismiss { surface: d.id.clone() }, mut cmds) || sent
+        }
     }
     if c.open != before { c.clear_closed_popup_fields(before) }
     if sent || dirty || c.open != before || c.overlays != before_overlays || c.fields.len() != before_fields { c.refresh(at.host, draw) } else { c.settle(at.host) }
@@ -588,6 +624,17 @@ priv fn Config.active_field_on<My, Msg>(c: Config<My, Msg>, surface_idx: u64) ->
         for t in c.drawn[surface_idx].targets { if t is .TextField { id, .. } && id == fid { return .Some(fid.clone()) } }
     }
     for t in c.drawn[surface_idx].targets { if t is .TextField { id, .. } { return .Some(id.clone()) } }
+    .None
+}
+
+priv fn Config.field_event<My, Msg: std.Clone>(c: Config<My, Msg>, i: u64, submit: bool) -> Option<CallbackEvent<Msg>> {
+    let .Some(fid) = c.active_field_on(i) else { return .None }
+    for t in c.drawn[i].targets {
+        if t is .TextField { id, changed, submitted, .. } && id == fid {
+            let .Some(callback) = (if submit { submitted } else { changed }) else { return .None }
+            return .Some(.Field { callback: callback.clone(), text: c.field_mut(id).text })
+        }
+    }
     .None
 }
 

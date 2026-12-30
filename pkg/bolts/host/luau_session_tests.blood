@@ -250,3 +250,95 @@ end)
     }
     }
 }
+
+test "strict Luau launcher receives IPC, key, field and dismissal callbacks through ConfigRunner" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-luau-launcher-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "bolts.luau"), bolts.luau.BOLTS_LUAU_PRELUDE)?
+        let path = std.path.join(dir.path(), "shell.luau")
+        std.sys.write_text(path, """
+--!strict
+local b = require("./bolts")
+local query = ""
+local status = "initial"
+b.run(function(_state: b.State): { b.Surface }
+	return {
+		b.surface({ id = "status", place = "bar", body = b.text(status) }),
+		b.surface({ id = "launcher", place = "overlay", focus_grab = true, body = b.col({ children = {
+			b.field("search", {
+				on_change = function(text: string): b.ActionResult
+					query = text
+					return b.action.emit("change", text)
+				end,
+				on_submit = function(text: string): b.ActionResult
+					return { b.action.launch(text), b.action.toggle_overlay("launcher") }
+				end,
+			}),
+			b.text("query=" .. query),
+			b.button("fallback", { action = b.action.launch("wrong") }),
+		} }) }),
+	}
+end, {
+	on_ipc = function(e: b.IpcEvent): b.ActionResult
+		if e.target == "convex.panel" then
+			status = e.payload
+			return b.action.toggle_overlay(e.payload)
+		end
+		return nil
+	end,
+	on_ipc_call = function(e: b.IpcEvent): b.IpcReply
+		return { ok = e.target == "convex.state", data = status .. e.payload }
+	end,
+	on_key = function(e: b.KeyEvent): b.ActionResult
+		if e.sym == 65 and e.shift and not e.alt and not e.ctrl then
+			return b.action.emit(e.surface, e.text)
+		end
+		return nil
+	end,
+	on_dismiss = function(e: b.DismissEvent): b.ActionResult
+		status = "closed"
+		query = ""
+		return b.action.emit("dismiss", e.surface)
+	end,
+})
+""")?
+        let _ = std.sys.Process.run(std.sys.Command { args: ["--mode=strict", path], ..std.sys.command("luau-analyze") })?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let (session, initial) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
+        let runner = ConfigRunner.Luau(move session)
+        defer runner.close()
+        let bar = initial.surfaces[0].surface.id.clone()
+        let ipc = runner.input_at("", .Io { event: .Ipc { target: "convex.panel", payload: "launcher" } }, 1)?
+        assert ipc.actions == [.ToggleOverlay { id: "launcher" }]
+        assert frame_text_strings(runner.draw(bar)?).contains("launcher")
+        let call = runner.input_at("", .Io { event: .IpcCall { id: 9007199254740993, target: "convex.state", payload: "!" } }, 2)?
+        assert call.io == [.ReplyIpc { id: 9007199254740993, ok: true, data: "launcher!" }]
+        let refused = runner.input_at("", .Io { event: .IpcCall { id: 8, target: "unknown", payload: "" } }, 3)?
+        assert refused.io == [.ReplyIpc { id: 8, ok: false, data: "launcher" }]
+        let toggle = bolts.boundary.Input.ToggleOverlay { id: "launcher" }
+        let opened = runner.input_at("", toggle, 4)?
+        assert opened.surfaces.len() == 3
+        let id = "eDP-1:overlay:launcher"
+        let key = runner.input_at(id, .Key { sym: 65, text: "A", shift: true }, 5)?
+        assert key.actions == [.Emit { target: id.clone(), payload: "A" }, .Emit { target: "change", payload: "A" }]
+        assert runner.input_at(id, .TextPreedit { text: "e" }, 6)?.actions.is_empty()
+        assert runner.input_at(id, .TextCommit { text: "é" }, 7)?.actions == [.Emit { target: "change", payload: "Aé" }]
+        assert frame_text_strings(runner.draw(id)?).contains("query=Aé")
+        assert runner.input_at(id, .Key { sym: bolts.boundary.KEY_BACKSPACE, text: "" }, 8)?.actions == [.Emit { target: "change", payload: "A" }]
+        let submitted = runner.input_at(id, .Key { sym: bolts.boundary.KEY_RETURN, text: "" }, 9)?
+        assert submitted.actions == [.LaunchApp { id: "A" }, .ToggleOverlay { id: "launcher" }]
+        let dismissed = bolts.Action.Emit { target: "dismiss", payload: id.clone() }
+        assert runner.input_at(id, .Dismissed, 10)?.actions == [dismissed.clone()]
+        assert runner.input_at(id, .Dismissed, 11)?.actions.is_empty()
+        assert frame_text_strings(runner.draw(bar)?).contains("closed")
+        let _ = runner.input_at("", toggle, 12)?
+        assert runner.input_at(id, .Key { sym: bolts.boundary.KEY_RETURN, text: "" }, 13)?.actions == [.LaunchApp { id: "" }, .ToggleOverlay { id: "launcher" }]
+        assert runner.input_at(id, .Key { sym: bolts.boundary.KEY_ESCAPE, text: "" }, 14)?.actions == [dismissed.clone()]
+        let _ = runner.input_at("", toggle, 15)?
+        assert runner.input_at("outside:$id", .Press { button: .Left }, 16)?.actions == [dismissed.clone()]
+    }
+    }
+}
