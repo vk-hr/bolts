@@ -181,6 +181,7 @@ fn Services.wake_at(s: Services) -> Option<u64> {
 fn Services.use(mut s: Services, enabled: bolts.settings.Services) needs { std.sys.Stdio } {
     s.enabled = enabled
     s.audio.use_peaks(enabled.audio_peaks)
+    s.audio.use_spectrum(enabled.audio_spectrum)
     if !enabled.notifications && s.notifications.take() is .Some(n) { n.close(mut s.session.connection); s.stale = true }
     if !enabled.tray_watcher && s.tray.take() is .Some(t) { t.close(mut s.session.connection); s.stale = true }
     if !enabled.polkit_agent && s.polkit.take() is .Some(pk) { pk.close(mut s.system.connection); s.stale = true }
@@ -299,7 +300,7 @@ fn Services.tick(mut s: Services, now: u64, mut state: bolts.State) {
 }
 
 /// Reads what arrived on the PipeWire socket.
-fn Services.hear_audio(mut s: Services, now: u64) needs { Native, std.sys.Stdio } {
+fn Services.hear_audio(mut s: Services, now: u64) needs { Native, pwmeter.Native, std.sys.Stdio } {
     if s.audio.hear(now) { s.stale = true }
 }
 

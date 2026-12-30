@@ -59,6 +59,11 @@ pub extern service Native {
         n_bands: i32
     ) -> i32 = "bolts_pwmeter_spectrum_feed"
     priv fn bolts_pwmeter_spectrum_is_paused(state: u64) -> i32 = "bolts_pwmeter_spectrum_is_paused"
+    priv fn bolts_pwmeter_peek_spectrum(
+        ctx: u64
+        @ptr mut out_bands: [f32]
+        max_n: i32
+    ) -> i32 = "bolts_pwmeter_peek_spectrum"
 }
 
 /// What kind of node to measure.
@@ -124,11 +129,13 @@ pub fn Meter.read(m: Meter) -> Vec<Reading> needs { Native } {
     let count = std.num.min(n.to_u64(), MAX_STREAMS)
     let out = Vec.with_capacity<Reading>(count)
     for i in 0..count {
-        let p = peaks[i]
-        let clamped = if std.f32.is_nan(p) || p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
-        out.push(Reading { node_id: ids[i], peak: clamped })
+        out.push(Reading { node_id: ids[i], peak: clamp_unit(peaks[i]) })
     }
     out
+}
+
+priv fn clamp_unit(v: f32) -> f32 {
+    if std.f32.is_nan(v) || v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
 }
 
 /// Starts measuring a 16-band logarithmic FFT spectrum on the node with this global id.
@@ -147,19 +154,30 @@ pub fn Meter.unwatch_spectrum(mut m: Meter) -> bool needs { Native } {
 
 /// Drains the wakeup `eventfd` and returns the latest [[SPECTRUM_BANDS]] normalized (`0.0..=1.0`)
 /// frequency bands, or an empty vector when no spectrum stream is active. Shares `wakeup_fd` with
-/// [[Meter.read]], so callers watching both should read both on wake.
-pub fn Meter.read_spectrum(m: Meter) -> Vec<f32> needs { Native } {
-    let bands: Vec<f32> = [0.0 for _ in 0..SPECTRUM_BANDS]
-    let n = Native.bolts_pwmeter_read_spectrum(m.ctx, mut bands, SPECTRUM_BANDS.to_i32())
+/// [[Meter.read]], so callers watching both should use [[Meter.read_both]].
+pub fn Meter.read_spectrum(m: Meter) -> Vec<f32> needs { Native } { m.read_spectrum_with(true) }
+
+priv fn Meter.read_spectrum_with(m: Meter, drain: bool) -> Vec<f32> needs { Native } {
+    let bands: [f32; 16] = [0.0; 16]
+    let n = if drain {
+        Native.bolts_pwmeter_read_spectrum(m.ctx, mut bands, SPECTRUM_BANDS.to_i32())
+    } else {
+        Native.bolts_pwmeter_peek_spectrum(m.ctx, mut bands, SPECTRUM_BANDS.to_i32())
+    }
     if n <= 0 { return [] }
     let count = std.num.min(n.to_u64(), SPECTRUM_BANDS)
     let out = Vec.with_capacity<f32>(count)
-    for i in 0..count {
-        let v = bands[i]
-        let clamped = if std.f32.is_nan(v) || v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
-        out.push(clamped)
-    }
+    for i in 0..count { out.push(clamp_unit(bands[i])) }
     out
+}
+
+/// Returns peak levels and spectrum bands after draining `wakeup_fd` once via [[Meter.read]].
+/// Spectrum bands are read without draining so wakeups arriving between the two reads stay pending
+/// for the next wake. Pass `spectrum: false` to skip the band snapshot and its allocation.
+pub fn Meter.read_both(m: Meter, spectrum: bool = true) -> (Vec<Reading>, Vec<f32>) needs { Native } {
+    let peaks = m.read()
+    let bands = if spectrum { m.read_spectrum_with(false) } else { [] }
+    (peaks, bands)
 }
 
 /// Stops everything, and closes the descriptor.

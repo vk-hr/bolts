@@ -152,3 +152,46 @@ test "levels go straight to the state, in steps that one can see" {
     // No longer measured.
     assert a.set_peaks([], mut s) && s.audio.sinks[0].peak == 0.0
 }
+
+test "spectrum target is the default sink or the first one, and None without sinks" {
+    assert Audio.new().spectrum_target() is .None
+    let a = room()?
+    assert a.spectrum_target() == .Some(50)
+
+    let srv = std.bytes.Bytes.new()
+    thing(mut srv, 38, pipewire.INTERFACE_METADATA, [("metadata.name", "default")])
+    pipewire.encode_frame(8, pipewire.METADATA_EVENT_PROPERTY, 20, .Struct([
+        .Int(0), .String("default.audio.sink"), .String("Spa:String:JSON"), .String("{\"name\":\"virtual\"}")
+    ]), mut srv)
+    assert a.feed(srv.view_of())?
+    assert a.spectrum_target() == .Some(52)
+
+    let gone = std.bytes.Bytes.new()
+    let ids: Vec<i32> = [50, 52]
+    for id in ids { pipewire.encode_frame(2, pipewire.REGISTRY_EVENT_GLOBAL_REMOVE, 21, .Struct([.Int(id)]), mut gone) }
+    assert a.feed(gone.view_of())?
+    assert a.spectrum_target() is .None
+}
+
+test "spectrum bands are cleaned, deduplicated, kept by fill, and survive State JSON round-trip" {
+    let a = room()?
+    let s = empty_state_for_audio()
+    a.fill(mut s)
+    assert s.audio_spectrum.is_empty()
+
+    assert a.set_spectrum([0.126, -0.5, 2.0, std.f32.NAN, std.f32.INFINITY], mut s)
+    assert s.audio_spectrum == [0.13, 0.0, 1.0, 0.0, 1.0]
+    assert !a.set_spectrum([0.1301, 0.0, 1.0, 0.0, 1.0], mut s)
+    assert a.set_spectrum([std.f32.NAN, -0.2, 2.0, 0.0, 3.0], mut s) && s.audio_spectrum == [0.0, 0.0, 1.0, 0.0, 1.0]
+    assert !a.set_spectrum([std.f32.NAN, -0.2, 2.0, 0.0, 3.0], mut s)
+
+    let other = empty_state_for_audio()
+    a.fill(mut other)
+    assert other.audio_spectrum == s.audio_spectrum
+
+    assert std.json.decode<bolts.State>(std.json.encode(s))? == s
+    assert std.json.decode<bolts.State>(std.json.encode(empty_state_for_audio()))?.audio_spectrum == []
+
+    assert a.set_spectrum([], mut s) && s.audio_spectrum.is_empty()
+    assert !a.set_spectrum([], mut s)
+}

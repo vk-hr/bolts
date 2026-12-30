@@ -26,6 +26,9 @@ pub struct State {
     pub tray: Vec<TrayItem> = []
     /// Outputs, inputs and streams from PipeWire.
     pub audio: Audio = Audio {}
+    /// Frequency bands of the default output from 0.0 to 1.0, only with `services.audio_spectrum`.
+    /// Empty when that is off or PipeWire is gone, zeros while it is silent.
+    pub audio_spectrum: Vec<f32> = []
     /// NetworkManager state and Wi-Fi networks.
     pub network: Network = Network {}
     /// BlueZ adapter, devices and pairing prompt.
