@@ -125,7 +125,8 @@ test "host system helpers read bounded fixture files and stat isolated temp dire
         assert s.metrics.sample_with(
             1_000_000_000
             |p| if p == bolts.services.PROC_STAT_PATH { read_proc_file(stat_path) } else { read_proc_file(mem_path) }
-            |_p| stat_disk(t.path())
+            |_p| stat_disk(t.path()),
+            || .Some("54000\n")
         )
         assert s.metrics.wake_at() == .Some(1_000_000_000 + bolts.services.SYSTEM_POLL_INTERVAL)
         let st = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
@@ -133,5 +134,82 @@ test "host system helpers read bounded fixture files and stat isolated temp dire
         assert st.system.cpu is .None
         assert st.system.memory == .Some(bolts.MemoryUsage { percent: 75, used_bytes: 750 * 1024, total_bytes: 1000 * 1024, available_bytes: 250 * 1024 })
         assert st.system.disk is .Some(_)
+        assert st.system.cpu_temp_c == .Some(54)
+    }
+}
+
+test "thermal discovery prefers coretemp and k10temp over acpitz and caches the sensor path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bolts-thermal-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let hwmon = "${t.path()}/hwmon"
+        let thermal = "${t.path()}/thermal"
+
+        std.sys.Fs.make_dir_all("$hwmon/hwmon0")?
+        std.sys.write_text("$hwmon/hwmon0/name", "nvme\n")?
+        std.sys.write_text("$hwmon/hwmon0/temp1_input", "37000\n")?
+
+        std.sys.Fs.make_dir_all("$hwmon/hwmon1")?
+        std.sys.write_text("$hwmon/hwmon1/name", "acpitz\n")?
+        std.sys.write_text("$hwmon/hwmon1/temp1_input", "44000\n")?
+
+        std.sys.Fs.make_dir_all("$hwmon/hwmon2")?
+        std.sys.write_text("$hwmon/hwmon2/name", "coretemp\n")?
+        std.sys.write_text("$hwmon/hwmon2/temp2_input", "49000\n")?
+        std.sys.write_text("$hwmon/hwmon2/temp2_label", "Core 0\n")?
+        std.sys.write_text("$hwmon/hwmon2/temp1_input", "52000\n")?
+        std.sys.write_text("$hwmon/hwmon2/temp1_label", "Package id 0\n")?
+
+        std.sys.Fs.make_dir_all("$thermal/thermal_zone0")?
+        std.sys.write_text("$thermal/thermal_zone0/type", "x86_pkg_temp\n")?
+        std.sys.write_text("$thermal/thermal_zone0/temp", "41000\n")?
+
+        let sensor = ThermalSensor.with_roots(hwmon, thermal)
+        assert sensor.read() == .Some("52000\n")
+        assert sensor.cached_path() == .Some("$hwmon/hwmon2/temp1_input")
+
+        std.sys.write_text("$hwmon/hwmon2/temp1_input", "63500\n")?
+        std.sys.Fs.make_dir_all("$hwmon/hwmon3")?
+        std.sys.write_text("$hwmon/hwmon3/name", "k10temp\n")?
+        std.sys.write_text("$hwmon/hwmon3/temp1_input", "70000\n")?
+        std.sys.write_text("$hwmon/hwmon3/temp1_label", "Tctl\n")?
+        assert sensor.read() == .Some("63500\n")
+        assert sensor.cached_path() == .Some("$hwmon/hwmon2/temp1_input")
+    }
+}
+
+test "thermal discovery falls back to thermal_zone and returns None for missing trees" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bolts-thermal-fb-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let hwmon = "${t.path()}/hwmon"
+        let thermal = "${t.path()}/thermal"
+
+        std.sys.Fs.make_dir_all("$hwmon/hwmon0")?
+        std.sys.write_text("$hwmon/hwmon0/name", "nvme\n")?
+        std.sys.write_text("$hwmon/hwmon0/temp1_input", "38000\n")?
+
+        std.sys.Fs.make_dir_all("$thermal/thermal_zone0")?
+        std.sys.write_text("$thermal/thermal_zone0/type", "INT3400 Thermal\n")?
+        std.sys.write_text("$thermal/thermal_zone0/temp", "20000\n")?
+
+        std.sys.Fs.make_dir_all("$thermal/thermal_zone1")?
+        std.sys.write_text("$thermal/thermal_zone1/type", "x86_pkg_temp\n")?
+        std.sys.write_text("$thermal/thermal_zone1/temp", "51000\n")?
+
+        let sensor = ThermalSensor.with_roots(hwmon, thermal)
+        assert sensor.read() == .Some("51000\n")
+        assert sensor.cached_path() == .Some("$thermal/thermal_zone1/temp")
+
+        let missing = ThermalSensor.with_roots("${t.path()}/no-hwmon", "${t.path()}/no-thermal")
+        assert missing.read() is .None
+        assert missing.cached_path() is .None
+
+        std.sys.Fs.make_dir_all("$hwmon/hwmon1")?
+        std.sys.write_text("$hwmon/hwmon1/name", "acpitz\n")?
+        std.sys.write_text("$hwmon/hwmon1/temp1_input", "46000\n")?
+        let acpi_sensor = ThermalSensor.with_roots(hwmon, thermal)
+        assert acpi_sensor.read() == .Some("46000\n")
+        assert acpi_sensor.cached_path() == .Some("$hwmon/hwmon1/temp1_input")
     }
 }

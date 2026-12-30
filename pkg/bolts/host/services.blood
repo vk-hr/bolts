@@ -25,6 +25,7 @@ struct Services {
     tray: Option<bolts.services.Tray> = .None
     brightness: bolts.services.Brightness
     metrics: bolts.services.System
+    thermal: ThermalSensor
     custom_backlight: bool = false
     /// Most recent OSD owner: true if brightness, false if audio.
     last_osd_brightness: bool = false
@@ -54,7 +55,7 @@ fn Services.new() -> Services needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     Services {
         system: system_bus(), session: session_bus(), audio: AudioLink.new()
         session_id, session_events: std.VecDeque.new()
-        brightness, metrics: bolts.services.System.new(), custom_backlight, apps, clipboard: bolts.services.Clipboard.new(false)
+        brightness, metrics: bolts.services.System.new(), thermal: ThermalSensor.new(), custom_backlight, apps, clipboard: bolts.services.Clipboard.new(false)
         pictures: bolts.services.Pictures.new(), loader: Loader.new(), stale: true
     }
 }
@@ -93,8 +94,8 @@ priv fn read_proc_file(path: str) -> Option<str> needs { std.sys.Fs } {
     .Some(text)
 }
 
-priv fn sample_system(mut m: bolts.services.System, now: u64) -> bool needs { Native, std.sys.Fs } {
-    m.sample_with(now, |path| read_proc_file(path), |path| stat_disk(path))
+priv fn sample_system(mut m: bolts.services.System, mut thermal: ThermalSensor, now: u64) -> bool needs { Native, std.sys.Fs } {
+    m.sample_with(now, |path| read_proc_file(path), |path| stat_disk(path), || thermal.read())
 }
 
 /// Closes open service connections cleanly on shutdown.
@@ -150,7 +151,7 @@ fn Services.wake(mut s: Services, now: u64) needs { Native, std.os.Libc, std.sys
         s.polkit = .Some(pk)
     }
     if s.brightness.wake_at() is .Some(at) && at <= now && s.brightness.wake(mut s.system.connection, now) { s.stale = true }
-    if s.metrics.wake_at() is .Some(at) && at <= now && sample_system(mut s.metrics, now) { s.stale = true }
+    if s.metrics.wake_at() is .Some(at) && at <= now && sample_system(mut s.metrics, mut s.thermal, now) { s.stale = true }
     if s.notifications.take() is .Some(n) {
         if n.wake_at() is .Some(at) && at <= now && n.wake(mut s.session.connection, now) { s.stale = true }
         s.notifications = .Some(n)

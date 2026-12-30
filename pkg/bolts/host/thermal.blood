@@ -1,0 +1,187 @@
+namespace bolts.host
+
+const HWMON_ROOT: str = "/sys/class/hwmon"
+const THERMAL_ROOT: str = "/sys/class/thermal"
+const MAX_HWMON_DIRS: u64 = 64
+const MAX_HWMON_FILES: u64 = 128
+const MAX_THERMAL_ZONES: u64 = 64
+
+struct ThermalSensor {
+    hwmon_root: str
+    thermal_root: str
+    probed: bool = false
+    path: Option<str> = .None
+}
+
+fn ThermalSensor.new() -> ThermalSensor {
+    ThermalSensor { hwmon_root: HWMON_ROOT, thermal_root: THERMAL_ROOT }
+}
+
+fn ThermalSensor.with_roots(hwmon_root: str, thermal_root: str) -> ThermalSensor {
+    ThermalSensor { hwmon_root: hwmon_root.clone(), thermal_root: thermal_root.clone() }
+}
+
+fn ThermalSensor.cached_path(t: ThermalSensor) -> Option<str> {
+    t.path.clone()
+}
+
+fn ThermalSensor.read(mut t: ThermalSensor) -> Option<str> needs { std.sys.Fs } {
+    if !t.probed {
+        t.probed = true
+        t.path = discover_thermal_path(t.hwmon_root, t.thermal_root)
+    }
+    let .Some(p) = t.path else { return .None }
+    if read_sysfs_file(p) is .Some(text) { return .Some(text) }
+    t.path = discover_thermal_path(t.hwmon_root, t.thermal_root)
+    let .Some(next) = t.path else { return .None }
+    read_sysfs_file(next)
+}
+
+fn discover_thermal_path(hwmon_root: str, thermal_root: str) -> Option<str> needs { std.sys.Fs } {
+    if discover_hwmon_path(hwmon_root) is .Some(path) { return .Some(path) }
+    discover_thermal_zone_path(thermal_root)
+}
+
+priv fn discover_hwmon_path(hwmon_root: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(hwmon_root) catch { std.sys.IoError { .. } => return .None }
+    let best_path: Option<str> = .None
+    let best_driver_tier: u32 = 0
+    let best_label_tier: u32 = 0
+    let best_index: u32 = std.u32.MAX
+    let best_dir: str = ""
+    let scanned: u64 = 0
+    for entry in entries {
+        if scanned >= MAX_HWMON_DIRS { break }
+        scanned += 1
+        let dir_name = entry.name
+        if !is_safe_sysfs_name(dir_name) { continue }
+        let dir_path = "$hwmon_root/$dir_name"
+        let name_text = read_sysfs_file("$dir_path/name") ?? { continue }
+        let driver_tier = hwmon_driver_priority(name_text.trim())
+        if driver_tier == 0 { continue }
+        let .Some((input_path, label_tier, idx)) = best_hwmon_temp_input(dir_path) else { continue }
+        let better = match best_path {
+            .None => true
+            .Some(_) => {
+                if driver_tier != best_driver_tier { driver_tier > best_driver_tier }
+                else if label_tier != best_label_tier { label_tier > best_label_tier }
+                else if idx != best_index { idx < best_index }
+                else { dir_name < best_dir }
+            }
+        }
+        if better {
+            best_path = .Some(input_path)
+            best_driver_tier = driver_tier
+            best_label_tier = label_tier
+            best_index = idx
+            best_dir = dir_name.clone()
+        }
+    }
+    best_path
+}
+
+priv fn best_hwmon_temp_input(dir_path: str) -> Option<(str, u32, u32)> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir_path) catch { std.sys.IoError { .. } => return .None }
+    let best: Option<(str, u32, u32)> = .None
+    let scanned: u64 = 0
+    for entry in entries {
+        if scanned >= MAX_HWMON_FILES { break }
+        scanned += 1
+        let .Some(idx) = parse_temp_input_index(entry.name) else { continue }
+        let input_path = "$dir_path/${entry.name}"
+        let text = read_sysfs_file(input_path) ?? { continue }
+        if bolts.services.parse_temp_millidegrees(text) is .None { continue }
+        let label_tier = match read_sysfs_file("$dir_path/temp${idx}_label") {
+            .Some(label) => hwmon_label_priority(label.trim())
+            .None => 1
+        }
+        let better = match best {
+            .None => true
+            .Some((_, prev_tier, prev_idx)) => {
+                if label_tier != prev_tier { label_tier > prev_tier } else { idx < prev_idx }
+            }
+        }
+        if better { best = .Some((input_path, label_tier, idx)) }
+    }
+    best
+}
+
+priv fn discover_thermal_zone_path(thermal_root: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(thermal_root) catch { std.sys.IoError { .. } => return .None }
+    let best: Option<(str, u32, u32)> = .None
+    let scanned: u64 = 0
+    for entry in entries {
+        if scanned >= MAX_THERMAL_ZONES { break }
+        scanned += 1
+        let .Some(zone_idx) = parse_thermal_zone_index(entry.name) else { continue }
+        let zone_dir = "$thermal_root/${entry.name}"
+        let temp_path = "$zone_dir/temp"
+        let text = read_sysfs_file(temp_path) ?? { continue }
+        if bolts.services.parse_temp_millidegrees(text) is .None { continue }
+        let type_tier = match read_sysfs_file("$zone_dir/type") {
+            .Some(kind) => thermal_zone_priority(kind.trim())
+            .None => 1
+        }
+        let better = match best {
+            .None => true
+            .Some((_, prev_tier, prev_idx)) => {
+                if type_tier != prev_tier { type_tier > prev_tier } else { zone_idx < prev_idx }
+            }
+        }
+        if better { best = .Some((temp_path, type_tier, zone_idx)) }
+    }
+    match best {
+        .Some((path, _, _)) => .Some(path)
+        .None => .None
+    }
+}
+
+priv fn hwmon_driver_priority(name: str) -> u32 {
+    if name == "coretemp" || name == "k10temp" || name == "zenpower" { 2 }
+    else if name == "acpitz" { 1 }
+    else { 0 }
+}
+
+priv fn hwmon_label_priority(label: str) -> u32 {
+    if label == "Package id 0" || label == "Tctl" || label == "Tdie" { 2 } else { 1 }
+}
+
+priv fn thermal_zone_priority(kind: str) -> u32 {
+    if kind == "x86_pkg_temp" || kind == "TCPU" || kind == "cpu-thermal" || kind == "acpitz" { 2 } else { 1 }
+}
+
+priv fn parse_temp_input_index(name: str) -> Option<u32> {
+    if !name.starts_with("temp") || !name.ends_with("_input") { return .None }
+    if name.len() <= 10 { return .None }
+    let digits = name[4..(name.len() - 6)]
+    let idx = std.num.parse_u32(digits) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(idx)
+}
+
+priv fn parse_thermal_zone_index(name: str) -> Option<u32> {
+    if !name.starts_with("thermal_zone") || name.len() <= 12 { return .None }
+    let digits = name[12..name.len()]
+    let idx = std.num.parse_u32(digits) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(idx)
+}
+
+priv fn is_safe_sysfs_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    let bytes: [u8] = name
+    for b in bytes {
+        if b == '/' || b == 0 { return false }
+    }
+    true
+}
+
+priv fn read_sysfs_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, bolts.services.MAX_SYSFS_BYTES) catch { std.sys.IoError { .. } => return .None }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
