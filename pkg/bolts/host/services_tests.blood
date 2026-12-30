@@ -102,3 +102,36 @@ test "a menu that closes is told to its program" {
         assert asked == [bolts.Action.OpenMenu { item: "a" }, .OpenMenu { item: "b" }, .CloseMenu { item: "a" }, .CloseMenu { item: "b" }]
     }
 }
+
+test "host system helpers read bounded fixture files and stat isolated temp directory" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts-sys-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let stat_path = "${t.path()}/stat"
+        let mem_path = "${t.path()}/meminfo"
+        std.sys.write_text(stat_path, "cpu  100 0 50 850 0 0 0 0\n")?
+        std.sys.write_text(mem_path, "MemTotal: 1000 kB\nMemAvailable: 250 kB\n")?
+
+        assert read_proc_file(stat_path) == .Some("cpu  100 0 50 850 0 0 0 0\n")
+        assert read_proc_file("${t.path()}/missing") is .None
+
+        let disk_raw = stat_disk(t.path())
+        assert disk_raw is .Some(raw) && raw.block_size > 0 && raw.blocks > 0
+        assert stat_disk("${t.path()}/missing") is .None
+
+        // Fixture-driven sampling through the host's System service honours bounded cadence.
+        let s = Services.new()
+        assert s.metrics.wake_at() == .Some(0)
+        assert s.metrics.sample_with(
+            1_000_000_000
+            |p| if p == bolts.services.PROC_STAT_PATH { read_proc_file(stat_path) } else { read_proc_file(mem_path) }
+            |_p| stat_disk(t.path())
+        )
+        assert s.metrics.wake_at() == .Some(1_000_000_000 + bolts.services.SYSTEM_POLL_INTERVAL)
+        let st = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+        s.metrics.fill(mut st)
+        assert st.system.cpu is .None
+        assert st.system.memory == .Some(bolts.MemoryUsage { percent: 75, used_bytes: 750 * 1024, total_bytes: 1000 * 1024, available_bytes: 250 * 1024 })
+        assert st.system.disk is .Some(_)
+    }
+}

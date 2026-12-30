@@ -16,6 +16,7 @@ pub extern service Native {
     priv fn pipe2(@ptr mut fds: [i32], flags: i32) -> i32 = "pipe2"
     priv fn read(fd: i32, mut to: [u8]) -> i64 = "read"
     priv fn write(fd: i32, from: [u8]) -> i64 = "write"
+    priv fn statvfs(@ptr path: [u8], @ptr mut buf: [u64]) -> i32 = "statvfs"
     priv fn explicit_bzero(@ptr mut buf: [u8], len: u64) = "explicit_bzero"
     priv fn malloc(size: u64) -> u64 = "malloc"
     priv fn free(at: u64) = "free"
@@ -31,6 +32,25 @@ fn wipe_bytes(mut buf: [u8]) needs { Native } {
     let len = buf.len()
     if len == 0 { return }
     Native.explicit_bzero(mut buf, len)
+}
+
+/// Reads filesystem block statistics for `path` via `statvfs(2)`. Returns `None` on error.
+fn stat_disk(path: str) -> Option<bolts.services.DiskRaw> needs { Native } {
+    if path.is_empty() { return .None }
+    let cpath: Vec<u8> = std.bytes.of_str(path)
+    if cpath.contains(0) { return .None }
+    cpath.push(0)
+    // `struct statvfs` on 64-bit Linux is 112 bytes (14 u64 words):
+    // [0]=f_bsize, [1]=f_frsize, [2]=f_blocks, [3]=f_bfree, [4]=f_bavail.
+    let buf: Vec<u64> = [0u64 for _ in 0..16]
+    if Native.statvfs(cpath, mut buf) != 0 { return .None }
+    let block_size = if buf[1] > 0 { buf[1] } else { buf[0] }
+    .Some(bolts.services.DiskRaw {
+        block_size
+        blocks: buf[2]
+        blocks_free: buf[3]
+        blocks_available: buf[4]
+    })
 }
 
 /// A descriptor to wait for. If `write`, also until it can be written to.

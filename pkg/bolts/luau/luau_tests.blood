@@ -396,6 +396,9 @@ local clicks = 0
 
 bolts.run(function(state: bolts.State): { bolts.Surface }
 	local title_text = if state.window ~= nil then state.window.title else "Desktop"
+	local cpu_text = if state.system.cpu ~= nil then tostring(state.system.cpu.percent) .. "%" else "--"
+	local mem_text = if state.system.memory ~= nil then tostring(state.system.memory.percent) .. "%" else "--"
+	local disk_text = if state.system.disk ~= nil then tostring(state.system.disk.percent) .. "%" else "--"
 	return {
 		bolts.surface({
 			id = "strict-bar",
@@ -409,6 +412,7 @@ bolts.run(function(state: bolts.State): { bolts.Surface }
 				children = {
 					bolts.workspaces(),
 					bolts.text(title_text, { style = { fg = "#cdd6f4", pad = 4 } }),
+					bolts.text(cpu_text .. " " .. mem_text .. " " .. disk_text),
 					bolts.spacer(),
 					bolts.button("Count: " .. tostring(clicks), {
 						on_click = function(_arg: string): bolts.ActionResult
@@ -477,5 +481,58 @@ end)
         assert rt.dispatch(cb, "")? == [bolts.Action.ToggleDnd]
         let s2 = rt.eval_surfaces(sample_state())?
         assert s2[0].body.children[0].text == .Some("N=1")
+    }
+}
+
+test "state.system exposes optional CPU, memory and root disk metrics to Luau" {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+
+        rt.eval("system.luau", """
+--!strict
+bolts.run(function(state: State): { Surface }
+	local cpu = if state.system.cpu ~= nil then "CPU " .. tostring(state.system.cpu.percent) .. "%" else "CPU --"
+	local mem = if state.system.memory ~= nil
+		then "MEM " .. tostring(state.system.memory.percent) .. "% (" .. tostring(state.system.memory.used_bytes) .. "/" .. tostring(state.system.memory.total_bytes) .. ")"
+		else "MEM --"
+	local disk = if state.system.disk ~= nil
+		then "DISK " .. tostring(state.system.disk.percent) .. "% (" .. tostring(state.system.disk.available_bytes) .. ")"
+		else "DISK --"
+	return {
+		bolts.surface({
+			id = "bar",
+			place = "bar",
+			edge = "top",
+			height = 30,
+			body = bolts.row({
+				children = {
+					bolts.text(cpu),
+					bolts.text(mem),
+					bolts.text(disk),
+				},
+			}),
+		}),
+	}
+end)
+""")?
+
+        // Initial / missing sample: all three metrics are nil.
+        let missing = rt.eval_surfaces(sample_state())?
+        assert missing[0].body.children[0].text == .Some("CPU --")
+        assert missing[0].body.children[1].text == .Some("MEM --")
+        assert missing[0].body.children[2].text == .Some("DISK --")
+
+        // Populated sample: typed fields flow cleanly through JSON into Luau.
+        let populated_state = sample_state()
+        populated_state.system = bolts.System {
+            cpu: .Some(bolts.CpuUsage { percent: 37 })
+            memory: .Some(bolts.MemoryUsage { percent: 50, used_bytes: 8000, total_bytes: 16000, available_bytes: 8000 })
+            disk: .Some(bolts.DiskUsage { percent: 75, used_bytes: 75000, total_bytes: 100000, available_bytes: 20000 })
+        }
+        let populated = rt.eval_surfaces(populated_state)?
+        assert populated[0].body.children[0].text == .Some("CPU 37%")
+        assert populated[0].body.children[1].text == .Some("MEM 50% (8000/16000)")
+        assert populated[0].body.children[2].text == .Some("DISK 75% (20000)")
     }
 }

@@ -1,0 +1,146 @@
+/// Fixture-driven unit tests for [[bolts.services.System]]: initial CPU sample honesty, delta
+/// calculation, `/proc/meminfo`, `statvfs` disk usage, missing/malformed sources, and bounded cadence.
+namespace bolts.services
+
+priv fn empty_state() -> bolts.State {
+    bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+}
+
+priv const STAT_T0: str = "cpu  100 0 50 850 0 0 0 0 0 0\ncpu0 50 0 25 425 0 0 0 0 0 0\n"
+priv const STAT_T1: str = "cpu  130 0 70 900 0 0 0 0 0 0\ncpu0 65 0 35 450 0 0 0 0 0 0\n"
+priv const STAT_T2: str = "cpu  130 0 70 1000 0 0 0 0 0 0\n"
+
+priv const MEMINFO_SAMPLE: str = """
+MemTotal:       16384000 kB
+MemFree:         2048000 kB
+MemAvailable:    8192000 kB
+Buffers:          512000 kB
+Cached:          4096000 kB
+"""
+
+priv const DISK_SAMPLE: DiskRaw = DiskRaw {
+    block_size: 4096
+    blocks: 1_000_000
+    blocks_free: 250_000
+    blocks_available: 200_000
+}
+
+test "initial CPU sample stays None until a second sample produces a tick delta" {
+    let sys = System.new()
+    let state = empty_state()
+
+    // First sample: memory and disk are populated, but CPU stays None (baseline only).
+    assert sys.update(.Some(STAT_T0), .Some(MEMINFO_SAMPLE), .Some(DISK_SAMPLE))
+    sys.fill(mut state)
+    assert state.system.cpu is .None
+    assert state.system.memory == .Some(bolts.MemoryUsage {
+        percent: 50
+        used_bytes: 8_192_000 * 1024
+        total_bytes: 16_384_000 * 1024
+        available_bytes: 8_192_000 * 1024
+    })
+    assert state.system.disk == .Some(bolts.DiskUsage {
+        percent: 75
+        used_bytes: 750_000 * 4096
+        total_bytes: 1_000_000 * 4096
+        available_bytes: 200_000 * 4096
+    })
+
+    // Second sample: delta total = (130+70+900) - (100+50+850) = 100, delta idle = 50 -> 50%.
+    assert sys.update(.Some(STAT_T1), .Some(MEMINFO_SAMPLE), .Some(DISK_SAMPLE))
+    sys.fill(mut state)
+    assert state.system.cpu == .Some(bolts.CpuUsage { percent: 50 })
+
+    // Third sample: delta total = 100, delta idle = 100 -> 0% busy.
+    assert sys.update(.Some(STAT_T2), .Some(MEMINFO_SAMPLE), .Some(DISK_SAMPLE))
+    sys.fill(mut state)
+    assert state.system.cpu == .Some(bolts.CpuUsage { percent: 0 })
+
+    // Repeating identical readings reports no state change.
+    assert !sys.update(.Some(STAT_T2), .Some(MEMINFO_SAMPLE), .Some(DISK_SAMPLE))
+}
+
+test "missing or malformed inputs produce honest None values and reset CPU baseline" {
+    let sys = System.new()
+    let state = empty_state()
+
+    // Establish a valid CPU reading first.
+    let _ = sys.update(.Some(STAT_T0), .Some(MEMINFO_SAMPLE), .Some(DISK_SAMPLE))
+    let _ = sys.update(.Some(STAT_T1), .Some(MEMINFO_SAMPLE), .Some(DISK_SAMPLE))
+    sys.fill(mut state)
+    assert state.system.cpu == .Some(bolts.CpuUsage { percent: 50 })
+
+    // All sources disappear -> all fields become None.
+    assert sys.update(.None, .None, .None)
+    sys.fill(mut state)
+    assert state.system == bolts.System {}
+
+    // When /proc/stat returns, the first reading after a gap is a fresh baseline (cpu stays None).
+    assert !sys.update(.Some(STAT_T0), .None, .None)
+    sys.fill(mut state)
+    assert state.system.cpu is .None
+
+    // Malformed lines and zero-sized filesystems yield None.
+    assert parse_proc_stat_cpu("cpu0 1 2 3 4\n") is .None
+    assert parse_proc_stat_cpu("cpu 1 2 3\n") is .None
+    assert parse_proc_stat_cpu("cpu 1 nope 3 4\n") is .None
+    assert parse_meminfo("MemTotal: 0 kB\nMemAvailable: 0 kB\n") is .None
+    assert parse_meminfo("MemTotal: 1000 kB\n") is .None
+    assert disk_usage(DiskRaw { block_size: 0, blocks: 100, blocks_free: 50, blocks_available: 50 }) is .None
+    assert disk_usage(DiskRaw { block_size: 4096, blocks: 0, blocks_free: 0, blocks_available: 0 }) is .None
+}
+
+test "meminfo falls back to MemFree + Buffers + Cached when MemAvailable is absent" {
+    let text = "MemTotal: 1000 kB\nMemFree: 100 kB\nBuffers: 50 kB\nCached: 150 kB\n"
+    let mem = parse_meminfo(text)
+    assert mem == .Some(bolts.MemoryUsage {
+        percent: 70
+        used_bytes: 700 * 1024
+        total_bytes: 1000 * 1024
+        available_bytes: 300 * 1024
+    })
+}
+
+test "sample_with enforces bounded cadence and skips callbacks before next wake_at" {
+    let sys = System.new(2_000_000_000)
+    let calls: u64 = 0
+    let tick: u64 = 0
+
+    let changed0 = sys.sample_with(
+        10_000_000_000
+        |path| {
+            calls += 1
+            if path == PROC_STAT_PATH { .Some(STAT_T0) } else if path == PROC_MEMINFO_PATH { .Some(MEMINFO_SAMPLE) } else { .None }
+        }
+        |_path| { tick += 1; .Some(DISK_SAMPLE) }
+    )
+    assert changed0
+    assert calls == 2 && tick == 1
+    assert sys.wake_at() == .Some(12_000_000_000)
+
+    // Before the 2s interval elapses, sample_with must do no I/O at all.
+    let changed_early = sys.sample_with(
+        11_999_999_999
+        |_path| { calls += 1; .Some(STAT_T1) }
+        |_path| { tick += 1; .Some(DISK_SAMPLE) }
+    )
+    assert !changed_early
+    assert calls == 2 && tick == 1
+
+    // At 12s, the second sample runs and computes CPU delta.
+    let changed1 = sys.sample_with(
+        12_000_000_000
+        |path| {
+            calls += 1
+            if path == PROC_STAT_PATH { .Some(STAT_T1) } else if path == PROC_MEMINFO_PATH { .Some(MEMINFO_SAMPLE) } else { .None }
+        }
+        |_path| { tick += 1; .Some(DISK_SAMPLE) }
+    )
+    assert changed1
+    assert calls == 4 && tick == 2
+    assert sys.wake_at() == .Some(14_000_000_000)
+
+    let state = empty_state()
+    sys.fill(mut state)
+    assert state.system.cpu == .Some(bolts.CpuUsage { percent: 50 })
+}

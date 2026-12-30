@@ -92,6 +92,15 @@ Off unless `services.notifications` is on. Bolts is then `org.freedesktop.Notifi
 - Raising a program's window after a click needs `xdg_activation_v1`, which isn't there yet.
 - They are lost when the shell process ends. Writing them to disk follows if someone misses it.
 
+## System
+
+Native read-only host usage in `bolts.services.System`, filling `state.system` (`cpu`, `memory`, `disk`) on a bounded 2-second cadence without spawning subprocesses.
+
+- **CPU:** aggregate `cpu` line from `/proc/stat` (bounded to 64 KiB). The first reading establishes a tick baseline and leaves `state.system.cpu` as `None` (`nil` in Luau) until a subsequent sample yields a positive tick delta.
+- **Memory:** `/proc/meminfo` (bounded to 64 KiB), using `MemAvailable` when present and falling back to `MemFree + Buffers + Cached` when only `MemFree` is present.
+- **Disk:** root filesystem (`/`) block counts via `statvfs(2)`.
+- **Missing or malformed sources:** each metric independently becomes `None` (`nil` in Luau) rather than fabricating zeroes, and a `/proc/stat` gap resets the CPU baseline.
+
 ## Failures
 
 - **An address without `unix:path=`:** say so in the log. Blood can't connect to other kinds.
