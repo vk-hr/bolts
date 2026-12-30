@@ -578,7 +578,7 @@ export type Callback = (arg: string) -> ActionResult
 
 export type IpcEvent = { target: string, payload: string }
 export type IpcReply = { ok: boolean, data: string }
-export type KeyEvent = { surface: string, sym: number, text: string, shift: boolean, ctrl: boolean, alt: boolean }
+export type KeyEvent = { surface: string, sym: number, key: string, text: string, shift: boolean, ctrl: boolean, alt: boolean }
 export type DismissEvent = { surface: string }
 -- Pass these as the second argument to run. Surface names are the native IDs
 -- (for example eDP-1:overlay:launcher). Key events precede native editing and
@@ -1045,71 +1045,283 @@ bolts.action = {
 	end,
 }
 
+export type ContainerOpts = {
+	id: string?,
+	style: Style?,
+	events: Events?,
+	children: { Node }?,
+	pad: number?,
+	margin: number?,
+	width: number?,
+	height: number?,
+	gap: number?,
+	align: string?,
+	radius: number?,
+	radii: CornerRadii?,
+	bg: string?,
+	hover_bg: string?,
+	fg: string?,
+	border: string?,
+	opacity: number?,
+	clip: boolean?,
+	font: string?,
+	font_size: number?,
+	font_weight: string?,
+	animate_ms: number?,
+	on_click: Callback?,
+	on_right: Callback?,
+	on_middle: Callback?,
+	on_scroll: Callback?,
+	on_scroll_up: Callback?,
+	on_scroll_down: Callback?,
+	on_enter: Callback?,
+	on_leave: Callback?,
+	tooltip: string?,
+}
+
+export type GridOpts = {
+	id: string?,
+	cols: { string },
+	style: Style?,
+	events: Events?,
+	children: { Node }?,
+	pad: number?,
+	margin: number?,
+	width: number?,
+	height: number?,
+	gap: number?,
+	align: string?,
+	radius: number?,
+	radii: CornerRadii?,
+	bg: string?,
+	hover_bg: string?,
+	fg: string?,
+	border: string?,
+	opacity: number?,
+	clip: boolean?,
+	font: string?,
+	font_size: number?,
+	font_weight: string?,
+	animate_ms: number?,
+	on_click: Callback?,
+	on_right: Callback?,
+	on_middle: Callback?,
+	on_scroll: Callback?,
+	on_scroll_up: Callback?,
+	on_scroll_down: Callback?,
+	on_enter: Callback?,
+	on_leave: Callback?,
+	tooltip: string?,
+}
+
+export type ScrollOpts = {
+	id: string?,
+	max_height: number?,
+	style: Style?,
+	events: Events?,
+	children: { Node }?,
+	pad: number?,
+	margin: number?,
+	width: number?,
+	height: number?,
+	gap: number?,
+	align: string?,
+	radius: number?,
+	radii: CornerRadii?,
+	bg: string?,
+	hover_bg: string?,
+	fg: string?,
+	border: string?,
+	opacity: number?,
+	clip: boolean?,
+	font: string?,
+	font_size: number?,
+	font_weight: string?,
+	animate_ms: number?,
+	on_click: Callback?,
+	on_right: Callback?,
+	on_middle: Callback?,
+	on_scroll: Callback?,
+	on_scroll_up: Callback?,
+	on_scroll_down: Callback?,
+	on_enter: Callback?,
+	on_leave: Callback?,
+	tooltip: string?,
+}
+
+local function _merge_style(o: any): Style?
+	local base: Style? = o.style
+	local has_flat = o.pad ~= nil
+		or o.margin ~= nil
+		or o.width ~= nil
+		or o.height ~= nil
+		or o.gap ~= nil
+		or o.align ~= nil
+		or o.radius ~= nil
+		or o.radii ~= nil
+		or o.bg ~= nil
+		or o.hover_bg ~= nil
+		or o.fg ~= nil
+		or o.border ~= nil
+		or o.opacity ~= nil
+		or o.clip ~= nil
+		or o.font ~= nil
+		or o.font_size ~= nil
+		or o.font_weight ~= nil
+		or o.animate_ms ~= nil
+	if not has_flat then
+		return base
+	end
+	local s: Style = if base ~= nil then table.clone(base) else {}
+	if o.pad ~= nil then s.pad = o.pad end
+	if o.margin ~= nil then s.margin = o.margin end
+	if o.width ~= nil then s.width = o.width end
+	if o.height ~= nil then s.height = o.height end
+	if o.gap ~= nil then s.gap = o.gap end
+	if o.align ~= nil then s.align = o.align end
+	if o.radius ~= nil then s.radius = o.radius end
+	if o.radii ~= nil then s.radii = o.radii end
+	if o.bg ~= nil then s.bg = o.bg end
+	if o.hover_bg ~= nil then s.hover_bg = o.hover_bg end
+	if o.fg ~= nil then s.fg = o.fg end
+	if o.border ~= nil then s.border = o.border end
+	if o.opacity ~= nil then s.opacity = o.opacity end
+	if o.clip ~= nil then s.clip = o.clip end
+	if o.font ~= nil then s.font = o.font end
+	if o.font_size ~= nil then s.font_size = o.font_size end
+	if o.font_weight ~= nil then s.font_weight = o.font_weight end
+	if o.animate_ms ~= nil then s.animate_ms = o.animate_ms end
+	return s
+end
+
+local function _merge_events(o: any): Events?
+	local base: Events? = o.events
+	local has_flat = o.on_click ~= nil
+		or o.on_right ~= nil
+		or o.on_middle ~= nil
+		or o.on_scroll ~= nil
+		or o.on_scroll_up ~= nil
+		or o.on_scroll_down ~= nil
+		or o.on_enter ~= nil
+		or o.on_leave ~= nil
+		or o.tooltip ~= nil
+	if not has_flat then
+		return base
+	end
+	local e: Events = if base ~= nil then table.clone(base) else {}
+	if o.on_click ~= nil then e.on_click = o.on_click end
+	if o.on_right ~= nil then e.on_right = o.on_right end
+	if o.on_middle ~= nil then e.on_middle = o.on_middle end
+	if o.on_scroll ~= nil then e.on_scroll = o.on_scroll end
+	if o.on_scroll_up ~= nil then e.on_scroll_up = o.on_scroll_up end
+	if o.on_scroll_down ~= nil then e.on_scroll_down = o.on_scroll_down end
+	if o.on_enter ~= nil then e.on_enter = o.on_enter end
+	if o.on_leave ~= nil then e.on_leave = o.on_leave end
+	if o.tooltip ~= nil then e.tooltip = o.tooltip end
+	return e
+end
+
+function bolts.style(base: Style?, overrides: Style?): Style
+	local out: Style = if base ~= nil then table.clone(base) else {}
+	if overrides ~= nil then
+		for k, v in pairs(overrides :: any) do
+			(out :: any)[k] = v
+		end
+	end
+	return out
+end
+
+function bolts.clamp(v: number, lo: number, hi: number): number
+	if v < lo then return lo end
+	if v > hi then return hi end
+	return v
+end
+
+function bolts.truncate(text: string, max_chars: number): string
+	if max_chars <= 0 then return "" end
+	local count = utf8.len(text)
+	if count == nil then
+		if #text <= max_chars then return text end
+		if max_chars == 1 then return "…" end
+		return string.sub(text, 1, max_chars - 1) .. "…"
+	end
+	if count <= max_chars then return text end
+	if max_chars == 1 then return "…" end
+	local cut = utf8.offset(text, max_chars)
+	if cut == nil or cut <= 1 then return "…" end
+	return string.sub(text, 1, cut - 1) .. "…"
+end
+
 function bolts.surface(s: Surface): Surface
 	return s
 end
 
-function bolts.box(opts: { id: string?, style: Style?, events: Events?, children: { Node }? }): Node
+function bolts.box(opts: ContainerOpts?, children: { Node }?): Node
+	local o: ContainerOpts = opts or {}
 	return {
 		kind = "box",
-		id = opts.id,
-		style = opts.style,
-		events = opts.events,
-		children = opts.children,
+		id = o.id,
+		style = _merge_style(o),
+		events = _merge_events(o),
+		children = children or o.children,
 	}
 end
 
-function bolts.row(opts: { id: string?, style: Style?, events: Events?, children: { Node }? }): Node
+function bolts.row(opts: ContainerOpts?, children: { Node }?): Node
+	local o: ContainerOpts = opts or {}
 	return {
 		kind = "row",
-		id = opts.id,
-		style = opts.style,
-		events = opts.events,
-		children = opts.children,
+		id = o.id,
+		style = _merge_style(o),
+		events = _merge_events(o),
+		children = children or o.children,
 	}
 end
 
-function bolts.col(opts: { id: string?, style: Style?, events: Events?, children: { Node }? }): Node
+function bolts.col(opts: ContainerOpts?, children: { Node }?): Node
+	local o: ContainerOpts = opts or {}
 	return {
 		kind = "col",
-		id = opts.id,
-		style = opts.style,
-		events = opts.events,
-		children = opts.children,
+		id = o.id,
+		style = _merge_style(o),
+		events = _merge_events(o),
+		children = children or o.children,
 	}
 end
 
-function bolts.stack(opts: { id: string?, style: Style?, events: Events?, children: { Node }? }): Node
+function bolts.stack(opts: ContainerOpts?, children: { Node }?): Node
+	local o: ContainerOpts = opts or {}
 	return {
 		kind = "stack",
-		id = opts.id,
-		style = opts.style,
-		events = opts.events,
-		children = opts.children,
+		id = o.id,
+		style = _merge_style(o),
+		events = _merge_events(o),
+		children = children or o.children,
 	}
 end
 
 bolts.overlay = bolts.stack
 
-function bolts.grid(opts: { id: string?, cols: { string }, style: Style?, events: Events?, children: { Node }? }): Node
+function bolts.grid(opts: GridOpts, children: { Node }?): Node
 	return {
 		kind = "grid",
 		id = opts.id,
 		cols = opts.cols,
-		style = opts.style,
-		events = opts.events,
-		children = opts.children,
+		style = _merge_style(opts),
+		events = _merge_events(opts),
+		children = children or opts.children,
 	}
 end
 
-function bolts.scroll(opts: { id: string?, max_height: number?, style: Style?, events: Events?, children: { Node }? }): Node
+function bolts.scroll(opts: ScrollOpts?, children: { Node }?): Node
+	local o: ScrollOpts = opts or {}
 	return {
 		kind = "scroll",
-		id = opts.id,
-		max_height = opts.max_height,
-		style = opts.style,
-		events = opts.events,
-		children = opts.children,
+		id = o.id,
+		max_height = o.max_height,
+		style = _merge_style(o),
+		events = _merge_events(o),
+		children = children or o.children,
 	}
 end
 
@@ -1117,10 +1329,95 @@ function bolts.spacer(): Node
 	return { kind = "spacer" }
 end
 
-export type TextOpts = { id: string?, tone: string?, style: Style?, events: Events? }
-export type ButtonOpts = { id: string?, tone: string?, style: Style?, events: Events?, action: Action?, on_click: Callback? }
-export type ProgressOpts = { id: string?, tone: string?, style: Style? }
-export type RingOpts = { id: string?, size: number?, tone: string?, style: Style? }
+export type TextOpts = {
+	id: string?,
+	tone: string?,
+	style: Style?,
+	events: Events?,
+	pad: number?,
+	margin: number?,
+	width: number?,
+	height: number?,
+	gap: number?,
+	align: string?,
+	radius: number?,
+	radii: CornerRadii?,
+	bg: string?,
+	hover_bg: string?,
+	fg: string?,
+	border: string?,
+	opacity: number?,
+	clip: boolean?,
+	font: string?,
+	font_size: number?,
+	font_weight: string?,
+	animate_ms: number?,
+	on_click: Callback?,
+	on_right: Callback?,
+	on_middle: Callback?,
+	on_scroll: Callback?,
+	on_scroll_up: Callback?,
+	on_scroll_down: Callback?,
+	on_enter: Callback?,
+	on_leave: Callback?,
+	tooltip: string?,
+}
+export type ButtonOpts = {
+	id: string?,
+	tone: string?,
+	style: Style?,
+	events: Events?,
+	action: Action?,
+	pad: number?,
+	margin: number?,
+	width: number?,
+	height: number?,
+	gap: number?,
+	align: string?,
+	radius: number?,
+	radii: CornerRadii?,
+	bg: string?,
+	hover_bg: string?,
+	fg: string?,
+	border: string?,
+	opacity: number?,
+	clip: boolean?,
+	font: string?,
+	font_size: number?,
+	font_weight: string?,
+	animate_ms: number?,
+	on_click: Callback?,
+	on_right: Callback?,
+	on_middle: Callback?,
+	on_scroll: Callback?,
+	on_scroll_up: Callback?,
+	on_scroll_down: Callback?,
+	on_enter: Callback?,
+	on_leave: Callback?,
+	tooltip: string?,
+}
+export type ProgressOpts = {
+	id: string?,
+	tone: string?,
+	style: Style?,
+	width: number?,
+	height: number?,
+	radius: number?,
+	bg: string?,
+	fg: string?,
+	opacity: number?,
+	animate_ms: number?,
+}
+export type RingOpts = {
+	id: string?,
+	size: number?,
+	tone: string?,
+	style: Style?,
+	bg: string?,
+	fg: string?,
+	opacity: number?,
+	animate_ms: number?,
+}
 export type SeriesOpts = { id: string?, width: number?, height: number?, tone: string? }
 -- Both callbacks receive the full committed buffer. Enter with on_submit
 -- skips the default button activation. IME preedit does not trigger on_change.
@@ -1134,27 +1431,20 @@ function bolts.text(text: string, opts: TextOpts?): Node
 		id = o.id,
 		text = text,
 		tone = o.tone,
-		style = o.style,
-		events = o.events,
+		style = _merge_style(o),
+		events = _merge_events(o),
 	}
 end
 
 function bolts.button(text: string, opts: ButtonOpts?): Node
 	local o: ButtonOpts = opts or {}
-	local ev: Events? = o.events
-	local click_cb = o.on_click
-	if click_cb ~= nil then
-		local merged: Events = if ev ~= nil then table.clone(ev) else {}
-		merged.on_click = click_cb
-		ev = merged
-	end
 	return {
 		kind = "button",
 		id = o.id,
 		text = text,
 		tone = o.tone,
-		style = o.style,
-		events = ev,
+		style = _merge_style(o),
+		events = _merge_events(o),
 		action = o.action,
 	}
 end
@@ -1170,7 +1460,7 @@ function bolts.progress(value: number, opts: ProgressOpts?): Node
 		id = o.id,
 		value = value,
 		tone = o.tone,
-		style = o.style,
+		style = _merge_style(o),
 	}
 end
 
@@ -1182,7 +1472,7 @@ function bolts.ring(value: number, opts: RingOpts?): Node
 		value = value,
 		size = o.size,
 		tone = o.tone,
-		style = o.style,
+		style = _merge_style(o),
 	}
 end
 
@@ -1250,8 +1540,8 @@ function bolts.clock(format: string?, opts: TextOpts?): Node
 		id = o.id,
 		format = format,
 		tone = o.tone,
-		style = o.style,
-		events = o.events,
+		style = _merge_style(o),
+		events = _merge_events(o),
 	}
 end
 

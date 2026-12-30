@@ -11,6 +11,7 @@ const USAGE: str = "usage: bolts COMMAND [--config DIR] [--name NAME]
   check   validates the config once and prints what is wrong with it
   preview renders a Luau shell to PNG without a compositor (see bolts preview --help)
   init    writes an example config, unless there is one (pass --luau for a Luau starter)
+  types   writes Luau type definitions for editor autocomplete (--output FILE, or stdout)
   lock    locks the session with the standalone ext_session_lock_v1 screen
   greeter shows the login screen. greetd starts it.
   ctl     sends a control action to the running shell, or asks its config something: see bolts ctl --help
@@ -42,7 +43,7 @@ const BAD_NAME: str = "bolts: a name has 1 to 64 letters, digits, - and _, and s
 
 /// What the arguments ask for.
 @derive(Eq, Show)
-struct Args { command: str, config: Option<str> = .None, name: str = "", ready_fd: Option<i32> = .None, luau: bool = false, preview: PreviewOptions = PreviewOptions {} }
+struct Args { command: str, config: Option<str> = .None, name: str = "", ready_fd: Option<i32> = .None, luau: bool = false, output: Option<str> = .None, preview: PreviewOptions = PreviewOptions {} }
 
 fn parse(args: [str]) -> Option<Args> {
     if args.len() == 0 { return .None }
@@ -60,6 +61,9 @@ fn parse(args: [str]) -> Option<Args> {
         } else if args[i] == "--luau" && out.command == "init" && !out.luau {
             out.luau = true
             i += 1
+        } else if args[i] == "--output" && out.command == "types" && i + 1 < args.len() && out.output is .None {
+            out.output = .Some(args[i + 1].clone())
+            i += 2
         } else if args[i] == "--ready-fd" && out.command == "lock" && i + 1 < args.len() && out.ready_fd is .None {
             let fd = std.num.parse_u64(args[i + 1]) catch {
                 std.Malformed { .. } | std.Overflow { .. } => return .None
@@ -222,6 +226,7 @@ priv fn start() -> u8 needs {
             "preview" => return preview(config, asked.preview)?
             "check" => return check(config, asked.name)?
             "init" => return init(config, asked.luau)?
+            "types" => return emit_types(asked.output)?
             "greeter" => return bolts.greeter.run(config)
             "lock" => return bolts.lock.run(config, asked.ready_fd)
             // What `run` starts. It only works with the supervisor on standard input.
@@ -428,82 +433,77 @@ font_size = 14
 "
 
 const LUAU_STARTER: str = """
---!strict
-local bolts = require("./bolts")
+local b = require("@bolts")
 
 local show_panel = false
 
-bolts.run(function(state: bolts.State): { bolts.Surface }
-	local title_text = if state.window ~= nil then state.window.title else "Desktop"
-	local vol_text = if state.audio.sink ~= nil
-		then (if state.audio.sink.muted then "Muted" else tostring(state.audio.sink.volume) .. "%")
+b.run(function(s)
+	local title = if s.window then s.window.title else "Desktop"
+	local vol = if s.audio.sink
+		then (if s.audio.sink.muted then "Muted" else `{s.audio.sink.volume}%`)
 		else "—"
 
-	local surfaces: { bolts.Surface } = {
-		bolts.surface({
+	local surfaces = {
+		b.surface({
 			id = "bar",
 			place = "bar",
 			edge = "top",
 			height = 32,
-			body = bolts.row({
-				children = {
-					bolts.workspaces({ id = "ws" }),
-					bolts.text(title_text, { id = "win", style = { pad = 6 } }),
-					bolts.spacer(),
-					bolts.button("Vol " .. vol_text, {
-						id = "vol",
-						events = {
-							on_scroll = function(dir: string): bolts.ActionResult
-								return bolts.action.step_volume(if dir == "up" then 5 else -5)
-							end,
-						},
-						on_click = function(_arg: string): bolts.ActionResult
-							return bolts.action.toggle_mute()
-						end,
-					}),
-					bolts.button(if show_panel then "Close" else "Panel", {
-						id = "panel-btn",
-						on_click = function(_arg: string): bolts.ActionResult
-							show_panel = not show_panel
-							return nil
-						end,
-					}),
-					bolts.clock("%H:%M", { id = "clk", tone = "accent" }),
-					bolts.tray({ id = "tray" }),
-				},
+			body = b.row({}, {
+				b.workspaces({ id = "ws" }),
+				b.text(title, { id = "win", pad = 6 }),
+				b.spacer(),
+				b.button(`Vol {vol}`, {
+					id = "vol",
+					on_click = function() return b.action.toggle_mute() end,
+					on_scroll = function(dir) return b.action.step_volume(if dir == "up" then 5 else -5) end,
+				}),
+				b.button(if show_panel then "Close" else "Panel", {
+					id = "panel-btn",
+					on_click = function() show_panel = not show_panel end,
+				}),
+				b.clock("%H:%M", { id = "clk", tone = "accent" }),
+				b.tray({ id = "tray" }),
 			}),
 		}),
 	}
 
 	if show_panel then
-		table.insert(
-			surfaces,
-			bolts.surface({
-				id = "quick-panel",
-				place = "panel",
-				corner = "top_right",
-				width = 280,
-				blur = true,
-				body = bolts.col({
-					style = { gap = 8, pad = 10 },
-					children = {
-						bolts.text("Quick Controls", { tone = "accent" }),
-						bolts.separator(),
-						bolts.button(if state.dnd then "DND: On" else "DND: Off", {
-							id = "dnd-btn",
-							on_click = function(_arg: string): bolts.ActionResult
-								return bolts.action.toggle_dnd()
-							end,
-						}),
-					},
+		table.insert(surfaces, b.surface({
+			id = "quick-panel",
+			place = "panel",
+			corner = "top_right",
+			width = 280,
+			blur = true,
+			body = b.col({ gap = 8, pad = 10 }, {
+				b.text("Quick Controls", { tone = "accent" }),
+				b.separator(),
+				b.button(if s.dnd then "DND: On" else "DND: Off", {
+					id = "dnd-btn",
+					on_click = function() return b.action.toggle_dnd() end,
 				}),
-			})
-		)
+			}),
+		}))
 	end
 
 	return surfaces
 end)
 """
+
+/// Writes Luau type definitions for editor LSP autocomplete to `output` (or stdout).
+fn emit_types(output: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if output is .Some(path) {
+        let dir = std.path.parent(path) ?? ""
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.Fs.write(path, std.bytes.of_str(bolts.luau.BOLTS_LUAU_PRELUDE))?
+        std.sys.Stdio.eprintln("Wrote Bolts Luau definitions to $path.")
+        return 0
+    }
+    std.sys.Stdio.write_out(bolts.luau.BOLTS_LUAU_PRELUDE)?
+    0
+}
 
 /// Writes an example. It never changes what is there.
 priv fn init(config: str, luau: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
@@ -511,7 +511,7 @@ priv fn init(config: str, luau: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std
     if std.sys.Fs.exists(code)? { return failed("$code is already there") }
     if luau {
         init_luau_dir(config)?
-        std.sys.Stdio.eprintln("Wrote a Luau example to $config. `bolts run` shows it.")
+        std.sys.Stdio.eprintln("Wrote a Luau example to $config. `bolts run` shows it (run `bolts types --output $config/.bolts/bolts.luau` for LSP types).")
         return 0
     }
     let example = std.path.join(root()?, "examples/shell")
@@ -527,8 +527,14 @@ priv fn init(config: str, luau: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std
 fn init_luau_dir(config: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let code = std.path.join(config, "shell")
     std.sys.Fs.make_dir_all(code)?
-    std.sys.Fs.write(std.path.join(code, "bolts.luau"), std.bytes.of_str(bolts.luau.BOLTS_LUAU_PRELUDE))?
     std.sys.Fs.write(std.path.join(code, "shell.luau"), std.bytes.of_str(LUAU_STARTER))?
+    let types_dir = std.path.join(config, ".bolts")
+    std.sys.Fs.make_dir_all(types_dir)?
+    std.sys.Fs.write(std.path.join(types_dir, "init.luau"), std.bytes.of_str(bolts.luau.BOLTS_LUAU_PRELUDE))?
+    let luaurc = std.path.join(config, ".luaurc")
+    if !std.sys.Fs.exists(luaurc)? {
+        std.sys.Fs.write(luaurc, std.bytes.of_str("{\"aliases\":{\"bolts\":\".bolts\"}}\n"))?
+    }
     let settings = std.path.join(config, "settings.toml")
     if !std.sys.Fs.exists(settings)? { std.sys.Fs.write(settings, std.bytes.of_str(SETTINGS))? }
 }

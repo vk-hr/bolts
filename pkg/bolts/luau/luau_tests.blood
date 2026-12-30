@@ -573,3 +573,51 @@ end)
         assert populated[0].body.children[2].text == .Some("DISK 75% (20000)")
     }
 }
+
+test "Luau DX: flat widget options, 2-arg children, bolts.style, and named keys" {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+        rt.eval("dx.luau", """
+local b = require("bolts")
+
+local pill = b.style({ bg = "#1d2021", radius = 14, pad = 8 })
+local active_pill = b.style(pill, { bg = "#d3869b", fg = "#1d2021" })
+local last_key = ""
+
+b.run(function(_s)
+	return {
+		b.surface({
+			id = "dx-bar",
+			place = "bar",
+			height = 34,
+			body = b.row({ style = active_pill, gap = 6, on_click = function() return b.action.toggle_dnd() end }, {
+				b.text(b.truncate("Hello 🌍 World", 8) .. "|" .. tostring(b.clamp(150, 0, 100)), { fg = "#ebdbb2", font_size = 13 }),
+				b.text("key=" .. last_key),
+			}),
+		}),
+	}
+end, {
+	on_key = function(ev)
+		last_key = ev.key
+		return b.action.emit("key", ev.key)
+	end,
+})
+""")?
+
+        let surfaces = rt.eval_surfaces(sample_state())?
+        let root = surfaces[0].body
+        assert root.style is .Some(st) && st.bg == .Some("#d3869b") && st.radius == .Some(14.0) && st.gap == .Some(6.0)
+        assert root.events is .Some(ev) && ev.on_click.is_some()
+        assert root.children.len() == 2
+        assert root.children[0].text == .Some("Hello 🌍…|100")
+
+        let cmds = bolts.Cmds.new<u32>()
+        assert rt.notify(.Key { surface: "dx-bar", sym: 0xff1b, text: "", shift: false, ctrl: false, alt: false }, mut cmds)?
+        let after_key = rt.eval_surfaces(sample_state())?
+        assert after_key[0].body.children[1].text == .Some("key=Escape")
+        assert rt.notify(.Key { surface: "dx-bar", sym: 0xff52, text: "", shift: false, ctrl: false, alt: false }, mut cmds)?
+        let after_up = rt.eval_surfaces(sample_state())?
+        assert after_up[0].body.children[1].text == .Some("key=Up")
+    }
+}

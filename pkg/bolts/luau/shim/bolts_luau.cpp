@@ -186,7 +186,7 @@ int bolts_require(lua_State* L) {
         luaL_errorL(L, "%s", err.c_str());
     }
 
-    if (clean_rel == "bolts" || clean_rel == "bolts.luau") {
+    if (clean_rel == "bolts" || clean_rel == "bolts.luau" || clean_rel == "@bolts") {
         lua_getglobal(L, "bolts");
         if (lua_istable(L, -1)) {
             return 1;

@@ -211,7 +211,7 @@ struct IpcEvent { target: str, payload: str }
 struct IpcReply { ok: bool, data: str }
 
 @derive(Eq, Show, std.Json)
-struct KeyEvent { surface: str, sym: u32, text: str, shift: bool, ctrl: bool, alt: bool }
+struct KeyEvent { surface: str, sym: u32, key: str, text: str, shift: bool, ctrl: bool, alt: bool }
 
 @derive(Eq, Show, std.Json)
 struct DismissEvent { surface: str }

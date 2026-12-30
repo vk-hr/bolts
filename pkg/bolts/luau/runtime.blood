@@ -70,11 +70,45 @@ pub fn LuauRuntime.dispatch(mut r: LuauRuntime, cb_id: u32, arg: str) -> Vec<bol
     decode_actions(r.invoke(DispatchRequest { id: cb_id, arg: arg.clone() })?)?
 }
 
+priv fn key_name(sym: u32, text: str) -> str {
+    match sym {
+        0xff1b => "Escape"
+        0xff0d => "Return"
+        0xff8d => "KP_Enter"
+        0xff09 => "Tab"
+        0xfe20 => "ISO_Left_Tab"
+        0xff08 => "BackSpace"
+        0xffff => "Delete"
+        0x0020 => "Space"
+        0xff52 => "Up"
+        0xff54 => "Down"
+        0xff51 => "Left"
+        0xff53 => "Right"
+        0xff50 => "Home"
+        0xff57 => "End"
+        0xff55 => "PageUp"
+        0xff56 => "PageDown"
+        0xffbe => "F1"
+        0xffbf => "F2"
+        0xffc0 => "F3"
+        0xffc1 => "F4"
+        0xffc2 => "F5"
+        0xffc3 => "F6"
+        0xffc4 => "F7"
+        0xffc5 => "F8"
+        0xffc6 => "F9"
+        0xffc7 => "F10"
+        0xffc8 => "F11"
+        0xffc9 => "F12"
+        _ => text.clone()
+    }
+}
+
 /// Delivers native input after resolving the actual surface and field target.
 pub fn LuauRuntime.notify(mut r: LuauRuntime, event: bolts.boundary.CallbackEvent<u32>, mut cmds: bolts.Cmds<u32>) -> bool needs { Native } fails { Error } {
     let req = match event {
         .Key { surface, sym, text, shift, ctrl, alt } => DispatchRequest {
-            key: .Some(KeyEvent { surface: surface.clone(), sym, text: text.clone(), shift, ctrl, alt })
+            key: .Some(KeyEvent { surface: surface.clone(), sym, key: key_name(sym, text), text: text.clone(), shift, ctrl, alt })
         }
         .Dismiss { surface } => DispatchRequest { dismiss: .Some(DismissEvent { surface: surface.clone() }) }
         .Field { callback, text } => DispatchRequest { id: callback, arg: text.clone() }

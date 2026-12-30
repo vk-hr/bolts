@@ -125,7 +125,7 @@ test "bolts check validates examples/luau-shell and reports file:line on broken 
     }
 }
 
-test "bolts init --luau writes a strict starter that passes bolts check and luau-analyze" {
+test "bolts init --luau writes a lean starter without copying bolts.luau and bolts types emits definitions" {
     provide { std.sys.Host, bolts.luau.Native } {
         let dir = std.r#test.TempDir.with_prefix("bolts-cli-luau-init-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -133,15 +133,17 @@ test "bolts init --luau writes a strict starter that passes bolts check and luau
         init_luau_dir(dir.path())?
         assert std.sys.Fs.exists(std.path.join(dir.path(), "settings.toml"))?
         let shell_dir = std.path.join(dir.path(), "shell")
-        let prelude_path = std.path.join(shell_dir, "bolts.luau")
         let entry_path = std.path.join(shell_dir, "shell.luau")
-        assert std.sys.Fs.exists(prelude_path)?
+        assert !std.sys.Fs.exists(std.path.join(shell_dir, "bolts.luau"))?
         assert std.sys.Fs.exists(entry_path)?
         assert bolts.supervisor.is_luau(dir.path())
         assert check_luau_dir(shell_dir) is .None
 
+        let types_path = std.path.join(dir.path(), ".bolts/bolts.luau")
+        assert emit_types(.Some(types_path.clone()))? == 0
+        assert std.sys.Fs.exists(types_path)?
         let out = std.sys.Process.run(std.sys.Command {
-            args: ["--mode=strict", prelude_path, entry_path]
+            args: ["--mode=strict", types_path]
             ..std.sys.command("luau-analyze")
         })?
         assert out.stderr.is_empty()
