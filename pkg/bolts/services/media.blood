@@ -46,6 +46,9 @@ priv struct Shown { player: bolts.Player, cover: Option<Source> }
 
 pub fn Media.new(mut bus: dbus.Connection) -> Media fails { dbus.Invalid } { Media { names: dbus.Names.new(mut bus, MPRIS)? } }
 
+/// Whether at least one followed MPRIS player reports `Playing`.
+pub fn Media.any_playing(m: Media) -> bool { m.players.any({ p => p.playing }) }
+
 /// Takes in an event of the connection. Returns whether [[Media.fill]] gives something else now.
 pub fn Media.handle(mut m: Media, mut bus: dbus.Connection, event: dbus.Event, now: u64) -> bool {
     let changed = false

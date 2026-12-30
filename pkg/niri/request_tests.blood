@@ -8,6 +8,8 @@ test "requests are one line of JSON" {
     assert niri.Request.FullscreenWindow { id: 42 }.encode() == "{\"Action\":{\"FullscreenWindow\":{\"id\":42}}}\n"
     assert niri.Request.MoveWindowToWorkspace { window_id: 42, workspace_id: 7 }.encode()
         == "{\"Action\":{\"MoveWindowToWorkspace\":{\"window_id\":42,\"reference\":{\"Id\":7},\"focus\":false}}}\n"
+    assert niri.Request.PowerOffMonitors.encode() == "{\"Action\":{\"PowerOffMonitors\":{}}}\n"
+    assert niri.Request.PowerOnMonitors.encode() == "{\"Action\":{\"PowerOnMonitors\":{}}}\n"
 }
 
 // These replies came from niri 26.04.

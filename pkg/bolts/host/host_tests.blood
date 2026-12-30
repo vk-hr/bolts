@@ -89,10 +89,13 @@ test "settings are read with their scheme, and problems name the file and line" 
         named.check_icons(dir)
         assert named.problems == ["settings.toml:3: there is no icon theme called No such theme"]
 
-        std.sys.write_text("$dir/settings.toml", "[theme]\nfont_size = 0\nscheme = \"colors.toml\"\n[idle]\ndim_seconds = 60\nlock_seconds = 300\nlock_on_lid = true\n")?
+        std.sys.write_text("$dir/settings.toml", "[theme]\nfont_size = 0\nscheme = \"colors.toml\"\n[idle]\ndim_seconds = 60\nlock_seconds = 300\ndpms_seconds = 400\nsuspend_seconds = 600\nhibernate_seconds = 28800\nmpris_inhibit = true\nlock_on_lid = true\n")?
         let Settings { theme, services, idle, problems } = read_settings(dir, old, ON)
         assert theme.font_size == 20 && services == bolts.settings.Services {}
-        assert idle == bolts.settings.IdleConfig { dim_seconds: 60, lock_seconds: 300, lock_on_sleep: true, lock_on_lid: true }
+        assert idle == bolts.settings.IdleConfig {
+            dim_seconds: 60, lock_seconds: 300, dpms_seconds: 400, suspend_seconds: 600, hibernate_seconds: 28800
+            lock_on_sleep: true, lock_on_lid: true, mpris_inhibit: true
+        }
         assert problems.len() == 2 && problems[0].starts_with("settings.toml:2: theme.font_size: must be") && problems[1].starts_with("settings.toml:3: can't read colors.toml: ")
 
         let good = ["base0$d = \"#010203\"\n" for d in std.text.split("0 1 2 3 4 5 6 7 8 9 A B C D E", " ")]
@@ -530,4 +533,28 @@ test "blur leaves the corners of a panel out" {
     assert !rects.any({ r => r.x == 0 && r.y == 0 })
     assert rects.all({ r => r.x >= 0 && r.y >= 0 && r.x + r.width.to_i32() <= 100 && r.y + r.height.to_i32() <= 50 })
     assert rounded(4, 1, 10) == [bolts.windows.Rect { x: 0, y: 0, width: 4, height: 1 }]
+}
+
+test "IdleInhibit composes manual and mpris_inhibit as manual OR (mpris_inhibit AND any_playing)" {
+    for manual in [false, true] {
+        for mpris_inhibit in [false, true] {
+            for any_playing in [false, true] {
+                let s = IdleInhibit { manual, mpris_inhibit, any_playing }
+                assert s.effective() == (manual || (mpris_inhibit && any_playing))
+            }
+        }
+    }
+
+    let s = IdleInhibit { mpris_inhibit: true, any_playing: true }
+    s.manual = false
+    assert s.effective()
+    s.manual = true
+    assert s.effective()
+    s.any_playing = false
+    assert s.effective()
+    s.manual = false
+    assert !s.effective()
+    s.mpris_inhibit = false
+    s.any_playing = true
+    assert !s.effective()
 }

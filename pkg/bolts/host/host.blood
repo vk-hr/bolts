@@ -61,9 +61,19 @@ struct Host {
     polkit_helper: PolkitHelper = PolkitHelper {}
     sleep: SleepInhibitor = SleepInhibitor {}
     idle: bolts.settings.IdleConfig = bolts.settings.IdleConfig {}
+    inhibit: IdleInhibit = IdleInhibit {}
     saved_brightness: Option<u32> = .None
     inbox: bolts.control.Reader
 }
+
+@derive(Eq, Show, Copy)
+struct IdleInhibit {
+    manual: bool = false
+    mpris_inhibit: bool = false
+    any_playing: bool = false
+}
+
+fn IdleInhibit.effective(s: IdleInhibit) -> bool { s.manual || (s.mpris_inhibit && s.any_playing) }
 
 /// Runs until the supervisor closes standard input. `config` is the folder with `settings.toml`.
 /// `name` tells several shells apart, and is empty for the one without a name.
@@ -217,6 +227,7 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     h.previews.tick(now, h.state.toplevels, mut windows)
 
     h.shortcuts.sync(mut windows)?
+    h.sync_idle_inhibit(mut windows)
 
     // Drawing can change where popups go. It can also crash the config, which may want others then.
     windows.want(wanted(h.surfaces, h.problems.lines().len(), h.state))
@@ -668,15 +679,20 @@ priv fn Host.act(mut h: Host, action: bolts.Action, fonts: bolts.gfx.Fonts, mut 
             if h.alive { h.heard(try { h.runner.input_at("", .Io { event: .Ipc { target: target.clone(), payload: payload.clone() } }, now)? }, fonts, mut windows) }
         }
         .Lock => h.spawn_lock(now)
-        .SetIdleInhibit { active } => h.set_idle_inhibited(active, mut windows)
-        .ToggleIdleInhibit => h.set_idle_inhibited(!h.state.idle_inhibited, mut windows)
+        .SetIdleInhibit { active } => { h.inhibit.manual = active; h.sync_idle_inhibit(mut windows) }
+        .ToggleIdleInhibit => { h.inhibit.manual = !h.inhibit.manual; h.sync_idle_inhibit(mut windows) }
         _ => ()
     }
 }
 
-priv fn Host.set_idle_inhibited(mut h: Host, active: bool, mut windows: bolts.windows.Windows) needs { std.sys.Stdio } {
-    windows.set_idle_inhibited(active) catch {
-        e => { std.sys.Stdio.eprintln("idle inhibitor failed: $e"); return }
+priv fn Host.sync_idle_inhibit(mut h: Host, mut windows: bolts.windows.Windows) needs { std.sys.Stdio } {
+    h.inhibit.mpris_inhibit = h.idle.mpris_inhibit
+    h.inhibit.any_playing = h.services.any_media_playing()
+    let effective = h.inhibit.effective()
+    if windows.idle_inhibited() != effective {
+        windows.set_idle_inhibited(effective) catch {
+            e => { std.sys.Stdio.eprintln("idle inhibitor failed: $e"); return }
+        }
     }
     if h.state.idle_inhibited != windows.idle_inhibited() {
         h.state.idle_inhibited = windows.idle_inhibited()
@@ -685,7 +701,7 @@ priv fn Host.set_idle_inhibited(mut h: Host, active: bool, mut windows: bolts.wi
 }
 
 priv fn Host.handle_idle(mut h: Host, ev: bolts.windows.IdleEvent, now: u64) needs {
-    Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio
+    Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
 } {
     match ev {
         .DimIdle => {
@@ -696,7 +712,8 @@ priv fn Host.handle_idle(mut h: Host, ev: bolts.windows.IdleEvent, now: u64) nee
                 h.services.stale = true
             }
         }
-        .DimResumed => {
+        .DimResumed | .DpmsResumed => {
+            if ev is .DpmsResumed { h.wm.power_monitors(true) }
             if h.saved_brightness.take() is .Some(pct) {
                 let _ = h.services.act_brightness(.SetBrightness { percent: pct }, now, h.state.brightness)
                 h.services.stale = true
@@ -704,6 +721,9 @@ priv fn Host.handle_idle(mut h: Host, ev: bolts.windows.IdleEvent, now: u64) nee
         }
         .LockIdle => h.spawn_lock(now)
         .LockResumed => ()
+        .DpmsIdle => h.wm.power_monitors(false)
+        .SuspendIdle => h.services.session_act(.Suspend)
+        .HibernateIdle => h.services.session_act(.Hibernate)
     }
 }
 
@@ -834,7 +854,11 @@ priv fn Host.read_settings(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows:
     h.services.use(services)
     h.idle = idle
     h.sleep.set_enabled_dbus(idle.lock_on_sleep, mut h.services.system)
-    windows.set_idle_timeouts(idle.dim_seconds, idle.lock_seconds) catch { e => std.sys.Stdio.eprintln("idle notifier setup failed: $e") }
+    windows.set_idle_timeouts(bolts.windows.IdleTimeouts {
+        dim_seconds: idle.dim_seconds, lock_seconds: idle.lock_seconds, dpms_seconds: idle.dpms_seconds
+        suspend_seconds: idle.suspend_seconds, hibernate_seconds: idle.hibernate_seconds
+    }) catch { e => std.sys.Stdio.eprintln("idle notifier setup failed: $e") }
+    h.sync_idle_inhibit(mut windows)
     windows.set_clipboard_enabled(services.clipboard_history) catch { e => std.sys.Stdio.eprintln("clipboard toggle failed: $e") }
     h.state.theme = theme
     h.problems.settings = some_of(problems)

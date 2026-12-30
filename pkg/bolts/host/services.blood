@@ -265,6 +265,18 @@ fn Services.next_session_event(mut s: Services) -> Option<bolts.services.Session
     s.session_events.pop_front()
 }
 
+fn Services.any_media_playing(s: Services) -> bool {
+    if s.media is .Some(m) { return m.any_playing() }
+    false
+}
+
+fn Services.session_act(mut s: Services, action: bolts.Action) {
+    if s.logind.take() is .Some(sess) {
+        let _ = sess.act(mut s.system.connection, action)
+        s.logind = .Some(sess)
+    }
+}
+
 /// Reports the outcome of `polkit-agent-helper-1` back to [[bolts.services.Polkit]].
 fn Services.finish_polkit_helper(mut s: Services, cookie: str, ok: bool) {
     if s.polkit.take() is .Some(pk) {

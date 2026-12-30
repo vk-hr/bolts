@@ -31,6 +31,27 @@ fn shown(m: bolts.services.Media) -> (Vec<bolts.Player>, Vec<bolts.services.Load
 
 fn ids(m: bolts.services.Media) -> Vec<str> { [p.id.clone() for p in shown(m).0] }
 
+test "any_playing tracks Playing across players and clears when paused or removed" {
+    let f = bolts.services.battery_tests.Fake.new()?
+    add(mut f, "mpv", ":1.5", "mpv", able("Playing"))
+    add(mut f, "vlc", ":1.6", "vlc", able("Paused"))
+    let m = bolts.services.Media.new(mut f.bus)?
+    assert run(mut f, mut m)?
+    assert m.any_playing()
+
+    f.change(":1.5", AT, PLAYER, [("PlaybackStatus", text("Paused"))])?
+    assert run(mut f, mut m)?
+    assert !m.any_playing()
+
+    f.change(":1.6", AT, PLAYER, [("PlaybackStatus", text("Playing"))])?
+    assert run(mut f, mut m)?
+    assert m.any_playing()
+
+    f.own("$PREFIX.vlc", "")?
+    assert run(mut f, mut m)?
+    assert !m.any_playing()
+}
+
 fn text(s: str) -> dbus.Value { .Str(s.clone()) }
 
 fn able(status: str) -> Vec<(str, dbus.Value)> {

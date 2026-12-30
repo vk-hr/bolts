@@ -254,3 +254,26 @@ test "images with a wrong name or path are left out, and so are those after the 
     assert problems(r) == ["10:1 lock.images.i8: there can be at most 8 images"]
     assert r.lock.images.len() == 8
 }
+
+test "idle five-stage timeouts and mpris_inhibit parse, default to 0 and false, and reject bad values" {
+    let defaults = read("[idle]\nlock_seconds = 120\n").idle
+    assert defaults == bolts.settings.IdleConfig { lock_seconds: 120 }
+    assert defaults.dpms_seconds == 0 && defaults.suspend_seconds == 0 && defaults.hibernate_seconds == 0
+    assert !defaults.mpris_inhibit && !read("").idle.mpris_inhibit
+
+    let full = read("[idle]\ndim_seconds = 120\nlock_seconds = 300\ndpms_seconds = 600\nsuspend_seconds = 1800\nhibernate_seconds = 28800\nmpris_inhibit = true\n")
+    assert problems(full) == []
+    assert full.idle == bolts.settings.IdleConfig {
+        dim_seconds: 120, lock_seconds: 300, dpms_seconds: 600, suspend_seconds: 1800, hibernate_seconds: 28800
+        lock_on_sleep: true, lock_on_lid: false, mpris_inhibit: true
+    }
+
+    let bad = read("[idle]\ndpms_seconds = -1\nsuspend_seconds = 86401\nhibernate_seconds = \"28800\"\nmpris_inhibit = 1\n")
+    assert problems(bad) == [
+        "2:1 idle.dpms_seconds: must be a whole number from 0 to 86400"
+        "3:1 idle.suspend_seconds: must be a whole number from 0 to 86400"
+        "4:1 idle.hibernate_seconds: must be a whole number from 0 to 86400"
+        "5:1 idle.mpris_inhibit: must be true or false"
+    ]
+    assert bad.idle == bolts.settings.IdleConfig {}
+}
