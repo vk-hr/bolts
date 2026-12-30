@@ -150,6 +150,11 @@ priv fn run_fft(samples: [f32]) -> Vec<f32> needs { Native } {
 
 test "spectrum fft resolves 440 Hz, 2 kHz, white noise, silence, clamping, and NaN" {
     provide { Native } {
+        let b47 = run_fft(sine_frame(47.0, 0.8))
+        let b94 = run_fft(sine_frame(94.0, 0.8))
+        assert argmax(b47) == 0 && b47[0] > b47[1]
+        assert argmax(b94) == 1 && b94[1] > b94[0]
+
         let b440 = run_fft(sine_frame(440.0, 0.8))
         let peak440 = argmax(b440)
         assert peak440 == 6 && b440[peak440] > 0.7 && b440[0] < 0.1 && b440[15] < 0.1

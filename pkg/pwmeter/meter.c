@@ -204,13 +204,17 @@ void bolts_pwmeter_spectrum_fft(
     int max_bin = SPECTRUM_FFT_SIZE / 2;
 
     float f_lo = f_min;
+    int prev_k_hi = 0;
     for (int32_t b = 0; b < n_bands; b++) {
         float f_hi = (b + 1 == n_bands) ? f_max : (f_lo * band_mul);
         int k_lo = (int)floorf(f_lo / df);
         int k_hi = (int)floorf(f_hi / df) - 1;
         f_lo = f_hi;
-        if (k_lo < 1) {
-            k_lo = 1;
+        if (k_lo <= prev_k_hi) {
+            k_lo = prev_k_hi + 1;
+        }
+        if (k_lo > max_bin) {
+            k_lo = max_bin;
         }
         if (k_hi < k_lo) {
             k_hi = k_lo;
@@ -218,6 +222,7 @@ void bolts_pwmeter_spectrum_fft(
         if (k_hi > max_bin) {
             k_hi = max_bin;
         }
+        prev_k_hi = k_hi;
 
         float peak_mag = 0.0f;
         for (int k = k_lo; k <= k_hi; k++) {

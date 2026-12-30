@@ -146,7 +146,8 @@ pub fn Meter.unwatch_spectrum(mut m: Meter) -> bool needs { Native } {
 }
 
 /// Drains the wakeup `eventfd` and returns the latest [[SPECTRUM_BANDS]] normalized (`0.0..=1.0`)
-/// frequency bands, or an empty vector when no spectrum stream is active.
+/// frequency bands, or an empty vector when no spectrum stream is active. Shares `wakeup_fd` with
+/// [[Meter.read]], so callers watching both should read both on wake.
 pub fn Meter.read_spectrum(m: Meter) -> Vec<f32> needs { Native } {
     let bands: Vec<f32> = [0.0 for _ in 0..SPECTRUM_BANDS]
     let n = Native.bolts_pwmeter_read_spectrum(m.ctx, mut bands, SPECTRUM_BANDS.to_i32())
