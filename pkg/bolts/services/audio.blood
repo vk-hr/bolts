@@ -13,6 +13,8 @@ pub struct Audio {
     priv osd_until: Option<u64> = .None
     /// How loud nodes are, by id. Those that aren't here are silent or aren't measured.
     priv peaks: Vec<(u32, f32)> = []
+    /// The bands of the default output, or empty when they aren't measured.
+    priv spectrum: Vec<f32> = []
 }
 
 /// A node to measure.
@@ -87,6 +89,7 @@ pub fn Audio.fill(a: Audio, mut state: bolts.State) {
     ]
 
     state.audio = bolts.Audio { sink, source, sinks, sources, streams, links, devices: a.shown_devices() }
+    state.audio_spectrum = a.spectrum.clone()
     if a.osd is .Some(o) { state.osd = .Some(o.clone()) }
 }
 
@@ -123,6 +126,24 @@ pub fn Audio.set_peaks(mut a: Audio, peaks: Vec<(u32, f32)>, mut state: bolts.St
     for n in mut state.audio.sinks { n.peak = a.peak_of(n.id) }
     for n in mut state.audio.sources { n.peak = a.peak_of(n.id) }
     for n in mut state.audio.streams { n.peak = a.peak_of(n.id) }
+    true
+}
+
+/// Which sink the spectrum comes from: the default output, or the first one before PipeWire names
+/// a default. `None` when there is no output to measure.
+pub fn Audio.spectrum_target(a: Audio) -> Option<u32> {
+    if a.conn.default_sink() is .Some(s) { return .Some(s.id) }
+    let sinks = a.conn.sinks()
+    if sinks.is_empty() { .None } else { .Some(sinks[0].id) }
+}
+
+/// Takes in the spectrum bands of the default output, or `[]` when they aren't measured. Returns
+/// whether `state.audio_spectrum` changed.
+pub fn Audio.set_spectrum(mut a: Audio, bands: Vec<f32>, mut state: bolts.State) -> bool {
+    let new: Vec<f32> = [step_of(v) for v in bands]
+    if new == a.spectrum { return false }
+    a.spectrum = move new
+    state.audio_spectrum = a.spectrum.clone()
     true
 }
 

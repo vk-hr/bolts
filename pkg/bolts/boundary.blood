@@ -170,6 +170,7 @@ pub fn abi() -> u64 {
                 ports: [bolts.AudioPort { index: 0, card_device: 0, direction: .Output, name: "", description: "" }]
             }]
         }
+        audio_spectrum: [0.0]
         network: bolts.Network {
             active: [bolts.ActiveNet {
                 id: "", name: "", kind: .Wifi, strength: .Some(0), ipv4: .Some(""), ipv6: .Some(""), gateway: .Some("")

@@ -85,6 +85,7 @@ pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
                 "services.clipboard_history" => services.clipboard_history = found.yes_or_no(path, e.value, running.clipboard_history)
                 "services.polkit_agent" => services.polkit_agent = found.yes_or_no(path, e.value, running.polkit_agent)
                 "services.audio_peaks" => services.audio_peaks = found.yes_or_no(path, e.value, running.audio_peaks)
+                "services.audio_spectrum" => services.audio_spectrum = found.yes_or_no(path, e.value, running.audio_spectrum)
                 "lock.background" => {
                     lock.background = plain_text(e.value)
                     if lock.background is .None { found.report(path, "must be the path of a file") }

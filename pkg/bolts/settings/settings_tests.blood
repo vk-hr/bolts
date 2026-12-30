@@ -224,6 +224,20 @@ test "a lock screen shows no media if nobody can tell what the settings say abou
     }
 }
 
+test "audio_spectrum is off by default, opt-in, and keeps the running value when wrong" {
+    assert !read("").services.audio_spectrum
+    assert !read("[services]\naudio_peaks = true").services.audio_spectrum
+    let on = read("[services]\naudio_spectrum = true")
+    assert problems(on) == [] && on.services.audio_spectrum && !on.services.audio_peaks
+
+    let wrong = read("[services]\naudio_spectrum = 1\n")
+    assert problems(wrong) == ["2:1 services.audio_spectrum: must be true or false"]
+    assert !wrong.services.audio_spectrum
+    let running = bolts.settings.Services { audio_spectrum: true }
+    assert bolts.settings.read("[services]\naudio_spectrum = \"yes\"", current(), running).services.audio_spectrum
+    assert bolts.settings.read("services = 1", current(), running).services.audio_spectrum
+}
+
 test "images with a wrong name or path are left out, and so are those after the eighth" {
     let longest = "a".repeat(32)
     let r = read("[lock.images]\nLogo = \"x\"\n\"a b\" = \"x\"\n${longest}a = \"x\"\nnone = \"\"\n$longest = \"y\"")

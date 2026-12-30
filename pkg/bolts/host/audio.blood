@@ -12,6 +12,8 @@ struct AudioLink {
     priv audio: Option<bolts.services.Audio> = .None
     /// `services.audio_peaks`.
     priv defaults: bool = false
+    /// `services.audio_spectrum`.
+    priv spectrum: bool = false
     /// What the config wants to be measured, by id.
     priv asked: Vec<u32> = []
     /// Something changed that decides what is measured.
@@ -21,6 +23,8 @@ struct AudioLink {
     /// Only there while something is measured.
     priv meter: Option<pwmeter.Meter> = .None
     priv measured: Vec<bolts.services.WantedPeak> = []
+    /// The sink measured for spectrum, or 0 for none.
+    priv spectrum_node: u32 = 0
     /// Not before this time.
     priv meter_at: u64 = 0
 }
@@ -75,7 +79,7 @@ fn AudioLink.send(mut a: AudioLink) needs { Native } {
 }
 
 /// Reads what PipeWire sent. Returns whether state changed.
-fn AudioLink.hear(mut a: AudioLink, now: u64) -> bool needs { Native, std.sys.Stdio } {
+fn AudioLink.hear(mut a: AudioLink, now: u64) -> bool needs { Native, pwmeter.Native, std.sys.Stdio } {
     if !a.socket.is_connected() { return false }
     let bytes = std.bytes.Bytes.new()
     if !a.socket.recv(now, mut bytes) { a.lost(); return true }
@@ -94,7 +98,8 @@ fn AudioLink.hear(mut a: AudioLink, now: u64) -> bool needs { Native, std.sys.St
 }
 
 /// Another daemon gives other ids.
-priv fn AudioLink.lost(mut a: AudioLink) {
+priv fn AudioLink.lost(mut a: AudioLink) needs { pwmeter.Native } {
+    a.close_meter()
     a.audio = .None
     a.asked.clear()
     a.dirty = true
@@ -108,7 +113,10 @@ fn AudioLink.act(mut a: AudioLink, action: bolts.Action, now: u64) -> bool {
 }
 
 fn AudioLink.fill(a: AudioLink, mut state: bolts.State) {
-    if a.audio is .Some(x) { x.fill(mut state) } else { state.audio = bolts.Audio {} }
+    if a.audio is .Some(x) { x.fill(mut state) } else {
+        state.audio = bolts.Audio {}
+        state.audio_spectrum = []
+    }
 }
 
 fn AudioLink.close(mut a: AudioLink) needs { Native, pwmeter.Native } {
@@ -122,6 +130,11 @@ fn AudioLink.close(mut a: AudioLink) needs { Native, pwmeter.Native } {
 /// Follows `services.audio_peaks`.
 fn AudioLink.use_peaks(mut a: AudioLink, defaults: bool) {
     if defaults != a.defaults { a.defaults = defaults; a.dirty = true }
+}
+
+/// Follows `services.audio_spectrum`.
+fn AudioLink.use_spectrum(mut a: AudioLink, enabled: bool) {
+    if enabled != a.spectrum { a.spectrum = enabled; a.dirty = true }
 }
 
 /// Takes in a command of the config, if it is one of the two for levels.
@@ -145,16 +158,27 @@ fn AudioLink.measure(mut a: AudioLink, alive: bool, now: u64, mut state: bolts.S
     if !a.dirty || now < a.meter_at { return false }
     a.dirty = false
     let wanted: Vec<bolts.services.WantedPeak> = if alive && a.audio is .Some(x) { x.wanted_peaks(a.defaults, mut a.asked) } else { [] }
-    if wanted == a.measured { return false }
-    if wanted.is_empty() { a.close_meter() }
-    else {
+    let spectrum_node: u32 = if alive && a.spectrum && a.audio is .Some(x) { x.spectrum_target() ?? 0 } else { 0 }
+    if wanted == a.measured && spectrum_node == a.spectrum_node { return false }
+    if wanted.is_empty() && spectrum_node == 0 {
+        a.close_meter()
+    } else {
         let meter = if a.meter.take() is .Some(m) { m } else {
             pwmeter.Meter.open(a.path) catch {
-                pwmeter.Error.OpenFailed => { std.sys.Stdio.eprintln("can't measure how loud it is: no connection to PipeWire"); a.retry(now); return false }
+                pwmeter.Error.OpenFailed => {
+                    std.sys.Stdio.eprintln("can't measure sound: no connection to PipeWire")
+                    a.retry(now)
+                    a.spectrum_node = 0
+                    return a.take_levels(mut state)
+                }
             }
         }
         for old in a.measured { if !wanted.contains(old) { let _ = meter.unwatch(old.node) } }
         for new in wanted { if !a.measured.contains(new) { let _ = meter.watch(new.node, if new.is_sink { .Output } else { .Input { keep_awake: new.keep_awake } }) } }
+        if spectrum_node != a.spectrum_node {
+            if a.spectrum_node != 0 { let _ = meter.unwatch_spectrum() }
+            a.spectrum_node = if spectrum_node != 0 && meter.watch_spectrum(spectrum_node, .Output) { spectrum_node } else { 0 }
+        }
         a.meter = .Some(meter)
     }
     a.measured = move wanted
@@ -171,15 +195,259 @@ fn AudioLink.hear_levels(mut a: AudioLink, now: u64, mut state: bolts.State) -> 
 
 priv fn AudioLink.take_levels(mut a: AudioLink, mut state: bolts.State) -> bool needs { pwmeter.Native } {
     let peaks: Vec<(u32, f32)> = if a.meter is .Some(m) { [(r.node_id, r.peak) for r in m.read()] } else { [] }
-    let .Some(x) = a.audio.take() else { return false }
-    let changed = x.set_peaks(peaks, mut state)
+    let bands: Vec<f32> = if a.meter is .Some(m) && a.spectrum_node != 0 { m.read_spectrum() } else { [] }
+    let .Some(x) = a.audio.take() else {
+        if state.audio_spectrum.is_empty() { return false }
+        state.audio_spectrum = []
+        return true
+    }
+    let peaks_changed = x.set_peaks(peaks, mut state)
+    let spectrum_changed = x.set_spectrum(bands, mut state)
     a.audio = .Some(x)
-    changed
+    peaks_changed || spectrum_changed
 }
 
 priv fn AudioLink.close_meter(mut a: AudioLink) needs { pwmeter.Native } {
     if a.meter.take() is .Some(m) { let it = m; it.close() }
     a.measured.clear()
+    a.spectrum_node = 0
 }
 
 priv fn AudioLink.retry(mut a: AudioLink, now: u64) { a.dirty = true; a.meter_at = now + METER_RETRY }
+
+priv const TEST_PIPEWIRE_CONF: str = """
+context.properties = { core.daemon = true, core.name = pipewire-0, default.clock.min-quantum = 1024 }
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.* = support/libspa-support
+}
+context.modules = [
+    { name = libpipewire-module-protocol-native, args = { sockets = [ { name = "__SOCKET__" } ] } }
+    { name = libpipewire-module-metadata }
+    { name = libpipewire-module-spa-node-factory }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-client-device }
+    { name = libpipewire-module-access }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-link-factory }
+    { name = libpipewire-module-session-manager }
+]
+context.objects = [
+    { factory = spa-node-factory, args = { factory.name = support.node.driver, node.name = Dummy-Driver, node.group = pipewire.dummy, priority.driver = 20000 } }
+    { factory = adapter, args = { factory.name = support.null-audio-sink, node.name = quiet, node.description = "Quiet Output", media.class = Audio/Sink, audio.position = "FL,FR", priority.session = 1 } }
+]
+"""
+
+priv struct TestPipeWire {
+    folder: std.r#test.TempDir
+    child: std.sys.ReadPipeChild
+    path: str
+}
+
+priv fn pipewire_tool(name: str) -> str needs { std.sys.Fs } {
+    let maps = std.sys.Fs.read_text("/proc/self/maps") ?? ""
+    for line in maps.lines() {
+        if !line.contains("/lib/libpipewire-0.3.so") { continue }
+        let at = line.find("/") ?? 0
+        let end = line.find("/lib/libpipewire-0.3.so") ?? at
+        let program = "${line[at..end]}/bin/$name"
+        if std.sys.Fs.exists(program) ?? false { return program }
+    }
+    name.clone()
+}
+
+priv fn TestPipeWire.start() -> TestPipeWire needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let folder = std.r#test.TempDir.new_in("/tmp", "bspw")?
+    let path = "${folder.path()}/pipewire-0"
+    let conf = "${folder.path()}/pw.conf"
+    std.sys.write_text(conf, TEST_PIPEWIRE_CONF.replace("__SOCKET__", path)) catch { e => { folder.close_quiet(); fail e } }
+    let bin = pipewire_tool("pipewire")
+    let words: Vec<str> = [bin, "-c", conf]
+    let argv: Vec<std.bytes.Bytes> = []
+    for w in words { let b = std.bytes.Bytes.new(); b.push_str(w); argv.push(b) }
+    let child = std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    }) catch { e => { folder.close_quiet(); fail e } }
+    for _ in 0..500 {
+        if std.sys.Fs.exists(path) ?? false { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        child.abort()
+        folder.close_quiet()
+        fail std.sys.io(.NotFound, "private PipeWire socket")
+    }
+    TestPipeWire { folder, child, path }
+}
+
+priv fn TestPipeWire.kill(d: TestPipeWire) needs { std.sys.Process } {
+    let pid = d.child.pid()
+    let _ = std.sys.Process.run(std.sys.Command { args: ["-KILL", "$pid"], ..std.sys.command("kill") }) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return
+    }
+}
+
+priv fn TestPipeWire.stop(move d: TestPipeWire) needs { std.sys.Fs, std.sys.Process } {
+    let TestPipeWire { folder, child, .. } = move d
+    child.abort()
+    folder.close_quiet()
+}
+
+priv fn pw_nodes(remote: str, name: str) -> u64 needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    let dump = pipewire_tool("pw-dump")
+    let out = std.sys.Process.run(std.sys.Command {
+        args: ["PIPEWIRE_REMOTE=$remote", dump], ..std.sys.command("env")
+    })?
+    out.stdout.split("\"node.name\": \"$name\"").len() - 1
+}
+
+priv fn pw_nodes_become(remote: str, name: str, count: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        let n = pw_nodes(remote, name) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => std.u64.MAX }
+        if n == count { return true }
+        if std.sys.Clock.now() - start > 5_000_000_000 { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn test_state() -> bolts.State {
+    bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+}
+
+priv fn test_link(path: str) -> AudioLink {
+    AudioLink { path: path.clone(), socket: SocketLink.single("PipeWire", .Some(path.clone())) }
+}
+
+priv fn step_link(mut a: AudioLink, mut state: bolts.State, timeout_ms: i32) -> bool needs { Native, pwmeter.Native, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let _ = a.wake(now)
+    a.send()
+    let ready = wait_any([Wait { fd: a.fd(), write: a.wants_write() }, Wait { fd: a.levels_fd() }], timeout_ms)
+    a.send()
+    if ready[1] { let _ = a.hear_levels(std.sys.Clock.now(), mut state) }
+    if ready[0] && !a.hear(std.sys.Clock.now()) {
+        a.fill(mut state)
+        return false
+    }
+    let _ = a.measure(true, std.sys.Clock.now(), mut state)
+    true
+}
+
+priv fn link_connected(mut a: AudioLink, mut state: bolts.State) -> bool needs { Native, pwmeter.Native, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    loop {
+        if !step_link(mut a, mut state, 20) { return false }
+        a.fill(mut state)
+        if a.audio is .Some(_) && !state.audio.sinks.is_empty() { return true }
+        if std.sys.Clock.now() - start > 5_000_000_000 { return false }
+    }
+}
+
+priv fn pump_link(mut a: AudioLink, mut state: bolts.State, ms: u64) needs { Native, pwmeter.Native, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    loop {
+        let _ = step_link(mut a, mut state, 20)
+        if std.sys.Clock.now() - start >= ms * 1_000_000 { break }
+    }
+}
+
+test "AudioLink keeps pwmeter closed by default and runs spectrum alone or with peaks" {
+    provide { std.sys.Host, std.os.Libc, Native, pwmeter.Native } {
+        let d = TestPipeWire.start()?
+        defer d.stop()
+        let a = test_link(d.path)
+        defer a.close()
+        let state = test_state()
+        assert link_connected(mut a, mut state)
+        assert !state.audio.sinks.is_empty()
+
+        pump_link(mut a, mut state, 100)
+        assert a.meter is .None && a.levels_fd() == -1 && state.audio_spectrum.is_empty()
+        assert pw_nodes(d.path, "bolts-spectrum-meter")? == 0 && pw_nodes(d.path, "bolts-peak-meter")? == 0
+
+        a.use_spectrum(true)
+        let saved = a.audio.take()
+        a.audio = .Some(bolts.services.Audio.new())
+        assert !a.measure(true, std.sys.Clock.now(), mut state)
+        assert a.meter is .None && state.audio_spectrum.is_empty()
+        a.audio = saved
+        a.dirty = true
+
+        pump_link(mut a, mut state, 200)
+        assert a.meter.is_some() && a.levels_fd() >= 0 && a.spectrum_node != 0 && a.measured.is_empty()
+        assert state.audio_spectrum.len() == pwmeter.SPECTRUM_BANDS
+        assert state.audio_spectrum.all({ v => v >= 0.0 && v <= 1.0 && !std.f32.is_nan(v) })
+        assert !a.measure(true, std.sys.Clock.now(), mut state)
+        assert pw_nodes(d.path, "bolts-spectrum-meter")? == 1 && pw_nodes(d.path, "bolts-peak-meter")? == 0
+
+        a.run(.WatchAudioPeak { node: state.audio.sinks[0].id })
+        pump_link(mut a, mut state, 200)
+        assert a.meter.is_some() && !a.measured.is_empty() && a.spectrum_node != 0
+        assert pw_nodes(d.path, "bolts-spectrum-meter")? == 1 && pw_nodes(d.path, "bolts-peak-meter")? >= 1
+
+        a.run(.UnwatchAudioPeak { node: state.audio.sinks[0].id })
+        pump_link(mut a, mut state, 200)
+        assert a.meter.is_some() && a.measured.is_empty() && a.spectrum_node != 0
+        assert pw_nodes_become(d.path, "bolts-peak-meter", 0)
+        assert pw_nodes(d.path, "bolts-spectrum-meter")? == 1
+
+        a.use_spectrum(false)
+        pump_link(mut a, mut state, 200)
+        assert a.meter is .None && a.levels_fd() == -1 && state.audio_spectrum.is_empty()
+        assert pw_nodes_become(d.path, "bolts-spectrum-meter", 0)
+    }
+}
+
+test "AudioLink closes spectrum meter and clears state on PipeWire socket and meter loss" {
+    provide { std.sys.Host, std.os.Libc, Native, pwmeter.Native } {
+        let d = TestPipeWire.start()?
+        defer d.stop()
+        let a = test_link(d.path)
+        defer a.close()
+        let state = test_state()
+        assert link_connected(mut a, mut state)
+        a.use_spectrum(true)
+        pump_link(mut a, mut state, 200)
+        assert a.meter.is_some() && state.audio_spectrum.len() == pwmeter.SPECTRUM_BANDS
+
+        d.kill()
+        let start = std.sys.Clock.now()
+        loop {
+            let _ = step_link(mut a, mut state, 20)
+            a.fill(mut state)
+            if a.meter is .None && a.audio is .None && a.spectrum_node == 0 && state.audio_spectrum.is_empty() { break }
+            if std.sys.Clock.now() - start > 5_000_000_000 { assert false }
+        }
+        assert a.levels_fd() == -1
+        a.close()
+        a.close()
+        assert a.meter is .None
+
+        let d2 = TestPipeWire.start()?
+        defer d2.stop()
+        let b = test_link(d2.path)
+        defer b.close()
+        let s2 = test_state()
+        assert link_connected(mut b, mut s2)
+        b.use_spectrum(true)
+        pump_link(mut b, mut s2, 200)
+        assert b.meter.is_some() && s2.audio_spectrum.len() == pwmeter.SPECTRUM_BANDS
+
+        d2.kill()
+        let start2 = std.sys.Clock.now()
+        loop {
+            if b.meter is .None { break }
+            if std.sys.Clock.now() - start2 > 5_000_000_000 { assert false }
+            let _ = wait_any([Wait { fd: b.levels_fd() }], 50)
+            let _ = b.hear_levels(std.sys.Clock.now(), mut s2)
+        }
+        assert b.spectrum_node == 0 && b.levels_fd() == -1 && s2.audio_spectrum.is_empty()
+        let now = std.sys.Clock.now()
+        assert now < b.meter_at
+        assert !b.measure(true, now, mut s2) && b.meter is .None
+        b.lost()
+        b.fill(mut s2)
+        assert b.audio is .None && s2.audio_spectrum.is_empty()
+    }
+}
