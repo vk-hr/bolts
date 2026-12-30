@@ -95,6 +95,8 @@ export type Rect = {
 	height: number,
 }
 
+export type CornerRadii = { tl: number?, tr: number?, br: number?, bl: number? }
+
 export type Style = {
 	pad: number?,
 	margin: number?,
@@ -103,6 +105,7 @@ export type Style = {
 	gap: number?,
 	align: string?,
 	radius: number?,
+	radii: CornerRadii?,
 	bg: string?,
 	hover_bg: string?,
 	fg: string?,
@@ -433,6 +436,18 @@ function bolts.col(opts: { id: string?, style: Style?, events: Events?, children
 		children = opts.children,
 	}
 end
+
+function bolts.stack(opts: { id: string?, style: Style?, events: Events?, children: { Node }? }): Node
+	return {
+		kind = "stack",
+		id = opts.id,
+		style = opts.style,
+		events = opts.events,
+		children = opts.children,
+	}
+end
+
+bolts.overlay = bolts.stack
 
 function bolts.grid(opts: { id: string?, cols: { string }, style: Style?, events: Events?, children: { Node }? }): Node
 	return {
