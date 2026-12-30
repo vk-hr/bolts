@@ -6,6 +6,11 @@ test "state and actions survive JSON" {
         outputs: [Output { name: "eDP-1", width: 1920, height: 1200 }]
         workspaces: [Workspace { id: 7, index: 1, output: .Some("eDP-1"), focused: true }]
         window: .Some(Window { title: "a \"title\"\n", app: "foot" })
+        system: System {
+            cpu: .Some(CpuUsage { percent: 42 })
+            memory: .Some(MemoryUsage { percent: 50, used_bytes: 8_000_000_000, total_bytes: 16_000_000_000, available_bytes: 8_000_000_000 })
+            disk: .Some(DiskUsage { percent: 75, used_bytes: 750_000_000_000, total_bytes: 1_000_000_000_000, available_bytes: 200_000_000_000 })
+        }
         clock: Clock { unix: 1, offset: -3600 }
         theme: bolts.settings.Theme { colors: [color for _ in 0..16u64] }
     }

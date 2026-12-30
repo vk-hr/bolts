@@ -24,6 +24,7 @@ struct Services {
     dnd: bool = false
     tray: Option<bolts.services.Tray> = .None
     brightness: bolts.services.Brightness
+    metrics: bolts.services.System
     custom_backlight: bool = false
     /// Most recent OSD owner: true if brightness, false if audio.
     last_osd_brightness: bool = false
@@ -53,7 +54,7 @@ fn Services.new() -> Services needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     Services {
         system: system_bus(), session: session_bus(), audio: AudioLink.new()
         session_id, session_events: std.VecDeque.new()
-        brightness, custom_backlight, apps, clipboard: bolts.services.Clipboard.new(false)
+        brightness, metrics: bolts.services.System.new(), custom_backlight, apps, clipboard: bolts.services.Clipboard.new(false)
         pictures: bolts.services.Pictures.new(), loader: Loader.new(), stale: true
     }
 }
@@ -86,6 +87,16 @@ priv fn scan_brightness(mut b: bolts.services.Brightness) -> bool needs { std.sy
     )
 }
 
+priv fn read_proc_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, bolts.services.MAX_PROC_BYTES) catch { std.sys.IoError { .. } => return .None }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn sample_system(mut m: bolts.services.System, now: u64) -> bool needs { Native, std.sys.Fs } {
+    m.sample_with(now, |path| read_proc_file(path), |path| stat_disk(path))
+}
+
 /// Closes open service connections cleanly on shutdown.
 fn Services.close(mut s: Services) needs { Native, pwmeter.Native } {
     if s.polkit.take() is .Some(pk) {
@@ -112,7 +123,7 @@ fn Services.close(mut s: Services) needs { Native, pwmeter.Native } {
 }
 
 /// Connects where it is time to, and does what services want to do at this time.
-fn Services.wake(mut s: Services, now: u64) needs { Native, std.os.Libc, std.sys.Stdio } {
+fn Services.wake(mut s: Services, now: u64) needs { Native, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
     if s.system.connect(now) {
         s.battery = started("battery", try { bolts.services.Battery.new(mut s.system.connection)? })
         s.network = started("network", try { bolts.services.Network.new(mut s.system.connection)? })
@@ -139,6 +150,7 @@ fn Services.wake(mut s: Services, now: u64) needs { Native, std.os.Libc, std.sys
         s.polkit = .Some(pk)
     }
     if s.brightness.wake_at() is .Some(at) && at <= now && s.brightness.wake(mut s.system.connection, now) { s.stale = true }
+    if s.metrics.wake_at() is .Some(at) && at <= now && sample_system(mut s.metrics, now) { s.stale = true }
     if s.notifications.take() is .Some(n) {
         if n.wake_at() is .Some(at) && at <= now && n.wake(mut s.session.connection, now) { s.stale = true }
         s.notifications = .Some(n)
@@ -151,7 +163,7 @@ fn Services.wake(mut s: Services, now: u64) needs { Native, std.os.Libc, std.sys
 
 /// When to call [[Services.wake]], and [[Services.fill]] after it.
 fn Services.wake_at(s: Services) -> Option<u64> {
-    let times: Vec<Option<u64>> = [s.system.wake_at(), s.session.wake_at(), s.audio.wake_at(), s.brightness.wake_at()]
+    let times: Vec<Option<u64>> = [s.system.wake_at(), s.session.wake_at(), s.audio.wake_at(), s.brightness.wake_at(), s.metrics.wake_at()]
     if s.network is .Some(net) { times.push(net.wake_at()) }
     if s.bluetooth is .Some(bt) { times.push(bt.wake_at()) }
     if s.polkit is .Some(pk) { times.push(pk.wake_at()) }
@@ -439,6 +451,7 @@ priv fn Services.round(mut s: Services, now: u64, mut state: bolts.State, mut wi
     }
 
     let _ = s.clipboard.fill(mut state)
+    s.metrics.fill(mut state)
 
     // Fill desktop apps last so critical service icons get picture slots first.
     let apps: Vec<bolts.App> = []

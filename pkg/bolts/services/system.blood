@@ -1,0 +1,253 @@
+/// Read-only host system usage: pure/injectable `/proc/stat`, `/proc/meminfo`, and root `statvfs` sampler.
+/// See docs/specs/services.md.
+namespace bolts.services
+
+pub const PROC_STAT_PATH: str = "/proc/stat"
+pub const PROC_MEMINFO_PATH: str = "/proc/meminfo"
+pub const ROOT_DISK_PATH: str = "/"
+pub const MAX_PROC_BYTES: u64 = 65_536
+pub const SYSTEM_POLL_INTERVAL: u64 = 2_000_000_000
+pub const MIN_SYSTEM_POLL_INTERVAL: u64 = 250_000_000
+
+/// Aggregate CPU tick totals parsed from the `cpu` line of `/proc/stat`.
+@derive(Eq, Show, Copy)
+pub struct CpuTicks {
+    pub total: u64
+    pub idle: u64
+}
+
+/// Raw filesystem block statistics from `statvfs(2)`.
+@derive(Eq, Show, Copy)
+pub struct DiskRaw {
+    pub block_size: u64
+    pub blocks: u64
+    pub blocks_free: u64
+    pub blocks_available: u64
+}
+
+/// Owns `system` in [[bolts.State]] on a bounded cadence.
+///
+/// `bolts.services` has `caps: []` (no I/O): use [[System.sample_with]] (or [[System.update]])
+/// to feed `/proc/stat`, `/proc/meminfo`, and root `statvfs` readings from the host or test fixtures.
+/// The initial `/proc/stat` sample establishes a tick baseline and leaves `cpu` as `None` until a
+/// subsequent sample yields a positive tick delta.
+pub struct System {
+    priv interval: u64 = SYSTEM_POLL_INTERVAL
+    priv next_sample_at: u64 = 0
+    priv has_sampled: bool = false
+    priv prev_cpu: Option<CpuTicks> = .None
+    priv shown: bolts.System = bolts.System {}
+}
+
+/// Creates a system metrics sampler with a bounded refresh cadence (defaults to 2 seconds).
+pub fn System.new(interval: u64 = SYSTEM_POLL_INTERVAL) -> System {
+    System { interval: std.num.max(interval, MIN_SYSTEM_POLL_INTERVAL) }
+}
+
+/// When to call [[System.sample_with]] next.
+pub fn System.wake_at(s: System) -> Option<u64> {
+    .Some(s.next_sample_at)
+}
+
+/// Whether a new sample is due at monotonic time `now` (in nanoseconds).
+pub fn System.due(s: System, now: u64) -> bool {
+    !s.has_sampled || now >= s.next_sample_at
+}
+
+/// Samples `/proc/stat`, `/proc/meminfo`, and `/` if due at `now`, using caller-supplied callbacks.
+/// Returns whether [[System.fill]] gives something else now.
+pub fn System.sample_with(
+    mut s: System
+    now: u64
+    read_file: (str) -> Option<str> from { read_file }
+    stat_disk: (str) -> Option<DiskRaw> from { stat_disk }
+) -> bool {
+    if !s.due(now) { return false }
+    s.has_sampled = true
+    s.next_sample_at = saturating_add(now, s.interval)
+    let stat_text = read_file(PROC_STAT_PATH)
+    let meminfo_text = read_file(PROC_MEMINFO_PATH)
+    let disk_raw = stat_disk(ROOT_DISK_PATH)
+    s.update(stat_text, meminfo_text, disk_raw)
+}
+
+/// Applies raw fixture or host readings directly. Returns whether [[System.fill]] gives something
+/// else now.
+pub fn System.update(
+    mut s: System
+    stat_text: Option<str>
+    meminfo_text: Option<str>
+    disk_raw: Option<DiskRaw>
+) -> bool {
+    let next_cpu: Option<bolts.CpuUsage> = match stat_text {
+        .None => {
+            s.prev_cpu = .None
+            .None
+        }
+        .Some(text) => match parse_proc_stat_cpu(text) {
+            .None => {
+                s.prev_cpu = .None
+                .None
+            }
+            .Some(cur) => {
+                let prev = s.prev_cpu
+                s.prev_cpu = .Some(cur)
+                match prev {
+                    .None => .None
+                    .Some(p) => {
+                        if cur.total < p.total { .None }
+                        else if cur.total == p.total { s.shown.cpu }
+                        else {
+                            let dt = cur.total - p.total
+                            let di = cur.idle.saturating_sub(p.idle)
+                            let busy = dt.saturating_sub(di)
+                            .Some(bolts.CpuUsage { percent: rounded_percent(busy, dt) })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let next_memory: Option<bolts.MemoryUsage> = match meminfo_text {
+        .Some(text) => parse_meminfo(text)
+        .None => .None
+    }
+    let next_disk: Option<bolts.DiskUsage> = match disk_raw {
+        .Some(raw) => disk_usage(raw)
+        .None => .None
+    }
+    let next = bolts.System { cpu: next_cpu, memory: next_memory, disk: next_disk }
+    if next == s.shown { return false }
+    s.shown = next
+    true
+}
+
+/// Replaces `state.system` with the latest sampled metrics.
+pub fn System.fill(s: System, mut state: bolts.State) {
+    state.system = s.shown
+}
+
+/// Parses the aggregate `cpu` line from `/proc/stat` into `(total, idle)` tick counts.
+///
+/// Sums `user`, `nice`, `system`, `idle`, `iowait`, `irq`, `softirq`, and `steal` (guest times are
+/// already included in `user` and `nice` by Linux). Returns `None` if missing, truncated, or malformed.
+pub fn parse_proc_stat_cpu(text: str) -> Option<CpuTicks> {
+    if text.len() > MAX_PROC_BYTES { return .None }
+    for line in text.lines() {
+        if !line.starts_with("cpu ") && !line.starts_with("cpu\t") { continue }
+        let nums = split_ascii_ws(line[3..line.len()])
+        if nums.len() < 4 { return .None }
+        let limit = std.num.min(nums.len(), 8)
+        let total: u64 = 0
+        let idle: u64 = 0
+        for i in 0..limit {
+            let v = std.num.parse_u64(nums[i]) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            total = checked_add(total, v) ?? return .None
+            if i == 3 || i == 4 {
+                idle = checked_add(idle, v) ?? return .None
+            }
+        }
+        return .Some(CpuTicks { total, idle })
+    }
+    .None
+}
+
+/// Parses `/proc/meminfo` into [[bolts.MemoryUsage]].
+///
+/// Uses `MemAvailable` when present, falling back to `MemFree + Buffers + Cached` only if `MemFree`
+/// is present. Returns `None` if `MemTotal` is missing/zero or availability cannot be determined.
+pub fn parse_meminfo(text: str) -> Option<bolts.MemoryUsage> {
+    if text.len() > MAX_PROC_BYTES { return .None }
+    let total_kb: Option<u64> = .None
+    let available_kb: Option<u64> = .None
+    let free_kb: Option<u64> = .None
+    let buffers_kb: u64 = 0
+    let cached_kb: u64 = 0
+    for line in text.lines() {
+        let words = split_ascii_ws(line)
+        if words.len() < 2 { continue }
+        let key = words[0]
+        if key != "MemTotal:" && key != "MemAvailable:" && key != "MemFree:" && key != "Buffers:" && key != "Cached:" {
+            continue
+        }
+        let val = std.num.parse_u64(words[1]) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        if key == "MemTotal:" { total_kb = .Some(val) }
+        else if key == "MemAvailable:" { available_kb = .Some(val) }
+        else if key == "MemFree:" { free_kb = .Some(val) }
+        else if key == "Buffers:" { buffers_kb = val }
+        else if key == "Cached:" { cached_kb = val }
+    }
+    let total = total_kb?
+    if total == 0 { return .None }
+    let raw_avail = match available_kb {
+        .Some(a) => a
+        .None => {
+            let f = free_kb?
+            saturating_add(saturating_add(f, buffers_kb), cached_kb)
+        }
+    }
+    let avail = std.num.min(raw_avail, total)
+    let used = total - avail
+    .Some(bolts.MemoryUsage {
+        percent: rounded_percent(used, total)
+        used_bytes: saturating_mul(used, 1024)
+        total_bytes: saturating_mul(total, 1024)
+        available_bytes: saturating_mul(avail, 1024)
+    })
+}
+
+/// Converts raw `statvfs(2)` block counts into [[bolts.DiskUsage]].
+/// Returns `None` if `block_size` or `blocks` is zero.
+pub fn disk_usage(raw: DiskRaw) -> Option<bolts.DiskUsage> {
+    if raw.block_size == 0 || raw.blocks == 0 { return .None }
+    let used_blocks = raw.blocks.saturating_sub(raw.blocks_free)
+    let avail_blocks = std.num.min(raw.blocks_available, raw.blocks)
+    .Some(bolts.DiskUsage {
+        percent: rounded_percent(used_blocks, raw.blocks)
+        used_bytes: saturating_mul(used_blocks, raw.block_size)
+        total_bytes: saturating_mul(raw.blocks, raw.block_size)
+        available_bytes: saturating_mul(avail_blocks, raw.block_size)
+    })
+}
+
+// --- Internal helpers ---
+
+priv fn split_ascii_ws(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r') { i += 1 }
+        let start = i
+        while i < bytes.len() && bytes[i] != ' ' && bytes[i] != '\t' && bytes[i] != '\r' { i += 1 }
+        if i > start { out.push(text[start..i].clone()) }
+    }
+    out
+}
+
+priv fn rounded_percent(part: u64, whole: u64) -> u32 {
+    if whole == 0 { return 0 }
+    if part >= whole { return 100 }
+    let (p, w) = if whole > std.u64.MAX / 100 { (part / 100, whole / 100) } else { (part, whole) }
+    if w == 0 { return 0 }
+    std.num.min(((p * 100 + w / 2) / w).to_u32(), 100)
+}
+
+priv fn checked_add(a: u64, b: u64) -> Option<u64> {
+    if std.u64.MAX - a < b { .None } else { .Some(a + b) }
+}
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+priv fn saturating_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if std.u64.MAX / a < b { std.u64.MAX } else { a * b }
+}

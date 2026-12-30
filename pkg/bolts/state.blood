@@ -32,6 +32,8 @@ pub struct State {
     pub bluetooth: Bluetooth = Bluetooth {}
     /// Primary backlight, or `None` on a machine without one.
     pub brightness: Option<Brightness> = .None
+    /// Native read-only host CPU, memory and root filesystem usage.
+    pub system: System = System {}
     /// Desktop applications found in XDG data directories.
     pub apps: Vec<App> = []
     /// Recent clipboard text, newest first. Only with `services.clipboard_history`.
@@ -482,6 +484,45 @@ pub struct Brightness {
     pub percent: u32
     pub max: u32
     pub device: str
+}
+
+/// Native read-only host CPU, memory and root filesystem usage.
+///
+/// Each field is `None` until a valid sample is available (for example, `cpu` is `None` on the
+/// initial `/proc/stat` reading before a second sample yields a tick delta, and any metric whose
+/// source is missing or unreadable stays `None`).
+@derive(Eq, Show, Copy, std.Json)
+pub struct System {
+    pub cpu: Option<CpuUsage> = .None
+    pub memory: Option<MemoryUsage> = .None
+    pub disk: Option<DiskUsage> = .None
+}
+
+/// Aggregate CPU utilization sampled from `/proc/stat` tick deltas.
+@derive(Eq, Show, Copy, std.Json)
+pub struct CpuUsage {
+    /// 0 to 100.
+    pub percent: u32
+}
+
+/// Physical memory usage sampled from `/proc/meminfo`.
+@derive(Eq, Show, Copy, std.Json)
+pub struct MemoryUsage {
+    /// 0 to 100.
+    pub percent: u32
+    pub used_bytes: u64
+    pub total_bytes: u64
+    pub available_bytes: u64
+}
+
+/// Root filesystem (`/`) usage sampled from `statvfs`.
+@derive(Eq, Show, Copy, std.Json)
+pub struct DiskUsage {
+    /// 0 to 100.
+    pub percent: u32
+    pub used_bytes: u64
+    pub total_bytes: u64
+    pub available_bytes: u64
 }
 
 /// A desktop application from a `.desktop` file.

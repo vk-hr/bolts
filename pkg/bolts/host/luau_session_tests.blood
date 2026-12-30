@@ -179,3 +179,74 @@ test "examples/luau-shell loads and toggles quick-panel via LuauSession" {
     }
     }
 }
+
+test "LuauSession renders initial and refreshed state.system metrics into frames" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-host-luau-sys-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        std.sys.write_text(std.path.join(dir.path(), "bolts.luau"), bolts.luau.BOLTS_LUAU_PRELUDE)?
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+--!strict
+local bolts = require("./bolts")
+
+bolts.run(function(state: bolts.State): { bolts.Surface }
+	local cpu = if state.system.cpu ~= nil then "CPU " .. tostring(state.system.cpu.percent) .. "%" else "CPU --"
+	local mem = if state.system.memory ~= nil then "MEM " .. tostring(state.system.memory.percent) .. "%" else "MEM --"
+	local disk = if state.system.disk ~= nil then "DISK " .. tostring(state.system.disk.percent) .. "%" else "DISK --"
+	return {
+		bolts.surface({
+			id = "bar",
+			place = "bar",
+			edge = "top",
+			height = 32,
+			body = bolts.row({
+				id = "root",
+				children = {
+					bolts.text(cpu),
+					bolts.text(mem),
+					bolts.text(disk),
+				},
+			}),
+		}),
+	}
+end)
+""")?
+
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+
+        let sys = bolts.services.System.new()
+        let state = luau_test_state()
+        let _ = sys.update(
+            .Some("cpu  100 0 50 850 0 0 0 0\n")
+            .Some("MemTotal: 1000 kB\nMemAvailable: 500 kB\n")
+            .Some(bolts.services.DiskRaw { block_size: 4096, blocks: 1000, blocks_free: 250, blocks_available: 200 })
+        )
+        sys.fill(mut state)
+
+        let (session, switched) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), state)?
+        let runner = ConfigRunner.Luau(move session)
+        defer runner.close()
+
+        let bar_id = switched.surfaces[0].surface.id.clone()
+        let texts1 = frame_text_strings(switched.surfaces[0].frame)
+        assert texts1.any({ s => s == "CPU --" })
+        assert texts1.any({ s => s == "MEM 50%" })
+        assert texts1.any({ s => s == "DISK 75%" })
+
+        // Second sample produces a CPU delta -> updated frame shows CPU 40%.
+        let _ = sys.update(
+            .Some("cpu  125 0 65 910 0 0 0 0\n")
+            .Some("MemTotal: 1000 kB\nMemAvailable: 500 kB\n")
+            .Some(bolts.services.DiskRaw { block_size: 4096, blocks: 1000, blocks_free: 250, blocks_available: 200 })
+        )
+        sys.fill(mut state)
+        let _ = runner.set_state(state)?
+        let frame2 = runner.draw(bar_id)?
+        let texts2 = frame_text_strings(frame2)
+        assert texts2.any({ s => s == "CPU 40%" })
+    }
+    }
+}

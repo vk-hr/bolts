@@ -68,6 +68,30 @@ export type Brightness = {
 	device: string,
 }
 
+export type CpuUsage = {
+	percent: number,
+}
+
+export type MemoryUsage = {
+	percent: number,
+	used_bytes: number,
+	total_bytes: number,
+	available_bytes: number,
+}
+
+export type DiskUsage = {
+	percent: number,
+	used_bytes: number,
+	total_bytes: number,
+	available_bytes: number,
+}
+
+export type System = {
+	cpu: CpuUsage?,
+	memory: MemoryUsage?,
+	disk: DiskUsage?,
+}
+
 export type State = {
 	outputs: { Output },
 	workspaces: { Workspace },
@@ -75,6 +99,7 @@ export type State = {
 	battery: Battery?,
 	audio: Audio,
 	brightness: Brightness?,
+	system: System,
 	dnd: boolean,
 	idle_inhibited: boolean,
 	clock: Clock,
