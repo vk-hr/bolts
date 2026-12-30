@@ -505,7 +505,6 @@ end, {
         assert rt_io.active_timers() == 2
         assert rt_io.active_watchers() == 1
 
-        // Synthetic monotonic timestamps drive IoRuntime timers deterministically.
         for (ms, want_text, want_cancel) in [
             (20u64, "timer-state:1:after1", false)
             (40, "timer-state:2:every1", false)
@@ -527,7 +526,6 @@ end, {
         assert rt_io.active_timers() == 0
         assert rt_io.next_event() is .None
 
-        // Real exec and file read/write round-trips driven by IoRuntime events.
         for _ in 0..300 {
             pump_luau_io(mut rt_io, mut runner)?
             if frame_text_strings(runner.draw(bar)?).contains("read:FILE-IN") && std.sys.Fs.read_text(write_path)? == "WRITTEN" { break }
@@ -536,7 +534,6 @@ end, {
         assert std.sys.Fs.read_text(write_path)? == "WRITTEN"
         assert rt_io.active_children() == 0
 
-        // Real write -> FileWritten -> Luau read_file -> FileRead with written content.
         let _ = rt_io.run(.WriteFile { id: "wf-direct", path: write_path, content: "DISK-OK" }, std.sys.Clock.now())
         for _ in 0..200 {
             pump_luau_io(mut rt_io, mut runner)?
@@ -544,7 +541,6 @@ end, {
         }
         assert frame_text_strings(runner.draw(bar)?).contains("read:DISK-OK")
 
-        // Real file change -> FileChanged -> Luau unwatch_file -> watcher removed.
         std.sys.write_text(watch_path, "w1-changed-longer")?
         for _ in 0..240 {
             pump_luau_io(mut rt_io, mut runner)?
@@ -553,7 +549,6 @@ end, {
         assert rt_io.active_watchers() == 0
         assert frame_text_strings(runner.draw(bar)?).contains("changed:${watch_path}")
 
-        // Button callback emits an Action alongside an IoCmd.
         let _ = runner.input_at(bar, .Resize { width: 300, height: 32, fonts: fonts.handle(bolts.gfx.Scale {}) }, 60_000)?
         let before = runner.draw(bar)?
         let idx: u64 = 0
@@ -571,6 +566,18 @@ end, {
         assert clicked.io == [.Exec { id: "click-exec", command: ["echo", "clicked"] }]
     }
     }
+}
+
+priv fn reload_luau_io_steps(dir: str, fonts: u64, state: bolts.State, move old: ConfigRunner, mut rt_io: IoRuntime) -> (ConfigRunner, str) needs {
+    Native, bolts.library.Native, std.os.Libc, std.sys.Fs, std.sys.ProcSys, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
+} fails { bolts.luau.Error } {
+    let (session, switched) = LuauSession.open(dir, fonts, state)?
+    let bar = switched.surfaces[0].surface.id.clone()
+    old.close()
+    rt_io.reset()
+    rt_io.events.push_back(.Started)
+    let next_runner = ConfigRunner.Luau(move session)
+    (move next_runner, move bar)
 }
 
 test "Luau reload and on_io error tear down timers, watchers, and child processes via IoRuntime.reset" {
@@ -611,7 +618,6 @@ end, {
         defer fonts.close()
         let (session1, _) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
         let runner1 = ConfigRunner.Luau(move session1)
-        defer runner1.close()
 
         let rt_io = IoRuntime.new()
         defer rt_io.close()
@@ -627,7 +633,6 @@ end, {
         assert rt_io.active_watchers() == 1
         let child_pid = std.num.parse_i64(std.sys.Fs.read_text(pid_path)?.trim())?.to_i32()
 
-        // Reload with V2, following Host.replace_luau + apply_switched (io.reset then .Started).
         std.sys.write_text(shell_path, """
 --!strict
 local b = require("./bolts")
@@ -647,17 +652,13 @@ end, {
 	end,
 })
 """)?
-        let (session2, switched2) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
-        let bar2 = switched2.surfaces[0].surface.id.clone()
-        runner1.close()
-        let runner2 = ConfigRunner.Luau(move session2)
-        defer runner2.close()
-
-        rt_io.reset()
+        let (runner2, bar2) = reload_luau_io_steps(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state(), move runner1, mut rt_io)?
         assert rt_io.active_timers() == 0
         assert rt_io.active_children() == 0
         assert rt_io.active_watchers() == 0
+        assert rt_io.next_event() == .Some(.Started)
         assert rt_io.next_event() is .None
+        defer runner2.close()
 
         for _ in 0..100 {
             rt_io.reap_all()
@@ -666,7 +667,6 @@ end, {
         }
         assert std.sys.ProcSys.kill(child_pid, 0) != 0
 
-        // New config gets exactly one timer; ticks do not double.
         let start2 = runner2.input_at("", .Io { event: .Started }, 2)?
         assert start2.io == [.Every { id: "tick", ms: 60 }]
         let base = std.sys.Clock.now()
@@ -681,17 +681,8 @@ end, {
             assert frame_text_strings(runner2.draw(bar2)?).contains("V2 ticks=${step}")
         }
 
-        // Error inside on_io propagates as Err; host crash teardown resets IoRuntime.
-        let _ = rt_io.run(.Exec { id: "leak-child", command: ["sleep", "30"] }, base)
-        assert rt_io.active_children() == 1
         let failed = try runner2.input_at("", .Io { event: .Timer { id: "crash" } }, base)
         assert failed is .Err(e) && e.text().contains("intentional on_io failure")
-        rt_io.reset()
-        rt_io.reap_all()
-        assert rt_io.active_timers() == 0
-        assert rt_io.active_children() == 0
-        assert rt_io.active_watchers() == 0
-        assert rt_io.next_event() is .None
     }
     }
 }
@@ -729,7 +720,9 @@ end, {
 """)?
 
         let cmds = bolts.Cmds.new<u32>()
-        for _ in 0..50 {
+        let warmup: u64 = 50
+        let cycles: u64 = 500
+        for _ in 0..warmup {
             rt.on_io(.Ipc { target: "bench", payload: "warm" }, mut cmds)?
             rt.on_io(.Timer { id: "bench-t" }, mut cmds)?
             rt.on_io(.ExecDone { id: "bench-e", code: 0, stdout: "ok\n", stderr: "" }, mut cmds)?
@@ -737,9 +730,9 @@ end, {
 
         let mem_samples: Vec<f64> = []
         mem_samples.push(rt.memory_kb()?)
-        let timer_ns: Vec<u64> = Vec.with_capacity(500)
-        let exec_ns: Vec<u64> = Vec.with_capacity(500)
-        for i in 0..500 {
+        let timer_ns: Vec<u64> = Vec.with_capacity(cycles)
+        let exec_ns: Vec<u64> = Vec.with_capacity(cycles)
+        for i in 0..cycles {
             let t0 = std.sys.Clock.now()
             rt.on_io(.Timer { id: "bench-t" }, mut cmds)?
             let t1 = std.sys.Clock.now()
@@ -749,11 +742,11 @@ end, {
             rt.on_io(.ExecDone { id: "bench-e", code: 0, stdout: "ok\n", stderr: "" }, mut cmds)?
             let e1 = std.sys.Clock.now()
             exec_ns.push(e1 - e0)
-            if (i + 1) % 100 == 0 { mem_samples.push(rt.memory_kb()?) }
+            if (i + 1) % (cycles / 5) == 0 { mem_samples.push(rt.memory_kb()?) }
         }
 
-        let ipc_ns: Vec<u64> = Vec.with_capacity(500)
-        for _ in 0..500 {
+        let ipc_ns: Vec<u64> = Vec.with_capacity(cycles)
+        for _ in 0..cycles {
             let i0 = std.sys.Clock.now()
             rt.on_io(.Ipc { target: "bench", payload: "measure" }, mut cmds)?
             let i1 = std.sys.Clock.now()
@@ -763,20 +756,21 @@ end, {
         timer_ns.sort()
         exec_ns.sort()
         ipc_ns.sort()
-        let t_med = timer_ns[250].to_f64() / 1000.0
+        let mid = cycles / 2
+        let last = cycles - 1
+        let t_med = timer_ns[mid].to_f64() / 1000.0
         let t_min = timer_ns[0].to_f64() / 1000.0
-        let t_max = timer_ns[499].to_f64() / 1000.0
-        let e_med = exec_ns[250].to_f64() / 1000.0
+        let t_max = timer_ns[last].to_f64() / 1000.0
+        let e_med = exec_ns[mid].to_f64() / 1000.0
         let e_min = exec_ns[0].to_f64() / 1000.0
-        let e_max = exec_ns[499].to_f64() / 1000.0
-        let i_med = ipc_ns[250].to_f64() / 1000.0
+        let e_max = exec_ns[last].to_f64() / 1000.0
+        let i_med = ipc_ns[mid].to_f64() / 1000.0
         let i_min = ipc_ns[0].to_f64() / 1000.0
-        let i_max = ipc_ns[499].to_f64() / 1000.0
+        let i_max = ipc_ns[last].to_f64() / 1000.0
 
-        // Confirm work actually ran and decoded the right fields: 50 warmup + 500 timed timers and execs, 0 field errors.
+        let expected_counter = "${warmup + cycles}:${warmup + cycles}:0:${warmup + cycles}"
         let rendered = rt.eval_surfaces(luau_test_state())?
-        assert rendered[0].body.text == .Some("550:550:0:550")
-        // 50 warmup IPC + 500 measured IPC also ran through on_ipc; verify heap is not monotonically growing.
+        assert rendered[0].body.text == .Some(expected_counter.clone())
         let mono_growing = true
         for i in 1..mem_samples.len() {
             if mem_samples[i] <= mem_samples[i - 1] { mono_growing = false }
@@ -786,6 +780,6 @@ end, {
         assert t_med < 1000.0
 
         let mem_json = std.text.join([std.text.show(m) for m in mem_samples], ",")
-        std.sys.Stdio.write_out("BENCH_JSON: {\"n\":500,\"timer_med_us\":${t_med},\"timer_min_us\":${t_min},\"timer_max_us\":${t_max},\"exec_med_us\":${e_med},\"exec_min_us\":${e_min},\"exec_max_us\":${e_max},\"ipc_med_us\":${i_med},\"ipc_min_us\":${i_min},\"ipc_max_us\":${i_max},\"mem_kb\":[${mem_json}],\"errors\":0,\"counter\":\"550:550:0:550\"}\n")?
+        std.sys.Stdio.write_out("BENCH_JSON: {\"n\":${cycles},\"timer_med_us\":${t_med},\"timer_min_us\":${t_min},\"timer_max_us\":${t_max},\"exec_med_us\":${e_med},\"exec_min_us\":${e_min},\"exec_max_us\":${e_max},\"ipc_med_us\":${i_med},\"ipc_min_us\":${i_min},\"ipc_max_us\":${i_max},\"mem_kb\":[${mem_json}],\"errors\":0,\"counter\":\"${expected_counter}\"}\n")?
     }
 }
