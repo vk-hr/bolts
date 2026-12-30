@@ -550,20 +550,7 @@ priv fn lay_out(l: Look, mut v: ui.View<u32>) {
     let pad = if l.way is .Upright { ui.Insets.xy(0.0, SIDE) } else { ui.Insets.xy(SIDE, 0.0) }
     let bar = v.style(ui.Style { bg: .Some(color_alpha(l.theme.bg(), l.bg_alpha)), pad })
     let box = ui.Box { style: bar, w: .Fill, h: .Fill, align: .Center, gap: GAP }
-    if l.way is .Upright { v.col(ROOT, box) { mut v => put_bar_contents(l, mut v) } } else { v.row(ROOT, box) { mut v => put_bar_contents(l, mut v) } }
-}
-
-/// Attach triangles to the root before emitting children so ui assigns
-/// overlapping widget backgrounds to a later draw band.
-priv fn put_bar_contents(l: Look, mut v: ui.View<u32>) {
-    for item in l.items {
-        if item.kind is .FillPath { ink } {
-            let paths = ui.engine.FrameBuffers.empty()
-            fill_path(item.path, color(ink), ui.engine.NO_CLIP, mut paths)
-            v.tris(paths.tris)
-        }
-    }
-    put(l.items, l, false, mut v)
+    if l.way is .Upright { v.col(ROOT, box) { mut v => put(l.items, l, false, mut v) } } else { v.row(ROOT, box) { mut v => put(l.items, l, false, mut v) } }
 }
 
 /// A popup or panel: a frame with round corners.
@@ -582,9 +569,13 @@ priv fn lay_out_sheet(l: Look, mut v: ui.View<u32>) {
 }
 
 priv fn put(items: Vec<Item>, l: Look, stacked: bool, mut v: ui.View<u32>) {
+    for item in items {
+        if item.kind is .FillPath { .. } { lay_item(item, l, false, mut v) }
+    }
     // Entries stay in line if any of them has a check mark.
     let marks = l.way is .Sheet && items.any { i => i.label.checked is .Some(_) }
     for item in items {
+        if item.kind is .FillPath { .. } { continue }
         let around = item.margin_insets()
         if !stacked && !has_margin(around) { lay_item(item, l, marks, mut v); continue }
         let (w, h): (ui.Sizing, ui.Sizing) = if stacked { (.Fill, .Fill) } else if item.takes_the_row(l.way) { (.Fill, .Hug) } else { (.Hug, .Hug) }
@@ -696,7 +687,11 @@ priv fn lay_item(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
     // Directly in a popup or panel, not in a row there.
     let sheet = l.way is .Sheet
     match item.kind {
-        .FillPath { .. } => ()
+        .FillPath { ink } => {
+            let paths = ui.engine.FrameBuffers.empty()
+            fill_path(item.path, color(ink), ui.engine.NO_CLIP, mut paths)
+            v.tris(paths.tris)
+        }
         .Button | .Popup { .. } | .Workspace { .. } => {
             let s = if item.target is .Some(_) { plain } else { ui.Style { color: .Some(color(l.theme.muted())), hover_bg: .None, pressed_bg: .None, ..plain } }
             if item.target is .Some(t) && l.highlighted == .Some(t) {

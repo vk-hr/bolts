@@ -883,13 +883,22 @@ priv fn clean(text: str, lines: bool) -> str {
     out.to_str() ?? ""
 }
 
-/// Fills a path on the outer bar in surface coordinates, without taking layout space.
+/// Fills a path behind the widgets in this bar, in local coordinates, without taking layout space.
 /// Use bg_alpha(0.0) to leave cutouts transparent. Widgets on this bar draw above the
 /// fill. Keep a static full-output bezel on its own bar when animating a small notch
 /// so that resizing the notch only redraws its strip. Input is independent.
 pub fn Bar.fill_path<Msg>(mut b: Bar<Msg>, move path: Path, ink: bolts.settings.Color) {
-    let key = b.sheet.next_key()
-    b.sheet.push(bolts.boundary.Item { key, kind: .FillPath { ink }, label: Label {}, target: .None, path: move path })
+    b.sheet.fill_path(move path, ink)
+}
+
+/// Fills a path behind the widgets in this container, in local coordinates.
+pub fn Panel.fill_path<Msg>(mut p: Panel<Msg>, move path: Path, ink: bolts.settings.Color) {
+    p.sheet.fill_path(move path, ink)
+}
+
+priv fn Sheet.fill_path<Msg>(mut s: Sheet<Msg>, move path: Path, ink: bolts.settings.Color) {
+    let key = s.next_key()
+    s.push(bolts.boundary.Item { key, kind: .FillPath { ink }, label: Label {}, target: .None, path: move path })
 }
 
 /// Closed, nonintersecting contours in logical pixels. Nested contours cut holes regardless
