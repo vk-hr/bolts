@@ -65,7 +65,7 @@ pub fn LuauRuntime.render(mut r: LuauRuntime, state: bolts.State, mut shell: bol
     lower_surfaces(surfaces, state, mut shell)
 }
 
-/// Dispatches a registered Luau closure `cb_id` with `arg` and decodes any returned `bolts.Action`s.
+/// Dispatches a registered Luau closure `cb_id` with `arg` and decodes returned `bolts.Action`s, dropping any `IoCmd`s. Use [[LuauRuntime.dispatch_into]] to queue both.
 pub fn LuauRuntime.dispatch(mut r: LuauRuntime, cb_id: u32, arg: str) -> Vec<bolts.Action> needs { Native } fails { Error } {
     decode_items(r.invoke(DispatchRequest { id: cb_id, arg: arg.clone() })?)?.actions
 }

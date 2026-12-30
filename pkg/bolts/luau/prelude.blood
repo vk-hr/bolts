@@ -95,6 +95,11 @@ export type Picture = {
 	id: number,
 }
 
+export type FilePicture = {
+	path: string,
+	picture: Picture,
+}
+
 export type Charge = "Charging" | "Discharging" | "Full" | "Waiting"
 
 export type Battery = {
@@ -414,6 +419,7 @@ export type State = {
 	polkit: PolkitPrompt?,
 	idle_inhibited: boolean,
 	previews: { Preview },
+	file_pictures: { FilePicture },
 	keyboard_layout: string?,
 	dnd: boolean,
 	clock: Clock,

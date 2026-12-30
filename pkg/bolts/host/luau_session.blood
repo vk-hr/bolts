@@ -156,8 +156,9 @@ pub fn LuauSession.set_state(mut s: LuauSession, state: bolts.State) -> bolts.bo
     s.decode_reply(inbox.reply)?
 }
 
-/// Sends a pointer, keyboard, resize, or tick event to the Luau session, dispatching any triggered
-/// Luau closures via [[bolts.luau.LuauRuntime.dispatch]] and collecting their returned `bolts.Action`s.
+/// Sends a pointer, keyboard, resize, Io, or tick event to the Luau session, dispatching triggered
+/// Luau closures and `on_io` via [[bolts.luau.LuauRuntime.dispatch_into]] and [[bolts.luau.LuauRuntime.on_io]]
+/// and collecting their returned `bolts.Action`s and `bolts.IoCmd`s.
 pub fn LuauSession.input_at(mut s: LuauSession, surface: str, input: bolts.boundary.Input, now_ns: u64) -> bolts.boundary.Reply needs {
     bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
 } fails { bolts.luau.Error } {

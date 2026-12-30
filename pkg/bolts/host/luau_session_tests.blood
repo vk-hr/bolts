@@ -371,7 +371,8 @@ end)
         let (session, switched) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), state)?
         let runner = ConfigRunner.Luau(move session)
         defer runner.close()
-        assert switched.file_pictures.is_empty()
+        let analyzed = std.sys.Process.run(std.sys.Command { args: ["--mode=strict", std.path.join(dir.path(), "shell.luau")], ..std.sys.command("luau-analyze") })?
+        assert analyzed.stderr.is_empty()
         let bar = switched.surfaces[0].surface.id.clone()
         assert frame_text_strings(switched.surfaces[0].frame).contains("/tmp/thumb-one.png#41")
 
@@ -742,7 +743,7 @@ end, {
             rt.on_io(.ExecDone { id: "bench-e", code: 0, stdout: "ok\n", stderr: "" }, mut cmds)?
             let e1 = std.sys.Clock.now()
             exec_ns.push(e1 - e0)
-            if (i + 1) % (cycles / 5) == 0 { mem_samples.push(rt.memory_kb()?) }
+            if (i + 1) % (cycles / 10) == 0 { mem_samples.push(rt.memory_kb()?) }
         }
 
         let ipc_ns: Vec<u64> = Vec.with_capacity(cycles)
