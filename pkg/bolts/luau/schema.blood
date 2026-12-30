@@ -151,6 +151,8 @@ pub struct LuauNode {
     pub format: Option<str> = .None
     pub placeholder: Option<str> = .None
     pub password: bool = false
+    pub on_change: Option<u32> = .None
+    pub on_submit: Option<u32> = .None
     pub slider_kind: Option<str> = .None
     pub node_id: Option<u32> = .None
     pub ink: Option<str> = .None
@@ -194,9 +196,25 @@ pub struct LuauSurface {
 /// Argument envelope sent to `__bolts_dispatch` in Luau.
 @derive(Eq, Show, std.Json)
 struct DispatchRequest {
-    id: u32
-    arg: str
+    id: u32 = 0
+    arg: str = ""
+    ipc: Option<IpcEvent> = .None
+    call: Option<IpcEvent> = .None
+    key: Option<KeyEvent> = .None
+    dismiss: Option<DismissEvent> = .None
 }
+
+@derive(Eq, Show, std.Json)
+struct IpcEvent { target: str, payload: str }
+
+@derive(std.Json)
+struct IpcReply { ok: bool, data: str }
+
+@derive(Eq, Show, std.Json)
+struct KeyEvent { surface: str, sym: u32, text: str, shift: bool, ctrl: bool, alt: bool }
+
+@derive(Eq, Show, std.Json)
+struct DismissEvent { surface: str }
 
 priv fn required<T: Copy>(value: Option<T>, field: str) -> T fails { Error } {
     let .Some(v) = value else { fail Error { kind: .Schema, message: "$field required" } }
@@ -217,7 +235,6 @@ priv fn small_id(a: LuauAction, path: str) -> u32 fails { Error } {
 
 // Luau numbers cannot distinguish adjacent integers above this limit.
 priv const MAX_SAFE_INTEGER: u64 = 9007199254740991
-
 /// Converts a [[LuauAction]] into a typed [[bolts.Action]], failing with a clear path on invalid fields.
 pub fn LuauAction.to_bolts(a: LuauAction, path: str) -> bolts.Action fails { Error } {
     match a.kind {

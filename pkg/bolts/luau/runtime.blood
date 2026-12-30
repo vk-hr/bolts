@@ -67,17 +67,57 @@ pub fn LuauRuntime.render(mut r: LuauRuntime, state: bolts.State, mut shell: bol
 
 /// Dispatches a registered Luau closure `cb_id` with `arg` and decodes any returned `bolts.Action`s.
 pub fn LuauRuntime.dispatch(mut r: LuauRuntime, cb_id: u32, arg: str) -> Vec<bolts.Action> needs { Native } fails { Error } {
+    decode_actions(r.invoke(DispatchRequest { id: cb_id, arg: arg.clone() })?)?
+}
+
+/// Delivers native input after resolving the actual surface and field target.
+pub fn LuauRuntime.notify(mut r: LuauRuntime, event: bolts.boundary.CallbackEvent<u32>, mut cmds: bolts.Cmds<u32>) -> bool needs { Native } fails { Error } {
+    let req = match event {
+        .Key { surface, sym, text, shift, ctrl, alt } => DispatchRequest {
+            key: .Some(KeyEvent { surface: surface.clone(), sym, text: text.clone(), shift, ctrl, alt })
+        }
+        .Dismiss { surface } => DispatchRequest { dismiss: .Some(DismissEvent { surface: surface.clone() }) }
+        .Field { callback, text } => DispatchRequest { id: callback, arg: text.clone() }
+    }
+    let result = r.invoke(req)?
+    if result == "null" { return false }
+    for action in decode_actions(result)? { cmds.run(action.clone()) }
+    true
+}
+
+/// Preserve the native request id even when it exceeds the precision of a Luau number.
+pub fn LuauRuntime.on_io(mut r: LuauRuntime, event: bolts.IoEvent, mut cmds: bolts.Cmds<u32>) needs { Native } fails { Error } {
+    match event {
+        .Ipc { target, payload } => {
+            let result = r.invoke(DispatchRequest { ipc: .Some(IpcEvent { target: target.clone(), payload: payload.clone() }) })?
+            for action in decode_actions(result)? { cmds.run(action.clone()) }
+        }
+        .IpcCall { id, target, payload } => {
+            let result = r.invoke(DispatchRequest { call: .Some(IpcEvent { target: target.clone(), payload: payload.clone() }) })?
+            let reply = std.json.decode<IpcReply>(result) catch {
+                b => fail Error { kind: .Schema, message: "invalid IPC reply: ${std.text.show(b)}" }
+            }
+            if reply.ok { cmds.reply_ipc(id, reply.data) } else { cmds.fail_ipc(id, reply.data) }
+        }
+        _ => ()
+    }
+}
+
+priv fn LuauRuntime.invoke(mut r: LuauRuntime, req: DispatchRequest) -> str needs { Native } fails { Error } {
     if r.host == 0 {
         fail Error { kind: .Runtime, message: "LuauRuntime is closed" }
     }
-    let req_json = std.json.encode(DispatchRequest { id: cb_id, arg: arg.clone() })
+    let req_json = std.json.encode(req)
     let rc = Native.bolts_luau_call_json(r.host, "__bolts_dispatch", req_json)
     if rc != 0 {
         let msg = read_last_err(r.host)
         let kind = if rc == 3 { ErrorKind.Schema } else { ErrorKind.Runtime }
         fail Error { kind, message: msg }
     }
-    let out_json = read_last_out(r.host)?
+    read_last_out(r.host)?
+}
+
+priv fn decode_actions(out_json: str) -> Vec<bolts.Action> fails { Error } {
     let raw = std.json.decode<Vec<LuauAction>>(out_json) catch {
         b => fail Error { kind: .Schema, message: "invalid action list: ${std.text.show(b)}" }
     }

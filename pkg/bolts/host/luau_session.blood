@@ -171,7 +171,7 @@ priv fn LuauSession.input_at_raw(mut s: LuauSession, surface: str, input: bolts.
     let state_box = s.state_box
     let ctx = std.hot.box_new<LuauInbox>(LuauInbox { frame: bolts.library.Frame { buffers: ui.engine.FrameBuffers.empty(), text: [] } })
     let bytes = std.json.encode(bolts.boundary.SurfaceInput { surface: surface.clone(), input: input.clone(), now_ns })
-    bolts.boundary.input<bolts.boundary.Nothing, u32>(
+    bolts.boundary.input_with_events<bolts.boundary.Nothing, u32>(
         s.handle, ctx, bytes
         { move st, move _my, mut shell =>
             std.hot.with_box_mut<LuauState, ()>(state_box) { mut ls =>
@@ -186,7 +186,17 @@ priv fn LuauSession.input_at_raw(mut s: LuauSession, surface: str, input: bolts.
                 for a in acts { cmds.run(a.clone()) }
             }
         }
-        { mut _my, move _ev, mut _cmds => () }
+        { mut _my, move event, mut cmds =>
+            std.hot.with_box_mut<LuauState, ()>(state_box) { mut ls =>
+                if ls.err is .None { ls.rt.on_io(event, mut cmds) catch { e => ls.err = .Some(e.clone()) } }
+            }
+        }
+        { move event, mut cmds =>
+            std.hot.with_box_mut<LuauState, bool>(state_box) { mut ls =>
+                if ls.err is .Some(_) { return false }
+                ls.rt.notify(event, mut cmds) catch { e => { ls.err = .Some(e.clone()); false } }
+            }
+        }
     )
     let inbox = std.hot.box_into_inner<LuauInbox>(ctx)
     if s.take_err() is .Some(e) { fail e }

@@ -460,7 +460,7 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
                 _ => ()
             }
         }
-        "field" => p.text_field(nid, n.placeholder ?? "", n.password)
+        "field" => p.text_field(n.id ?? nid, n.placeholder ?? "", n.password, n.on_change, n.on_submit)
         "spacer" | "workspaces" | "title" | "tray" | "path" => {
             p.row { mut r => lower_bar_node(mut r, n, state, out, nid) }
         }
