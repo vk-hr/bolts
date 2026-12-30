@@ -1510,8 +1510,7 @@ export type RingOpts = {
 	wave_amp: number?,
 	stroke_width: number?,
 }
-export type SeriesOpts = { id: string?, width: number?, height: number?, tone: string? }
-export type BarsOpts = { id: string?, width: number?, height: number?, tone: string?, centered: boolean? }
+export type SeriesOpts = { id: string?, width: number?, height: number?, tone: string?, centered: boolean? }
 -- Both callbacks receive the full committed buffer. Enter with on_submit
 -- skips the default button activation. IME preedit does not trigger on_change.
 export type FieldOpts = { placeholder: string?, password: boolean?, on_change: Callback?, on_submit: Callback? }
@@ -1584,8 +1583,8 @@ function bolts.sparkline(points: { number }, opts: SeriesOpts?): Node
 	}
 end
 
-function bolts.bars(points: { number }, opts: BarsOpts?): Node
-	local o: BarsOpts = opts or {}
+function bolts.bars(points: { number }, opts: SeriesOpts?): Node
+	local o: SeriesOpts = opts or {}
 	return {
 		kind = "bars",
 		id = o.id,

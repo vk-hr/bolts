@@ -429,6 +429,7 @@ local bolts = require("./prelude")
 local clicks = 0
 
 bolts.run(function(state: bolts.State): { bolts.Surface }
+	local series: bolts.SeriesOpts = { width = 64, height = 24 }
 	local title_text = if state.window ~= nil then state.window.title else "Desktop"
 	local cpu_text = if state.system.cpu ~= nil then tostring(state.system.cpu.percent) .. "%" else "--"
 	local mem_text = if state.system.memory ~= nil then tostring(state.system.memory.percent) .. "%" else "--"
@@ -454,6 +455,7 @@ bolts.run(function(state: bolts.State): { bolts.Surface }
 					}),
 					bolts.text(cpu_text .. " " .. mem_text .. " " .. disk_text),
 					bolts.ring(0.45, { size = 28, tone = "accent", wave = true, wave_amp = 0.9, stroke_width = 2 }),
+					bolts.bars({ 0.5 }, series),
 					bolts.bars({ 0.2, 0.6, 1.0 }, { width = 64, height = 24, tone = "accent", centered = true }),
 					bolts.spacer(),
 					bolts.button("Count: " .. tostring(clicks), {
