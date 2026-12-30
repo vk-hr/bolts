@@ -1,0 +1,102 @@
+/// Headless checks of Luau geometry through the normal frame and input boundary.
+namespace bolts.host
+
+priv fn path_right(frame: bolts.library.Frame) -> f32 {
+    let right = 0.0f32
+    for t in frame.buffers.tris {
+        for p in [t.a, t.b, t.c] { right = std.f32.max(right, p.to_array()[0]) }
+    }
+    // The antialias fringe extends half a logical pixel beyond the edge.
+    right - 0.5
+}
+
+test "Luau surface paths and input masks follow interrupted compositor frames" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-motion-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+--!strict
+local bolts = require("./bolts")
+bolts.run(function(state: bolts.State): { bolts.Surface }
+    local w = if state.window then 100 else 300
+    return { bolts.surface({
+        id = "notch", place = "bar", height = 40, bg_alpha = 0,
+        transition = { duration_ms = 220 },
+        input_regions = { { x = -2, y = 0, width = w + 2, height = 40 } },
+        body = bolts.row({ children = {
+            bolts.path("#ff0000", {
+                { op = "move", x = -2, y = 0 },
+                { op = "line", x = w, y = 0 },
+                { op = "cubic", ax = w, ay = 10, bx = w, by = 30, x = w, y = 40 },
+                { op = "line", x = -2, y = 40 },
+            }, { id = "shape" }),
+        } }),
+    }) }
+end)
+""")?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let state = luau_test_state()
+        let (session, initial) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), state)?
+        defer session.close()
+        let id = initial.surfaces[0].surface.id.clone()
+        let _ = session.input_at(id, .Resize { width: 400, height: 40, fonts: fonts.handle(bolts.gfx.Scale {}) }, 1)?
+        assert path_right(session.draw(id)?) == 100.0
+        let changed = session.set_state(bolts.State { window: .None, ..state.clone() })?
+        assert changed.has_animations
+        for (ms, w) in [(1u64, 100u32), (111, 200), (112, 200), (222, 150), (332, 100)] {
+            if ms == 112 { let _ = session.set_state(state)? }
+            let reply = session.tick(id, ms * 1_000_000)?
+            assert reply.surfaces[0].options.input_regions == .Some([bolts.Rect { x: -2, y: 0, width: w + 2, height: 40 }])
+            assert path_right(session.draw(id)?) == w.to_f32()
+            assert reply.has_animations == (ms < 332)
+        }
+    }
+    }
+}
+
+test "Luau surface anchors preserve panel margins and grabbed overlay dismissal" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-anchor-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+--!strict
+local bolts = require("./bolts")
+bolts.run(function(_state: bolts.State): { bolts.Surface }
+    return {
+        bolts.surface({ id = "sidebar", place = "panel", anchor = "left", width = 360,
+            margins = { top = 40, left = 4 }, exclusive_zone = "ignore", body = bolts.text("Left") }),
+        bolts.surface({ id = "controls", place = "attached", anchor = "right", body = bolts.text("Right") }),
+        bolts.surface({ id = "drawer", place = "overlay", anchor = "bottom",
+            focus_grab = true, inhibit_shortcuts = true, body = bolts.text("Drawer") }),
+    }
+end)
+""")?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let (session, initial) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
+        defer session.close()
+        assert initial.surfaces.len() == 2
+        let left = initial.surfaces[0].surface
+        assert left.place is .Attached { edge: .Left, .. } && left.keyboard == .None
+        assert left.options.anchor == .Some(.Left)
+        assert left.options.margins == .Some(bolts.Margins { top: 40, left: 4 })
+        assert left.options.exclusive_zone == .Ignore
+        assert initial.surfaces[1].surface.place is .Attached { edge: .Right, .. }
+        assert initial.surfaces[1].surface.options.anchor == .Some(.Right)
+        let opened = session.input_at("", .ToggleOverlay { id: "drawer" }, 1)?
+        assert opened.surfaces.len() == 4
+        let drawer = opened.surfaces[3]
+        assert drawer.place is .Attached { edge: .Bottom, .. } && drawer.keyboard == .Exclusive
+        assert drawer.options.layer == .Some(.Overlay) && opened.surfaces[2].input_only
+        assert drawer.options.anchor == .Some(.Bottom) && drawer.options.focus_grab && drawer.options.inhibit_shortcuts
+        let closed = session.input_at(opened.surfaces[2].id, .Press { button: .Left }, 2)?
+        assert closed.surfaces.len() == 2
+        let _ = session.input_at("", .ToggleOverlay { id: "drawer" }, 3)?
+        let escaped = session.input_at(drawer.id, .Key { sym: 0xff1b, text: "", shift: false, ctrl: false, alt: false }, 4)?
+        assert escaped.surfaces.len() == 2
+    }
+    }
+}

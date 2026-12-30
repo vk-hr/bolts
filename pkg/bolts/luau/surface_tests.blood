@@ -1,0 +1,14 @@
+/// Schema diagnostics for motion and edge placement.
+namespace bolts.luau
+
+test "Luau rejects invalid surface anchors and unsupported transition roles" {
+    let bar = LuauSurface { id: "a", place: "bar", body: LuauNode { kind: "text" } }
+    let invalid = try validate_surfaces([LuauSurface { place: "panel", anchor: .Some("center"), ..bar.clone() }])
+    assert invalid is .Err(e) && e.kind == .Schema && e.message.contains("surfaces[0].anchor")
+    let misplaced = try validate_surfaces([LuauSurface { anchor: .Some("left"), ..bar.clone() }])
+    assert misplaced is .Err(e) && e.message.contains("surfaces[0].anchor")
+    let motion = try validate_surfaces([LuauSurface {
+        place: "overlay", transition: .Some(SurfaceTransition { duration_ms: 220 }), ..bar.clone()
+    }])
+    assert motion is .Err(e) && e.message.contains("surfaces[0].transition")
+}

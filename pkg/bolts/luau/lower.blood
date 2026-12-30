@@ -17,6 +17,15 @@ priv fn validate_surface(s: LuauSurface, path: str) fails { Error } {
         other => fail Error { kind: .Schema, message: "$path.place: unknown place '$other'" }
     }
     if s.edge is .Some(e) { let _ = parse_edge(e, "$path.edge")? }
+    if s.anchor is .Some(a) {
+        let _ = parse_edge(a, "$path.anchor")?
+        if s.place == "bar" || s.place == "background" {
+            fail Error { kind: .Schema, message: "$path.anchor requires a panel, attached surface or overlay" }
+        }
+    }
+    if s.transition.is_some() && s.place != "bar" {
+        fail Error { kind: .Schema, message: "$path.transition requires a bar" }
+    }
     if s.corner is .Some(c) { let _ = parse_corner(c, "$path.corner")? }
     if s.layer is .Some(l) { let _ = parse_layer(l, "$path.layer")? }
     if s.exclusive_zone is .Some(z) { let _ = parse_exclusive_zone(z, "$path.exclusive_zone")? }
@@ -66,7 +75,19 @@ pub fn lower_surfaces(surfaces: Vec<LuauSurface>, state: bolts.State, mut shell:
                 let size = s.height ?? s.width ?? 32
                 shell.bar(out, edge, size) { mut b =>
                     b.options(opts)
-                    lower_bar_node(mut b, s.body, state, out, "root")
+                    if s.transition is .Some(t) && t.duration_ms > 0 {
+                        let body = s.body.clone()
+                        let root = body.id ?? "root"
+                        animate_paths(mut b, mut body, "${s.id}.$root", t.duration_ms)
+                        if !s.input_regions.is_empty() {
+                            let mask = [animated_rect(mut b, s.input_regions[i], "${s.id}.mask.$i", t.duration_ms)
+                                for i in 0..s.input_regions.len()]
+                            b.input_mask(mask)
+                        }
+                        lower_bar_node(mut b, body, state, out, "root")
+                    } else {
+                        lower_bar_node(mut b, s.body, state, out, "root")
+                    }
                 }
             }
             "panel" => {
@@ -78,7 +99,7 @@ pub fn lower_surfaces(surfaces: Vec<LuauSurface>, state: bolts.State, mut shell:
                 }
             }
             "attached" => {
-                let edge = parse_edge_unchecked(s.edge ?? "top")
+                let edge = parse_edge_unchecked(s.anchor ?? s.edge ?? "top")
                 let width = s.width ?? 320
                 let attached_opts = bolts.SurfaceOptions { anchor: .Some(edge), ..opts }
                 shell.panel(s.id, out, .TopLeft, width) { mut p =>
@@ -101,6 +122,45 @@ pub fn lower_surfaces(surfaces: Vec<LuauSurface>, state: bolts.State, mut shell:
             }
             _ => ()
         }
+    }
+}
+
+// Bar.transition clamps dimensions to nonnegative points. Interpolate both
+// halves so paths can cross zero and retain their off-surface control points.
+priv fn coordinate(mut b: bolts.Bar<u32>, key: str, goal: f32, ms: u32) -> f32 {
+    let positive = b.transition(key, goal, ms)
+    let negative = b.transition("$key.neg", -goal, ms)
+    positive - negative
+}
+
+priv fn animated_rect(mut b: bolts.Bar<u32>, r: LuauRect, key: str, ms: u32) -> bolts.Rect {
+    bolts.Rect {
+        x: std.f32.round(coordinate(mut b, "$key.x", r.x.to_f32(), ms)).to_i32()
+        y: std.f32.round(coordinate(mut b, "$key.y", r.y.to_f32(), ms)).to_i32()
+        width: std.f32.round(b.transition("$key.w", r.width.to_f32(), ms)).to_u32()
+        height: std.f32.round(b.transition("$key.h", r.height.to_f32(), ms)).to_u32()
+    }
+}
+
+priv fn animate_paths(mut b: bolts.Bar<u32>, mut n: LuauNode, path: str, ms: u32) {
+    if n.kind == "path" {
+        for i in 0..n.cmds.len() {
+            let key = "$path.path.$i.${n.cmds[i].op}"
+            let cmd = n.cmds[i].clone()
+            cmd.x = coordinate(mut b, "$key.x", cmd.x, ms)
+            cmd.y = coordinate(mut b, "$key.y", cmd.y, ms)
+            if cmd.op == "cubic" {
+                cmd.ax = coordinate(mut b, "$key.ax", cmd.ax, ms)
+                cmd.ay = coordinate(mut b, "$key.ay", cmd.ay, ms)
+                cmd.bx = coordinate(mut b, "$key.bx", cmd.bx, ms)
+                cmd.by = coordinate(mut b, "$key.by", cmd.by, ms)
+            }
+            n.cmds[i] = move cmd
+        }
+    }
+    for i in 0..n.children.len() {
+        let id = n.children[i].id ?? "$i"
+        animate_paths(mut b, mut n.children[i], "$path.$id", ms)
     }
 }
 
@@ -139,6 +199,8 @@ priv fn build_surface_options(s: LuauSurface) -> bolts.SurfaceOptions {
         sheet_radius: s.radius
         sheet_border_width: s.border_width
         focus_grab: s.focus_grab
+        inhibit_shortcuts: s.inhibit_shortcuts
+        anchor: if s.anchor is .Some(a) { .Some(parse_edge_unchecked(a)) } else { .None }
     }
 }
 

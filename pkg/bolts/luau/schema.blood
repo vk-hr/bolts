@@ -132,6 +132,12 @@ pub struct LuauNode {
     pub action: Option<LuauAction> = .None
 }
 
+/// Compositor-driven bar path and input mask interpolation.
+@derive(Eq, Show, Copy, std.Json)
+pub struct SurfaceTransition {
+    pub duration_ms: u32
+}
+
 /// Top-level surface descriptor decoded from Luau.
 @derive(Eq, Show, std.Json)
 pub struct LuauSurface {
@@ -139,6 +145,8 @@ pub struct LuauSurface {
     pub output: Option<str> = .None
     pub place: str
     pub edge: Option<str> = .None
+    pub anchor: Option<str> = .None
+    pub transition: Option<SurfaceTransition> = .None
     pub corner: Option<str> = .None
     pub layer: Option<str> = .None
     pub width: Option<u32> = .None
@@ -146,6 +154,7 @@ pub struct LuauSurface {
     pub margins: Option<LuauMargins> = .None
     pub exclusive_zone: Option<str> = .None
     pub focus_grab: bool = false
+    pub inhibit_shortcuts: bool = false
     pub blur: bool = false
     pub opacity: Option<f32> = .None
     pub bg_alpha: Option<f32> = .None
