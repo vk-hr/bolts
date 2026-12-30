@@ -134,6 +134,9 @@ pub struct LuauAction {
     pub input_node: Option<u32> = .None
     pub target: Option<str> = .None
     pub payload: Option<str> = .None
+    pub ms: Option<u64> = .None
+    pub path: Option<str> = .None
+    pub content: Option<str> = .None
 }
 
 /// Universal primitive widget node decoded from Luau.
@@ -212,6 +215,35 @@ struct DispatchRequest {
     call: Option<IpcEvent> = .None
     key: Option<KeyEvent> = .None
     dismiss: Option<DismissEvent> = .None
+    io: Option<IoEventData> = .None
+}
+
+@derive(Eq, Show, std.Json)
+struct IoEventData {
+    kind: str
+    id: Option<str> = .None
+    ok: Option<bool> = .None
+    code: Option<i32> = .None
+    stdout: Option<str> = .None
+    stderr: Option<str> = .None
+    content: Option<str> = .None
+    path: Option<str> = .None
+}
+
+fn io_event_data(event: bolts.IoEvent) -> Option<IoEventData> {
+    match event {
+        .Started => .Some(IoEventData { kind: "started" })
+        .ExecDone { id, code, stdout, stderr } => .Some(IoEventData {
+            kind: "exec", id: .Some(id.clone()), ok: .Some(code == 0), code: .Some(code), stdout: .Some(stdout.clone()), stderr: .Some(stderr.clone())
+        })
+        .Timer { id } => .Some(IoEventData { kind: "timer", id: .Some(id.clone()) })
+        .FileRead { id, ok, content } => .Some(IoEventData {
+            kind: "file_read", id: .Some(id.clone()), ok: .Some(ok), content: .Some(content.clone())
+        })
+        .FileWritten { id, ok } => .Some(IoEventData { kind: "file_written", id: .Some(id.clone()), ok: .Some(ok) })
+        .FileChanged { id, path } => .Some(IoEventData { kind: "file_changed", id: .Some(id.clone()), path: .Some(path.clone()) })
+        _ => .None
+    }
 }
 
 @derive(Eq, Show, std.Json)
@@ -241,6 +273,41 @@ priv fn small_id(a: LuauAction, path: str) -> u32 fails { Error } {
     let id = required(a.num_id, "$path.num_id")?
     if id > 4294967295 { fail Error { kind: .Schema, message: "$path.num_id out of range" } }
     id.to_u32()
+}
+
+fn is_io_kind(kind: str) -> bool {
+    match kind {
+        "exec" | "after" | "every" | "cancel_timer" | "read_file" | "write_file" | "watch_file" | "unwatch_file" => true
+        _ => false
+    }
+}
+
+priv fn timer_ms(value: Option<u64>, field: str) -> u64 fails { Error } {
+    let ms = required(value, field)?
+    if ms == 0 { fail Error { kind: .Schema, message: "$field must be greater than zero" } }
+    ms
+}
+
+/// Converts a [[LuauAction]] I/O descriptor into a typed [[bolts.IoCmd]], validating required fields.
+pub fn LuauAction.to_io_cmd(a: LuauAction, path: str) -> bolts.IoCmd fails { Error } {
+    let id = nonempty(a.id, "$path.id")?
+    match a.kind {
+        "exec" => {
+            if a.command.is_empty() || a.command[0].is_empty() { fail Error { kind: .Schema, message: "$path.command requires an executable" } }
+            .Exec { id, command: a.command.clone() }
+        }
+        "after" => .After { id, ms: timer_ms(a.ms, "$path.ms")? }
+        "every" => .Every { id, ms: timer_ms(a.ms, "$path.ms")? }
+        "cancel_timer" => .CancelTimer { id }
+        "read_file" => .ReadFile { id, path: nonempty(a.path, "$path.path")? }
+        "write_file" => {
+            let .Some(content) = a.content.clone() else { fail Error { kind: .Schema, message: "$path.content required" } }
+            .WriteFile { id, path: nonempty(a.path, "$path.path")?, content }
+        }
+        "watch_file" => .WatchFile { id, path: nonempty(a.path, "$path.path")? }
+        "unwatch_file" => .UnwatchFile { id }
+        other => fail Error { kind: .Schema, message: "$path.kind: unknown io command '$other'" }
+    }
 }
 
 // Luau numbers cannot distinguish adjacent integers above this limit.

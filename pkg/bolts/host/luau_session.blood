@@ -128,6 +128,7 @@ pub fn LuauSession.open(
     }
     out.menus = reply.menus.clone()
     out.previews = reply.previews.clone()
+    out.file_pictures = reply.file_pictures.clone()
     out.has_animations = reply.has_animations
     out.shortcuts = reply.shortcuts.clone()
     for s in reply.surfaces {
@@ -182,8 +183,7 @@ priv fn LuauSession.input_at_raw(mut s: LuauSession, surface: str, input: bolts.
         { mut _my, move cb_id, mut cmds =>
             std.hot.with_box_mut<LuauState, ()>(state_box) { mut ls =>
                 if ls.err is .Some(_) { return }
-                let acts = ls.rt.dispatch(cb_id, "") catch { e => { ls.err = .Some(e.clone()); return } }
-                for a in acts { cmds.run(a.clone()) }
+                ls.rt.dispatch_into(cb_id, "", mut cmds) catch { e => ls.err = .Some(e.clone()) }
             }
         }
         { mut _my, move event, mut cmds =>

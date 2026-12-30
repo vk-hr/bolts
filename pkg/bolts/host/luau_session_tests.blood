@@ -345,3 +345,445 @@ end, {
     }
     }
 }
+
+test "LuauSession Switched delivers state.file_pictures into Luau render and surfaces" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-luau-filepics-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "bolts.luau"), bolts.luau.BOLTS_LUAU_PRELUDE)?
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+--!strict
+local b = require("./bolts")
+b.run(function(s: b.State): { b.Surface }
+	local parts: { string } = {}
+	for i, fp in ipairs(s.file_pictures) do
+		parts[i] = fp.path .. "#" .. tostring(fp.picture.id)
+	end
+	return { b.surface({ id = "bar", place = "bar", height = 32, body = b.text(table.concat(parts, ",")) }) }
+end)
+""")?
+
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let state = luau_test_state()
+        state.file_pictures = [bolts.FilePicture { path: "/tmp/thumb-one.png", picture: bolts.Picture { id: 41 } }]
+        let (session, switched) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), state)?
+        let runner = ConfigRunner.Luau(move session)
+        defer runner.close()
+        assert switched.file_pictures.is_empty()
+        let bar = switched.surfaces[0].surface.id.clone()
+        assert frame_text_strings(switched.surfaces[0].frame).contains("/tmp/thumb-one.png#41")
+
+        state.file_pictures.push(bolts.FilePicture { path: "/tmp/thumb-two.png", picture: bolts.Picture { id: 99 } })
+        let _ = runner.set_state(state)?
+        let f2 = runner.draw(bar)?
+        assert frame_text_strings(f2).contains("/tmp/thumb-one.png#41,/tmp/thumb-two.png#99")
+    }
+    }
+}
+
+priv fn pump_luau_io(mut rt_io: IoRuntime, mut runner: ConfigRunner) needs {
+    Native, bolts.library.Native, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio
+    bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
+} fails { bolts.library.Error } {
+    let now = std.sys.Clock.now()
+    rt_io.tick(now)
+    let fds: Vec<Wait> = []
+    let count = rt_io.poll_fds(mut fds)
+    if count > 0 {
+        let ready = wait_any(fds, 5)
+        rt_io.hear(ready)
+    } else {
+        let _ = wait_any([], 5)
+    }
+    rt_io.reap_all()
+    rt_io.tick(std.sys.Clock.now())
+    while rt_io.next_event() is .Some(ev) {
+        let reply = runner.input_at("", .Io { event: ev }, now)?
+        for cmd in reply.io { let _ = rt_io.run(cmd, now) }
+    }
+}
+
+test "LuauSession queues eight IoCmds from on_io and callbacks and round-trips through IoRuntime" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, std.os.Libc, std.sys.ProcSys, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-luau-io-live-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let read_path = std.path.join(dir.path(), "in.txt")
+        let write_path = std.path.join(dir.path(), "out.txt")
+        let watch_path = std.path.join(dir.path(), "watched.txt")
+        std.sys.write_text(read_path, "FILE-IN")?
+        std.sys.write_text(watch_path, "w0")?
+        std.sys.write_text(std.path.join(dir.path(), "bolts.luau"), bolts.luau.BOLTS_LUAU_PRELUDE)?
+
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+--!strict
+local b = require("./bolts")
+local ticks = 0
+local last_timer = "none"
+local summary = "init"
+
+b.run(function(_s: b.State): { b.Surface }
+	return {
+		b.surface({
+			id = "bar", place = "bar", height = 32,
+			body = b.row({ children = {
+				b.text(summary),
+				b.text("timer-state:" .. tostring(ticks) .. ":" .. last_timer),
+				b.button("go", { id = "btn", on_click = function(_arg: string): b.ActionResult
+					return { b.action.set_dnd(true), b.cmd.exec("click-exec", { "echo", "clicked" }) }
+				end }),
+			} }),
+		}),
+	}
+end, {
+	on_io = function(e: b.IoEvent): b.ActionResult
+		if e.kind == "started" then
+			return {
+				b.cmd.exec("hello", { "echo", "ok" }),
+				b.cmd.after("after1", 20),
+				b.cmd.every("every1", 40),
+				b.cmd.cancel_timer("after-to-cancel"),
+				b.cmd.read_file("rf", "${read_path}"),
+				b.cmd.write_file("wf", "${write_path}", "WRITTEN"),
+				b.cmd.watch_file("watch", "${watch_path}"),
+				b.cmd.unwatch_file("watch-old"),
+			}
+		elseif e.kind == "exec" and e.id == "hello" then
+			if e.ok and (e.stdout or "") == "ok\\n" then
+				summary = "exec-ok"
+			else
+				summary = "exec-fail:" .. tostring(e.code)
+			end
+			return { b.action.toggle_mute(), b.cmd.read_file("rf2", "${read_path}") }
+		elseif e.kind == "timer" then
+			ticks += 1
+			last_timer = e.id or ""
+			if ticks >= 3 then
+				return b.cmd.cancel_timer("every1")
+			end
+			return nil
+		elseif e.kind == "file_read" then
+			summary = "read:" .. (e.content or "")
+		elseif e.kind == "file_written" then
+			return b.cmd.read_file("rf3", "${write_path}")
+		elseif e.kind == "file_changed" then
+			summary = "changed:" .. (e.path or "")
+			return b.cmd.unwatch_file("watch")
+		end
+		return nil
+	end,
+})
+""")?
+
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let (session, switched) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
+        let runner = ConfigRunner.Luau(move session)
+        defer runner.close()
+        let bar = switched.surfaces[0].surface.id.clone()
+
+        let start_reply = runner.input_at("", .Io { event: .Started }, 1)?
+        let expected_io: Vec<bolts.IoCmd> = [
+            .Exec { id: "hello", command: ["echo", "ok"] }
+            .After { id: "after1", ms: 20 }
+            .Every { id: "every1", ms: 40 }
+            .CancelTimer { id: "after-to-cancel" }
+            .ReadFile { id: "rf", path: read_path.clone() }
+            .WriteFile { id: "wf", path: write_path.clone(), content: "WRITTEN" }
+            .WatchFile { id: "watch", path: watch_path.clone() }
+            .UnwatchFile { id: "watch-old" }
+        ]
+        assert start_reply.io == expected_io
+        assert start_reply.actions.is_empty()
+
+        let rt_io = IoRuntime.new()
+        defer rt_io.close()
+        let base = std.sys.Clock.now()
+        for cmd in start_reply.io { let _ = rt_io.run(cmd, base) }
+        assert rt_io.active_timers() == 2
+        assert rt_io.active_watchers() == 1
+
+        // Synthetic monotonic timestamps drive IoRuntime timers deterministically.
+        for (ms, want_text, want_cancel) in [
+            (20u64, "timer-state:1:after1", false)
+            (40, "timer-state:2:every1", false)
+            (80, "timer-state:3:every1", true)
+        ] {
+            rt_io.tick(base + ms * 1_000_000)
+            let got_timer = false
+            let got_cancel = false
+            while rt_io.next_event() is .Some(ev) {
+                if ev is .Timer { .. } { got_timer = true }
+                let r = runner.input_at("", .Io { event: ev }, 10)?
+                if r.io == [.CancelTimer { id: "every1" }] { got_cancel = true }
+                for cmd in r.io { let _ = rt_io.run(cmd, base) }
+            }
+            assert got_timer
+            assert got_cancel == want_cancel
+            assert frame_text_strings(runner.draw(bar)?).contains(want_text)
+        }
+        assert rt_io.active_timers() == 0
+        assert rt_io.next_event() is .None
+
+        // Real exec and file read/write round-trips driven by IoRuntime events.
+        for _ in 0..300 {
+            pump_luau_io(mut rt_io, mut runner)?
+            if frame_text_strings(runner.draw(bar)?).contains("read:FILE-IN") && std.sys.Fs.read_text(write_path)? == "WRITTEN" { break }
+        }
+        assert frame_text_strings(runner.draw(bar)?).contains("read:FILE-IN")
+        assert std.sys.Fs.read_text(write_path)? == "WRITTEN"
+        assert rt_io.active_children() == 0
+
+        // Real write -> FileWritten -> Luau read_file -> FileRead with written content.
+        let _ = rt_io.run(.WriteFile { id: "wf-direct", path: write_path, content: "DISK-OK" }, std.sys.Clock.now())
+        for _ in 0..200 {
+            pump_luau_io(mut rt_io, mut runner)?
+            if frame_text_strings(runner.draw(bar)?).contains("read:DISK-OK") { break }
+        }
+        assert frame_text_strings(runner.draw(bar)?).contains("read:DISK-OK")
+
+        // Real file change -> FileChanged -> Luau unwatch_file -> watcher removed.
+        std.sys.write_text(watch_path, "w1-changed-longer")?
+        for _ in 0..240 {
+            pump_luau_io(mut rt_io, mut runner)?
+            if rt_io.active_watchers() == 0 { break }
+        }
+        assert rt_io.active_watchers() == 0
+        assert frame_text_strings(runner.draw(bar)?).contains("changed:${watch_path}")
+
+        // Button callback emits an Action alongside an IoCmd.
+        let _ = runner.input_at(bar, .Resize { width: 300, height: 32, fonts: fonts.handle(bolts.gfx.Scale {}) }, 60_000)?
+        let before = runner.draw(bar)?
+        let idx: u64 = 0
+        for i in 0..before.buffers.runs.len() {
+            let r = before.buffers.runs[i]
+            if std.text.from_utf8_lossy(before.text[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]) == "go" { idx = i }
+        }
+        let rr = before.buffers.runs[idx].rect.to_array()
+        let cx = rr[0] + rr[2] * 0.5
+        let cy = rr[1] + rr[3] * 0.5
+        let _ = runner.input_at(bar, .Enter { x: cx, y: cy }, 61_000)?
+        let _ = runner.input_at(bar, .Press { button: .Left }, 62_000)?
+        let clicked = runner.input_at(bar, .Release { button: .Left }, 63_000)?
+        assert clicked.actions == [.SetDnd { enabled: true }]
+        assert clicked.io == [.Exec { id: "click-exec", command: ["echo", "clicked"] }]
+    }
+    }
+}
+
+test "Luau reload and on_io error tear down timers, watchers, and child processes via IoRuntime.reset" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, std.os.Libc, std.sys.ProcSys, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-luau-io-teardown-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pid_path = std.path.join(dir.path(), "child.pid")
+        let watch_path = std.path.join(dir.path(), "watched.txt")
+        std.sys.write_text(watch_path, "0")?
+        std.sys.write_text(std.path.join(dir.path(), "bolts.luau"), bolts.luau.BOLTS_LUAU_PRELUDE)?
+        let shell_path = std.path.join(dir.path(), "shell.luau")
+
+        std.sys.write_text(shell_path, """
+--!strict
+local b = require("./bolts")
+local ticks = 0
+b.run(function(_s: b.State): { b.Surface }
+	return { b.surface({ id = "bar", place = "bar", height = 32, body = b.text("V1 ticks=" .. tostring(ticks)) }) }
+end, {
+	on_io = function(e: b.IoEvent): b.ActionResult
+		if e.kind == "started" then
+			return {
+				b.cmd.every("tick", 60),
+				b.cmd.exec("child", { "sh", "-c", "echo $" .. "$ > ${pid_path}; exec sleep 30" }),
+				b.cmd.watch_file("watch", "${watch_path}"),
+			}
+		elseif e.kind == "timer" then
+			if e.id == "crash" then error("intentional on_io failure") end
+			ticks += 1
+		end
+		return nil
+	end,
+})
+""")?
+
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let (session1, _) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
+        let runner1 = ConfigRunner.Luau(move session1)
+        defer runner1.close()
+
+        let rt_io = IoRuntime.new()
+        defer rt_io.close()
+        let start1 = runner1.input_at("", .Io { event: .Started }, 1)?
+        for cmd in start1.io { let _ = rt_io.run(cmd, std.sys.Clock.now()) }
+        for _ in 0..200 {
+            if std.sys.Fs.exists(pid_path)? && std.sys.Fs.read_text(pid_path)?.trim().len() > 0 { break }
+            let _ = wait_any([], 5)
+        }
+        assert std.sys.Fs.read_text(pid_path)?.trim().len() > 0
+        assert rt_io.active_timers() == 1
+        assert rt_io.active_children() == 1
+        assert rt_io.active_watchers() == 1
+        let child_pid = std.num.parse_i64(std.sys.Fs.read_text(pid_path)?.trim())?.to_i32()
+
+        // Reload with V2, following Host.replace_luau + apply_switched (io.reset then .Started).
+        std.sys.write_text(shell_path, """
+--!strict
+local b = require("./bolts")
+local ticks = 0
+b.run(function(_s: b.State): { b.Surface }
+	return { b.surface({ id = "bar", place = "bar", height = 32, body = b.text("V2 ticks=" .. tostring(ticks)) }) }
+end, {
+	on_io = function(e: b.IoEvent): b.ActionResult
+		if e.kind == "started" then
+			return b.cmd.every("tick", 60)
+		elseif e.kind == "timer" and e.id == "crash" then
+			error("intentional on_io failure")
+		elseif e.kind == "timer" and e.id == "tick" then
+			ticks += 1
+		end
+		return nil
+	end,
+})
+""")?
+        let (session2, switched2) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
+        let bar2 = switched2.surfaces[0].surface.id.clone()
+        runner1.close()
+        let runner2 = ConfigRunner.Luau(move session2)
+        defer runner2.close()
+
+        rt_io.reset()
+        assert rt_io.active_timers() == 0
+        assert rt_io.active_children() == 0
+        assert rt_io.active_watchers() == 0
+        assert rt_io.next_event() is .None
+
+        for _ in 0..100 {
+            rt_io.reap_all()
+            if std.sys.ProcSys.kill(child_pid, 0) != 0 { break }
+            let _ = wait_any([], 10)
+        }
+        assert std.sys.ProcSys.kill(child_pid, 0) != 0
+
+        // New config gets exactly one timer; ticks do not double.
+        let start2 = runner2.input_at("", .Io { event: .Started }, 2)?
+        assert start2.io == [.Every { id: "tick", ms: 60 }]
+        let base = std.sys.Clock.now()
+        for cmd in start2.io { let _ = rt_io.run(cmd, base) }
+        assert rt_io.active_timers() == 1
+        for step in [1u64, 2] {
+            rt_io.tick(base + step * 60_000_000)
+            while rt_io.next_event() is .Some(ev) {
+                let r = runner2.input_at("", .Io { event: ev }, base + step * 60_000_000)?
+                for cmd in r.io { let _ = rt_io.run(cmd, base) }
+            }
+            assert frame_text_strings(runner2.draw(bar2)?).contains("V2 ticks=${step}")
+        }
+
+        // Error inside on_io propagates as Err; host crash teardown resets IoRuntime.
+        let _ = rt_io.run(.Exec { id: "leak-child", command: ["sleep", "30"] }, base)
+        assert rt_io.active_children() == 1
+        let failed = try runner2.input_at("", .Io { event: .Timer { id: "crash" } }, base)
+        assert failed is .Err(e) && e.text().contains("intentional on_io failure")
+        rt_io.reset()
+        rt_io.reap_all()
+        assert rt_io.active_timers() == 0
+        assert rt_io.active_children() == 0
+        assert rt_io.active_watchers() == 0
+        assert rt_io.next_event() is .None
+    }
+    }
+}
+
+test "on_io round-trip benchmark: Timer and ExecDone latency and Luau VM memory" {
+    provide { std.sys.Host, bolts.luau.Native } {
+        let rt = bolts.luau.LuauRuntime.new("")?
+        defer rt.close()
+        rt.eval("bench_on_io.luau", """
+--!strict
+local b = require("bolts")
+local timer_n = 0
+local exec_n = 0
+local bad = 0
+
+b.run(function(_s: b.State): { b.Surface }
+	return { b.surface({ id = "bench", place = "bar", body = b.text(tostring(timer_n) .. ":" .. tostring(exec_n) .. ":" .. tostring(bad)) }) }
+end, {
+	on_ipc = function(e: b.IpcEvent): b.ActionResult
+		return b.action.emit("bench", e.payload)
+	end,
+	on_io = function(e: b.IoEvent): b.ActionResult
+		if e.kind == "timer" then
+			timer_n += 1
+			if e.id ~= "bench-t" then bad += 1 end
+		elseif e.kind == "exec" then
+			exec_n += 1
+			if e.id ~= "bench-e" or e.code ~= 0 or e.stdout ~= "ok\\n" or not e.ok then bad += 1 end
+		end
+		return nil
+	end,
+})
+""")?
+
+        let cmds = bolts.Cmds.new<u32>()
+        for _ in 0..50 {
+            rt.on_io(.Ipc { target: "bench", payload: "warm" }, mut cmds)?
+            rt.on_io(.Timer { id: "bench-t" }, mut cmds)?
+            rt.on_io(.ExecDone { id: "bench-e", code: 0, stdout: "ok\n", stderr: "" }, mut cmds)?
+        }
+
+        let mem_samples: Vec<f64> = []
+        mem_samples.push(rt.memory_kb()?)
+        let timer_ns: Vec<u64> = Vec.with_capacity(500)
+        let exec_ns: Vec<u64> = Vec.with_capacity(500)
+        for i in 0..500 {
+            let t0 = std.sys.Clock.now()
+            rt.on_io(.Timer { id: "bench-t" }, mut cmds)?
+            let t1 = std.sys.Clock.now()
+            timer_ns.push(t1 - t0)
+
+            let e0 = std.sys.Clock.now()
+            rt.on_io(.ExecDone { id: "bench-e", code: 0, stdout: "ok\n", stderr: "" }, mut cmds)?
+            let e1 = std.sys.Clock.now()
+            exec_ns.push(e1 - e0)
+            if (i + 1) % 100 == 0 { mem_samples.push(rt.memory_kb()?) }
+        }
+
+        let ipc_ns: Vec<u64> = Vec.with_capacity(500)
+        for _ in 0..500 {
+            let i0 = std.sys.Clock.now()
+            rt.on_io(.Ipc { target: "bench", payload: "measure" }, mut cmds)?
+            let i1 = std.sys.Clock.now()
+            ipc_ns.push(i1 - i0)
+        }
+
+        timer_ns.sort()
+        exec_ns.sort()
+        ipc_ns.sort()
+        let t_med = timer_ns[250].to_f64() / 1000.0
+        let t_min = timer_ns[0].to_f64() / 1000.0
+        let t_max = timer_ns[499].to_f64() / 1000.0
+        let e_med = exec_ns[250].to_f64() / 1000.0
+        let e_min = exec_ns[0].to_f64() / 1000.0
+        let e_max = exec_ns[499].to_f64() / 1000.0
+        let i_med = ipc_ns[250].to_f64() / 1000.0
+        let i_min = ipc_ns[0].to_f64() / 1000.0
+        let i_max = ipc_ns[499].to_f64() / 1000.0
+
+        // Confirm work actually ran and decoded the right fields: 50 warmup + 500 timed timers and execs, 0 field errors.
+        let rendered = rt.eval_surfaces(luau_test_state())?
+        assert rendered[0].body.text == .Some("550:550:0")
+        // 50 warmup IPC + 500 measured IPC also ran through on_ipc; verify heap is not monotonically growing.
+        let mono_growing = true
+        for i in 1..mem_samples.len() {
+            if mem_samples[i] <= mem_samples[i - 1] { mono_growing = false }
+        }
+        assert !mono_growing
+        assert mem_samples[mem_samples.len() - 1] - mem_samples[0] < 2048.0
+        assert t_med < 1000.0
+
+        let mem_json = std.text.join([std.text.show(m) for m in mem_samples], ",")
+        std.sys.Stdio.write_out("BENCH_JSON: {\"n\":500,\"timer_med_us\":${t_med},\"timer_min_us\":${t_min},\"timer_max_us\":${t_max},\"exec_med_us\":${e_med},\"exec_min_us\":${e_min},\"exec_max_us\":${e_max},\"ipc_med_us\":${i_med},\"ipc_min_us\":${i_min},\"ipc_max_us\":${i_max},\"mem_kb\":[${mem_json}],\"errors\":0,\"counter\":\"550:550:0\"}\n")?
+    }
+}

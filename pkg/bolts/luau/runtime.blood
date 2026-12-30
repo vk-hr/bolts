@@ -67,7 +67,12 @@ pub fn LuauRuntime.render(mut r: LuauRuntime, state: bolts.State, mut shell: bol
 
 /// Dispatches a registered Luau closure `cb_id` with `arg` and decodes any returned `bolts.Action`s.
 pub fn LuauRuntime.dispatch(mut r: LuauRuntime, cb_id: u32, arg: str) -> Vec<bolts.Action> needs { Native } fails { Error } {
-    decode_actions(r.invoke(DispatchRequest { id: cb_id, arg: arg.clone() })?)?
+    decode_items(r.invoke(DispatchRequest { id: cb_id, arg: arg.clone() })?)?.actions
+}
+
+/// Dispatches a Luau closure `cb_id` with `arg` and queues returned actions and I/O commands into `cmds`.
+pub fn LuauRuntime.dispatch_into(mut r: LuauRuntime, cb_id: u32, arg: str, mut cmds: bolts.Cmds<u32>) needs { Native } fails { Error } {
+    emit_items(mut cmds, decode_items(r.invoke(DispatchRequest { id: cb_id, arg: arg.clone() })?)?)
 }
 
 priv fn key_name(sym: u32, text: str) -> str {
@@ -115,7 +120,7 @@ pub fn LuauRuntime.notify(mut r: LuauRuntime, event: bolts.boundary.CallbackEven
     }
     let result = r.invoke(req)?
     if result == "null" { return false }
-    for action in decode_actions(result)? { cmds.run(action.clone()) }
+    emit_items(mut cmds, decode_items(result)?)
     true
 }
 
@@ -124,7 +129,7 @@ pub fn LuauRuntime.on_io(mut r: LuauRuntime, event: bolts.IoEvent, mut cmds: bol
     match event {
         .Ipc { target, payload } => {
             let result = r.invoke(DispatchRequest { ipc: .Some(IpcEvent { target: target.clone(), payload: payload.clone() }) })?
-            for action in decode_actions(result)? { cmds.run(action.clone()) }
+            emit_items(mut cmds, decode_items(result)?)
         }
         .IpcCall { id, target, payload } => {
             let result = r.invoke(DispatchRequest { call: .Some(IpcEvent { target: target.clone(), payload: payload.clone() }) })?
@@ -133,8 +138,21 @@ pub fn LuauRuntime.on_io(mut r: LuauRuntime, event: bolts.IoEvent, mut cmds: bol
             }
             if reply.ok { cmds.reply_ipc(id, reply.data) } else { cmds.fail_ipc(id, reply.data) }
         }
-        _ => ()
+        _ => {
+            let .Some(data) = io_event_data(event) else { return }
+            let result = r.invoke(DispatchRequest { io: .Some(data) })?
+            emit_items(mut cmds, decode_items(result)?)
+        }
     }
+}
+
+/// Returns the Luau VM's current heap size in KiB (`gcinfo()`).
+pub fn LuauRuntime.memory_kb(mut r: LuauRuntime) -> f64 needs { Native } fails { Error } {
+    r.eval("memory_probe.luau", "function __bolts_memory_kb() return gcinfo() end")?
+    let rc = Native.bolts_luau_call_json(r.host, "__bolts_memory_kb", "")
+    if rc != 0 { fail Error { kind: .Runtime, message: read_last_err(r.host) } }
+    let out = read_last_out(r.host)?
+    std.num.parse_f64(out) catch { std.Malformed { .. } => fail Error { kind: .Runtime, message: "invalid memory probe output" } }
 }
 
 priv fn LuauRuntime.invoke(mut r: LuauRuntime, req: DispatchRequest) -> str needs { Native } fails { Error } {
@@ -151,15 +169,41 @@ priv fn LuauRuntime.invoke(mut r: LuauRuntime, req: DispatchRequest) -> str need
     read_last_out(r.host)?
 }
 
-priv fn decode_actions(out_json: str) -> Vec<bolts.Action> fails { Error } {
+priv struct LuauItems {
+    actions: Vec<bolts.Action>
+    io: Vec<bolts.IoCmd>
+}
+
+priv fn decode_items(out_json: str) -> LuauItems fails { Error } {
+    if out_json == "null" { return LuauItems { actions: [], io: [] } }
     let raw = std.json.decode<Vec<LuauAction>>(out_json) catch {
         b => fail Error { kind: .Schema, message: "invalid action list: ${std.text.show(b)}" }
     }
     let actions: Vec<bolts.Action> = Vec.with_capacity(raw.len())
+    let io: Vec<bolts.IoCmd> = Vec.new()
     for i in 0..raw.len() {
-        actions.push(raw[i].to_bolts("actions[$i]")?)
+        if is_io_kind(raw[i].kind) { io.push(raw[i].to_io_cmd("actions[$i]")?) }
+        else { actions.push(raw[i].to_bolts("actions[$i]")?) }
     }
-    actions
+    LuauItems { actions, io }
+}
+
+priv fn emit_items(mut cmds: bolts.Cmds<u32>, items: LuauItems) {
+    let LuauItems { actions, io } = items
+    for a in actions { cmds.run(a.clone()) }
+    for cmd in io {
+        match cmd {
+            .Exec { id, command } => cmds.exec(id, command)
+            .After { id, ms } => cmds.after(id, ms)
+            .Every { id, ms } => cmds.every(id, ms)
+            .CancelTimer { id } => cmds.cancel_timer(id)
+            .ReadFile { id, path } => cmds.read_file(id, path)
+            .WriteFile { id, path, content } => cmds.write_file(id, path, content)
+            .WatchFile { id, path } => cmds.watch_file(id, path)
+            .UnwatchFile { id } => cmds.unwatch_file(id)
+            _ => ()
+        }
+    }
 }
 
 /// Releases the underlying Luau VM. Safe to call multiple times.
