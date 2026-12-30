@@ -19,6 +19,7 @@ pub struct Switched {
     pub from_defaults: bool
     /// Live preview targets requested by visible surfaces.
     pub previews: Vec<bolts.PreviewRequest> = []
+    pub file_pictures: Vec<bolts.FilePictureRequest> = []
     /// Whether any visible surface currently has active opt-in animations.
     pub has_animations: bool = false
     /// As in [[bolts.boundary.Reply]].
@@ -61,6 +62,7 @@ priv fn Library.start(mut l: Library, saved: [u8], popups: Vec<str>, sizes: Vec<
     }
     out.menus = reply.menus.clone()
     out.previews = reply.previews.clone()
+    out.file_pictures = reply.file_pictures.clone()
     out.has_animations = reply.has_animations
     out.shortcuts = reply.shortcuts.clone()
     for s in reply.surfaces { out.surfaces.push(Drawn { frame: l.draw(s.id)?, surface: bolts.boundary.Surface { redraw: false, ..s.clone() } }) }

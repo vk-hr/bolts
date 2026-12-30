@@ -68,7 +68,7 @@ struct Host {
 /// Runs until the supervisor closes standard input. `config` is the folder with `settings.toml`.
 /// `name` tells several shells apart, and is empty for the one without a name.
 pub fn run(config: str, name: str = "") needs {
-    Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost, bolts.windows.Native, pwmeter.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
+    std.tasks.Tasks, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost, bolts.windows.Native, pwmeter.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
 } fails { wayland.Error, bolts.windows.Missing, bolts.gfx.Error } {
     die_with_parent()
@@ -90,7 +90,16 @@ pub fn run(config: str, name: str = "") needs {
     defer h.close(mut windows)
     h.state.outputs = outputs(windows)
     h.read_settings(mut fonts, mut windows)
-    while h.step(mut fonts, mut windows, mut keyboard)? {}
+    let jobs = std.sync.Channel.new<FileJob>(1)
+    defer std.sync.Channel.release(move jobs)
+    let results = std.sync.Channel.new<Option<bolts.pictures.Pixels>>(1)
+    defer std.sync.Channel.release(move results)
+    scope {
+        let worker = fork { decode_files(jobs, results) }
+        defer std.tasks.Task.join_ok(move worker)
+        defer jobs.close()
+        while h.step(mut fonts, mut windows, mut keyboard, jobs, results)? {}
+    }
 }
 
 priv fn Host.close(mut h: Host, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.windows.Native, pwmeter.Native, std.os.Libc, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } {
@@ -108,7 +117,7 @@ priv fn Host.close(mut h: Host, mut windows: bolts.windows.Windows) needs { Nati
 priv fn outputs(windows: bolts.windows.Windows) -> Vec<bolts.Output> { [bolts.Output { name: o.name.clone(), width: o.width, height: o.height } for o in windows.outputs()] }
 
 /// Handles everything that has happened, draws, and waits for more. Returns whether to go on.
-priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows, mut keyboard: bolts.windows.Keyboard) -> bool needs {
+priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows, mut keyboard: bolts.windows.Keyboard, jobs: std.sync.Channel<FileJob>, results: std.sync.Channel<Option<bolts.pictures.Pixels>>) -> bool needs {
     Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost, bolts.windows.Native, pwmeter.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
 } fails { wayland.Error, bolts.gfx.Error } {
@@ -165,7 +174,7 @@ priv fn Host.step(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.wi
     }
     if h.polkit_helper.expire(now) is .Some(done) { h.services.finish_polkit_helper(done.cookie, done.ok) }
     h.services.look(windows.scale(), h.state.theme, h.state.theme)
-    if h.services.fill(now, mut h.state, mut windows) {
+    if h.services.fill(now, mut h.state, mut windows, jobs, results) {
         h.changed()
         if h.polkit_helper.active_cookie() is .Some(active_cookie) {
             let still_same = if h.state.polkit is .Some(p) { p.cookie == active_cookie } else { false }
@@ -452,6 +461,7 @@ fn Host.take(mut h: Host, reply: bolts.boundary.Reply) {
     h.want_text_input = reply.text_input
     h.has_animations = reply.has_animations
     h.wanted_previews = reply.previews.clone()
+    h.services.request_files(reply.file_pictures)
     h.shortcuts.want(reply.shortcuts)
     h.wake_at = reply.wake_at
     h.fonts = reply.fonts.clone()
@@ -478,6 +488,7 @@ priv fn Host.crashed(mut h: Host, e: bolts.library.Error, fonts: bolts.gfx.Fonts
     h.told = []
     h.problems.widgets = []
     h.wanted_previews = []
+    h.services.request_files([])
     if h.previews.clear(mut h.services.pictures, mut h.state, mut windows) { h.news = true }
     h.io.reset()
     h.services.audio.reset()
@@ -575,6 +586,7 @@ priv fn Host.apply_switched(mut h: Host, s: bolts.library.Switched, mut windows:
     h.alive = true
     h.has_animations = s.has_animations
     h.wanted_previews = s.previews.clone()
+    h.services.request_files(s.file_pictures)
     h.shortcuts.want(s.shortcuts)
     if h.previews.sync(h.wanted_previews, std.sys.Clock.now(), mut h.services.pictures, mut h.state, mut windows) || cleared {
         h.news = true

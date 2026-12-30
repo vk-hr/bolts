@@ -870,6 +870,7 @@ priv fn Config.button<My, Msg>(c: Config<My, Msg>, p: u64, id: str, side: bolts.
 priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move actions: Vec<bolts.Action>, move io: Vec<bolts.IoCmd>, move reset: Vec<str>) needs { Calls } {
     let surfaces: Vec<Surface> = []
     let previews: Vec<bolts.PreviewRequest> = []
+    let files: Vec<bolts.FilePictureRequest> = []
     let has_animations = false
     for i in 0..c.drawn.len() {
         let Extent { width, height } = c.canvases[i].wanted()
@@ -904,6 +905,7 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
         let animating = moving || c.canvases[i].is_animating()
         if animating { has_animations = true }
         for req in c.drawn[i].previews { add_preview_request(mut previews, req) }
+        for req in c.drawn[i].file_pictures { files.push(req.clone()) }
         surfaces.push(Surface {
             id: c.drawn[i].id.clone(), output: c.drawn[i].output.clone(), place
             redraw: moving || c.canvases[i].needs_drawing(), keyboard, input_only: c.drawn[i].dismiss.is_some()
@@ -912,7 +914,7 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
     }
     let text_input = if c.focused_field is .Some(fid) { any_has_field(c.drawn, fid) } else { false }
     Calls.reply(host.reply, ctx, std.json.encode(Reply {
-        surfaces, actions: move actions, menus: c.menus(), reset: move reset, text_input, io: move io, previews, has_animations
+        surfaces, actions: move actions, menus: c.menus(), reset: move reset, text_input, io: move io, previews, file_pictures: files, has_animations
         shortcuts: c.shortcuts.clone(), wake_at: if c.tooltip is .Some(tip) { tip.at } else { 0 }
         fonts: [f.clone() for f in c.faces if f.found], problems: c.problems.clone()
     }))

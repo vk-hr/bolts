@@ -20,7 +20,7 @@ pub const MAX_PINNED_PREVIEWS: u64 = 8
 @derive(Eq, Copy)
 priv enum Progress { Waiting, Ready, Failed, Old }
 
-priv struct Numbered { id: u32, source: Source, size: u32, used: bool = true, progress: Progress = .Waiting }
+priv struct Numbered { id: u32, source: Source, size: u32, used: bool = true, touched: u64, progress: Progress = .Waiting }
 
 priv struct PinnedPreview { key: str, id: u32 }
 
@@ -34,6 +34,8 @@ priv struct PinnedPreview { key: str, id: u32 }
 pub struct Pictures {
     priv known: Vec<Numbered> = []
     priv pinned: Vec<PinnedPreview> = []
+    priv serial: u64 = 0
+    priv replaced: Vec<u32> = []
     priv last: u32 = 0
 }
 
@@ -83,13 +85,26 @@ pub fn Pictures.begin(mut p: Pictures) { for n in mut p.known { n.used = false }
 /// The number for a picture. The same source and size keep theirs. No picture while it isn't loaded, if
 /// it can't be, or if there are too many.
 pub fn Pictures.number(mut p: Pictures, source: Source, size: u32) -> bolts.Picture {
+    p.serial += 1
     for n in mut p.known {
         if n.progress == .Old || n.size != size || n.source != source { continue }
+        n.touched = p.serial
         n.used = true
         return bolts.Picture { id: if n.progress == .Ready { n.id } else { 0 } }
     }
-    if p.alloc_id() is .Some(id) {
-        p.known.push(Numbered { id, source: source.clone(), size })
+    let slot = p.alloc_id()
+    if slot.is_none() && source is .File { .. } {
+        let oldest = p.serial
+        for n in p.known {
+            if !n.used && n.touched < oldest { slot = .Some(n.id); oldest = n.touched }
+        }
+        if slot is .Some(id) {
+            p.known.retain { n => n.id != id }
+            p.replaced.push(id)
+        }
+    }
+    if slot is .Some(id) {
+        p.known.push(Numbered { id, source: source.clone(), size, touched: p.serial })
     }
     bolts.Picture {}
 }
@@ -97,6 +112,7 @@ pub fn Pictures.number(mut p: Pictures, source: Source, size: u32) -> bolts.Pict
 /// Returns the numbers that are free now.
 pub fn Pictures.end(mut p: Pictures) -> Vec<u32> {
     let free = [n.id for n in p.known if !n.used]
+    free.append_move(std.mem.take(mut p.replaced))
     p.known.retain { n => n.used }
     free
 }
@@ -114,3 +130,12 @@ pub fn Pictures.done(mut p: Pictures, id: u32, loaded: bool) { for n in mut p.kn
 /// Icons may look different now, and with `all` the others too, because another size is needed. They
 /// get new numbers in the next round.
 pub fn Pictures.renew(mut p: Pictures, all: bool) { for n in mut p.known { if all || n.source is .Icon { .. } { n.progress = .Old } } }
+
+pub fn Pictures.files(mut p: Pictures, requests: Vec<bolts.FilePictureRequest>) -> Vec<bolts.FilePicture> {
+    let out: Vec<bolts.FilePicture> = []
+    for req in requests {
+        let picture = p.number(.File { path: req.path.clone() }, req.size)
+        out.push(bolts.FilePicture { path: req.path.clone(), picture })
+    }
+    out
+}

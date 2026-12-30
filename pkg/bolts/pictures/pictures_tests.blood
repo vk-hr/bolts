@@ -113,3 +113,10 @@ test "a wallpaper is a png or jpeg of a bounded size" {
         assert try { bolts.pictures.decode_to_cover(whole[0..end], 100, 100, 10_000)? } is .Err(_)
     }
 }
+
+test "thumbnail byte and pixel caps apply before decoding" {
+    let bytes = "x".repeat(bolts.pictures.MAX_BYTES + 1)
+    assert try { bolts.pictures.decode(bytes, 256)? } is .Err(bolts.pictures.Error.TooLarge)
+    let claims = provide { std.sys.Host } { file("claims-20000.png")? }
+    assert try { bolts.pictures.decode(claims, 256)? } is .Err(bolts.pictures.Error.TooLarge)
+}

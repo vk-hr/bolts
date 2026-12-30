@@ -141,3 +141,47 @@ test "pin_preview returns None when all 256 slots are occupied by icons" {
     let _ = p.show(names)
     assert p.pin_preview("output:eDP-1") is .None
 }
+
+test "a file replaces the least recently used slot at capacity and leaves the preview pinned" {
+    let p = Pictures.new()
+    let pinned = p.pin_preview("live")
+    let names = ["icon-$i" for i in 0..255u64]
+    let _ = p.show(names)
+    let _ = p.load(true)
+    let (ids, _) = p.show(names)
+    let _ = p.number(icon("icon-0"), 24)
+    let req: Vec<bolts.FilePictureRequest> = [bolts.FilePictureRequest { path: "/a", size: 80 }]
+    p.begin()
+    assert p.files(req)[0].picture.id == 0
+    let free = p.end()
+    assert free.len() == 255 && !free.contains(pinned ?? 0)
+    let loaded = p.load_all()
+    assert loaded.len() == 1 && loaded[0].id == ids[1]
+    for _ in 0..3 {
+        p.begin()
+        assert p.files(req)[0].picture.id == ids[1]
+        assert p.end().is_empty() && p.next().is_none()
+    }
+    p.begin()
+    assert p.end() == [ids[1]]
+    assert p.pin_preview("live") == pinned
+}
+
+test "scrolling through local files releases the old page and reuses the overlapping thumbnail" {
+    let p = Pictures.new()
+    let last: u32 = 0
+    for page in 0..6u64 {
+        let reqs = [bolts.FilePictureRequest { path: "/${page * 63 + i}.jpg", size: 64 } for i in 0..64u64]
+        p.begin()
+        let files = p.files(reqs)
+        assert files[0].picture.id == last
+        let free = p.end()
+        assert free.len() == if page == 0 { 0 } else { 63 }
+        let loaded = p.load_all()
+        assert loaded.len() == if page == 0 { 64 } else { 63 }
+        last = p.files(reqs)[63].picture.id
+        assert last != 0 && last <= 256
+    }
+    p.begin()
+    assert p.end().len() == 64
+}

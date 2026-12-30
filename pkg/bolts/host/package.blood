@@ -1,8 +1,8 @@
 /// `bolts.host`: the shell process, which owns the windows and runs the config.
 Package {
     name: "bolts.host"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bolts", allow_ffi: true }
         Dep { name: "bolts.control" }

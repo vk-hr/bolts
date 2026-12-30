@@ -297,10 +297,10 @@ priv fn Shell.free_id<Msg>(v: Shell<Msg>, id: str) -> str {
 
 /// Takes in a surface and its popups, each after the one it belongs to.
 priv fn Shell.add<Msg>(mut v: Shell<Msg>, move s: Sheet<Msg>, move shape: bolts.boundary.Shape) {
-    let Sheet { known, id, output, items, targets, popups, options, previews, .. } = move s
+    let Sheet { known, id, output, items, targets, popups, options, previews, file_pictures, .. } = move s
     v.known = move known
     if (shape is .Panel { .. } || shape is .Overlay { .. }) && items.is_empty() { return }
-    v.surfaces.push(bolts.boundary.Drawn<Msg> { id: move id, output: move output, shape: move shape, items: move items, targets: move targets, options: move options, previews: move previews })
+    v.surfaces.push(bolts.boundary.Drawn<Msg> { id: move id, output: move output, shape: move shape, items: move items, targets: move targets, options: move options, previews: move previews, file_pictures: move file_pictures })
     v.surfaces.append_move(move popups)
 }
 
@@ -312,7 +312,7 @@ fn Shell.new<Msg>(state: State, open: Vec<str>) -> Shell<Msg> {
 fn Shell.new_with<Msg>(state: State, open: Vec<str>, overlays: Vec<str>, fields: Map<str, bolts.boundary.FieldState>, focused_field: Option<str>) -> Shell<Msg> {
     let known = Known {
         workspaces: state.workspaces.clone(), window: state.window.clone(), tray: state.tray.clone(), toasts: state.toasts()
-        osd: state.osd.clone(), previews: state.previews.clone(), open: open.clone(), overlays: overlays.clone(), fields: fields.clone(), focused_field: focused_field.clone()
+        osd: state.osd.clone(), previews: state.previews.clone(), file_pictures: state.file_pictures.clone(), open: open.clone(), overlays: overlays.clone(), fields: fields.clone(), focused_field: focused_field.clone()
     }
     Shell<Msg> { known, surfaces: [] }
 }

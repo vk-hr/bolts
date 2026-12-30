@@ -34,6 +34,8 @@ struct Services {
     enabled: bolts.settings.Services = bolts.settings.Services {}
     pictures: bolts.services.Pictures
     loader: Loader
+    files: Vec<bolts.FilePictureRequest> = []
+    decoding: Option<bolts.services.Load> = .None
     /// What the pictures were loaded for.
     scale: bolts.gfx.Scale = bolts.gfx.Scale {}
     /// The state isn't what the services would fill in.
@@ -171,7 +173,7 @@ fn Services.wake_at(s: Services) -> Option<u64> {
     if s.notifications is .Some(n) { times.push(n.wake_at()) }
     if s.tray is .Some(t) { times.push(t.wake_at()) }
     if s.stale { times.push(.Some(s.filled + PACE)) }
-    if s.pictures.next() is .Some(_) { times.push(.Some(s.loader.ready_at)) }
+    if s.decoding.is_some() || s.pictures.next() is .Some(_) { times.push(.Some(s.loader.ready_at)) }
     let first: Option<u64> = .None
     for t in times { if t is .Some(at) { first = .Some(std.num.min(first ?? at, at)) } }
     first
@@ -407,23 +409,39 @@ fn Services.look(mut s: Services, scale: bolts.gfx.Scale, old: bolts.settings.Th
 
 /// Brings the state up to date and loads pictures, as far as it is time for that. Returns whether the
 /// state changed.
-fn Services.fill(mut s: Services, now: u64, mut state: bolts.State, mut windows: bolts.windows.Windows) -> bool needs { bolts.gfx.Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+fn Services.fill(mut s: Services, now: u64, mut state: bolts.State, mut windows: bolts.windows.Windows, jobs: std.sync.Channel<FileJob>, results: std.sync.Channel<Option<bolts.pictures.Pixels>>) -> bool needs { bolts.gfx.Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let changed = false
     if s.stale && now >= s.filled + PACE { s.round(now, mut state, mut windows); changed = true }
-    if s.pictures.next() is .None || now < s.loader.ready_at { return changed }
+    if now < s.loader.ready_at { return changed }
+    if s.decoding.is_none() && s.pictures.next().is_none() { return changed }
+    if s.decoding is .Some(pending) {
+        let .Ok(pixels) = results.try_recv() else { s.loader.ready_at = now + TURN; return changed }
+        if s.pictures.next() == s.decoding {
+            s.finish(pending.id, pixels, mut windows)
+            changed = true
+        }
+        s.decoding = .None
+    }
+    if s.pictures.next() is .None {
+        if changed { s.round(now, mut state, mut windows) }
+        return changed
+    }
     if s.loader.stale(now) { s.pictures.renew(false); s.stale = true }
     let spent: u64 = 0
     while spent < TURN && s.pictures.next() is .Some(l) {
+        if l.source is .File { path } {
+            let side = std.num.clamp(s.scale.pixels(l.size), 1, bolts.pictures.MAX_SIDE)
+            let _ = jobs.try_send(FileJob { path: path.clone(), side })
+            s.decoding = .Some(l)
+            break
+        }
         let pixels = s.loader.load(l, state.theme, s.scale)
-        let shown = if pixels is .Some(p) {
-            try { windows.put_picture(l.id, bolts.gfx.Size { width: p.width, height: p.height }, p.rgba)?; true }
-            catch { e => { std.sys.Stdio.eprintln("a picture can't be shown: $e"); false } }
-        } else { false }
-        s.pictures.done(l.id, shown)
+        s.finish(l.id, pixels, mut windows)
         spent = std.sys.Clock.now() - now
     }
     // With few pictures the user sees nothing of this. With many, clicks still work.
-    if s.pictures.next() is .Some(_) { s.loader.ready_at = now + spent * (REST + 1) }
+    if s.decoding.is_some() { s.loader.ready_at = now + TURN }
+    else if s.pictures.next() is .Some(_) { s.loader.ready_at = now + spent * (REST + 1) }
     s.round(now, mut state, mut windows)
     true
 }
@@ -455,6 +473,8 @@ priv fn Services.round(mut s: Services, now: u64, mut state: bolts.State, mut wi
     let _ = s.clipboard.fill(mut state)
     s.metrics.fill(mut state)
 
+    state.file_pictures = s.pictures.files(s.files)
+
     // Fill desktop apps last so critical service icons get picture slots first.
     let apps: Vec<bolts.App> = []
     for a in s.apps {
@@ -469,4 +489,27 @@ priv fn Services.round(mut s: Services, now: u64, mut state: bolts.State, mut wi
     state.apps = apps
 
     for id in s.pictures.end() { windows.remove_picture(id) }
+}
+
+fn Services.request_files(mut s: Services, requests: Vec<bolts.FilePictureRequest>) {
+    let files: Vec<bolts.FilePictureRequest> = []
+    for req in requests {
+        if req.path.len() > 4096 { continue }
+        let size = std.num.clamp(req.size, 1, bolts.pictures.MAX_SIDE)
+        let found = for f in mut files {
+            if f.path == req.path { f.size = std.num.max(f.size, size); break true }
+        } else { false }
+        if !found && files.len() < 64 { files.push(bolts.FilePictureRequest { path: req.path.clone(), size }) }
+    }
+    if files == s.files { return }
+    s.files = files
+    s.stale = true
+}
+
+priv fn Services.finish(mut s: Services, id: u32, pixels: Option<bolts.pictures.Pixels>, mut windows: bolts.windows.Windows) needs { bolts.gfx.Native, std.sys.Stdio } {
+    let shown = if pixels is .Some(p) {
+        try { windows.put_picture(id, bolts.gfx.Size { width: p.width, height: p.height }, p.rgba)?; true }
+        catch { e => { std.sys.Stdio.eprintln("a picture can't be shown: $e"); false } }
+    } else { false }
+    s.pictures.done(id, shown)
 }
