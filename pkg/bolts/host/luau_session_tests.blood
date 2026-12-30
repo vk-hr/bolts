@@ -705,12 +705,14 @@ test "on_io round-trip benchmark: Timer and ExecDone latency and Luau VM memory"
 local b = require("bolts")
 local timer_n = 0
 local exec_n = 0
+local ipc_n = 0
 local bad = 0
 
 b.run(function(_s: b.State): { b.Surface }
-	return { b.surface({ id = "bench", place = "bar", body = b.text(tostring(timer_n) .. ":" .. tostring(exec_n) .. ":" .. tostring(bad)) }) }
+	return { b.surface({ id = "bench", place = "bar", body = b.text(tostring(timer_n) .. ":" .. tostring(exec_n) .. ":" .. tostring(bad) .. ":" .. tostring(ipc_n)) }) }
 end, {
 	on_ipc = function(e: b.IpcEvent): b.ActionResult
+		ipc_n += 1
 		return b.action.emit("bench", e.payload)
 	end,
 	on_io = function(e: b.IoEvent): b.ActionResult
@@ -773,7 +775,7 @@ end, {
 
         // Confirm work actually ran and decoded the right fields: 50 warmup + 500 timed timers and execs, 0 field errors.
         let rendered = rt.eval_surfaces(luau_test_state())?
-        assert rendered[0].body.text == .Some("550:550:0")
+        assert rendered[0].body.text == .Some("550:550:0:550")
         // 50 warmup IPC + 500 measured IPC also ran through on_ipc; verify heap is not monotonically growing.
         let mono_growing = true
         for i in 1..mem_samples.len() {
@@ -784,6 +786,6 @@ end, {
         assert t_med < 1000.0
 
         let mem_json = std.text.join([std.text.show(m) for m in mem_samples], ",")
-        std.sys.Stdio.write_out("BENCH_JSON: {\"n\":500,\"timer_med_us\":${t_med},\"timer_min_us\":${t_min},\"timer_max_us\":${t_max},\"exec_med_us\":${e_med},\"exec_min_us\":${e_min},\"exec_max_us\":${e_max},\"ipc_med_us\":${i_med},\"ipc_min_us\":${i_min},\"ipc_max_us\":${i_max},\"mem_kb\":[${mem_json}],\"errors\":0,\"counter\":\"550:550:0\"}\n")?
+        std.sys.Stdio.write_out("BENCH_JSON: {\"n\":500,\"timer_med_us\":${t_med},\"timer_min_us\":${t_min},\"timer_max_us\":${t_max},\"exec_med_us\":${e_med},\"exec_min_us\":${e_min},\"exec_max_us\":${e_max},\"ipc_med_us\":${i_med},\"ipc_min_us\":${i_min},\"ipc_max_us\":${i_max},\"mem_kb\":[${mem_json}],\"errors\":0,\"counter\":\"550:550:0:550\"}\n")?
     }
 }

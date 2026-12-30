@@ -1757,9 +1757,9 @@ function bolts.__dispatch(req: Request): { ActionOrIo } | IpcReply | nil
 		return {}
 	end
 	if type((res :: any).kind) == "string" then
-		return { (res :: any) :: ActionOrIo }
+		return { res :: ActionOrIo }
 	end
-	return (res :: any) :: { ActionOrIo }
+	return res :: { ActionOrIo }
 end
 
 return bolts
