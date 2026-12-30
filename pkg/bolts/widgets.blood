@@ -137,6 +137,9 @@ priv fn menu_key(opened: Action) -> str { "menu ${std.json.encode(opened)}" }
 /// A picture, `size` logical pixels wide and high. Without a picture it takes no room.
 pub fn Bar.picture<Msg>(mut b: Bar<Msg>, picture: Picture, size: u32) { b.sheet.add(Label { picture, size }, .Picture) }
 
+/// Shows a local PNG or JPEG by absolute path.
+pub fn Bar.picture_file<Msg>(mut b: Bar<Msg>, path: str, size: u32) { b.sheet.picture_file(path, size) }
+
 /// Widgets below each other, as in a panel. They get the room that the others in the row leave.
 pub fn Bar.column<Msg>(mut b: Bar<Msg>, body: |mut Panel<Msg>| -> ()) {
     let key = b.sheet.next_key()
@@ -294,6 +297,9 @@ pub fn Panel.popup<Msg, L: Labelled>(mut p: Panel<Msg>, id: str, label: L, body:
 
 /// Like [[Bar.picture]].
 pub fn Panel.picture<Msg>(mut p: Panel<Msg>, picture: Picture, size: u32) { p.sheet.add(Label { picture, size }, .Picture) }
+
+/// Shows a local PNG or JPEG by absolute path.
+pub fn Panel.picture_file<Msg>(mut p: Panel<Msg>, path: str, size: u32) { p.sheet.picture_file(path, size) }
 
 /// A line across.
 pub fn Panel.separator<Msg>(mut p: Panel<Msg>) { p.sheet.add(Label {}, .Separator) }
@@ -643,6 +649,7 @@ struct Known {
     toasts: Vec<Notification> = []
     osd: Option<Osd> = .None
     previews: Vec<Preview> = []
+    file_pictures: Vec<FilePicture> = []
     open: Vec<str> = []
     overlays: Vec<str> = []
     fields: Map<str, bolts.boundary.FieldState>
@@ -680,6 +687,7 @@ struct Sheet<Msg> {
     options: SurfaceOptions = SurfaceOptions {}
     /// Live preview targets requested by widgets on this surface.
     previews: Vec<PreviewRequest> = []
+    file_pictures: Vec<FilePictureRequest> = []
     /// Before the keys of its widgets.
     prefix: str = ""
     /// How many containers it is in.
@@ -754,12 +762,20 @@ priv fn Sheet.join_on<Msg>(mut s: Sheet<Msg>, key: str, kind: bolts.boundary.Kin
     s.join_item(bolts.boundary.Item { key: key.clone(), label: Label {}, kind, target, on: .Some(on) }, move part)
 }
 
+priv fn Sheet.picture_file<Msg>(mut s: Sheet<Msg>, path: str, size: u32) {
+    s.file_pictures.push(FilePictureRequest { path: path.clone(), size })
+    let picture = Picture {}
+    for file in s.known.file_pictures { if file.path == path { picture = file.picture; break } }
+    s.add(Label { picture, size }, .Picture)
+}
+
 priv fn Sheet.join_item<Msg>(mut s: Sheet<Msg>, move item: bolts.boundary.Item, move part: Sheet<Msg>) {
-    let Sheet { known, items, targets, popups, previews, .. } = move part
+    let Sheet { known, items, targets, popups, previews, file_pictures, .. } = move part
     s.known = move known
     s.targets.append_move(move targets)
     s.popups.append_move(move popups)
     s.previews.append_move(move previews)
+    s.file_pictures.append_move(move file_pictures)
     item.items = move items
     s.push(move item)
 }
@@ -857,13 +873,13 @@ priv fn Sheet.text_field<Msg>(
 priv fn Sheet.popup_part<Msg>(mut s: Sheet<Msg>, key: str) -> Sheet<Msg> { Sheet.new<Msg>(std.mem.take(mut s.known), "${s.id}/$key", s.output, .Right) }
 
 priv fn Sheet.join_popup<Msg>(mut s: Sheet<Msg>, key: str, label: Label, move click: Option<Action>, move opened: Option<Action>, move inside: Sheet<Msg>) {
-    let Sheet { known, id, items, targets, popups, width, options, previews, .. } = move inside
+    let Sheet { known, id, items, targets, popups, width, options, previews, file_pictures, .. } = move inside
     s.known = move known
     let shown = Label { text: one_line(label.text), ..label.clone() }
     let open = s.known.open.any({ o => o == id })
     s.put(key, shown, .Popup { open }, if label.enabled { .Some(.Popup { id: id.clone(), click: move click, opened: move opened }) } else { .None })
     if !label.enabled { return }
-    s.popups.push(bolts.boundary.Drawn<Msg> { id: move id, output: s.output.clone(), shape: .Popup { parent: s.id.clone(), side: s.side, width }, items: move items, targets: move targets, options: move options, previews: move previews })
+    s.popups.push(bolts.boundary.Drawn<Msg> { id: move id, output: s.output.clone(), shape: .Popup { parent: s.id.clone(), side: s.side, width }, items: move items, targets: move targets, options: move options, previews: move previews, file_pictures: move file_pictures })
     s.popups.append_move(move popups)
 }
 

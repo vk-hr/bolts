@@ -49,6 +49,7 @@ pub struct State {
     pub idle_inhibited: bool = false
     /// Live compositor preview frames delivered by the host for currently requested targets.
     pub previews: Vec<Preview> = []
+    pub file_pictures: Vec<FilePicture> = []
     /// The active keyboard layout as the compositor names it, such as `English (US)`.
     pub keyboard_layout: Option<str> = .None
     /// Do not disturb: new notifications go to [[State.notifications]] without a toast.
@@ -56,6 +57,14 @@ pub struct State {
     pub clock: Clock
     pub theme: bolts.settings.Theme
 }
+
+/// A local PNG or JPEG requested at a logical size.
+@derive(Eq, Show, std.Json)
+pub struct FilePictureRequest { pub path: str, pub size: u32 }
+
+/// The picture is empty while loading or if the file could not be decoded.
+@derive(Eq, Show, std.Json)
+pub struct FilePicture { pub path: str, pub picture: Picture }
 
 /// A monitor. `name` is its connector, such as `eDP-1`, and identifies it.
 @derive(Eq, Show, std.Json)

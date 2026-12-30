@@ -200,7 +200,7 @@ pub fn main() -> u8 needs {
     // Libraries are called by address.
     provide { std.Unsafe } {
         provide {
-            bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
+            std.tasks.PoolTasks, bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
             bolts.lock.Native, bolts.greeter.Native, bolts.gfx.Native
             bolts.windows.Native, pam.Native, pwmeter.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
         } { start() }
@@ -208,7 +208,7 @@ pub fn main() -> u8 needs {
 }
 
 priv fn start() -> u8 needs {
-    bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
+    std.tasks.Tasks, bolts.supervisor.Native, bolts.host.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
     bolts.lock.Native, bolts.greeter.Native, bolts.gfx.Native
     bolts.windows.Native, pam.Native, pwmeter.Native, wayland.libwayland.Native, xkb.Native, std.os.Libc
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Unix

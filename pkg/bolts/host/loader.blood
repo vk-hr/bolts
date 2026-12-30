@@ -55,7 +55,10 @@ fn Loader.load(mut l: Loader, load: bolts.services.Load, theme: bolts.settings.T
 }
 
 /// A file that a program named. It can be anything, such as a pipe that never ends.
-priv fn file(path: str, side: u32) -> Option<bolts.pictures.Pixels> needs { std.sys.Fs } { decoded(path, bolts.pictures.MAX_BYTES, side, false) }
+fn file(path: str, side: u32) -> Option<bolts.pictures.Pixels> needs { std.sys.Fs } {
+    if !path.starts_with("/") || path.contains("\0") { return .None }
+    decoded(path, bolts.pictures.MAX_BYTES, side, false)
+}
 
 priv fn decoded(path: str, most: u64, side: u32, svg: bool) -> Option<bolts.pictures.Pixels> needs { std.sys.Fs } {
     let read = std.sys.Fs.read_regular_bounded(path, most) catch { std.sys.IoError { .. } => return .None }
@@ -65,4 +68,13 @@ priv fn decoded(path: str, most: u64, side: u32, svg: bool) -> Option<bolts.pict
         bolts.pictures.Error.Unsupported | bolts.pictures.Error.Damaged | bolts.pictures.Error.TooLarge => return .None
     }
     .Some(pixels)
+}
+
+struct FileJob { path: str, side: u32 }
+
+fn decode_files(jobs: std.sync.Channel<FileJob>, results: std.sync.Channel<Option<bolts.pictures.Pixels>>) needs { std.sys.Fs } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed => return }
+        let _ = results.try_send(file(job.path, job.side))
+    }
 }

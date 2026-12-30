@@ -89,6 +89,7 @@ pub struct Reply {
     pub io: Vec<bolts.IoCmd> = []
     /// Live compositor previews currently visible on screen, to be captured by the host.
     pub previews: Vec<bolts.PreviewRequest> = []
+    pub file_pictures: Vec<bolts.FilePictureRequest> = []
     /// Whether any visible surface currently has an active opt-in animation needing frame ticks.
     pub has_animations: bool = false
     /// All of them. Those that aren't here any more stop working.
@@ -199,6 +200,7 @@ pub fn abi() -> u64 {
         osd: .Some(bolts.Osd { kind: .Volume, label: "", percent: 0 })
         polkit: .Some(bolts.PolkitPrompt { cookie: "", action_id: "", message: "", user: "", error: .Some("") })
         idle_inhibited: true
+        file_pictures: [bolts.FilePicture { path: "", picture: bolts.Picture {} }]
         previews: [
             bolts.Preview { target: .Output { name: "" }, picture: bolts.Picture { id: 1 }, width: 1, height: 1 }
             bolts.Preview { target: .Toplevel { id: "" }, picture: bolts.Picture { id: 2 }, width: 1, height: 1 }
@@ -272,6 +274,7 @@ pub fn abi() -> u64 {
             .CloseSocketClient { id: "", client: 0 }, .CloseListener { id: "" }
             .ReplyIpc { id: 0, ok: true, data: "" }, .WatchAudioPeak { node: 0 }, .UnwatchAudioPeak { node: 0 }
         ]
+        file_pictures: [bolts.FilePictureRequest { path: "", size: 1 }]
         previews: [
             bolts.PreviewRequest { target: .Output { name: "" }, width: 1, height: 1, max_fps: 15 }
             bolts.PreviewRequest { target: .Toplevel { id: "" }, width: 1, height: 1, max_fps: 30 }
@@ -457,4 +460,5 @@ pub struct Drawn<Msg> {
     pub targets: Vec<Target<Msg>>
     pub options: bolts.SurfaceOptions = bolts.SurfaceOptions {}
     pub previews: Vec<bolts.PreviewRequest> = []
+    pub file_pictures: Vec<bolts.FilePictureRequest> = []
 }

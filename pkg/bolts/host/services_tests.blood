@@ -234,3 +234,15 @@ test "thermal reader accepts 4096-byte sysfs-sized files and real host sysfs whe
         }
     }
 }
+
+test "local pictures require absolute regular files and never wait on a FIFO" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bolts-pictures")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let fifo = "${t.path()}/fifo"
+        let _ = std.sys.Process.run(std.sys.Command { args: [fifo.clone()], ..std.sys.command("mkfifo") })?
+        for path in [fifo, t.path().clone(), "/dev/zero", "pkg/bolts/pictures/testdata/halves.png"] {
+            assert file(path, 64).is_none()
+        }
+    }
+}
