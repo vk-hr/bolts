@@ -273,6 +273,9 @@ b.run(function(_state: b.State): { b.Surface }
 					return b.action.emit("change", text)
 				end,
 				on_submit = function(text: string): b.ActionResult
+					if text == "" then
+						return b.action.toggle_overlay("launcher")
+					end
 					return { b.action.launch(text), b.action.toggle_overlay("launcher") }
 				end,
 			}),
@@ -335,7 +338,7 @@ end, {
         assert runner.input_at(id, .Dismissed, 11)?.actions.is_empty()
         assert frame_text_strings(runner.draw(bar)?).contains("closed")
         let _ = runner.input_at("", toggle, 12)?
-        assert runner.input_at(id, .Key { sym: bolts.boundary.KEY_RETURN, text: "" }, 13)?.actions == [.LaunchApp { id: "" }, .ToggleOverlay { id: "launcher" }]
+        assert runner.input_at(id, .Key { sym: bolts.boundary.KEY_RETURN, text: "" }, 13)?.actions == [.ToggleOverlay { id: "launcher" }]
         assert runner.input_at(id, .Key { sym: bolts.boundary.KEY_ESCAPE, text: "" }, 14)?.actions == [dismissed.clone()]
         let _ = runner.input_at("", toggle, 15)?
         assert runner.input_at("outside:$id", .Press { button: .Left }, 16)?.actions == [dismissed.clone()]
