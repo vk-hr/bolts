@@ -155,32 +155,47 @@ fn AudioLink.reset(mut a: AudioLink) { if !a.asked.is_empty() { a.asked.clear();
 /// `state` changed.
 fn AudioLink.measure(mut a: AudioLink, alive: bool, now: u64, mut state: bolts.State) -> bool needs { pwmeter.Native, std.sys.Stdio } {
     if alive != a.alive { a.alive = alive; a.dirty = true }
-    if !a.dirty || now < a.meter_at { return false }
-    a.dirty = false
+    if !a.dirty { return false }
     let wanted: Vec<bolts.services.WantedPeak> = if alive && a.audio is .Some(x) { x.wanted_peaks(a.defaults, mut a.asked) } else { [] }
     let spectrum_node: u32 = if alive && a.spectrum && a.audio is .Some(x) { x.spectrum_target() ?? 0 } else { 0 }
-    if wanted == a.measured && spectrum_node == a.spectrum_node { return false }
     if wanted.is_empty() && spectrum_node == 0 {
+        a.dirty = false
         a.close_meter()
-    } else {
-        let meter = if a.meter.take() is .Some(m) { m } else {
-            pwmeter.Meter.open(a.path) catch {
-                pwmeter.Error.OpenFailed => {
-                    std.sys.Stdio.eprintln("can't measure sound: no connection to PipeWire")
-                    a.retry(now)
-                    a.spectrum_node = 0
-                    return a.take_levels(mut state)
-                }
+        return a.take_levels(mut state)
+    }
+    if now < a.meter_at { return false }
+    a.dirty = false
+    if wanted == a.measured && spectrum_node == a.spectrum_node && a.meter.is_some() { return false }
+
+    let meter = if a.meter.take() is .Some(m) { m } else {
+        pwmeter.Meter.open(a.path) catch {
+            pwmeter.Error.OpenFailed => {
+                std.sys.Stdio.eprintln("can't measure sound: no connection to PipeWire")
+                a.retry(now)
+                a.spectrum_node = 0
+                return a.take_levels(mut state)
             }
         }
-        for old in a.measured { if !wanted.contains(old) { let _ = meter.unwatch(old.node) } }
-        for new in wanted { if !a.measured.contains(new) { let _ = meter.watch(new.node, if new.is_sink { .Output } else { .Input { keep_awake: new.keep_awake } }) } }
-        if spectrum_node != a.spectrum_node {
-            if a.spectrum_node != 0 { let _ = meter.unwatch_spectrum() }
-            a.spectrum_node = if spectrum_node != 0 && meter.watch_spectrum(spectrum_node, .Output) { spectrum_node } else { 0 }
-        }
-        a.meter = .Some(meter)
     }
+    for old in a.measured { if !wanted.contains(old) { let _ = meter.unwatch(old.node) } }
+    for new in wanted { if !a.measured.contains(new) { let _ = meter.watch(new.node, if new.is_sink { .Output } else { .Input { keep_awake: new.keep_awake } }) } }
+    if spectrum_node != a.spectrum_node {
+        if a.spectrum_node != 0 { let _ = meter.unwatch_spectrum() }
+        a.spectrum_node = 0
+        if spectrum_node != 0 {
+            if meter.watch_spectrum(spectrum_node, .Output) {
+                a.spectrum_node = spectrum_node
+            } else if wanted.is_empty() {
+                meter.close()
+                a.measured = []
+                a.retry(now)
+                return a.take_levels(mut state)
+            } else {
+                a.retry(now)
+            }
+        }
+    }
+    a.meter = .Some(meter)
     a.measured = move wanted
     a.take_levels(mut state)
 }
@@ -194,8 +209,9 @@ fn AudioLink.hear_levels(mut a: AudioLink, now: u64, mut state: bolts.State) -> 
 }
 
 priv fn AudioLink.take_levels(mut a: AudioLink, mut state: bolts.State) -> bool needs { pwmeter.Native } {
-    let peaks: Vec<(u32, f32)> = if a.meter is .Some(m) { [(r.node_id, r.peak) for r in m.read()] } else { [] }
-    let bands: Vec<f32> = if a.meter is .Some(m) && a.spectrum_node != 0 { m.read_spectrum() } else { [] }
+    let (readings, raw_bands): (Vec<pwmeter.Reading>, Vec<f32>) = if a.meter is .Some(m) { m.read_both() } else { ([], []) }
+    let peaks: Vec<(u32, f32)> = [(r.node_id, r.peak) for r in readings]
+    let bands: Vec<f32> = if a.spectrum_node != 0 { raw_bands } else { [] }
     let .Some(x) = a.audio.take() else {
         if state.audio_spectrum.is_empty() { return false }
         state.audio_spectrum = []
@@ -266,7 +282,7 @@ priv fn TestPipeWire.start() -> TestPipeWire needs { std.sys.Fs, std.sys.Process
     let argv: Vec<std.bytes.Bytes> = []
     for w in words { let b = std.bytes.Bytes.new(); b.push_str(w); argv.push(b) }
     let child = std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true
+        stdin: .Null, stdout: .Inherit, stderr: .File { path: "${folder.path()}/pw.stderr", append: true }, own_group: true, reset_sigpipe: true
     }) catch { e => { folder.close_quiet(); fail e } }
     for _ in 0..500 {
         if std.sys.Fs.exists(path) ?? false { break }
@@ -308,6 +324,14 @@ priv fn pw_nodes_become(remote: str, name: str, count: u64) -> bool needs { std.
         if n == count { return true }
         if std.sys.Clock.now() - start > 5_000_000_000 { return false }
         std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn assert_pw(c: bool, d: TestPipeWire) needs { std.sys.Fs, std.sys.Stdio } {
+    if !c {
+        let log = std.sys.Fs.read_text("${d.folder.path()}/pw.stderr") ?? ""
+        std.sys.Stdio.eprintln("private PipeWire stderr:\n$log")
+        assert c
     }
 }
 
@@ -367,15 +391,11 @@ test "AudioLink keeps pwmeter closed by default and runs spectrum alone or with 
         assert pw_nodes(d.path, "bolts-spectrum-meter")? == 0 && pw_nodes(d.path, "bolts-peak-meter")? == 0
 
         a.use_spectrum(true)
-        let saved = a.audio.take()
-        a.audio = .Some(bolts.services.Audio.new())
-        assert !a.measure(true, std.sys.Clock.now(), mut state)
+        assert !a.measure(false, std.sys.Clock.now(), mut state)
         assert a.meter is .None && state.audio_spectrum.is_empty()
-        a.audio = saved
-        a.dirty = true
 
         pump_link(mut a, mut state, 200)
-        assert a.meter.is_some() && a.levels_fd() >= 0 && a.spectrum_node != 0 && a.measured.is_empty()
+        assert_pw(a.meter.is_some() && a.levels_fd() >= 0 && a.spectrum_node != 0 && a.measured.is_empty(), d)
         assert state.audio_spectrum.len() == pwmeter.SPECTRUM_BANDS
         assert state.audio_spectrum.all({ v => v >= 0.0 && v <= 1.0 && !std.f32.is_nan(v) })
         assert !a.measure(true, std.sys.Clock.now(), mut state)
@@ -383,7 +403,7 @@ test "AudioLink keeps pwmeter closed by default and runs spectrum alone or with 
 
         a.run(.WatchAudioPeak { node: state.audio.sinks[0].id })
         pump_link(mut a, mut state, 200)
-        assert a.meter.is_some() && !a.measured.is_empty() && a.spectrum_node != 0
+        assert_pw(a.meter.is_some() && !a.measured.is_empty() && a.spectrum_node != 0, d)
         assert pw_nodes(d.path, "bolts-spectrum-meter")? == 1 && pw_nodes(d.path, "bolts-peak-meter")? >= 1
 
         a.run(.UnwatchAudioPeak { node: state.audio.sinks[0].id })
@@ -449,5 +469,83 @@ test "AudioLink closes spectrum meter and clears state on PipeWire socket and me
         b.lost()
         b.fill(mut s2)
         assert b.audio is .None && s2.audio_spectrum.is_empty()
+    }
+}
+
+test "AudioLink closes leftover idle meters and retries a failed spectrum watch" {
+    provide { std.sys.Host, std.os.Libc, Native, pwmeter.Native } {
+        let d = TestPipeWire.start()?
+        defer d.stop()
+        let a = test_link(d.path)
+        defer a.close()
+        let state = test_state()
+        assert link_connected(mut a, mut state)
+
+        let idle_m = pwmeter.Meter.open(d.path)?
+        a.meter = .Some(idle_m)
+        a.measured = []
+        a.spectrum_node = 0
+        a.defaults = false
+        a.spectrum = false
+        a.dirty = true
+        a.meter_at = 0
+        let now = std.sys.Clock.now()
+        assert !a.measure(true, now, mut state)
+        assert a.meter is .None && a.levels_fd() == -1 && a.spectrum_node == 0
+
+        a.use_spectrum(true)
+        let closed_m = pwmeter.Meter.open(d.path)?
+        closed_m.close()
+        a.meter = .Some(closed_m)
+        a.spectrum_node = 0
+        a.dirty = true
+        a.meter_at = 0
+        let t0 = std.sys.Clock.now()
+        assert !a.measure(true, t0, mut state)
+        assert a.meter is .None && a.levels_fd() == -1 && a.spectrum_node == 0
+        assert a.meter_at > t0 && state.audio_spectrum.is_empty()
+
+        assert !a.measure(true, t0 + 1_000_000, mut state) && a.meter is .None
+        assert a.measure(true, a.meter_at + 1, mut state)
+        assert a.meter.is_some() && a.levels_fd() >= 0 && a.spectrum_node != 0
+        assert state.audio_spectrum.len() == pwmeter.SPECTRUM_BANDS
+        assert pw_nodes_become(d.path, "bolts-spectrum-meter", 1)
+    }
+}
+
+test "AudioLink takes one eventfd drain for both peaks and spectrum and never eats a later wakeup" {
+    provide { std.sys.Host, std.os.Libc, Native, pwmeter.Native } {
+        let d = TestPipeWire.start()?
+        defer d.stop()
+        let a = test_link(d.path)
+        defer a.close()
+        let state = test_state()
+        assert link_connected(mut a, mut state)
+        a.use_spectrum(true)
+        a.run(.WatchAudioPeak { node: state.audio.sinks[0].id })
+        pump_link(mut a, mut state, 200)
+        assert_pw(a.meter.is_some() && !a.measured.is_empty() && a.spectrum_node != 0, d)
+        assert state.audio_spectrum.len() == pwmeter.SPECTRUM_BANDS
+
+        let fd = a.levels_fd()
+        let one = std.bytes.Bytes.new()
+        one.push_u64_le(1)
+        for _ in 0..20 {
+            let _ = a.hear_levels(std.sys.Clock.now(), mut state)
+            assert !wait_any([Wait { fd }], 0)[0]
+
+            assert Native.write(fd, one.view_of()) == 8
+            assert Native.write(fd, one.view_of()) == 8
+            assert wait_any([Wait { fd }], 0)[0]
+
+            let _ = a.hear_levels(std.sys.Clock.now(), mut state)
+            assert !wait_any([Wait { fd }], 0)[0]
+
+            assert Native.write(fd, one.view_of()) == 8
+            assert wait_any([Wait { fd }], 0)[0]
+        }
+        let _ = a.hear_levels(std.sys.Clock.now(), mut state)
+        assert !wait_any([Wait { fd }], 0)[0]
+        assert state.audio_spectrum.len() == pwmeter.SPECTRUM_BANDS
     }
 }

@@ -8,6 +8,8 @@ test "a closed meter does nothing" {
         assert m.wakeup_fd() == -1 && m.is_lost()
         assert !m.watch(42, .Output) && !m.unwatch(42) && m.read().is_empty()
         assert !m.watch_spectrum(42, .Output) && !m.unwatch_spectrum() && m.read_spectrum().is_empty()
+        let (closed_p, closed_b) = m.read_both()
+        assert closed_p.is_empty() && closed_b.is_empty()
         m.close()
         m.close()
     }
@@ -97,8 +99,12 @@ test "a private daemon: at most 8 streams, and its end" {
         assert m.watch_spectrum(9100, .Output)
         let spec = m.read_spectrum()
         assert spec.len() == SPECTRUM_BANDS && spec.all({ v => v == 0.0 })
+        let (both_p, both_b) = m.read_both()
+        assert both_p.len() == MAX_STREAMS && both_b.len() == SPECTRUM_BANDS
         assert m.watch_spectrum(9101, .Output)
         assert m.unwatch_spectrum() && !m.unwatch_spectrum() && m.read_spectrum().is_empty()
+        let (after_p, after_b) = m.read_both()
+        assert after_p.len() == MAX_STREAMS && after_b.is_empty()
         assert !m.is_lost()
 
         child.abort()

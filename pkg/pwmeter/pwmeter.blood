@@ -59,6 +59,15 @@ pub extern service Native {
         n_bands: i32
     ) -> i32 = "bolts_pwmeter_spectrum_feed"
     priv fn bolts_pwmeter_spectrum_is_paused(state: u64) -> i32 = "bolts_pwmeter_spectrum_is_paused"
+    priv fn bolts_pwmeter_read_both(
+        ctx: u64
+        @ptr mut out_ids: [u32]
+        @ptr mut out_peaks: [f32]
+        max_peaks: i32
+        @ptr mut out_counts: [i32]
+        @ptr mut out_bands: [f32]
+        max_bands: i32
+    ) = "bolts_pwmeter_read_both"
 }
 
 /// What kind of node to measure.
@@ -160,6 +169,35 @@ pub fn Meter.read_spectrum(m: Meter) -> Vec<f32> needs { Native } {
         out.push(clamped)
     }
     out
+}
+
+/// Drains `wakeup_fd` once and returns both the latest peak levels and the latest spectrum bands.
+/// Bands are empty when no spectrum stream is active. Prefer this over calling [[Meter.read]] and
+/// [[Meter.read_spectrum]] in turn when watching both: each of those drains `wakeup_fd`, so the
+/// second drain can consume a wakeup that arrived after the first snapshot.
+pub fn Meter.read_both(m: Meter) -> (Vec<Reading>, Vec<f32>) needs { Native } {
+    let ids: Vec<u32> = [0 for _ in 0..MAX_STREAMS]
+    let peaks: Vec<f32> = [0.0 for _ in 0..MAX_STREAMS]
+    let bands: Vec<f32> = [0.0 for _ in 0..SPECTRUM_BANDS]
+    let counts: Vec<i32> = [0, 0]
+    Native.bolts_pwmeter_read_both(m.ctx, mut ids, mut peaks, MAX_STREAMS.to_i32(), mut counts, mut bands, SPECTRUM_BANDS.to_i32())
+
+    let np = std.num.min(counts[0].to_u64(), MAX_STREAMS)
+    let out_peaks = Vec.with_capacity<Reading>(np)
+    for i in 0..np {
+        let p = peaks[i]
+        let clamped = if std.f32.is_nan(p) || p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+        out_peaks.push(Reading { node_id: ids[i], peak: clamped })
+    }
+
+    let nb = std.num.min(counts[1].to_u64(), SPECTRUM_BANDS)
+    let out_bands = Vec.with_capacity<f32>(nb)
+    for i in 0..nb {
+        let v = bands[i]
+        let clamped = if std.f32.is_nan(v) || v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+        out_bands.push(clamped)
+    }
+    (out_peaks, out_bands)
 }
 
 /// Stops everything, and closes the descriptor.
