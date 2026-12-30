@@ -446,8 +446,11 @@ bolts.run(function(state: bolts.State): { bolts.Surface }
 				children = {
 					bolts.workspaces(),
 					bolts.stack({
+						pad_x = 10,
+						pad_y = 2,
+						margin = { left = 4, right = 8 },
 						style = { radius = 8, radii = { tl = 0, tr = 2, br = 4, bl = 6 } },
-						children = { bolts.overlay({ children = { bolts.text(title_text, { style = { fg = "#cdd6f4", pad = 4 } }) } }) },
+						children = { bolts.overlay({ children = { bolts.text(title_text, { pad = { top = 2, right = 12, bottom = 2, left = 4 }, style = { fg = "#cdd6f4" } }) } }) },
 					}),
 					bolts.text(cpu_text .. " " .. mem_text .. " " .. disk_text),
 					bolts.spacer(),
@@ -619,5 +622,53 @@ end, {
         assert rt.notify(.Key { surface: "dx-bar", sym: 0xff52, text: "", shift: false, ctrl: false, alt: false }, mut cmds)?
         let after_up = rt.eval_surfaces(sample_state())?
         assert after_up[0].body.children[1].text == .Some("key=Up")
+    }
+}
+
+test "Luau per-axis and per-side pad/margin props lower to bolts.Style Insets" {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+        rt.eval("insets.luau", """
+--!strict
+local b = require("bolts")
+
+b.run(function(_state: b.State): { b.Surface }
+	return {
+		b.surface({
+			id = "insets-bar",
+			place = "bar",
+			height = 48,
+			body = b.row({
+				children = {
+					b.box({ id = "uniform", pad = 4, margin = 2 }, { b.text("u") }),
+					b.box({ id = "axis", pad_x = 10, pad_y = 2, margin_x = 6, margin_y = 1 }, { b.text("a") }),
+					b.box({ id = "table", pad = { top = 2, right = 12, bottom = 2, left = 4 }, margin = { left = 3, right = 9 } }, { b.text("t") }),
+					b.box({ id = "explicit", pad = 4, pad_x = 10, pad_insets = { left = 1 }, margin_insets = { top = 5, bottom = 7 } }, { b.text("e") }),
+				},
+			}),
+		}),
+	}
+end)
+""")?
+
+        let state = sample_state()
+        let shell = bolts.Shell.new<u32>(state, [])
+        rt.render(state, mut shell)?
+        let items = shell.into_surfaces()[0].items
+        assert items.len() == 4
+
+        assert items[0].style == .Some(bolts.Style { pad: .Some(4.0), margin: .Some(2.0) })
+        assert items[1].style == .Some(bolts.Style { pad_x: .Some(10.0), pad_y: .Some(2.0), margin_x: .Some(6.0), margin_y: .Some(1.0) })
+        assert items[2].style == .Some(bolts.Style {
+            pad_insets: .Some(bolts.Insets { top: .Some(2.0), right: .Some(12.0), bottom: .Some(2.0), left: .Some(4.0) })
+            margin_insets: .Some(bolts.Insets { right: .Some(9.0), left: .Some(3.0) })
+        })
+        assert items[3].style == .Some(bolts.Style {
+            pad: .Some(4.0)
+            pad_x: .Some(10.0)
+            pad_insets: .Some(bolts.Insets { left: .Some(1.0) })
+            margin_insets: .Some(bolts.Insets { top: .Some(5.0), bottom: .Some(7.0) })
+        })
     }
 }

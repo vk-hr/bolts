@@ -404,3 +404,77 @@ test "fixed stack receives clicks outside its centered button and Panel.stack st
         assert c.input_headless(.Release { button: .Left }) == [Click { target, right: false }]
     }
 }
+
+test "Style insets precedence, non-finite sanitization, asymmetric margin hit-testing, and width_of" {
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+
+    let resolved = resolve_insets(
+        ui.Insets.xy(8.0, 2.0)
+        .Some(4.0)
+        .Some(10.0)
+        .Some(6.0)
+        .Some(bolts.Insets { top: .Some(nan), right: .Some(12.0), bottom: .Some(-3.0), left: .Some(inf) })
+    )
+    assert resolved == ui.Insets { left: 10.0, top: 6.0, right: 12.0, bottom: 0.0 }
+
+    let x_only = resolve_insets(ui.Insets.xy(8.0, 2.0), .None, .Some(14.0), .None, .None)
+    assert x_only == ui.Insets { left: 14.0, top: 2.0, right: 14.0, bottom: 2.0 }
+
+    let unset = resolve_insets(ui.Insets.unset(), .Some(nan), .Some(inf), .None, .Some(bolts.Insets { top: .Some(nan) }))
+    assert unset == ui.Insets.unset()
+
+    let dirty = bolts.Style {
+        pad: .Some(nan), pad_x: .Some(10.0), pad_y: .Some(inf)
+        pad_insets: .Some(bolts.Insets { top: .Some(2.0), right: .Some(nan), bottom: .Some(inf), left: .Some(4.0) })
+        margin: .Some(inf), margin_x: .Some(nan), margin_y: .Some(3.0)
+        margin_insets: .Some(bolts.Insets { top: .Some(nan), right: .Some(5.0) })
+    }
+    let cleaned = dirty.cleaned()
+    assert cleaned.pad.is_none() && cleaned.pad_x == .Some(10.0) && cleaned.pad_y.is_none()
+    assert cleaned.pad_insets == .Some(bolts.Insets { top: .Some(2.0), left: .Some(4.0) })
+    assert cleaned.margin.is_none() && cleaned.margin_x.is_none() && cleaned.margin_y == .Some(3.0)
+    assert cleaned.margin_insets == .Some(bolts.Insets { right: .Some(5.0) })
+    assert cleaned == cleaned.cleaned()
+
+    let s = rich_test_state()
+    let v = bolts.Shell.new<u32>(s, [])
+    v.bar(s.primary(), .Top, 60) { mut b =>
+        b.styled("pill", bolts.Style {
+            pad_insets: .Some(bolts.Insets { top: .Some(2.0), right: .Some(12.0), bottom: .Some(6.0), left: .Some(4.0) })
+            margin_insets: .Some(bolts.Insets { top: .Some(3.0), right: .Some(10.0), bottom: .Some(5.0), left: .Some(7.0) })
+        }) { mut inner =>
+            inner.send(bolts.Label { text: "ok", style: bolts.Style { width: .Some(40.0), height: .Some(20.0) } }, 1)
+        }
+    }
+    let surfaces = v.into_surfaces()
+    let items = surfaces[0].items
+    let c = Canvas.open(items, s.theme, .Along, 400, 60)
+    c.update_headless()
+
+    let pill_id = items[0].id(ui.key(ROOT), false)
+    let pill_rect = c.rect(pill_id) ?? ui.Rect.zero()
+    assert pill_rect.w == 56.0 && pill_rect.h == 28.0
+    assert pill_rect.x == SIDE + 7.0
+
+    let btn_rect = c.place_of(0) ?? ui.Rect.zero()
+    assert btn_rect.x == pill_rect.x + 4.0 && btn_rect.y == pill_rect.y + 2.0
+    let _ = c.input_headless(.Motion { x: btn_rect.x + 10.0, y: btn_rect.y + 10.0 })
+    assert c.under_pointer() == .Some(0)
+    let _ = c.input_headless(.Press { button: .Left })
+    assert c.input_headless(.Release { button: .Left }) == [Click { target: 0, right: false }]
+
+    let vw = bolts.Shell.new<u32>(s, [])
+    vw.bar(s.primary(), .Top, 40) { mut b =>
+        b.styled("asym", bolts.Style {
+            pad_insets: .Some(bolts.Insets { left: .Some(4.0), right: .Some(12.0) })
+            margin_insets: .Some(bolts.Insets { left: .Some(3.0), right: .Some(9.0) })
+        }) { mut inner =>
+            inner.ring(0.5, 20, .Accent)
+        }
+        b.button(bolts.Label { text: "btn", style: bolts.Style { pad_insets: .Some(bolts.Insets { left: .Some(14.0) }) } }, .ToggleDnd)
+    }
+    let w_items = vw.into_surfaces()[0].items
+    assert item_outer_width(w_items[0], 20.0) == 48.0
+    assert item_outer_width(w_items[1], 30.0) == 52.0
+}
