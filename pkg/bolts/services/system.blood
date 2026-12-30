@@ -228,9 +228,9 @@ pub fn disk_usage(raw: DiskRaw) -> Option<bolts.DiskUsage> {
 /// Parses a Linux sysfs temperature reading in millidegrees Celsius into rounded degrees Celsius.
 /// Returns `None` for empty, malformed, negative, zero, or out-of-range readings.
 pub fn parse_temp_millidegrees(text: str) -> Option<u32> {
-    if text.len() > MAX_SYSFS_BYTES { return .None }
+    if text.len() > MAX_PROC_BYTES { return .None }
     let trimmed = text.trim()
-    if trimmed.is_empty() { return .None }
+    if trimmed.is_empty() || trimmed.len() > MAX_SYSFS_BYTES { return .None }
     let raw = std.num.parse_i64(trimmed) catch {
         std.Malformed { .. } => return .None
         std.Overflow { .. } => return .None

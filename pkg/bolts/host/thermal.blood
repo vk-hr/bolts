@@ -5,6 +5,7 @@ const THERMAL_ROOT: str = "/sys/class/thermal"
 const MAX_HWMON_DIRS: u64 = 64
 const MAX_HWMON_FILES: u64 = 128
 const MAX_THERMAL_ZONES: u64 = 64
+const MAX_THERMAL_READ_BYTES: u64 = 65_536
 
 struct ThermalSensor {
     hwmon_root: str
@@ -181,7 +182,7 @@ priv fn is_safe_sysfs_name(name: str) -> bool {
 }
 
 priv fn read_sysfs_file(path: str) -> Option<str> needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read_regular_bounded(path, bolts.services.MAX_SYSFS_BYTES) catch { std.sys.IoError { .. } => return .None }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_THERMAL_READ_BYTES) catch { std.sys.IoError { .. } => return .None }
     let text = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return .None }
     .Some(text)
 }

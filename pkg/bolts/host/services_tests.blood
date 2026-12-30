@@ -213,3 +213,24 @@ test "thermal discovery falls back to thermal_zone and returns None for missing 
         assert acpi_sensor.cached_path() == .Some("$hwmon/hwmon1/temp1_input")
     }
 }
+
+test "thermal reader accepts 4096-byte sysfs-sized files and real host sysfs when present" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bolts-thermal-4k-")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let hwmon = "${t.path()}/hwmon"
+        std.sys.Fs.make_dir_all("$hwmon/hwmon0")?
+        std.sys.write_text("$hwmon/hwmon0/name", "coretemp\n${" ".repeat(4087)}")?
+        std.sys.write_text("$hwmon/hwmon0/temp1_input", "55500\n${" ".repeat(4090)}")?
+
+        let sensor = ThermalSensor.with_roots(hwmon, "${t.path()}/thermal")
+        let raw = sensor.read()
+        assert raw is .Some(text) && bolts.services.parse_temp_millidegrees(text) == .Some(56)
+
+        if discover_thermal_path(HWMON_ROOT, THERMAL_ROOT) is .Some(_) {
+            let host_sensor = ThermalSensor.new()
+            let host_raw = host_sensor.read()
+            assert host_raw is .Some(text) && bolts.services.parse_temp_millidegrees(text) is .Some(_)
+        }
+    }
+}

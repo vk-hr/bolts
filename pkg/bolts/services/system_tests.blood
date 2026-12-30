@@ -190,4 +190,8 @@ test "System JSON encodes and decodes cpu_temp_c" {
     let empty_decoded = std.json.decode<bolts.System>(std.json.encode(empty))?
     assert empty_decoded == empty
     assert empty_decoded.cpu_temp_c is .None
+
+    let legacy_decoded = std.json.decode<bolts.System>("{}")?
+    assert legacy_decoded == bolts.System {}
+    assert legacy_decoded.cpu_temp_c is .None
 }
