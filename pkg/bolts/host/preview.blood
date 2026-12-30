@@ -1,0 +1,12 @@
+/// Access to the live host's settings and surface policies without starting services.
+namespace bolts.host
+
+pub fn preview_theme(config: str) -> bolts.settings.Theme needs { std.sys.Fs } fails { bolts.luau.Error } {
+    let settings = read_settings(config, bolts.settings.Theme.default(), bolts.settings.Services {})
+    if !settings.problems.is_empty() { fail bolts.luau.Error { kind: .Io, message: settings.problems[0].clone() } }
+    settings.theme.clone()
+}
+
+pub fn preview_surfaces(opened: bolts.library.Switched, state: bolts.State) -> Vec<bolts.windows.Surface> {
+    wanted([d.surface.clone() for d in opened.surfaces], 0, state)
+}

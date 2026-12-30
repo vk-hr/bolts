@@ -23,6 +23,25 @@ This is what users write, or will. Bars, popups, panels, overlays, OSD, sliders,
 
 `bolts init` creates a working example. The directory may be read-only, for example when Home Manager installs it.
 
+## Preview a Luau shell
+
+Run these commands from the repository root to render the [Luau example](../examples/luau-shell/shell.luau) and inspect its layout.
+
+```sh
+bolts preview --config examples/luau-shell --output shell.png
+bolts preview --config examples/luau-shell --width 1280 --height 720 --scale 1.5 --inspect --output layout.png
+```
+
+For your own shell, use `bolts init --luau` in a fresh config, then `bolts preview`. The default output is `preview.png` in the current directory. `--config` accepts a config root containing `shell/` or the directory containing `shell.luau` or `init.luau` directly. Bolts reads `settings.toml` from the supplied directory. Blood configs continue to use `bolts check` and `bolts run`.
+
+The preview draws the initial surfaces onto a transparent 1920 × 1080 output named `eDP-1`. Width and height are logical pixels. Scale defaults to 1 and accepts 0.5 through 4, rounded to the nearest 1/120. The second command above produces a 1920 × 1080 PNG. Each logical and physical axis must fit in 8192 pixels, and the PNG can contain up to 16,777,216 pixels.
+
+`--inspect` outlines painted rectangles and text runs in cyan. Green outlines mark the surface's input regions, including the whole surface when it accepts input everywhere. A red outline means input passes through.
+
+The renderer needs fonts and a Vulkan driver. Software Vulkan works without a display server. The sample state has workspace 1 focused, a window titled "Bolts", and a fixed clock at 22:13 UTC. The preview starts no desktop services and runs no actions. It simulates layer placement and reserved bar space. Compositor blur, live captures and interactive changes are absent. Fonts and driver versions can affect the pixels.
+
+Run `bolts preview --help` for the flags. Invalid arguments exit with status 2. A config, rendering, or file error exits with status 1. To run the smoke test from the development shell, build with `blood build bolts.cli.main -o out/bolts` and run `nu tests/preview.nu`.
+
 ## A simple bar
 
 ```blood

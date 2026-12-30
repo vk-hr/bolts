@@ -1,0 +1,105 @@
+/// Offscreen rendering for Luau shells, with a single simulated output.
+namespace bolts.cli
+
+const PREVIEW_USAGE: str = "usage: bolts preview [--config DIR] [--output FILE] [--width N] [--height N] [--scale N] [--inspect]
+  Render a Luau shell to preview.png (1920 by 1080 logical pixels by default).
+  Scale is 0.5 to 4 (default 1). Each axis is at most 8192 pixels, 16 Mi pixels total.
+  --inspect outlines layout in cyan and input regions in green (red for pass-through)."
+
+@derive(Eq, Show)
+struct PreviewOptions {
+    output: str = "preview.png"
+    size: bolts.gfx.Size = bolts.gfx.Size { width: 1920, height: 1080 }
+    scale: bolts.gfx.Scale = bolts.gfx.Scale {}
+    inspect: bool = false
+}
+
+fn parse_preview(args: [str]) -> Option<Args> {
+    let out = Args { command: "preview" }
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let key = args[i].clone()
+        if seen.contains(key) { return .None }
+        seen.push(key.clone())
+        i += 1
+        if key == "--inspect" { out.preview.inspect = true; continue }
+        if i == args.len() || args[i].is_empty() || args[i].starts_with("--") { return .None }
+        let v = args[i].clone()
+        i += 1
+        match key {
+            "--config" => out.config = .Some(v.clone())
+            "--output" => out.preview.output = v.clone()
+            "--width" | "--height" => {
+                let n = std.num.parse_u64(v) ?? 0
+                if n == 0 || n > 8192 { return .None }
+                if key == "--width" { out.preview.size.width = n.to_u32() }
+                else { out.preview.size.height = n.to_u32() }
+            }
+            "--scale" => {
+                let n = std.num.parse_f32(v) ?? 0.0
+                if !std.f32.is_finite(n) || n < 0.5 || n > 4.0 { return .None }
+                out.preview.scale.in_120ths = (n * 120.0 + 0.5).to_u32()
+            }
+            _ => return .None
+        }
+    }
+    if !fits_preview(out.preview.size, out.preview.scale) { return .None }
+    .Some(out)
+}
+
+priv fn fits_preview(size: bolts.gfx.Size, scale: bolts.gfx.Scale) -> bool {
+    if size.width == 0 || size.height == 0 || size.width > 8192 || size.height > 8192 { return false }
+    let px = size.at(scale)
+    px.width <= 8192 && px.height <= 8192 && px.width * px.height <= 16_777_216
+}
+
+fn preview(config: str, options: PreviewOptions) -> u8 needs {
+    bolts.host.Native, bolts.luau.Native, bolts.gfx.Native, bolts.boundary.Calls, ui.WindowHost, std.sys.Fs, std.sys.Stdio
+} fails { bolts.gfx.Error, bolts.luau.Error, std.sys.IoError } {
+    let dir = if bolts.host.find_luau_entry(config) is .Some(_) { config.clone() } else { std.path.join(config, "shell") }
+    if bolts.host.find_luau_entry(dir) is .None { return failed("preview requires a Luau config with shell.luau or init.luau in $dir") }
+    let state = dry_run_state()
+    state.outputs[0].width = options.size.width
+    state.outputs[0].height = options.size.height
+    state.theme = bolts.host.preview_theme(config)?
+    let fonts = bolts.gfx.Fonts.open()?
+    defer fonts.close()
+    if state.theme.font is .Some(name) && !fonts.use_font(bolts.boundary.THEME_FACE, name, ui.FACE_REGULAR) {
+        return failed("cannot load font $name")
+    }
+    let handle = fonts.handle(options.scale)
+    let (session, opened) = bolts.host.LuauSession.open(dir, handle, state)?
+    defer session.close()
+    let surfaces = bolts.host.preview_surfaces(opened, state)
+    if surfaces.is_empty() { return failed("the Luau shell returned no surfaces") }
+    let px = options.size.at(options.scale)
+    let img = image.Image { w: px.width, h: px.height, pixels: [0 for _ in 0..px.width.to_u64() * px.height.to_u64() * 4] }
+    let areas = preview_layout(surfaces, options.size)
+    for layer in [bolts.windows.Layer.Background, .Bottom, .Top, .Overlay] {
+        for i in 0..surfaces.len() {
+            let s = surfaces[i]
+            if s.effective_layer() != layer || s.input_only { continue }
+            let area = areas[i]
+            if area.w <= 0 || area.h <= 0 || area.w > 8192 || area.h > 8192 { return failed("invalid preview size for ${s.id}") }
+            let size = bolts.gfx.Size { width: area.w.to_u32(), height: area.h.to_u32() }
+            if !fits_preview(size, options.scale) { return failed("preview surface ${s.id} is too large") }
+            let reply = session.input_at(s.id, .Resize { width: size.width, height: size.height, fonts: handle }, 0)?
+            if !reply.problems.is_empty() { return failed(reply.problems[0]) }
+            let frame = session.draw(s.id)?
+            let r = bolts.gfx.Renderer.open(.Offscreen, size, options.scale, s.transparent)?
+            defer r.close()
+            if state.theme.font is .Some(name) { let _ = r.use_font(bolts.boundary.THEME_FACE, name, ui.FACE_REGULAR) }
+            for f in reply.fonts { let _ = r.use_font(f.face, f.name, f.weight) }
+            r.draw(frame.buffers, frame.text)?
+            let real = size.at(options.scale)
+            let buf: Vec<u8> = [0 for _ in 0..real.width.to_u64() * real.height.to_u64() * 4]
+            r.read_pixels(mut buf)?
+            if options.inspect { inspect_surface(mut buf, real, options.scale, frame, s.effective_input_mask()) }
+            composite(mut img, buf, real, area, options.scale, s.opacity)
+        }
+    }
+    let png = image.png_encode(img) catch { e => return failed("PNG encoding failed: ${std.text.show(e)}") }
+    std.sys.Fs.write(options.output, png)?
+    0
+}

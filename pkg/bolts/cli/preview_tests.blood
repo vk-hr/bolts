@@ -1,0 +1,54 @@
+namespace bolts.cli
+
+test "preview dimensions, fractional scale, and options stay local to preview" {
+    let .Some(a) = parse(["preview", "--width", "900", "--height", "521", "--scale", "1.5", "--inspect", "--output", "test.png"]) else { assert false; return }
+    assert a.preview.inspect && a.preview.output == "test.png"
+    assert a.preview.size.at(a.preview.scale) == bolts.gfx.Size { width: 1350, height: 782 }
+    assert parse(["preview", "--width", "0"]) == .None
+    assert parse(["preview", "--width", "4294967296"]) == .None
+    assert parse(["preview", "--height", "8192", "--scale", "2"]) == .None
+    assert parse(["preview", "--scale", "NaN"]) == .None
+    assert parse(["preview", "--scale", "-1"]) == .None
+    assert parse(["preview", "--output"]) == .None
+    assert parse(["preview", "--inspect", "--inspect"]) == .None
+    assert parse(["preview", "--width", "20", "--width", "40"]) == .None
+    assert parse(["check", "--inspect"]) == .None
+    assert parse(["run", "--output", "x"]) == .None
+}
+
+test "preview places the bar and preserves the usable area for panels" {
+    let size = bolts.gfx.Size { width: 800, height: 600 }
+    let available = Bounds { w: 800, h: 600 }
+    let bar = bolts.windows.Surface {
+        id: "bar", output: "eDP-1", place: .Bar { edge: .Top, size: 32, reserve: true }
+        margins: .Some(bolts.windows.Margins { top: 4, right: 8, left: 8 })
+    }
+    assert place_surface(bar, size, mut available) == Bounds { x: 8, y: 4, w: 784, h: 32 }
+    let panel = bolts.windows.Surface {
+        id: "panel", output: "eDP-1", place: .Corner { corner: .TopRight, width: 200, height: 100, margin: 8 }
+    }
+    assert place_surface(panel, size, mut available) == Bounds { x: 592, y: 44, w: 200, h: 100 }
+    assert preview_layout([panel, bar], size)[0].y == 44
+}
+
+test "preview composites clipped premultiplied BGRA into straight RGBA" {
+    let img = image.Image { w: 1, h: 1, pixels: [0, 0, 0, 0] }
+    let scale = bolts.gfx.Scale {}
+    let size = bolts.gfx.Size { width: 2, height: 1 }
+    let area = Bounds { x: -1, w: 2, h: 1 }
+    composite(mut img, [0, 0, 0, 0, 0, 0, 128, 128], size, area, scale, 1.0)
+    assert img.pixels == [255, 0, 0, 128]
+    composite(mut img, [0, 0, 0, 0, 255, 0, 0, 255], size, area, scale, 0.5)
+    assert img.pixels == [85, 0, 170, 192]
+}
+
+test "inspection clips input regions to the scaled surface and marks pass-through" {
+    let size = bolts.gfx.Size { width: 8, height: 4 }
+    let scale = bolts.gfx.Scale { in_120ths: 240 }
+    let buf: Vec<u8> = [0 for _ in 0..128]
+    let frame = bolts.library.Frame { buffers: ui.engine.FrameBuffers.empty(), text: [] }
+    inspect_surface(mut buf, size, scale, frame, .Regions([bolts.windows.Rect { x: 2, y: -1, width: 8, height: 3 }]))
+    assert buf[3] == 0 && buf[17] == 255 && buf[19] == 255
+    inspect_surface(mut buf, size, scale, frame, .Empty)
+    assert buf[2] == 255 && buf[3] == 255
+}

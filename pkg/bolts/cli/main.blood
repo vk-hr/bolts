@@ -9,6 +9,7 @@ const USAGE: str = "usage: bolts COMMAND [--config DIR] [--name NAME]
 
   run     shows the desktop that the config describes, and follows its changes
   check   validates the config once and prints what is wrong with it
+  preview renders a Luau shell to PNG without a compositor (see bolts preview --help)
   init    writes an example config, unless there is one (pass --luau for a Luau starter)
   lock    locks the session with the standalone ext_session_lock_v1 screen
   greeter shows the login screen. greetd starts it.
@@ -41,10 +42,11 @@ const BAD_NAME: str = "bolts: a name has 1 to 64 letters, digits, - and _, and s
 
 /// What the arguments ask for.
 @derive(Eq, Show)
-struct Args { command: str, config: Option<str> = .None, name: str = "", ready_fd: Option<i32> = .None, luau: bool = false }
+struct Args { command: str, config: Option<str> = .None, name: str = "", ready_fd: Option<i32> = .None, luau: bool = false, preview: PreviewOptions = PreviewOptions {} }
 
 fn parse(args: [str]) -> Option<Args> {
     if args.len() == 0 { return .None }
+    if args[0] == "preview" { return parse_preview(args[1..args.len()]) }
     let out = Args { command: args[0].clone() }
     let i: u64 = 1
     while i < args.len() {
@@ -210,12 +212,14 @@ priv fn start() -> u8 needs {
     let args = std.os.args()
     if args == ["--help"] || args == ["help"] { std.sys.Stdio.eprintln(USAGE); return 0 }
     if !args.is_empty() && args[0] == "ctl" { return ctl(args[1..args.len()]) }
-    let .Some(asked) = parse(args) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+    if args == ["preview", "--help"] || args == ["preview", "-h"] { std.sys.Stdio.eprintln(PREVIEW_USAGE); return 0 }
+    let .Some(asked) = parse(args) else { std.sys.Stdio.eprintln(if !args.is_empty() && args[0] == "preview" { PREVIEW_USAGE } else { USAGE }); return 2 }
     try {
         // greetd's user for the greeter usually has no home.
         let config = folder(asked.config ?? if asked.command == "greeter" { "/etc/bolts" } else { std.path.join(home("XDG_CONFIG_HOME", ".config")?, "bolts") })?
         match asked.command {
             "run" => return run(config, asked.name)?
+            "preview" => return preview(config, asked.preview)?
             "check" => return check(config, asked.name)?
             "init" => return init(config, asked.luau)?
             "greeter" => return bolts.greeter.run(config)
@@ -227,6 +231,7 @@ priv fn start() -> u8 needs {
         0
     } catch {
         std.sys.IoError { kind, path } => failed("$path: ${kind.message()}")
+        bolts.luau.Error { message, .. } => failed(message)
         bolts.supervisor.GaveUp { reason } => failed("the shell keeps ending: $reason")
         bolts.windows.Missing { interface } => failed("this compositor has no $interface, which Bolts needs")
         wayland.Error.Closed { reason } => failed("lost the compositor: $reason")
