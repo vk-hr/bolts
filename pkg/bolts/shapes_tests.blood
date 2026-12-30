@@ -59,3 +59,209 @@ test "a bar path sits behind overlapping widget backgrounds even when declared l
         !f.tris.is_empty() && f.quads.any { q => q.flags & ui.engine.QUAD_DRAW_BAND_MASK != 0 }
     }
 }
+
+priv fn ring_ctx(side: f32, full: f32, shape: bolts.ShapeOptions) -> ui.canvas.Ctx {
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, side, side), 0)
+    paint_ring(mut c, side, full, ui.Color.srgb(255, 128, 50, 1.0), ui.Color.srgb(76, 76, 76, 1.0), shape)
+    c
+}
+
+priv fn strokes_of(items: Vec<bolts.boundary.Item>, options: bolts.SurfaceOptions, theme: bolts.settings.Theme, w: u32, h: u32) -> Vec<ui.engine.StrokeInst> {
+    let c = Canvas.open(items, theme, .Along, w, h)
+    c.set_options(options)
+    c.update_headless()
+    c.with_frame { f => f.strokes.clone() }
+}
+
+priv fn is_line(s: ui.engine.StrokeInst) -> bool { std.simd.u32x4.to_array(s.meta)[3] == ui.engine.STROKE_LINE }
+
+priv fn is_arc(s: ui.engine.StrokeInst) -> bool { std.simd.u32x4.to_array(s.meta)[3] == ui.engine.STROKE_ARC }
+
+priv fn start_of(s: ui.engine.StrokeInst) -> ui.canvas.Pt {
+    let c = std.simd.f32x4.to_array(s.ctrl)
+    ui.canvas.Pt.new(c[0], c[1])
+}
+
+priv fn end_of(s: ui.engine.StrokeInst) -> ui.canvas.Pt {
+    let e = std.simd.f32x4.to_array(s.end_w)
+    ui.canvas.Pt.new(e[0], e[1])
+}
+
+priv fn half_width_of(s: ui.engine.StrokeInst) -> f32 { std.simd.f32x4.to_array(s.end_w)[2] }
+
+priv fn caps_of(s: ui.engine.StrokeInst) -> u32 { std.simd.u32x4.to_array(s.meta)[2] }
+
+test "wavy ring draws a round-capped polyline modulated around a smooth track with bounded strokes" {
+    let c0 = ring_ctx(28.0, 0.45, bolts.ShapeOptions { wave: true, wave_amp: .Some(1.4), stroke_width: .Some(2.0) })
+    assert c0.dropped() == 0
+    assert c0.tri_len() == 0
+    assert c0.len() > 20 && c0.len() <= 256
+
+    let theme = bolts.settings.Theme.default()
+    let s = bolts.State { theme: theme.clone(), clock: bolts.Clock { unix: 0, offset: 0 } }
+    let v = bolts.Shell.new<()>(s, [])
+    v.bar(bolts.Output { name: "A", width: 640, height: 480 }, .Top, 64) { mut b =>
+        b.ring(0.45, 28, .Accent, true, .Some(1.4), .Some(2.0))
+    }
+    let bars = v.into_surfaces()
+    assert bars[0].items[0].label.shape == bolts.ShapeOptions { wave: true, wave_amp: .Some(1.4), stroke_width: .Some(2.0) }
+    let strokes = strokes_of(bars[0].items, bars[0].options, s.theme, 640, 64)
+    let arcs = strokes.filter { s => is_arc(s) }
+    let lines = strokes.filter { s => is_line(s) }
+    assert arcs.len() == 1
+    assert lines.len() == c0.len() - 1
+    assert lines.len() + arcs.len() <= 256
+
+    let center = start_of(arcs[0])
+    let radius = std.simd.f32x4.to_array(arcs[0].end_w)[0]
+    assert radius > 8.0 && radius < 12.0
+    let min_d: f32 = 100.0
+    let max_d: f32 = 0.0
+    for line in lines {
+        assert caps_of(line) & ui.CAP_ROUND == ui.CAP_ROUND
+        let p0 = start_of(line)
+        let p1 = end_of(line)
+        for d in [p0.dist(center), p1.dist(center)] {
+            assert d >= radius - 1.4 - 0.05 && d <= radius + 1.4 + 0.05
+            assert d + half_width_of(line) <= 14.0 - 0.9
+            min_d = std.f32.min(min_d, d)
+            max_d = std.f32.max(max_d, d)
+        }
+    }
+    assert max_d - min_d > 1.5 * 1.4
+    for i in 0..lines.len() - 1 {
+        assert end_of(lines[i]).dist(start_of(lines[i + 1])) < 0.01
+    }
+}
+
+test "wavy ring endpoints match zero, partial and full shares over a circular track" {
+    assert ring_ctx(28.0, 0.0, bolts.ShapeOptions { wave: true }).len() == 1
+    assert ring_ctx(28.0, -2.0, bolts.ShapeOptions { wave: true }).len() == 1
+
+    let fulls: Vec<f32> = [1.0, 0.25]
+    for full in fulls {
+        let theme = bolts.settings.Theme.default()
+        let s = bolts.State { theme: theme.clone(), clock: bolts.Clock { unix: 0, offset: 0 } }
+        let v = bolts.Shell.new<()>(s, [])
+        v.bar(bolts.Output { name: "A", width: 640, height: 480 }, .Top, 64) { mut b =>
+            b.ring(full, 28, .Accent, true, .Some(1.0), .Some(2.0))
+        }
+        let bar = v.into_surfaces()[0]
+        let strokes = strokes_of(bar.items, bar.options, s.theme, 640, 64)
+        let arcs = strokes.filter { st => is_arc(st) }
+        let lines = strokes.filter { st => is_line(st) }
+        assert arcs.len() == 1 && lines.len() > 20
+        let center = start_of(arcs[0])
+        let r = std.simd.f32x4.to_array(arcs[0].end_w)[0]
+        let first = start_of(lines[0])
+        assert (first.x - center.x).abs() < 0.02
+        assert first.y < center.y && (first.dist(center) - r).abs() < 0.02
+
+        let last = end_of(lines[lines.len() - 1])
+        if full == 1.0 {
+            assert first.dist(last) < 0.05
+            assert (last.x - center.x).abs() < 0.05 && last.y < center.y
+        } else {
+            assert (last.y - center.y).abs() < 0.05
+            assert last.x > center.x
+            assert ((last.x - center.x) - r).abs() <= 1.0 + 0.05
+        }
+    }
+}
+
+test "wavy ring clamps NaN and infinite inputs to finite strokes" {
+    let nan: f32 = std.f32.from_bits(0x7fc00000)
+    let inf: f32 = std.f32.from_bits(0x7f800000)
+    let c_nan = ring_ctx(28.0, nan, bolts.ShapeOptions { wave: true, wave_amp: .Some(nan), stroke_width: .Some(nan) })
+    assert c_nan.dropped() == 0 && c_nan.len() == 1
+    let c_amp_nan = ring_ctx(28.0, 0.5, bolts.ShapeOptions { wave: true, wave_amp: .Some(nan), stroke_width: .Some(nan) })
+    assert c_amp_nan.dropped() == 0 && c_amp_nan.len() > 10
+    let c_width_inf = ring_ctx(28.0, 1.0, bolts.ShapeOptions { wave: true, wave_amp: .Some(inf), stroke_width: .Some(inf) })
+    assert c_width_inf.dropped() == 0 && c_width_inf.len() <= 256
+
+    let theme = bolts.settings.Theme.default()
+    let s = bolts.State { theme: theme.clone(), clock: bolts.Clock { unix: 0, offset: 0 } }
+    let v = bolts.Shell.new<()>(s, [])
+    v.bar(bolts.Output { name: "A", width: 640, height: 480 }, .Top, 64) { mut b =>
+        b.ring(nan, 28, .Accent, true, .Some(nan), .Some(nan))
+        b.ring(0.5, 28, .Accent, true, .Some(nan), .Some(nan))
+        b.ring(0.6, 28, .Accent, true, .Some(inf), .Some(inf))
+    }
+    let bar = v.into_surfaces()[0]
+    assert bar.items[0].label.shape.wave_amp == .None && bar.items[0].label.shape.stroke_width == .None
+    assert bar.items[1].label.shape.wave_amp == .None && bar.items[1].label.shape.stroke_width == .None
+    assert bar.items[2].label.shape.wave_amp == .None && bar.items[2].label.shape.stroke_width == .None
+    assert bar.items[0].samples[0] == 0.0
+    let strokes = strokes_of(bar.items, bar.options, s.theme, 640, 64)
+    assert strokes.len() > 10
+    for st in strokes {
+        for x in std.simd.f32x4.to_array(st.ctrl) { assert std.f32.is_finite(x) }
+        for x in std.simd.f32x4.to_array(st.end_w) { assert std.f32.is_finite(x) }
+    }
+}
+
+test "centered bars mirror y0 and y1 around half height while default bars stay bottom aligned" {
+    let samples: Vec<f32> = [0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95, 1.0, 0.9, 0.7, 0.4, 0.3, 0.15, 0.6, 0.45, 0.75]
+    for centered in [true, false] {
+        let theme = bolts.settings.Theme.default()
+        let s = bolts.State { theme: theme.clone(), clock: bolts.Clock { unix: 0, offset: 0 } }
+        let v = bolts.Shell.new<()>(s, [])
+        v.bar(bolts.Output { name: "A", width: 640, height: 480 }, .Top, 64) { mut b =>
+            b.bars(samples, 112, 24, .Accent, centered)
+        }
+        let bar = v.into_surfaces()[0]
+        assert bar.items[0].label.shape.centered == centered
+        let strokes = strokes_of(bar.items, bar.options, s.theme, 640, 64)
+        assert strokes.len() == 32 && strokes.len() <= 256
+        let first_x = start_of(strokes[0]).x
+        let step = 112.0 / samples.len().to_f32()
+        for i in 0..samples.len() {
+            let want_x = first_x + i.to_f32() * step
+            let here: Vec<ui.engine.StrokeInst> = strokes.filter { st =>
+                (start_of(st).x - want_x).abs() < 0.05
+            }
+            assert here.len() == 2
+            let y_a = start_of(here[1]).y
+            let y_b = end_of(here[1]).y
+            let lo = std.f32.min(y_a, y_b)
+            let hi = std.f32.max(y_a, y_b)
+            let track_lo = std.f32.min(start_of(here[0]).y, end_of(here[0]).y)
+            let track_hi = std.f32.max(start_of(here[0]).y, end_of(here[0]).y)
+            assert (track_hi - track_lo - 24.0).abs() < 0.05
+            if centered {
+                let mid = (track_lo + track_hi) * 0.5
+                assert ((lo + hi) * 0.5 - mid).abs() < 0.05
+                assert (hi - lo - samples[i] * 24.0).abs() < 0.05
+                assert lo >= track_lo - 0.01 && hi <= track_hi + 0.01
+            } else {
+                assert (hi - track_hi).abs() < 0.05
+                assert (hi - lo - samples[i] * 24.0).abs() < 0.05
+            }
+        }
+    }
+
+    let zero_samples: Vec<f32> = [0.0, 0.5, 1.0, std.f32.from_bits(0x7fc00000)]
+    let ctx = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 64.0, 24.0), 0)
+    paint_bars(mut ctx, ui.Size { w: 64.0, h: 24.0 }, zero_samples, ui.Color.srgb(255, 0, 0, 1.0), ui.Color.srgb(50, 50, 50, 1.0), true)
+    assert ctx.dropped() == 0
+    assert ctx.len() == 6
+}
+
+test "wavy ring and centered bars never overflow the 256 stroke canvas budget" {
+    let sides: Vec<f32> = [1.0, 4.0, 16.0, 28.0, 128.0, 512.0, 2048.0]
+    let fulls: Vec<f32> = [0.0, 0.001, 0.45, 1.0]
+    let amps: Vec<f32> = [0.0, 0.9, 100.0]
+    for side in sides {
+        for full in fulls {
+            for amp in amps {
+                let c = ring_ctx(side, full, bolts.ShapeOptions { wave: true, wave_amp: .Some(amp), stroke_width: .Some(2.0) })
+                assert c.len() <= 256
+                assert c.dropped() == 0
+            }
+        }
+    }
+    let ones: Vec<f32> = [1.0 for _ in 0..64]
+    let ctx = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 64.0, 24.0), 0)
+    paint_bars(mut ctx, ui.Size { w: 64.0, h: 24.0 }, ones, ui.Color.srgb(255, 0, 0, 1.0), ui.Color.srgb(50, 50, 50, 1.0), true)
+    assert ctx.len() == 128 && ctx.len() <= 256 && ctx.dropped() == 0
+}

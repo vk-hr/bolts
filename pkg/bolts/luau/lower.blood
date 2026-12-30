@@ -300,7 +300,7 @@ priv fn lower_bar_node_plain(mut b: bolts.Bar<u32>, n: LuauNode, state: bolts.St
         }
         "ring" => {
             let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
-            b.ring(n.value ?? 0.0, n.size ?? 18, tone)
+            b.ring(n.value ?? 0.0, n.size ?? 18, tone, n.wave, n.wave_amp, n.stroke_width)
         }
         "sparkline" => {
             let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
@@ -308,7 +308,7 @@ priv fn lower_bar_node_plain(mut b: bolts.Bar<u32>, n: LuauNode, state: bolts.St
         }
         "bars" => {
             let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
-            b.bars(n.points, n.width ?? 48, n.height ?? 18, tone)
+            b.bars(n.points, n.width ?? 48, n.height ?? 18, tone, n.centered)
         }
         "workspaces" => b.workspaces(out)
         "title" => b.title()
@@ -441,7 +441,7 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
         }
         "ring" => {
             let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
-            p.ring(n.value ?? 0.0, n.size ?? 24, tone)
+            p.ring(n.value ?? 0.0, n.size ?? 24, tone, n.wave, n.wave_amp, n.stroke_width)
         }
         "sparkline" => {
             let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
@@ -449,7 +449,7 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
         }
         "bars" => {
             let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
-            p.bars(n.points, n.width ?? 120, n.height ?? 32, tone)
+            p.bars(n.points, n.width ?? 120, n.height ?? 32, tone, n.centered)
         }
         "slider" => {
             let val = (n.value ?? 0.0).to_u32()

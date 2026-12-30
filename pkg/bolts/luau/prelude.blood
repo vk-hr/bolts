@@ -651,6 +651,10 @@ export type Node = {
 	ink: string?,
 	cmds: { PathCmd }?,
 	action: Action?,
+	wave: boolean?,
+	wave_amp: number?,
+	stroke_width: number?,
+	centered: boolean?,
 }
 
 export type Surface = {
@@ -810,6 +814,10 @@ local function _serialize_node(node: Node): { [string]: any }
 		ink = node.ink,
 		cmds = node.cmds,
 		action = node.action,
+		wave = node.wave,
+		wave_amp = node.wave_amp,
+		stroke_width = node.stroke_width,
+		centered = node.centered,
 	}
 	if node.children ~= nil then
 		local kids: { { [string]: any } } = {}
@@ -1498,8 +1506,12 @@ export type RingOpts = {
 	fg: string?,
 	opacity: number?,
 	animate_ms: number?,
+	wave: boolean?,
+	wave_amp: number?,
+	stroke_width: number?,
 }
 export type SeriesOpts = { id: string?, width: number?, height: number?, tone: string? }
+export type BarsOpts = { id: string?, width: number?, height: number?, tone: string?, centered: boolean? }
 -- Both callbacks receive the full committed buffer. Enter with on_submit
 -- skips the default button activation. IME preedit does not trigger on_change.
 export type FieldOpts = { placeholder: string?, password: boolean?, on_change: Callback?, on_submit: Callback? }
@@ -1554,6 +1566,9 @@ function bolts.ring(value: number, opts: RingOpts?): Node
 		size = o.size,
 		tone = o.tone,
 		style = _merge_style(o),
+		wave = o.wave,
+		wave_amp = o.wave_amp,
+		stroke_width = o.stroke_width,
 	}
 end
 
@@ -1569,8 +1584,8 @@ function bolts.sparkline(points: { number }, opts: SeriesOpts?): Node
 	}
 end
 
-function bolts.bars(points: { number }, opts: SeriesOpts?): Node
-	local o: SeriesOpts = opts or {}
+function bolts.bars(points: { number }, opts: BarsOpts?): Node
+	local o: BarsOpts = opts or {}
 	return {
 		kind = "bars",
 		id = o.id,
@@ -1578,6 +1593,7 @@ function bolts.bars(points: { number }, opts: SeriesOpts?): Node
 		width = o.width,
 		height = o.height,
 		tone = o.tone,
+		centered = o.centered,
 	}
 end
 

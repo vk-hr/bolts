@@ -11,14 +11,56 @@ pub fn share(x: f32) -> f32 { if std.f32.is_finite(x) { std.f32.min(std.f32.max(
 
 priv fn stroke(width: f32, ink: ui.Color) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND } }
 
-/// A circle that fills up from the top, clockwise.
-fn paint_ring(mut c: ui.canvas.Ctx, side: f32, full: f32, ink: ui.Color, track: ui.Color) {
-    let width = std.f32.max(side / 10.0, 2.0)
+priv const WAVE_DEFAULT_AMP: f32 = 0.9
+/// Target crest spacing in logical pixels.
+priv const WAVE_WAVELENGTH: f32 = 8.5
+priv const WAVE_SEGMENTS_PER_CYCLE: u64 = 12
+/// Most polyline segments in a full wavy arc, leaving room for the track stroke under `ui.canvas.CTX_STROKES` (256).
+priv const MAX_WAVE_SEGMENTS: u64 = 192
+
+priv fn finite_or(x: Option<f32>, fallback: f32) -> f32 {
+    if x is .Some(v) && std.f32.is_finite(v) { v } else { fallback }
+}
+
+priv fn wave_point(middle: ui.canvas.Pt, top: f32, radius: f32, amp: f32, cycles: u64, phase: f32) -> ui.canvas.Pt {
+    let theta = top + phase
+    let r = radius + amp * std.f32.sin(cycles.to_f32() * phase)
+    ui.canvas.Pt.new(middle.x + r * std.f32.cos(theta), middle.y + r * std.f32.sin(theta))
+}
+
+/// A circle that fills up from the top, clockwise. With `wave`, the filled arc follows
+/// `r(theta) = R + amp * sin(cycles * theta)` as a round-capped polyline over an unmodulated track.
+fn paint_ring(mut c: ui.canvas.Ctx, side: f32, full: f32, ink: ui.Color, track: ui.Color, shape: bolts.ShapeOptions = bolts.ShapeOptions {}) {
+    if !std.f32.is_finite(side) || side <= 0.0 { return }
+    let level = share(full)
+    let base_width = std.f32.max(side / 10.0, 2.0)
     let middle = ui.canvas.Pt.new(side / 2.0, side / 2.0)
-    let radius = (side - width) / 2.0
     let (top, around) = (-std.f32.PI / 2.0, std.f32.PI * 2.0)
+    if !shape.wave {
+        let width = if shape.stroke_width is .Some(w) && std.f32.is_finite(w) && w > 0.0 { std.num.clamp(w, 0.5, side) } else { base_width }
+        let radius = (side - width) / 2.0
+        c.arc(middle, radius, top, top + around, stroke(width, track))
+        if level > 0.0 { c.arc(middle, radius, top, top + around * level, stroke(width, ink)) }
+        return
+    }
+    // Keep every crest and half stroke width a pixel inside the box so antialiasing never clips.
+    let width = std.num.clamp(finite_or(shape.stroke_width, base_width), 1.0, std.f32.max(side * 0.5, 1.0))
+    let outer = std.f32.max((side - width) * 0.5 - 1.0, 0.0)
+    let amp = std.num.clamp(finite_or(shape.wave_amp, WAVE_DEFAULT_AMP), 0.0, outer * 0.5)
+    let radius = outer - amp
     c.arc(middle, radius, top, top + around, stroke(width, track))
-    if full > 0.0 { c.arc(middle, radius, top, top + around * full, stroke(width, ink)) }
+    if level <= 0.0 { return }
+    let cycles = std.num.clamp(std.f32.max(5.0, std.f32.round(around * radius / WAVE_WAVELENGTH)).to_u64(), 5, MAX_WAVE_SEGMENTS / 8)
+    let full_segs = std.num.min(cycles * WAVE_SEGMENTS_PER_CYCLE, MAX_WAVE_SEGMENTS)
+    let segs = std.num.clamp(std.f32.round(full_segs.to_f32() * level).to_u64(), 1, MAX_WAVE_SEGMENTS)
+    let step = around * level / segs.to_f32()
+    let line = stroke(width, ink)
+    let prev = wave_point(middle, top, radius, amp, cycles, 0.0)
+    for i in 1..segs + 1 {
+        let next = wave_point(middle, top, radius, amp, cycles, step * i.to_f32())
+        c.line(prev, next, line)
+        prev = next
+    }
 }
 
 /// A line from the first sample to the last, over the whole width.
@@ -34,16 +76,21 @@ priv fn spot(size: ui.Size, samples: Vec<f32>, i: u64) -> ui.canvas.Pt {
     ui.canvas.Pt.new(1.0 + step * i.to_f32(), size.h - 1.0 - share(samples[i]) * (size.h - 2.0))
 }
 
-/// A bar for each sample, side by side, each on a track of the full height.
-fn paint_bars(mut c: ui.canvas.Ctx, size: ui.Size, samples: Vec<f32>, ink: ui.Color, track: ui.Color) {
+/// A bar for each sample, side by side, each on a track of the full height. With `centered`, each bar
+/// mirrors around `size.h / 2.0` instead of rising from the bottom.
+fn paint_bars(mut c: ui.canvas.Ctx, size: ui.Size, samples: Vec<f32>, ink: ui.Color, track: ui.Color, centered: bool = false) {
     let step = size.w / samples.len().to_f32()
     let width = std.f32.max(step * 0.7, 1.0)
+    let half = size.h / 2.0
     for i in 0..samples.len() {
         let x = step * (i.to_f32() + 0.5)
         let (low, high) = (ui.canvas.Pt.new(x, size.h), ui.canvas.Pt.new(x, 0.0))
         c.line(low, high, ui.canvas.StrokeStyle { width, ink: track })
         let full = share(samples[i])
-        if full > 0.0 { c.line(low, ui.canvas.Pt.new(x, size.h * (1.0 - full)), ui.canvas.StrokeStyle { width, ink }) }
+        if full > 0.0 {
+            let (y0, y1) = if centered { (half - half * full, half + half * full) } else { (size.h, size.h * (1.0 - full)) }
+            c.line(ui.canvas.Pt.new(x, y0), ui.canvas.Pt.new(x, y1), ui.canvas.StrokeStyle { width, ink })
+        }
     }
 }
 

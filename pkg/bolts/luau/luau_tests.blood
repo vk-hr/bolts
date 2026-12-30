@@ -453,6 +453,8 @@ bolts.run(function(state: bolts.State): { bolts.Surface }
 						children = { bolts.overlay({ children = { bolts.text(title_text, { pad = { top = 2, right = 12, bottom = 2, left = 4 }, style = { fg = "#cdd6f4" } }) } }) },
 					}),
 					bolts.text(cpu_text .. " " .. mem_text .. " " .. disk_text),
+					bolts.ring(0.45, { size = 28, tone = "accent", wave = true, wave_amp = 0.9, stroke_width = 2 }),
+					bolts.bars({ 0.2, 0.6, 1.0 }, { width = 64, height = 24, tone = "accent", centered = true }),
 					bolts.spacer(),
 					bolts.button("Count: " .. tostring(clicks), {
 						on_click = function(_arg: string): bolts.ActionResult
@@ -670,5 +672,104 @@ end)
             pad_insets: .Some(bolts.Insets { left: .Some(1.0) })
             margin_insets: .Some(bolts.Insets { top: .Some(5.0), bottom: .Some(7.0) })
         })
+    }
+}
+
+priv fn draw_items(items: Vec<bolts.boundary.Item>) -> Vec<bolts.boundary.Item> {
+    let out: Vec<bolts.boundary.Item> = []
+    for item in items {
+        if item.kind is .Ring { .. } | .Bars { .. } { out.push(item.clone()) }
+        out.append_move(draw_items(item.items))
+    }
+    out
+}
+
+test "Luau wavy ring and centered bars decode through schema and lower into drawing items" {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+        rt.eval("wave.luau", """
+--!strict
+local b = require("bolts")
+
+b.run(function(_state: b.State): { b.Surface }
+	return {
+		b.surface({
+			id = "wave-bar",
+			place = "bar",
+			height = 48,
+			body = b.row({ children = {
+				b.ring(0.0, { size = 28, wave = true, stroke_width = 2, tone = "accent" }),
+				b.ring(0.45, { size = 28, wave = true, wave_amp = 1.4, stroke_width = 2 }),
+				b.ring(1.0, { size = 28, wave = true }),
+				b.ring(0.5, { size = 28 }),
+				b.bars({ 0.25, 0.5, 1.0 }, { width = 64, height = 24, centered = true }),
+				b.bars({ 0.25, 0.5, 1.0 }, { width = 64, height = 24 }),
+			} }),
+		}),
+		b.surface({
+			id = "wave-panel",
+			place = "panel",
+			width = 200,
+			body = b.col({ children = {
+				b.ring(0.6, { size = 30, wave = true, wave_amp = 1.1, stroke_width = 2.5 }),
+				b.bars({ 0.5, 1.0 }, { width = 80, height = 20, centered = true }),
+			} }),
+		}),
+	}
+end)
+""")?
+
+        let state = sample_state()
+        let surfaces = rt.eval_surfaces(state)?
+        assert surfaces.len() == 2
+        let bc = surfaces[0].body.children
+        assert bc[0].wave && bc[0].wave_amp == .None && bc[0].stroke_width == .Some(2.0) && !bc[0].centered
+        assert bc[1].wave && bc[1].wave_amp == .Some(1.4) && bc[1].stroke_width == .Some(2.0)
+        assert bc[2].wave && bc[2].wave_amp == .None && bc[2].stroke_width == .None
+        assert !bc[3].wave && bc[3].wave_amp == .None && bc[3].stroke_width == .None
+        assert bc[4].centered && !bc[5].centered
+        let pc = surfaces[1].body.children
+        assert pc[0].wave && pc[0].wave_amp == .Some(1.1) && pc[0].stroke_width == .Some(2.5)
+        assert pc[1].centered
+
+        let shell = bolts.Shell.new<u32>(state, [])
+        rt.render(state, mut shell)?
+        let drawn = shell.into_surfaces()
+        let bar_items = draw_items(drawn[0].items)
+        assert bar_items.len() == 6
+        assert bar_items[0].label.shape == bolts.ShapeOptions { wave: true, stroke_width: .Some(2.0) }
+        assert bar_items[1].label.shape == bolts.ShapeOptions { wave: true, wave_amp: .Some(1.4), stroke_width: .Some(2.0) }
+        assert bar_items[2].label.shape == bolts.ShapeOptions { wave: true }
+        assert bar_items[3].label.shape == bolts.ShapeOptions {}
+        assert bar_items[4].label.shape == bolts.ShapeOptions { centered: true }
+        assert bar_items[5].label.shape == bolts.ShapeOptions {}
+
+        let panel_items = draw_items(drawn[1].items)
+        assert panel_items.len() == 2
+        assert panel_items[0].label.shape == bolts.ShapeOptions { wave: true, wave_amp: .Some(1.1), stroke_width: .Some(2.5) }
+        assert panel_items[1].label.shape == bolts.ShapeOptions { centered: true }
+    }
+}
+
+test "Luau ring and bars reject wrong option types with a schema error" {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+        rt.eval("bad-wave.luau", """
+local b = require("bolts")
+b.run(function(_state)
+	return {
+		b.surface({
+			id = "bad",
+			place = "bar",
+			body = { kind = "bars", points = { 0.5 }, centered = "yes" },
+		}),
+	}
+end)
+""")?
+        let res = try rt.eval_surfaces(sample_state())
+        assert res.is_err()
+        if res is .Err(e) { assert e.kind == .Schema }
     }
 }
