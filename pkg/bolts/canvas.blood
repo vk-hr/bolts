@@ -814,13 +814,13 @@ priv fn lay_item(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
             let side = side_of(size)
             let (ink, track) = (drawing_color(label.tone, l.theme), color(l.theme.colors[2]))
             let own = container(item, mut v)
-            v.canvas_static_styled(item.key, ui.Size { w: side, h: side }, own) { mut c => paint_ring(mut c, side, item.samples[0], ink, track) }
+            v.canvas_static_styled(item.key, ui.Size { w: side, h: side }, own) { mut c => paint_ring(mut c, side, item.samples[0], ink, track, label.shape) }
         }
         .Bars { width, height } => {
             let size = ui.Size { w: side_of(width), h: side_of(height) }
             let (ink, track) = (drawing_color(label.tone, l.theme), color(l.theme.colors[2]))
             let own = container(item, mut v)
-            v.canvas_static_styled(item.key, size, own) { mut c => paint_bars(mut c, size, item.samples, ink, track) }
+            v.canvas_static_styled(item.key, size, own) { mut c => paint_bars(mut c, size, item.samples, ink, track, label.shape.centered) }
         }
         .Sparkline { width, height } => {
             let size = ui.Size { w: side_of(width), h: side_of(height) }

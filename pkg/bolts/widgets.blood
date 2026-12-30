@@ -27,6 +27,24 @@ pub struct Label {
     pub style: Style = Style {}
     /// Shows up beside it when the pointer rests on it.
     pub tooltip: str = ""
+    /// Wave and centering settings for ring and bars items; ignored by other widgets.
+    pub shape: ShapeOptions = ShapeOptions {}
+}
+
+/// Optional shape settings for [[Panel.ring]] (`wave`, `wave_amp`, `stroke_width`) and [[Panel.bars]] (`centered`).
+@derive(Eq, Show, Copy)
+pub struct ShapeOptions {
+    pub wave: bool = false
+    pub wave_amp: Option<f32> = .None
+    pub stroke_width: Option<f32> = .None
+    pub centered: bool = false
+}
+
+/// Without what isn't finite, which never equals itself.
+fn ShapeOptions.cleaned(s: ShapeOptions) -> ShapeOptions {
+    let amp: Option<f32> = if s.wave_amp is .Some(a) && std.f32.is_finite(a) { s.wave_amp } else { .None }
+    let width: Option<f32> = if s.stroke_width is .Some(w) && std.f32.is_finite(w) && w > 0.0 { s.stroke_width } else { .None }
+    ShapeOptions { wave: s.wave, wave_amp: amp, stroke_width: width, centered: s.centered }
 }
 
 /// What a text or a button can show: a string or a [[Label]].
@@ -146,13 +164,17 @@ pub fn Bar.on<Msg>(mut b: Bar<Msg>, id: str, move on: On<Msg>, body: |mut Bar<Ms
 }
 
 /// Like [[Panel.ring]].
-pub fn Bar.ring<Msg>(mut b: Bar<Msg>, share: f32, size: u32, tone: Tone) { b.sheet.ring(share, size, tone) }
+pub fn Bar.ring<Msg>(mut b: Bar<Msg>, share: f32, size: u32, tone: Tone, wave: bool = false, wave_amp: Option<f32> = .None, stroke_width: Option<f32> = .None) {
+    b.sheet.ring(share, size, tone, ShapeOptions { wave, wave_amp, stroke_width })
+}
 
 /// Like [[Panel.sparkline]].
 pub fn Bar.sparkline<Msg>(mut b: Bar<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone) { b.sheet.samples(samples, .Sparkline { width, height }, tone) }
 
 /// Like [[Panel.bars]].
-pub fn Bar.bars<Msg>(mut b: Bar<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone) { b.sheet.samples(samples, .Bars { width, height }, tone) }
+pub fn Bar.bars<Msg>(mut b: Bar<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone, centered: bool = false) {
+    b.sheet.samples(samples, .Bars { width, height }, tone, ShapeOptions { centered })
+}
 
 /// Buttons of the tray in a bar. More would push everything else out of it.
 priv const MAX_TRAY: u64 = 8
@@ -359,8 +381,11 @@ pub fn Panel.on<Msg>(mut p: Panel<Msg>, id: str, move on: On<Msg>, body: |mut Pa
     p.sheet.join_on(key, .Column, click, move reacts, move inner.sheet)
 }
 
-/// A ring that is full when `share` is 1, `size` logical pixels wide and high.
-pub fn Panel.ring<Msg>(mut p: Panel<Msg>, share: f32, size: u32, tone: Tone) { p.sheet.ring(share, size, tone) }
+/// A ring that is full when `share` is 1, `size` logical pixels wide and high. With `wave`, the filled arc
+/// ripples radially by `wave_amp` logical pixels around its mean radius at `stroke_width` thickness, over a smooth track.
+pub fn Panel.ring<Msg>(mut p: Panel<Msg>, share: f32, size: u32, tone: Tone, wave: bool = false, wave_amp: Option<f32> = .None, stroke_width: Option<f32> = .None) {
+    p.sheet.ring(share, size, tone, ShapeOptions { wave, wave_amp, stroke_width })
+}
 
 /// A bar as wide as the panel that is full when `share` is 1.
 pub fn Panel.progress<Msg>(mut p: Panel<Msg>, share: f32, tone: Tone) {
@@ -370,8 +395,11 @@ pub fn Panel.progress<Msg>(mut p: Panel<Msg>, share: f32, tone: Tone) {
 /// A line through `samples`, which are from 0 to 1. Of more than 64 it shows the last ones.
 pub fn Panel.sparkline<Msg>(mut p: Panel<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone) { p.sheet.samples(samples, .Sparkline { width, height }, tone) }
 
-/// A bar for each of `samples`, side by side. They are as for [[Panel.sparkline]].
-pub fn Panel.bars<Msg>(mut p: Panel<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone) { p.sheet.samples(samples, .Bars { width, height }, tone) }
+/// A bar for each of `samples`, side by side. They are as for [[Panel.sparkline]]. With `centered`, each bar
+/// grows symmetrically up and down from the vertical midpoint instead of from the bottom.
+pub fn Panel.bars<Msg>(mut p: Panel<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone, centered: bool = false) {
+    p.sheet.samples(samples, .Bars { width, height }, tone, ShapeOptions { centered })
+}
 
 /// A live preview image box (`width` × `height` logical pixels). Shows `picture` when loaded
 /// (`picture.id != 0`), or a themed placeholder box when `picture.id == 0`.
@@ -740,6 +768,7 @@ priv fn Sheet.join_item<Msg>(mut s: Sheet<Msg>, move item: bolts.boundary.Item, 
 priv fn Sheet.push<Msg>(mut s: Sheet<Msg>, move item: bolts.boundary.Item) {
     s.known.widgets += 1
     if item.style is .Some(style) { item.style = .Some(style.cleaned()) }
+    item.label.shape = item.label.shape.cleaned()
     if s.known.widgets <= MAX_WIDGETS && s.depth <= MAX_DEPTH { s.items.push(move item) } else { s.known.left_out = true }
 }
 
@@ -762,13 +791,13 @@ priv fn Sheet.reaction<Msg>(mut s: Sheet<Msg>, move r: Reaction<Msg>) -> Option<
     }
 }
 
-priv fn Sheet.ring<Msg>(mut s: Sheet<Msg>, share: f32, size: u32, tone: Tone) { s.samples([share], .Ring { size }, tone) }
+priv fn Sheet.ring<Msg>(mut s: Sheet<Msg>, share: f32, size: u32, tone: Tone, shape: ShapeOptions) { s.samples([share], .Ring { size }, tone, shape) }
 
-priv fn Sheet.samples<Msg>(mut s: Sheet<Msg>, samples: Vec<f32>, kind: bolts.boundary.Kind, tone: Tone) {
+priv fn Sheet.samples<Msg>(mut s: Sheet<Msg>, samples: Vec<f32>, kind: bolts.boundary.Kind, tone: Tone, shape: ShapeOptions = ShapeOptions {}) {
     let key = s.next_key()
     // Without what isn't a number, because that is never equal to what was there before.
     let last = [bolts.boundary.share(x) for x in samples[samples.len().saturating_sub(bolts.boundary.MAX_SAMPLES)..]]
-    s.push(bolts.boundary.Item { key, label: Label { tone }, kind, target: .None, samples: last })
+    s.push(bolts.boundary.Item { key, label: Label { tone, shape }, kind, target: .None, samples: last })
 }
 
 /// Adds what a click does, and returns its number.

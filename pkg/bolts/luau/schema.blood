@@ -164,6 +164,10 @@ pub struct LuauNode {
     pub ink: Option<str> = .None
     pub cmds: Vec<LuauPathCmd> = []
     pub action: Option<LuauAction> = .None
+    pub wave: bool = false
+    pub wave_amp: Option<f32> = .None
+    pub stroke_width: Option<f32> = .None
+    pub centered: bool = false
 }
 
 /// Compositor-driven bar path and input mask interpolation.
