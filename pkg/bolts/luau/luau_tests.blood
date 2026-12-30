@@ -19,7 +19,7 @@ priv fn sample_state() -> bolts.State {
     }
 }
 
-priv extern service TestHostSyms {
+extern service TestHostSyms {
     @c_symbol("bolts_luau_test_reply") priv fn reply_ptr() -> std.ffi.Ptr<u8>
     @c_symbol("bolts_luau_test_frame") priv fn frame_ptr() -> std.ffi.Ptr<u8>
     @c_symbol("bolts_luau_test_measure") priv fn measure_ptr() -> std.ffi.Ptr<u8>
@@ -35,9 +35,14 @@ pub fn test_reply(ctx: u64, bytes: [u8]) {
 
 @export("bolts_luau_test_frame")
 pub fn test_frame(
-    _ctx: u64, _quads: [ui.engine.QuadInst], _tris: [ui.engine.TriInst], _runs: [ui.engine.TextRun], _text: [u8]
-    _strokes: [ui.engine.StrokeInst], _icons: [ui.engine.IconRun], _images: [ui.engine.ImageInst], _clips: [ui.engine.ClipRect]
-) {}
+    ctx: u64, _quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], _runs: [ui.engine.TextRun], _text: [u8]
+    _strokes: [ui.engine.StrokeInst], _icons: [ui.engine.IconRun], _images: [ui.engine.ImageInst], clips: [ui.engine.ClipRect]
+) {
+    std.hot.with_box_mut<ui.engine.FrameBuffers, ()>(ctx) { mut frame =>
+        frame.tris = tris.to_vec()
+        frame.clips = clips.to_vec()
+    }
+}
 
 @export("bolts_luau_test_measure")
 pub fn test_measure(_fonts: u64, text: [u8], size: f32, _face: u64, _family: [u8]) -> f32 {
@@ -72,7 +77,7 @@ pub fn ui_font_metrics(_host: u64, size: f32, _face: u64, mut out: [f32]) -> u64
 @export("bolts_luau_test_use_font")
 pub fn test_use_font(_fonts: u64, _face: u32, _name: [u8], _weight: u32) -> u32 { 1 }
 
-priv fn render_via_boundary(mut rt: LuauRuntime, state: bolts.State) -> bolts.boundary.Reply needs { Native, TestHostSyms, bolts.boundary.Calls, ui.WindowHost } fails { Error, std.json.Bad } {
+priv fn render_via_boundary(mut rt: LuauRuntime, state: bolts.State, frame: Option<u64> = .None) -> bolts.boundary.Reply needs { Native, TestHostSyms, bolts.boundary.Calls, ui.WindowHost } fails { Error, std.json.Bad } {
     let reply_box = std.hot.box_new<str>("")
     let err_box = std.hot.box_new<Option<Error>>(.None)
     let state_json = std.json.encode(state)
@@ -96,12 +101,23 @@ priv fn render_via_boundary(mut rt: LuauRuntime, state: bolts.State) -> bolts.bo
             e => std.hot.with_box_mut<Option<Error>, ()>(err_box, |mut slot| { slot = .Some(e.clone()) })
         }
     }
-    bolts.boundary.close<bolts.boundary.Nothing, u32>(handle)
+    defer bolts.boundary.close<bolts.boundary.Nothing, u32>(handle)
 
     let maybe_err = std.hot.box_take<Option<Error>>(err_box)
     let reply_str = std.hot.box_take<str>(reply_box)
     if maybe_err is .Some(e) { fail e }
-    std.json.decode<bolts.boundary.Reply>(reply_str)?
+    let reply = std.json.decode<bolts.boundary.Reply>(reply_str)?
+    if frame is .Some(ctx) { bolts.boundary.draw<bolts.boundary.Nothing, u32>(handle, ctx, reply.surfaces[0].id) }
+    reply
+}
+
+fn first_frame(src: str) -> ui.engine.FrameBuffers needs { Native, TestHostSyms, bolts.boundary.Calls, ui.WindowHost } fails { Error, std.json.Bad } {
+    let rt = LuauRuntime.new("")?
+    defer rt.close()
+    rt.eval("paths.luau", src)?
+    let frame = std.hot.box_new(ui.engine.FrameBuffers.empty())
+    let _ = render_via_boundary(mut rt, sample_state(), .Some(frame))?
+    std.hot.box_take<ui.engine.FrameBuffers>(frame)
 }
 
 test "Convex-style bar and Island-style bar render into bolts.Shell<u32>" {

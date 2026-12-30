@@ -39,3 +39,25 @@ test "a clipped path has a smooth transparent opening at normal and fractional s
         }
     }
 }
+
+test "a wave uses its rounded clip slot and preserves half opacity" {
+    provide { Native, TestEnv, std.sys.Host } {
+        let path = bolts.Path {}
+        path.move_to(0.0, 0.0)
+        path.line_to(32.0, 0.0)
+        path.cubic_to(40.0, 12.0, 24.0, 24.0, 32.0, 36.0)
+        path.line_to(0.0, 36.0)
+        let f = ui.engine.FrameBuffers.empty()
+        f.clips.push(ui.engine.clip_rect(ui.Rect.new(0.0, 0.0, 64.0, 36.0)))
+        f.clips.push(ui.engine.clip_rect_uniform(ui.Rect.new(4.0, 4.0, 56.0, 28.0), 8.0))
+        bolts.boundary.fill_path(path, ui.Color.srgb(255, 255, 255, 0.5), 1, mut f)
+        let r = open(Size { width: 64, height: 36 }, Scale {}, true)?
+        defer r.close()
+        r.draw(f, [])?
+        let img = picture(mut r)?
+        assert img.pixels[(4 * 64 + 4) * 4 + 3] == 0
+        let inside = img.pixels[(16 * 64 + 12) * 4 + 3]
+        assert inside >= 127 && inside <= 128
+        assert img.pixels[(16 * 64 + 48) * 4 + 3] == 0
+    }
+}

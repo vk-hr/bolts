@@ -12,3 +12,42 @@ test "Luau rejects invalid surface anchors and unsupported transition roles" {
     }])
     assert motion is .Err(e) && e.message.contains("surfaces[0].transition")
 }
+
+test "transitioning bar paths keep their root and nested clip coordinates" {
+    provide { std.Unsafe } {
+    provide { Native, TestHostSyms, bolts.boundary.Calls, ui.WindowHost } {
+        let frame = first_frame("""
+bolts.run(function()
+    local function fill(id)
+        return bolts.path("#ffffff", {
+            {op="move", x=0, y=0}, {op="line", x=24, y=0},
+            {op="cubic", ax=30, ay=5, bx=18, by=15, x=24, y=20}, {op="line", x=0, y=20},
+        }, {id=id})
+    end
+    return {bolts.surface({
+        id="bar", place="bar", height=80, transition={duration_ms=200},
+        body=bolts.row({children={
+            fill("root"),
+            bolts.stack({style={width=40, height=28, clip=true}, children={fill("first")}}),
+            bolts.stack({style={width=80, height=28, radius=8, clip=true, opacity=0.5}, children={fill("pill")}}),
+        }}),
+    })}
+end)
+""")?
+        assert !frame.tris.is_empty()
+        let root = frame.tris[0]
+        let count = frame.tris.len() / 3
+        let pill = frame.tris[2 * count]
+        let clip = std.simd.u32x4.to_array(pill.meta)[0]
+        assert clip > 0 && clip != ui.engine.NO_CLIP
+        assert std.simd.f32x4.to_array(frame.clips[clip.to_u64()].rect) == [56.0, 26.0, 80.0, 28.0]
+        assert std.simd.f32x4.to_array(frame.clips[clip.to_u64()].radii)[0] == 8.0
+        let a = std.simd.f32x2.to_array(root.a)
+        let b = std.simd.f32x2.to_array(pill.a)
+        assert b[0] == a[0] + 56.0 && b[1] == a[1] + 26.0
+        assert frame.tris.any { t =>
+            std.simd.u32x4.to_array(t.meta)[0] == clip && std.simd.f16x4.to_array(t.ink_a)[3].to_f32() == 0.5
+        }
+    }
+    }
+}
