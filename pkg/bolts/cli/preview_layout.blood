@@ -1,0 +1,148 @@
+/// A single-output layer-shell placement policy. Keep signed coordinates until clipping.
+namespace bolts.cli
+
+@derive(Copy, Eq, Show)
+struct Bounds { x: i64 = 0, y: i64 = 0, w: i64, h: i64 }
+
+/// Reserve bar space before placing panels, independently of the order they paint in.
+fn preview_layout(surfaces: Vec<bolts.windows.Surface>, size: bolts.gfx.Size) -> Vec<Bounds> {
+    let available = Bounds { w: size.width.to_i64(), h: size.height.to_i64() }
+    let areas = [available for _ in 0..surfaces.len()]
+    for reserve in [true, false] {
+        for i in 0..surfaces.len() {
+            let s = surfaces[i]
+            if s.input_only || (s.place is .Bar { .. } && s.effective_exclusive_zone() > 0) != reserve { continue }
+            areas[i] = place_surface(s, size, mut available)
+        }
+    }
+    areas
+}
+
+fn place_surface(s: bolts.windows.Surface, size: bolts.gfx.Size, mut available: Bounds) -> Bounds {
+    let whole = Bounds { w: size.width.to_i64(), h: size.height.to_i64() }
+    let zone = s.effective_exclusive_zone().to_i64()
+    let a = if zone < 0 { whole } else { available }
+    let m = s.effective_margins()
+    let left = a.x + m.left.to_i64()
+    let top = a.y + m.top.to_i64()
+    let right = a.x + a.w - m.right.to_i64()
+    let bottom = a.y + a.h - m.bottom.to_i64()
+    match s.place {
+        .Background => Bounds { x: left, y: top, w: right - left, h: bottom - top }
+        .Bar { edge, size: depth, .. } => {
+            let d = depth.to_i64()
+            if zone > 0 {
+                match edge {
+                    .Top => { let n = zone + m.top.to_i64(); available.y += n; available.h -= n }
+                    .Bottom => available.h -= zone + m.bottom.to_i64()
+                    .Left => { let n = zone + m.left.to_i64(); available.x += n; available.w -= n }
+                    .Right => available.w -= zone + m.right.to_i64()
+                }
+            }
+            match edge {
+                .Top | .Bottom => Bounds { x: left, y: if edge is .Top { top } else { bottom - d }, w: right - left, h: d }
+                .Left | .Right => Bounds { x: if edge is .Left { left } else { right - d }, y: top, w: d, h: bottom - top }
+            }
+        }
+        .Corner { corner, width, height, .. } => Bounds {
+            x: if corner is .TopLeft || corner is .BottomLeft { left } else { right - width.to_i64() }
+            y: if corner is .TopLeft || corner is .TopRight { top } else { bottom - height.to_i64() }
+            w: width.to_i64(), h: height.to_i64()
+        }
+        .Attached { edge, width, height } => {
+            let w = width.to_i64()
+            let h = height.to_i64()
+            Bounds {
+                x: match edge { .Left => left, .Right => right - w, _ => (left + right - w) / 2 }
+                y: match edge { .Top => top, .Bottom => bottom - h, _ => (top + bottom - h) / 2 }
+                w, h
+            }
+        }
+        .Overlay { width, height } | .Window { width, height, .. } | .Popup { width, height, .. } => Bounds {
+            x: (left + right - width.to_i64()) / 2, y: (top + bottom - height.to_i64()) / 2
+            w: width.to_i64(), h: height.to_i64()
+        }
+    }
+}
+
+priv fn scaled(v: i64, scale: bolts.gfx.Scale) -> i64 {
+    (v * scale.in_120ths.to_i64() + if v < 0 { -60 } else { 60 }) / 120
+}
+
+/// The renderer returns premultiplied BGRA. Keep the destination in straight RGBA for PNG.
+fn composite(mut img: image.Image, buf: [u8], real: bolts.gfx.Size, area: Bounds, scale: bolts.gfx.Scale, opacity: f32) {
+    let dx = scaled(area.x, scale)
+    let dy = scaled(area.y, scale)
+    let weight = (std.f32.clamp(opacity, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    for y in 0..real.height {
+        let row = dy + y.to_i64()
+        if row < 0 || row >= img.h.to_i64() { continue }
+        for x in 0..real.width {
+            let col = dx + x.to_i64()
+            if col < 0 || col >= img.w.to_i64() { continue }
+            let src = (y * real.width + x).to_u64() * 4
+            let dst = (row.to_u64() * img.w.to_u64() + col.to_u64()) * 4
+            let alpha = buf[src + 3].to_u32() * weight
+            if alpha == 0 { continue }
+            let back = (img.pixels[dst + 3].to_u32() * (65025 - alpha) + 127) / 255
+            let total = alpha + back
+            for i in 0..3 {
+                let value = buf[src + 2 - i].to_u32() * weight * 255 + img.pixels[dst + i].to_u32() * back
+                img.pixels[dst + i] = std.num.min(255, (value + total / 2) / total).to_u8()
+            }
+            img.pixels[dst + 3] = ((total + 127) / 255).to_u8()
+        }
+    }
+}
+
+priv fn mark(mut buf: [u8], real: bolts.gfx.Size, x: i64, y: i64, color: [u8; 3]) {
+    let at = (y.to_u64() * real.width.to_u64() + x.to_u64()) * 4
+    for i in 0..3 { buf[at + i] = color[i] }
+    buf[at + 3] = 255
+}
+
+priv fn outline(mut buf: [u8], real: bolts.gfx.Size, b: Bounds, color: [u8; 3]) {
+    let x0 = std.num.max(b.x, 0)
+    let y0 = std.num.max(b.y, 0)
+    let x1 = std.num.min(b.x + b.w, real.width.to_i64())
+    let y1 = std.num.min(b.y + b.h, real.height.to_i64())
+    if x1 <= x0 || y1 <= y0 { return }
+    for x in x0..x1 {
+        mark(mut buf, real, x, y0, color)
+        mark(mut buf, real, x, y1 - 1, color)
+    }
+    for y in y0..y1 {
+        mark(mut buf, real, x0, y, color)
+        mark(mut buf, real, x1 - 1, y, color)
+    }
+}
+
+priv fn layout_rect(rect: [f32; 4], scale: bolts.gfx.Scale) -> Bounds {
+    let f = scale.in_120ths.to_f32() / 120.0
+    Bounds { x: (rect[0] * f).to_i64(), y: (rect[1] * f).to_i64(), w: (rect[2] * f).to_i64(), h: (rect[3] * f).to_i64() }
+}
+
+fn inspect_surface(mut buf: [u8], real: bolts.gfx.Size, scale: bolts.gfx.Scale, frame: bolts.library.Frame, mask: bolts.windows.InputMask) {
+    let cyan: [u8; 3] = [255, 210, 0]
+    let green: [u8; 3] = [80, 255, 30]
+    for q in frame.buffers.quads { outline(mut buf, real, layout_rect(q.rect.to_array(), scale), cyan) }
+    for r in frame.buffers.runs { outline(mut buf, real, layout_rect(r.rect.to_array(), scale), cyan) }
+    let full = Bounds { w: real.width.to_i64(), h: real.height.to_i64() }
+    match mask {
+        .Full => outline(mut buf, real, full, green)
+        .Empty => outline(mut buf, real, full, [50, 50, 255])
+        .Regions(regions) => {
+            let count: u64 = 0
+            for r in regions {
+                if r.width == 0 || r.height == 0 { continue }
+                if count >= bolts.windows.MAX_REGION_RECTS { break }
+                let b = Bounds {
+                    x: scaled(r.x.to_i64(), scale), y: scaled(r.y.to_i64(), scale)
+                    w: scaled(r.width.to_i64(), scale), h: scaled(r.height.to_i64(), scale)
+                }
+                outline(mut buf, real, b, green)
+                count += 1
+            }
+        }
+    }
+}
