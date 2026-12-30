@@ -187,6 +187,12 @@ pub fn abi() -> u64 {
             prompt: .Some(bolts.BtPrompt { address: "", name: "", kind: .Confirm, code: .Some("") })
         }
         brightness: .Some(bolts.Brightness { percent: 0, max: 100, device: "" })
+        system: bolts.System {
+            cpu: .Some(bolts.CpuUsage { percent: 0 })
+            memory: .Some(bolts.MemoryUsage { percent: 0, used_bytes: 0, total_bytes: 0, available_bytes: 0 })
+            disk: .Some(bolts.DiskUsage { percent: 0, used_bytes: 0, total_bytes: 0, available_bytes: 0 })
+            cpu_temp_c: .Some(0)
+        }
         apps: [bolts.App { id: "", name: "", keywords: [""] }]
         clipboard: [bolts.ClipboardEntry { id: 0, text: "" }]
         osd: .Some(bolts.Osd { kind: .Volume, label: "", percent: 0 })

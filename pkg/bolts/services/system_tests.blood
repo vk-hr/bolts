@@ -105,6 +105,7 @@ test "sample_with enforces bounded cadence and skips callbacks before next wake_
     let sys = System.new(2_000_000_000)
     let calls: u64 = 0
     let tick: u64 = 0
+    let temp_calls: u64 = 0
 
     let changed0 = sys.sample_with(
         10_000_000_000
@@ -112,35 +113,85 @@ test "sample_with enforces bounded cadence and skips callbacks before next wake_
             calls += 1
             if path == PROC_STAT_PATH { .Some(STAT_T0) } else if path == PROC_MEMINFO_PATH { .Some(MEMINFO_SAMPLE) } else { .None }
         }
-        |_path| { tick += 1; .Some(DISK_SAMPLE) }
+        |_path| { tick += 1; .Some(DISK_SAMPLE) },
+        || { temp_calls += 1; .Some("52499\n") }
     )
     assert changed0
-    assert calls == 2 && tick == 1
+    assert calls == 2 && tick == 1 && temp_calls == 1
     assert sys.wake_at() == .Some(12_000_000_000)
 
     // Before the 2s interval elapses, sample_with must do no I/O at all.
     let changed_early = sys.sample_with(
         11_999_999_999
         |_path| { calls += 1; .Some(STAT_T1) }
-        |_path| { tick += 1; .Some(DISK_SAMPLE) }
+        |_path| { tick += 1; .Some(DISK_SAMPLE) },
+        || { temp_calls += 1; .Some("60000\n") }
     )
     assert !changed_early
-    assert calls == 2 && tick == 1
+    assert calls == 2 && tick == 1 && temp_calls == 1
 
-    // At 12s, the second sample runs and computes CPU delta.
     let changed1 = sys.sample_with(
         12_000_000_000
         |path| {
             calls += 1
             if path == PROC_STAT_PATH { .Some(STAT_T1) } else if path == PROC_MEMINFO_PATH { .Some(MEMINFO_SAMPLE) } else { .None }
         }
-        |_path| { tick += 1; .Some(DISK_SAMPLE) }
+        |_path| { tick += 1; .Some(DISK_SAMPLE) },
+        || { temp_calls += 1; .Some("52500\n") }
     )
     assert changed1
-    assert calls == 4 && tick == 2
+    assert calls == 4 && tick == 2 && temp_calls == 2
     assert sys.wake_at() == .Some(14_000_000_000)
 
     let state = empty_state()
     sys.fill(mut state)
     assert state.system.cpu == .Some(bolts.CpuUsage { percent: 50 })
+    assert state.system.cpu_temp_c == .Some(53)
+}
+
+test "parse_temp_millidegrees rounds valid readings and rejects negative or out-of-range values" {
+    assert parse_temp_millidegrees("48000\n") == .Some(48)
+    assert parse_temp_millidegrees(" 52499 \n") == .Some(52)
+    assert parse_temp_millidegrees("52500\n") == .Some(53)
+    assert parse_temp_millidegrees("1000") == .Some(1)
+    assert parse_temp_millidegrees("150000") == .Some(150)
+
+    assert parse_temp_millidegrees("") is .None
+    assert parse_temp_millidegrees("   \n") is .None
+    assert parse_temp_millidegrees("abc\n") is .None
+    assert parse_temp_millidegrees("0\n") is .None
+    assert parse_temp_millidegrees("500\n") is .None
+    assert parse_temp_millidegrees("-5000\n") is .None
+    assert parse_temp_millidegrees("-273000\n") is .None
+    assert parse_temp_millidegrees("150001\n") is .None
+    assert parse_temp_millidegrees("99999999999999999999999\n") is .None
+
+    let sys = System.new()
+    let state = empty_state()
+    assert sys.update(.None, .None, .None, .Some("61500\n"))
+    sys.fill(mut state)
+    assert state.system.cpu_temp_c == .Some(62)
+    assert !sys.update(.None, .None, .None, .Some("62400\n"))
+    assert sys.update(.None, .None, .None, .Some("-1000\n"))
+    sys.fill(mut state)
+    assert state.system.cpu_temp_c is .None
+}
+
+test "System JSON encodes and decodes cpu_temp_c" {
+    let populated = bolts.System {
+        cpu: .Some(bolts.CpuUsage { percent: 42 })
+        cpu_temp_c: .Some(57)
+    }
+    let encoded = std.json.encode(populated)
+    let decoded = std.json.decode<bolts.System>(encoded)?
+    assert decoded == populated
+
+    let empty = bolts.System {}
+    let empty_decoded = std.json.decode<bolts.System>(std.json.encode(empty))?
+    assert empty_decoded == empty
+    assert empty_decoded.cpu_temp_c is .None
+
+    let legacy_decoded = std.json.decode<bolts.System>("{}")?
+    assert legacy_decoded == bolts.System {}
+    assert legacy_decoded.cpu_temp_c is .None
 }

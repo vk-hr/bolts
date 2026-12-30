@@ -8,6 +8,8 @@ pub const ROOT_DISK_PATH: str = "/"
 pub const MAX_PROC_BYTES: u64 = 65_536
 pub const SYSTEM_POLL_INTERVAL: u64 = 2_000_000_000
 pub const MIN_SYSTEM_POLL_INTERVAL: u64 = 250_000_000
+pub const MIN_TEMP_MILLIDEGREES: i64 = 1_000
+pub const MAX_TEMP_MILLIDEGREES: i64 = 150_000
 
 /// Aggregate CPU tick totals parsed from the `cpu` line of `/proc/stat`.
 @derive(Eq, Show, Copy)
@@ -54,13 +56,14 @@ pub fn System.due(s: System, now: u64) -> bool {
     !s.has_sampled || now >= s.next_sample_at
 }
 
-/// Samples `/proc/stat`, `/proc/meminfo`, and `/` if due at `now`, using caller-supplied callbacks.
-/// Returns whether [[System.fill]] gives something else now.
+/// Samples `/proc/stat`, `/proc/meminfo`, `/`, and CPU temperature if due at `now`, using
+/// caller-supplied callbacks. Returns whether [[System.fill]] gives something else now.
 pub fn System.sample_with(
     mut s: System
     now: u64
     read_file: (str) -> Option<str> from { read_file }
     stat_disk: (str) -> Option<DiskRaw> from { stat_disk }
+    read_temp: () -> Option<str> from { read_temp }
 ) -> bool {
     if !s.due(now) { return false }
     s.has_sampled = true
@@ -68,7 +71,8 @@ pub fn System.sample_with(
     let stat_text = read_file(PROC_STAT_PATH)
     let meminfo_text = read_file(PROC_MEMINFO_PATH)
     let disk_raw = stat_disk(ROOT_DISK_PATH)
-    s.update(stat_text, meminfo_text, disk_raw)
+    let temp_text = read_temp()
+    s.update(stat_text, meminfo_text, disk_raw, temp_text)
 }
 
 /// Applies raw fixture or host readings directly. Returns whether [[System.fill]] gives something
@@ -78,6 +82,7 @@ pub fn System.update(
     stat_text: Option<str>
     meminfo_text: Option<str>
     disk_raw: Option<DiskRaw>
+    temp_text: Option<str> = .None
 ) -> bool {
     let next_cpu: Option<bolts.CpuUsage> = match stat_text {
         .None => {
@@ -116,7 +121,11 @@ pub fn System.update(
         .Some(raw) => disk_usage(raw)
         .None => .None
     }
-    let next = bolts.System { cpu: next_cpu, memory: next_memory, disk: next_disk }
+    let next_temp: Option<u32> = match temp_text {
+        .Some(text) => parse_temp_millidegrees(text)
+        .None => .None
+    }
+    let next = bolts.System { cpu: next_cpu, memory: next_memory, disk: next_disk, cpu_temp_c: next_temp }
     if next == s.shown { return false }
     s.shown = next
     true
@@ -214,6 +223,20 @@ pub fn disk_usage(raw: DiskRaw) -> Option<bolts.DiskUsage> {
         total_bytes: saturating_mul(raw.blocks, raw.block_size)
         available_bytes: saturating_mul(avail_blocks, raw.block_size)
     })
+}
+
+/// Parses a Linux sysfs temperature reading in millidegrees Celsius into rounded degrees Celsius.
+/// Returns `None` for empty, malformed, negative, zero, or out-of-range readings.
+pub fn parse_temp_millidegrees(text: str) -> Option<u32> {
+    if text.len() > MAX_PROC_BYTES { return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed.len() > MAX_SYSFS_BYTES { return .None }
+    let raw = std.num.parse_i64(trimmed) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if raw < MIN_TEMP_MILLIDEGREES || raw > MAX_TEMP_MILLIDEGREES { return .None }
+    .Some(((raw + 500) / 1000).to_u32())
 }
 
 // --- Internal helpers ---
