@@ -18,6 +18,15 @@ export type Theme = {
 	icons: string?,
 }
 
+export type PreviewTarget = { Output: { name: string }?, Toplevel: { id: string }? }
+
+export type Preview = {
+	target: PreviewTarget,
+	picture: Picture,
+	width: number,
+	height: number,
+}
+
 export type Output = {
 	name: string,
 	width: number,
@@ -39,15 +48,145 @@ export type Window = {
 	app: string,
 }
 
-export type Clock = {
-	unix: number,
-	offset: number,
+export type Toplevel = {
+	id: string,
+	title: string,
+	app: string,
+	focused: boolean,
+	maximized: boolean,
+	minimized: boolean,
+	fullscreen: boolean,
+	output: string?,
+	workspace: number?,
+	floating: boolean,
+	pinned: boolean,
+	xwayland: boolean,
+	pid: number?,
+	x: number?,
+	y: number?,
+	width: number?,
+	height: number?,
 }
+
+export type ChargeThreshold = {
+	enabled: boolean,
+	start: number?,
+	["end"]: number?,
+}
+
+export type PowerDevice = {
+	id: string,
+	name: string,
+	kind: string,
+	percent: number,
+	charge: Charge,
+	charge_threshold: ChargeThreshold?,
+}
+
+export type PowerProfile = "PowerSaver" | "Balanced" | "Performance"
+
+export type PowerProfiles = {
+	active: PowerProfile,
+	available: { PowerProfile },
+	degraded: string?,
+}
+
+export type Picture = {
+	id: number,
+}
+
+export type Charge = "Charging" | "Discharging" | "Full" | "Waiting"
 
 export type Battery = {
 	percent: number,
-	charge: string,
+	charge: Charge,
 	minutes: number?,
+}
+
+export type Playback = "Playing" | "Paused" | "Stopped"
+
+export type LoopStatus = "Off" | "Track" | "Playlist"
+
+export type Player = {
+	id: string,
+	name: string,
+	playback: Playback,
+	title: string,
+	artist: string,
+	album: string,
+	cover: Picture,
+	can_play: boolean,
+	can_next: boolean,
+	can_previous: boolean,
+	position: number,
+	length: number?,
+	can_seek: boolean,
+	volume: number?,
+	shuffle: boolean?,
+	loop_status: LoopStatus?,
+	can_raise: boolean,
+	can_quit: boolean,
+}
+
+export type Urgency = "Low" | "Normal" | "Critical"
+
+export type Notification = {
+	id: number,
+	app: string,
+	title: string,
+	body: string,
+	icon: Picture,
+	urgency: Urgency,
+	choices: { Choice },
+	clickable: boolean,
+	unix: number,
+	toast: boolean,
+	can_reply: boolean,
+	reply_placeholder: string,
+	resident: boolean,
+	transient: boolean,
+	timeout_ms: number?,
+}
+
+export type Choice = {
+	key: string,
+	label: string,
+}
+
+export type TrayItem = {
+	id: string,
+	title: string,
+	icon: Picture,
+	urgent: boolean,
+	only_menu: boolean,
+	has_menu: boolean,
+	menu: { MenuItem },
+}
+
+export type MenuItem = {
+	id: number,
+	label: string,
+	enabled: boolean,
+	separator: boolean,
+	checked: boolean?,
+	icon: Picture,
+	children: { MenuItem },
+}
+
+export type Audio = {
+	sink: AudioNode?,
+	source: AudioNode?,
+	sinks: { AudioNode },
+	sources: { AudioNode },
+	streams: { AudioStream },
+	links: { AudioLink },
+	devices: { AudioDevice },
+}
+
+export type AudioLink = {
+	id: number,
+	output_node: number,
+	input_node: number,
 }
 
 export type AudioNode = {
@@ -58,19 +197,144 @@ export type AudioNode = {
 	muted: boolean,
 	default: boolean,
 	peak: number,
+	channel_volumes: { number },
+	balance: number,
+	device_id: number?,
 }
 
-export type Audio = {
-	sink: AudioNode?,
-	source: AudioNode?,
-	sinks: { AudioNode },
-	sources: { AudioNode },
+export type AudioDevice = {
+	id: number,
+	name: string,
+	description: string,
+	profiles: { AudioProfile },
+	ports: { AudioPort },
+}
+
+export type AudioProfile = {
+	index: number,
+	name: string,
+	description: string,
+	available: boolean,
+	active: boolean,
+}
+
+export type AudioDirection = "Output" | "Input"
+
+export type AudioPort = {
+	index: number,
+	card_device: number,
+	direction: AudioDirection,
+	name: string,
+	description: string,
+	available: boolean,
+	active: boolean,
+}
+
+export type AudioStream = {
+	id: number,
+	name: string,
+	app: string,
+	volume: number,
+	muted: boolean,
+	channel_volumes: { number },
+	balance: number,
+	peak: number,
+}
+
+export type NetKind = "Wifi" | "Ethernet" | "Vpn" | "Other"
+
+export type ActiveNet = {
+	id: string,
+	name: string,
+	kind: NetKind,
+	strength: number?,
+	uuid: string,
+	device: string,
+	ipv4: string?,
+	ipv6: string?,
+	gateway: string?,
+	frequency: number?,
+	speed_mbps: number?,
+	hotspot: boolean,
+	vpn_banner: string?,
+}
+
+export type WiredDevice = {
+	device: string,
+	carrier: boolean,
+	speed_mbps: number?,
+}
+
+export type SavedNet = {
+	uuid: string,
+	name: string,
+	kind: NetKind,
+}
+
+export type WifiNet = {
+	ssid: string,
+	strength: number,
+	secured: boolean,
+	connected: boolean,
+	saved: boolean,
+	frequency: number,
+}
+
+export type WifiPrompt = {
+	ssid: string,
+	error: string?,
+}
+
+export type Network = {
+	enabled: boolean,
+	wifi_enabled: boolean,
+	scanning: boolean,
+	active: { ActiveNet },
+	wifi: { WifiNet },
+	prompt: WifiPrompt?,
+	wired: { WiredDevice },
+	saved: { SavedNet },
+	error: string?,
+}
+
+export type WifiBand = "Ghz2" | "Ghz5"
+
+export type BtPromptKind = "Confirm" | "Pin" | "Passkey" | "Authorize"
+
+export type BtPrompt = {
+	address: string,
+	name: string,
+	kind: BtPromptKind,
+}
+
+export type BtDevice = {
+	address: string,
+	name: string,
+	icon: Picture,
+	connected: boolean,
+	paired: boolean,
+	trusted: boolean,
+	battery: number?,
+}
+
+export type Bluetooth = {
+	available: boolean,
+	powered: boolean,
+	discovering: boolean,
+	devices: { BtDevice },
+	prompt: BtPrompt?,
 }
 
 export type Brightness = {
 	percent: number,
 	max: number,
 	device: string,
+}
+
+export type System = {
+	cpu: CpuUsage?,
+	memory: MemoryUsage?,
+	disk: DiskUsage?,
 }
 
 export type CpuUsage = {
@@ -91,10 +355,40 @@ export type DiskUsage = {
 	available_bytes: number,
 }
 
-export type System = {
-	cpu: CpuUsage?,
-	memory: MemoryUsage?,
-	disk: DiskUsage?,
+export type App = {
+	id: string,
+	name: string,
+	comment: string,
+	icon: Picture,
+	keywords: { string },
+	terminal: boolean,
+}
+
+export type ClipboardEntry = {
+	id: number,
+	text: string,
+}
+
+export type OsdKind = "Volume" | "Mic" | "Brightness"
+
+export type Osd = {
+	kind: OsdKind,
+	label: string,
+	percent: number,
+	muted: boolean,
+}
+
+export type PolkitPrompt = {
+	action_id: string,
+	message: string,
+	icon: Picture,
+	user: string,
+	error: string?,
+}
+
+export type Clock = {
+	unix: number,
+	offset: number,
 }
 
 export type State = {
@@ -102,11 +396,26 @@ export type State = {
 	workspaces: { Workspace },
 	window: Window?,
 	battery: Battery?,
+	power_devices: { PowerDevice },
+	power_profiles: PowerProfiles?,
+	toplevels: { Toplevel },
+	players: { Player },
+	-- Newest first. Filter by toast for visible popups.
+	notifications: { Notification },
+	tray: { TrayItem },
 	audio: Audio,
+	network: Network,
+	bluetooth: Bluetooth,
 	brightness: Brightness?,
 	system: System,
-	dnd: boolean,
+	apps: { App },
+	clipboard: { ClipboardEntry },
+	osd: Osd?,
+	polkit: PolkitPrompt?,
 	idle_inhibited: boolean,
+	previews: { Preview },
+	keyboard_layout: string?,
+	dnd: boolean,
 	clock: Clock,
 	theme: Theme,
 }
@@ -148,22 +457,125 @@ export type Style = {
 	animate_ms: number?,
 }
 
+export type ActionKind =
+	| "focus_workspace"
+	| "spawn"
+	| "play_pause"
+	| "next_track"
+	| "previous_track"
+	| "seek"
+	| "set_position"
+	| "set_player_volume"
+	| "set_shuffle"
+	| "set_loop_status"
+	| "raise_player"
+	| "quit_player"
+	| "close_notification"
+	| "open_notification"
+	| "choose_notification"
+	| "reply_notification"
+	| "set_dnd"
+	| "toggle_dnd"
+	| "activate_tray"
+	| "open_menu"
+	| "close_menu"
+	| "choose_menu"
+	| "set_volume"
+	| "step_volume"
+	| "toggle_mute"
+	| "set_default_sink"
+	| "set_default_source"
+	| "set_stream_volume"
+	| "toggle_stream_mute"
+	| "set_channel_volumes"
+	| "set_balance"
+	| "set_audio_profile"
+	| "set_audio_port"
+	| "set_wifi_enabled"
+	| "scan_wifi"
+	| "connect_wifi"
+	| "disconnect_net"
+	| "connect_saved"
+	| "forget_saved"
+	| "start_hotspot"
+	| "stop_hotspot"
+	| "cancel_wifi_prompt"
+	| "set_bluetooth_powered"
+	| "scan_bluetooth"
+	| "connect_bluetooth"
+	| "disconnect_bluetooth"
+	| "pair_bluetooth"
+	| "remove_bluetooth"
+	| "respond_bluetooth"
+	| "set_brightness"
+	| "step_brightness"
+	| "launch_app"
+	| "copy_clipboard"
+	| "clear_clipboard"
+	| "toggle_overlay"
+	| "lock"
+	| "set_idle_inhibit"
+	| "toggle_idle_inhibit"
+	| "set_power_profile"
+	| "set_charge_threshold"
+	| "suspend"
+	| "hibernate"
+	| "reboot"
+	| "power_off"
+	| "focus_toplevel"
+	| "close_toplevel"
+	| "set_toplevel_minimized"
+	| "set_toplevel_maximized"
+	| "set_toplevel_fullscreen"
+	| "move_toplevel_to_workspace"
+	| "hypr_dispatch"
+	| "create_audio_link"
+	| "remove_audio_link"
+	| "emit"
+	| "launch"
+
 export type Action = {
-	kind: string,
-	id: string?,
+	kind: ActionKind,
 	num_id: number?,
-	node: number?,
-	percent: number?,
-	delta: number?,
-	enabled: boolean?,
 	command: { string }?,
-	target: string?,
-	payload: string?,
-	item: string?,
 	player: string?,
 	seconds: number?,
+	percent: number?,
+	shuffle: boolean?,
+	status: LoopStatus?,
+	key: string?,
+	text: string?,
+	enabled: boolean?,
+	item: string?,
+	menu_id: number?,
+	node: number?,
+	delta: number?,
+	percents: { number }?,
+	balance: number?,
+	device_id: number?,
+	profile_index: number?,
+	port: number?,
+	card_device: number?,
+	ssid: string?,
+	id: string?,
+	uuid: string?,
+	band: WifiBand?,
+	powered: boolean?,
+	active: boolean?,
+	address: string?,
+	accept: boolean?,
+	profile: PowerProfile?,
+	device: string?,
+	minimized: boolean?,
+	maximized: boolean?,
+	fullscreen: boolean?,
+	workspace: number?,
 	dispatcher: string?,
 	args: string?,
+	output_node: number?,
+	input_node: number?,
+	target: string?,
+	payload: string?,
 }
 
 export type ActionResult = Action | { Action } | nil
@@ -389,23 +801,50 @@ bolts.action = {
 	focus_workspace = function(id: number): Action
 		return { kind = "focus_workspace", num_id = id }
 	end,
-	step_volume = function(delta: number): Action
-		return { kind = "step_volume", delta = delta }
+	spawn = function(command: { string }): Action
+		return { kind = "spawn", command = command }
 	end,
-	set_volume = function(percent: number, node: number?): Action
-		return { kind = "set_volume", percent = percent, node = node }
+	play_pause = function(player: string): Action
+		return { kind = "play_pause", player = player }
 	end,
-	toggle_mute = function(node: number?): Action
-		return { kind = "toggle_mute", node = node }
+	next_track = function(player: string): Action
+		return { kind = "next_track", player = player }
 	end,
-	step_brightness = function(delta: number): Action
-		return { kind = "step_brightness", delta = delta }
+	previous_track = function(player: string): Action
+		return { kind = "previous_track", player = player }
 	end,
-	set_brightness = function(percent: number): Action
-		return { kind = "set_brightness", percent = percent }
+	seek = function(player: string, seconds: number): Action
+		return { kind = "seek", player = player, seconds = seconds }
 	end,
-	toggle_overlay = function(id: string): Action
-		return { kind = "toggle_overlay", id = id }
+	set_position = function(player: string, seconds: number): Action
+		return { kind = "set_position", player = player, seconds = seconds }
+	end,
+	set_player_volume = function(player: string, percent: number): Action
+		return { kind = "set_player_volume", player = player, percent = percent }
+	end,
+	set_shuffle = function(player: string, shuffle: boolean): Action
+		return { kind = "set_shuffle", player = player, shuffle = shuffle }
+	end,
+	set_loop_status = function(player: string, status: LoopStatus): Action
+		return { kind = "set_loop_status", player = player, status = status }
+	end,
+	raise_player = function(player: string): Action
+		return { kind = "raise_player", player = player }
+	end,
+	quit_player = function(player: string): Action
+		return { kind = "quit_player", player = player }
+	end,
+	close_notification = function(id: number): Action
+		return { kind = "close_notification", num_id = id }
+	end,
+	open_notification = function(id: number): Action
+		return { kind = "open_notification", num_id = id }
+	end,
+	choose_notification = function(id: number, key: string): Action
+		return { kind = "choose_notification", num_id = id, key = key }
+	end,
+	reply_notification = function(id: number, text: string): Action
+		return { kind = "reply_notification", num_id = id, text = text }
 	end,
 	set_dnd = function(enabled: boolean): Action
 		return { kind = "set_dnd", enabled = enabled }
@@ -413,23 +852,176 @@ bolts.action = {
 	toggle_dnd = function(): Action
 		return { kind = "toggle_dnd" }
 	end,
-	lock = function(): Action
-		return { kind = "lock" }
+	activate_tray = function(item: string): Action
+		return { kind = "activate_tray", item = item }
 	end,
-	launch = function(id: string): Action
-		return { kind = "launch", id = id }
+	open_menu = function(item: string): Action
+		return { kind = "open_menu", item = item }
 	end,
-	spawn = function(command: { string }): Action
-		return { kind = "spawn", command = command }
+	close_menu = function(item: string): Action
+		return { kind = "close_menu", item = item }
+	end,
+	choose_menu = function(item: string, id: number): Action
+		return { kind = "choose_menu", item = item, menu_id = id }
+	end,
+	set_volume = function(percent: number, node: number?): Action
+		return { kind = "set_volume", percent = percent, node = node }
+	end,
+	step_volume = function(delta: number): Action
+		return { kind = "step_volume", delta = delta }
+	end,
+	toggle_mute = function(node: number?): Action
+		return { kind = "toggle_mute", node = node }
+	end,
+	set_default_sink = function(node: number): Action
+		return { kind = "set_default_sink", node = node }
+	end,
+	set_default_source = function(node: number): Action
+		return { kind = "set_default_source", node = node }
+	end,
+	set_stream_volume = function(id: number, percent: number): Action
+		return { kind = "set_stream_volume", num_id = id, percent = percent }
+	end,
+	toggle_stream_mute = function(id: number): Action
+		return { kind = "toggle_stream_mute", num_id = id }
+	end,
+	set_channel_volumes = function(node: number, percents: { number }): Action
+		return { kind = "set_channel_volumes", node = node, percents = percents }
+	end,
+	set_balance = function(node: number, balance: number): Action
+		return { kind = "set_balance", node = node, balance = balance }
+	end,
+	set_audio_profile = function(device: number, profile: number): Action
+		return { kind = "set_audio_profile", device_id = device, profile_index = profile }
+	end,
+	set_audio_port = function(device: number, port: number, card_device: number): Action
+		return { kind = "set_audio_port", device_id = device, port = port, card_device = card_device }
+	end,
+	set_wifi_enabled = function(enabled: boolean): Action
+		return { kind = "set_wifi_enabled", enabled = enabled }
+	end,
+	scan_wifi = function(): Action
+		return { kind = "scan_wifi" }
+	end,
+	connect_wifi = function(ssid: string): Action
+		return { kind = "connect_wifi", ssid = ssid }
+	end,
+	disconnect_net = function(id: string): Action
+		return { kind = "disconnect_net", id = id }
+	end,
+	connect_saved = function(uuid: string): Action
+		return { kind = "connect_saved", uuid = uuid }
+	end,
+	forget_saved = function(uuid: string): Action
+		return { kind = "forget_saved", uuid = uuid }
+	end,
+	start_hotspot = function(ssid: string, band: WifiBand?): Action
+		return { kind = "start_hotspot", ssid = ssid, band = band }
+	end,
+	stop_hotspot = function(): Action
+		return { kind = "stop_hotspot" }
+	end,
+	cancel_wifi_prompt = function(): Action
+		return { kind = "cancel_wifi_prompt" }
+	end,
+	set_bluetooth_powered = function(powered: boolean): Action
+		return { kind = "set_bluetooth_powered", powered = powered }
+	end,
+	scan_bluetooth = function(active: boolean): Action
+		return { kind = "scan_bluetooth", active = active }
+	end,
+	connect_bluetooth = function(address: string): Action
+		return { kind = "connect_bluetooth", address = address }
+	end,
+	disconnect_bluetooth = function(address: string): Action
+		return { kind = "disconnect_bluetooth", address = address }
+	end,
+	pair_bluetooth = function(address: string): Action
+		return { kind = "pair_bluetooth", address = address }
+	end,
+	remove_bluetooth = function(address: string): Action
+		return { kind = "remove_bluetooth", address = address }
+	end,
+	respond_bluetooth = function(accept: boolean): Action
+		return { kind = "respond_bluetooth", accept = accept }
+	end,
+	set_brightness = function(percent: number): Action
+		return { kind = "set_brightness", percent = percent }
+	end,
+	step_brightness = function(delta: number): Action
+		return { kind = "step_brightness", delta = delta }
+	end,
+	launch_app = function(id: string): Action
+		return { kind = "launch_app", id = id }
+	end,
+	copy_clipboard = function(id: number): Action
+		return { kind = "copy_clipboard", num_id = id }
 	end,
 	clear_clipboard = function(): Action
 		return { kind = "clear_clipboard" }
 	end,
-	activate_tray = function(item: string): Action
-		return { kind = "activate_tray", item = item }
+	toggle_overlay = function(id: string): Action
+		return { kind = "toggle_overlay", id = id }
+	end,
+	lock = function(): Action
+		return { kind = "lock" }
+	end,
+	set_idle_inhibit = function(active: boolean): Action
+		return { kind = "set_idle_inhibit", active = active }
+	end,
+	toggle_idle_inhibit = function(): Action
+		return { kind = "toggle_idle_inhibit" }
+	end,
+	set_power_profile = function(profile: PowerProfile): Action
+		return { kind = "set_power_profile", profile = profile }
+	end,
+	set_charge_threshold = function(device: string, enabled: boolean): Action
+		return { kind = "set_charge_threshold", device = device, enabled = enabled }
+	end,
+	suspend = function(): Action
+		return { kind = "suspend" }
+	end,
+	hibernate = function(): Action
+		return { kind = "hibernate" }
+	end,
+	reboot = function(): Action
+		return { kind = "reboot" }
+	end,
+	power_off = function(): Action
+		return { kind = "power_off" }
+	end,
+	focus_toplevel = function(id: string): Action
+		return { kind = "focus_toplevel", id = id }
+	end,
+	close_toplevel = function(id: string): Action
+		return { kind = "close_toplevel", id = id }
+	end,
+	set_toplevel_minimized = function(id: string, minimized: boolean): Action
+		return { kind = "set_toplevel_minimized", id = id, minimized = minimized }
+	end,
+	set_toplevel_maximized = function(id: string, maximized: boolean): Action
+		return { kind = "set_toplevel_maximized", id = id, maximized = maximized }
+	end,
+	set_toplevel_fullscreen = function(id: string, fullscreen: boolean): Action
+		return { kind = "set_toplevel_fullscreen", id = id, fullscreen = fullscreen }
+	end,
+	move_toplevel_to_workspace = function(id: string, workspace: number): Action
+		return { kind = "move_toplevel_to_workspace", id = id, workspace = workspace }
+	end,
+	hypr_dispatch = function(dispatcher: string, args: string?): Action
+		return { kind = "hypr_dispatch", dispatcher = dispatcher, args = args }
+	end,
+	create_audio_link = function(output_node: number, input_node: number): Action
+		return { kind = "create_audio_link", output_node = output_node, input_node = input_node }
+	end,
+	remove_audio_link = function(id: number): Action
+		return { kind = "remove_audio_link", num_id = id }
 	end,
 	emit = function(target: string, payload: string?): Action
 		return { kind = "emit", target = target, payload = payload }
+	end,
+	launch = function(id: string): Action
+		return { kind = "launch_app", id = id }
 	end,
 }
 
