@@ -599,7 +599,13 @@ priv fn convert_style(st: LuauStyle, path: str) -> bolts.Style fails { Error } {
     let font_weight: Option<bolts.Weight> = if st.font_weight is .Some(w) { .Some(parse_weight(w, "$path.font_weight")?) } else { .None }
     bolts.Style {
         pad: st.pad
+        pad_x: st.pad_x
+        pad_y: st.pad_y
+        pad_insets: st.pad_insets
         margin: st.margin
+        margin_x: st.margin_x
+        margin_y: st.margin_y
+        margin_insets: st.margin_insets
         width: st.width
         height: st.height
         gap: st.gap

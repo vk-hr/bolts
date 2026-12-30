@@ -436,9 +436,17 @@ export type Rect = {
 
 export type CornerRadii = { tl: number?, tr: number?, br: number?, bl: number? }
 
+export type Insets = { top: number?, right: number?, bottom: number?, left: number? }
+
 export type Style = {
-	pad: number?,
-	margin: number?,
+	pad: (number | Insets)?,
+	pad_x: number?,
+	pad_y: number?,
+	pad_insets: Insets?,
+	margin: (number | Insets)?,
+	margin_x: number?,
+	margin_y: number?,
+	margin_insets: Insets?,
 	width: number?,
 	height: number?,
 	gap: number?,
@@ -736,11 +744,37 @@ local function _serialize_events(ev: Events?): { [string]: any }?
 	return out
 end
 
-local function _serialize_style(st: Style?): Style?
+local function _merge_insets(base: Insets, extra: Insets?): Insets
+	if extra == nil then
+		return base
+	end
+	return {
+		top = if extra.top ~= nil then extra.top else base.top,
+		right = if extra.right ~= nil then extra.right else base.right,
+		bottom = if extra.bottom ~= nil then extra.bottom else base.bottom,
+		left = if extra.left ~= nil then extra.left else base.left,
+	}
+end
+
+local function _serialize_style(st: Style?): { [string]: any }?
 	if st == nil or _is_empty_table(st :: any) then
 		return nil
 	end
-	return st
+	local pad_is_table = type(st.pad) == "table"
+	local margin_is_table = type(st.margin) == "table"
+	if not pad_is_table and not margin_is_table then
+		return st :: any
+	end
+	local out: { [string]: any } = table.clone(st :: any)
+	if pad_is_table then
+		out.pad = nil
+		out.pad_insets = _merge_insets(st.pad :: Insets, st.pad_insets)
+	end
+	if margin_is_table then
+		out.margin = nil
+		out.margin_insets = _merge_insets(st.margin :: Insets, st.margin_insets)
+	end
+	return out
 end
 
 local function _serialize_margins(m: Margins?): Margins?
@@ -1055,8 +1089,14 @@ export type ContainerOpts = {
 	style: Style?,
 	events: Events?,
 	children: { Node }?,
-	pad: number?,
-	margin: number?,
+	pad: (number | Insets)?,
+	pad_x: number?,
+	pad_y: number?,
+	pad_insets: Insets?,
+	margin: (number | Insets)?,
+	margin_x: number?,
+	margin_y: number?,
+	margin_insets: Insets?,
 	width: number?,
 	height: number?,
 	gap: number?,
@@ -1090,8 +1130,14 @@ export type GridOpts = {
 	style: Style?,
 	events: Events?,
 	children: { Node }?,
-	pad: number?,
-	margin: number?,
+	pad: (number | Insets)?,
+	pad_x: number?,
+	pad_y: number?,
+	pad_insets: Insets?,
+	margin: (number | Insets)?,
+	margin_x: number?,
+	margin_y: number?,
+	margin_insets: Insets?,
 	width: number?,
 	height: number?,
 	gap: number?,
@@ -1125,8 +1171,14 @@ export type ScrollOpts = {
 	style: Style?,
 	events: Events?,
 	children: { Node }?,
-	pad: number?,
-	margin: number?,
+	pad: (number | Insets)?,
+	pad_x: number?,
+	pad_y: number?,
+	pad_insets: Insets?,
+	margin: (number | Insets)?,
+	margin_x: number?,
+	margin_y: number?,
+	margin_insets: Insets?,
 	width: number?,
 	height: number?,
 	gap: number?,
@@ -1157,7 +1209,13 @@ export type ScrollOpts = {
 local function _merge_style(o: any): Style?
 	local base: Style? = o.style
 	local has_flat = o.pad ~= nil
+		or o.pad_x ~= nil
+		or o.pad_y ~= nil
+		or o.pad_insets ~= nil
 		or o.margin ~= nil
+		or o.margin_x ~= nil
+		or o.margin_y ~= nil
+		or o.margin_insets ~= nil
 		or o.width ~= nil
 		or o.height ~= nil
 		or o.gap ~= nil
@@ -1179,7 +1237,13 @@ local function _merge_style(o: any): Style?
 	end
 	local s: Style = if base ~= nil then table.clone(base) else {}
 	if o.pad ~= nil then s.pad = o.pad end
+	if o.pad_x ~= nil then s.pad_x = o.pad_x end
+	if o.pad_y ~= nil then s.pad_y = o.pad_y end
+	if o.pad_insets ~= nil then s.pad_insets = o.pad_insets end
 	if o.margin ~= nil then s.margin = o.margin end
+	if o.margin_x ~= nil then s.margin_x = o.margin_x end
+	if o.margin_y ~= nil then s.margin_y = o.margin_y end
+	if o.margin_insets ~= nil then s.margin_insets = o.margin_insets end
 	if o.width ~= nil then s.width = o.width end
 	if o.height ~= nil then s.height = o.height end
 	if o.gap ~= nil then s.gap = o.gap end
@@ -1339,8 +1403,14 @@ export type TextOpts = {
 	tone: string?,
 	style: Style?,
 	events: Events?,
-	pad: number?,
-	margin: number?,
+	pad: (number | Insets)?,
+	pad_x: number?,
+	pad_y: number?,
+	pad_insets: Insets?,
+	margin: (number | Insets)?,
+	margin_x: number?,
+	margin_y: number?,
+	margin_insets: Insets?,
 	width: number?,
 	height: number?,
 	gap: number?,
@@ -1373,8 +1443,14 @@ export type ButtonOpts = {
 	style: Style?,
 	events: Events?,
 	action: Action?,
-	pad: number?,
-	margin: number?,
+	pad: (number | Insets)?,
+	pad_x: number?,
+	pad_y: number?,
+	pad_insets: Insets?,
+	margin: (number | Insets)?,
+	margin_x: number?,
+	margin_y: number?,
+	margin_insets: Insets?,
 	width: number?,
 	height: number?,
 	gap: number?,

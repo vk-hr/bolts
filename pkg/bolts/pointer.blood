@@ -6,11 +6,18 @@ struct Spot { id: ui.Id, target: Option<u32>, on: Reacts, slider: bool }
 
 /// Where `ui` has a widget that is in `inside`. In a stack and with a margin, it is in a box of its own.
 fn Item.id(item: Item, inside: ui.Id, stacked: bool) -> ui.Id {
-    if stacked || item.margin() > 0.0 { inside.child(item.box_key()).child(item.key) } else { inside.child(item.key) }
+    if stacked || has_margin(item.margin_insets()) { inside.child(item.box_key()).child(item.key) } else { inside.child(item.key) }
 }
 
 fn Item.box_key(item: Item) -> str { "around ${item.key}" }
-fn Item.margin(item: Item) -> f32 { if item.style is .Some(s) { points(s.margin) ?? 0.0 } else { 0.0 } }
+fn Item.margin_insets(item: Item) -> ui.Insets {
+    if item.style is .Some(s) {
+        resolve_insets(ui.Insets.zero(), s.margin, s.margin_x, s.margin_y, s.margin_insets)
+    } else {
+        ui.Insets.zero()
+    }
+}
+fn has_margin(m: ui.Insets) -> bool { m.top > 0.0 || m.right > 0.0 || m.bottom > 0.0 || m.left > 0.0 }
 
 /// What it reacts to, with the tooltip of its label.
 priv fn Item.reacts(item: Item) -> Option<Reacts> {

@@ -10,14 +10,29 @@ pub struct CornerRadii {
     pub bl: Option<f32> = .None
 }
 
+/// Clockwise from the top. Unspecified sides inherit the axis or uniform shorthand.
+@derive(Eq, Show, Copy, std.Json)
+pub struct Insets {
+    pub top: Option<f32> = .None
+    pub right: Option<f32> = .None
+    pub bottom: Option<f32> = .None
+    pub left: Option<f32> = .None
+}
+
 /// How something looks, for [[Panel.styled]] and [[Label.style]]. What isn't set stays as it is
 /// elsewhere. Sizes are in logical pixels.
 @derive(Eq, Show, std.Json)
 pub struct Style {
     /// Between its edge and what is in it.
     pub pad: Option<f32> = .None
+    pub pad_x: Option<f32> = .None
+    pub pad_y: Option<f32> = .None
+    pub pad_insets: Option<Insets> = .None
     /// Around it.
     pub margin: Option<f32> = .None
+    pub margin_x: Option<f32> = .None
+    pub margin_y: Option<f32> = .None
+    pub margin_insets: Option<Insets> = .None
     pub width: Option<f32> = .None
     pub height: Option<f32> = .None
     /// Between the widgets in it.
@@ -50,9 +65,17 @@ fn Style.cleaned(s: Style) -> Style {
     } else { .None }
     Style {
         radii
-        pad: number(s.pad), margin: number(s.margin), width: number(s.width), height: number(s.height), gap: number(s.gap)
+        pad: number(s.pad), pad_x: number(s.pad_x), pad_y: number(s.pad_y), pad_insets: clean_insets(s.pad_insets)
+        margin: number(s.margin), margin_x: number(s.margin_x), margin_y: number(s.margin_y), margin_insets: clean_insets(s.margin_insets)
+        width: number(s.width), height: number(s.height), gap: number(s.gap)
         radius: number(s.radius), opacity: number(s.opacity), font_size: number(s.font_size), ..s.clone()
     }
+}
+
+priv fn clean_insets(i: Option<Insets>) -> Option<Insets> {
+    if i is .Some(v) {
+        .Some(Insets { top: number(v.top), right: number(v.right), bottom: number(v.bottom), left: number(v.left) })
+    } else { .None }
 }
 
 priv fn number(x: Option<f32>) -> Option<f32> { if x is .Some(n) && std.f32.is_finite(n) { x } else { .None } }

@@ -585,10 +585,10 @@ priv fn put(items: Vec<Item>, l: Look, stacked: bool, mut v: ui.View<u32>) {
     // Entries stay in line if any of them has a check mark.
     let marks = l.way is .Sheet && items.any { i => i.label.checked is .Some(_) }
     for item in items {
-        let around = item.margin()
-        if !stacked && around == 0.0 { lay_item(item, l, marks, mut v); continue }
+        let around = item.margin_insets()
+        if !stacked && !has_margin(around) { lay_item(item, l, marks, mut v); continue }
         let (w, h): (ui.Sizing, ui.Sizing) = if stacked { (.Fill, .Fill) } else if item.takes_the_row(l.way) { (.Fill, .Hug) } else { (.Hug, .Hug) }
-        v.col(item.box_key(), ui.Box { w, h, align: .Center, justify: .Center, pad: ui.Insets.all(around) }) { mut v => lay_item(item, l, marks, mut v) }
+        v.col(item.box_key(), ui.Box { w, h, align: .Center, justify: .Center, pad: around }) { mut v => lay_item(item, l, marks, mut v) }
     }
 }
 
@@ -597,6 +597,28 @@ priv const MAX_POINTS: f32 = 16_384.0
 
 /// A size from the config. What isn't a number doesn't count.
 fn points(x: Option<f32>) -> Option<f32> { if x is .Some(pt) && std.f32.is_finite(pt) { .Some(std.f32.min(std.f32.max(pt, 0.0), MAX_POINTS)) } else { .None } }
+
+priv fn first_some(a: Option<f32>, b: Option<f32>, c: Option<f32>) -> Option<f32> {
+    if a is .Some(_) { a } else if b is .Some(_) { b } else { c }
+}
+
+fn resolve_insets(base: ui.Insets, all: Option<f32>, x: Option<f32>, y: Option<f32>, sides: Option<bolts.Insets>) -> ui.Insets {
+    let u = points(all)
+    let sx = points(x)
+    let sy = points(y)
+    let s = sides ?? bolts.Insets {}
+    let top = first_some(points(s.top), sy, u)
+    let right = first_some(points(s.right), sx, u)
+    let bottom = first_some(points(s.bottom), sy, u)
+    let left = first_some(points(s.left), sx, u)
+    if top is .None && right is .None && bottom is .None && left is .None { return base }
+    ui.Insets {
+        left: left ?? base.left
+        top: top ?? base.top
+        right: right ?? base.right
+        bottom: bottom ?? base.bottom
+    }
+}
 
 priv fn Item.width(item: Item, otherwise: ui.Sizing) -> ui.Sizing { if item.style is .Some(s) && points(s.width) is .Some(pt) { .Fixed { pt } } else { otherwise } }
 priv fn Item.height(item: Item, otherwise: ui.Sizing) -> ui.Sizing { if item.style is .Some(s) && points(s.height) is .Some(pt) { .Fixed { pt } } else { otherwise } }
@@ -633,7 +655,7 @@ priv fn container(item: Item, mut v: ui.View<u32>) -> ui.StyleId {
 
 priv fn apply_style(base: ui.Style, over: Option<bolts.Style>) -> ui.Style {
     let .Some(st) = over else { return base }
-    let pad = if points(st.pad) is .Some(pt) { ui.Insets.all(pt) } else { base.pad }
+    let pad = resolve_insets(base.pad, st.pad, st.pad_x, st.pad_y, st.pad_insets)
     let bg: Option<ui.Color> = if st.bg is .Some(c) { .Some(color(c)) } else { base.bg }
     // A background of its own stays under the pointer, unless the style has one for that too.
     let hover_bg: Option<ui.Color> = if st.hover_bg is .Some(c) { .Some(color(c)) } else if st.bg is .Some(_) { .None } else { base.hover_bg }
@@ -904,10 +926,17 @@ priv fn width_of(items: Vec<Item>, gap: f32, letters: Lettering, l: Look, host: 
                 sum
             }
         }
-        let pad = points(st.pad) ?? if item.kind is .Button | .Popup { .. } | .Workspace { .. } { INSIDE } else { 0.0 }
-        all += gap + (points(st.width) ?? inside + pad * 2.0) + item.margin() * 2.0
+        all += gap + item_outer_width(item, inside)
     }
     all
+}
+
+priv fn item_outer_width(item: Item, inside: f32) -> f32 {
+    let st = item.style ?? bolts.Style {}
+    let default_pad = if item.kind is .Button | .Popup { .. } | .Workspace { .. } { INSIDE } else { 0.0 }
+    let pad = resolve_insets(ui.Insets.xy(default_pad, 0.0), st.pad, st.pad_x, st.pad_y, st.pad_insets)
+    let around = item.margin_insets()
+    (points(st.width) ?? inside + pad.left + pad.right) + around.left + around.right
 }
 
 priv fn text_width(text: str, f: ui.Font, host: u64) -> f32 needs { ui.WindowHost } {

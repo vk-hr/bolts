@@ -39,7 +39,13 @@ pub struct LuauRect {
 @derive(Eq, Show, std.Json)
 pub struct LuauStyle {
     pub pad: Option<f32> = .None
+    pub pad_x: Option<f32> = .None
+    pub pad_y: Option<f32> = .None
+    pub pad_insets: Option<bolts.Insets> = .None
     pub margin: Option<f32> = .None
+    pub margin_x: Option<f32> = .None
+    pub margin_y: Option<f32> = .None
+    pub margin_insets: Option<bolts.Insets> = .None
     pub width: Option<f32> = .None
     pub height: Option<f32> = .None
     pub gap: Option<f32> = .None
