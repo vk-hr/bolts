@@ -335,3 +335,72 @@ test "sheet radius and border change independently and reset on the same surface
     }
     assert frames == [(0.0, 0.0), (14.0, 0.0), (14.0, 3.0), (10.0, 1.0)]
 }
+
+test "stack measures its largest layer, draws back to front and passes clicks through decoration" {
+    let s = rich_test_state()
+    let v = bolts.Shell.new<u32>(s, [])
+    let back = bolts.Style { width: .Some(96.0), height: .Some(40.0), radius: .Some(4.0), bg: .Some(s.theme.bg()) }
+    let front = bolts.Style {
+        width: .Some(64.0), height: .Some(32.0), radius: .Some(7.0), bg: .Some(s.theme.fg()), clip: true
+        radii: .Some(bolts.CornerRadii { tl: .Some(16.0), tr: .Some(0.0), bl: .Some(3.0) })
+    }
+    v.bar(s.primary(), .Top, 64) { mut b =>
+        b.stacked("layers", bolts.Style { pad: .Some(2.0) }, bolts.On {}) { mut p =>
+            p.send(bolts.Label { text: "back", style: back.clone() }, 10)
+            p.stacked("front", front, bolts.On {}) { mut f =>
+                f.send(bolts.Label { text: "front", style: bolts.Style { width: front.width, height: front.height } }, 20)
+            }
+            p.styled("decoration", bolts.Style { width: .Some(20.0), height: .Some(48.0), bg: .Some(s.theme.accent()) }) { mut _p => () }
+        }
+    }
+    let surfaces = v.into_surfaces()
+    let c = Canvas.open(surfaces[0].items, s.theme, .Along, 320, 64)
+    c.update_headless()
+    let stack = c.rect_of_key("=layers") ?? ui.Rect.zero()
+    assert stack.w == 100.0 && stack.h == 52.0
+    let top = c.place_of(1) ?? ui.Rect.zero()
+    assert top == ui.Rect.new(stack.x + 18.0, stack.y + 10.0, 64.0, 32.0)
+    let order = c.with_frame { frame =>
+        let out: Vec<f32> = []
+        for q in frame.quads {
+            let r = std.simd.f16x4.to_array(q.radii)
+            if r[0].to_f32() == 16.0 {
+                assert r[1].to_f32() == 0.0 && r[2].to_f32() == 7.0 && r[3].to_f32() == 3.0
+            }
+            out.push(r[0].to_f32())
+        }
+        out
+    }
+    assert (order.find_index({ r => r == 4.0 }) ?? 100) < (order.find_index({ r => r == 16.0 }) ?? 0)
+    for (x, y, target) in [(32.0f32, 16.0f32, 1u32), (1.0, 1.0, 0), (63.0, 1.0, 1)] {
+        let _ = c.input_headless(.Motion { x: top.x + x, y: top.y + y })
+        assert c.under_pointer() == .Some(target)
+        let _ = c.input_headless(.Press { button: .Left })
+        assert c.input_headless(.Release { button: .Left }) == [Click { target, right: false }]
+    }
+}
+
+test "fixed stack receives clicks outside its centered button and Panel.stack still hugs height" {
+    let s = rich_test_state()
+    let v = bolts.Shell.new<u32>(s, [])
+    v.panel("layers", s.primary(), .TopRight, 200) { mut p =>
+        p.stacked("card", bolts.Style { width: .Some(120.0), height: .Some(60.0) }, bolts.On { click: .Send(1) }) { mut layers =>
+            layers.stack { mut legacy =>
+                legacy.send(bolts.Label { text: "center", style: bolts.Style { width: .Some(64.0), height: .Some(24.0) } }, 2)
+                legacy.ring(0.5, 16, .Accent)
+            }
+        }
+    }
+    let surfaces = v.into_surfaces()
+    let c = Canvas.open(surfaces[0].items, s.theme, .Sheet, 200, 100)
+    c.update_headless()
+    let card = c.place_of(0) ?? ui.Rect.zero()
+    assert card.w == 120.0 && card.h == 60.0
+    assert c.place_of(1) == .Some(ui.Rect.new(card.x + 28.0, card.y + 18.0, 64.0, 24.0))
+    for (x, target) in [(60.0f32, 1u32), (4.0, 0)] {
+        let _ = c.input_headless(.Motion { x: card.x + x, y: card.y + 30.0 })
+        assert c.under_pointer() == .Some(target)
+        let _ = c.input_headless(.Press { button: .Left })
+        assert c.input_headless(.Release { button: .Left }) == [Click { target, right: false }]
+    }
+}

@@ -209,6 +209,40 @@ end)
     }
 }
 
+test "Luau stack and overlay preserve layer boundaries, style and callback targets" {
+    provide { std.Unsafe } {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+        rt.eval("stack.luau", """
+bolts.run(function(_state: State): { Surface }
+	return { bolts.surface({
+		id = "layers", place = "bar", height = 36,
+		body = bolts.stack({
+			id = "pill", style = { width = 120, radius = 8, radii = { tl = 0, br = 12 } },
+			events = { on_click = function() return bolts.action.toggle_dnd() end },
+			children = {
+				bolts.col({ children = { bolts.text("one"), bolts.text("two") } }),
+				bolts.overlay({ children = { bolts.text("badge") } }),
+			},
+		}),
+	}) }
+end)
+""")?
+        let state = sample_state()
+        let shell = bolts.Shell.new<u32>(state, [])
+        rt.render(state, mut shell)?
+        let surfaces = shell.into_surfaces()
+        let stack = surfaces[0].items[0]
+        assert stack.kind == .Stack && stack.key == "=pill" && stack.target.is_some()
+        assert stack.style is .Some(st) && st.width == .Some(120.0) && st.radius == .Some(8.0)
+            && st.radii == .Some(bolts.CornerRadii { tl: .Some(0.0), br: .Some(12.0) })
+        assert stack.items.len() == 2 && stack.items[0].kind == .Column && stack.items[0].items.len() == 2
+        assert stack.items[1].kind == .Stack && stack.items[1].on.is_none()
+    }
+    }
+}
+
 test "multi-file require works inside root_dir and rejects escapes" {
     provide { std.sys.Host, Native } {
         let dir = std.r#test.TempDir.with_prefix("bolts-luau-req-")?
@@ -408,7 +442,10 @@ bolts.run(function(state: bolts.State): { bolts.Surface }
 			body = bolts.row({
 				children = {
 					bolts.workspaces(),
-					bolts.text(title_text, { style = { fg = "#cdd6f4", pad = 4 } }),
+					bolts.stack({
+						style = { radius = 8, radii = { tl = 0, tr = 2, br = 4, bl = 6 } },
+						children = { bolts.overlay({ children = { bolts.text(title_text, { style = { fg = "#cdd6f4", pad = 4 } }) } }) },
+					}),
 					bolts.spacer(),
 					bolts.button("Count: " .. tostring(clicks), {
 						on_click = function(_arg: string): bolts.ActionResult

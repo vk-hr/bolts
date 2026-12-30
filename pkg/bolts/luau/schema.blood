@@ -45,6 +45,7 @@ pub struct LuauStyle {
     pub gap: Option<f32> = .None
     pub align: Option<str> = .None
     pub radius: Option<f32> = .None
+    pub radii: Option<bolts.CornerRadii> = .None
     pub bg: Option<str> = .None
     pub hover_bg: Option<str> = .None
     pub fg: Option<str> = .None

@@ -485,7 +485,27 @@ fn Canvas.items(c: Canvas) -> view Vec<Item> from { c } { c.look.items }
 fn Canvas.rect(c: Canvas, id: ui.Id) -> Option<ui.Rect> { c.scene.rect_of(id) }
 
 /// Whether the pointer is on the widget with this `id`.
-fn Canvas.is_on(c: Canvas, id: ui.Id) -> bool { c.scene.rect_of(id) is .Some(r) && c.x >= r.x && c.x < r.x + r.w && c.y >= r.y && c.y < r.y + r.h }
+fn Canvas.is_on(c: Canvas, id: ui.Id) -> bool {
+    let .Some(r) = c.scene.rect_of(id) else { return false }
+    if !r.contains(c.x, c.y) { return false }
+    // Match the inherited clip used by ui's left-button picker, including animated corners.
+    let .Some(ix) = c.scene.slab.v.decl.find(id) else { return false }
+    let i = ix.to_u64()
+    let clip = c.scene.slab.shown.clip[i]
+    if clip == ui.Rect.zero() { return true }
+    if !clip.contains(c.x, c.y) { return false }
+    let rs = c.scene.slab.shown.clip_radii_at(i)
+    let (left, top) = (c.x - clip.x, c.y - clip.y)
+    let (right, bottom) = (clip.w - left, clip.h - top)
+    in_corner(left, top, rs[0]) && in_corner(right, top, rs[1])
+        && in_corner(right, bottom, rs[2]) && in_corner(left, bottom, rs[3])
+}
+
+priv fn in_corner(x: f32, y: f32, radius: f32) -> bool {
+    if x >= radius || y >= radius { return true }
+    let (dx, dy) = (radius - x, radius - y)
+    dx * dx + dy * dy <= radius * radius
+}
 
 /// The target of what the pointer is over. What is in a card goes before the card.
 fn Canvas.under_pointer(c: Canvas) -> Option<u32> {
@@ -625,8 +645,15 @@ priv fn apply_style(base: ui.Style, over: Option<bolts.Style>) -> ui.Style {
     } else {
         (base.animate, base.transition)
     }
+    let radius = points(st.radius) ?? base.radius
+    let radii = if st.radii is .Some(r) {
+        Option<ui.CornerRadii>.Some(ui.CornerRadii {
+            tl: points(r.tl) ?? radius, tr: points(r.tr) ?? radius
+            br: points(r.br) ?? radius, bl: points(r.bl) ?? radius
+        })
+    } else { base.radii }
     ui.Style {
-        pad, radius: points(st.radius) ?? base.radius, bg, hover_bg, color: fg, border, border_w
+        pad, radius, radii, bg, hover_bg, color: fg, border, border_w
         opacity: if st.opacity is .Some(x) && std.f32.is_finite(x) { share(x) } else { base.opacity }
         clip_children: st.clip || base.clip_children, animate, transition, ..base
     }
@@ -712,7 +739,11 @@ priv fn lay_item(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
         }
         .Stack => {
             let (own, inside) = (container(item, mut v), l.inside(item, .Sheet))
-            v.stack(item.key, item.box(own, 0.0, .Fill)) { mut v => put(item.items, inside, true, mut v) }
+            let w: ui.Sizing = if sheet { .Fill } else { .Hug }
+            v.stack(item.key, item.box(own, 0.0, w)) { mut v =>
+                if item.target is .Some(t) { v.on_click(t) }
+                put(item.items, inside, true, mut v)
+            }
         }
         .Scroll { max_height } => {
             let (own, inside) = (container(item, mut v), l.inside(item, .Sheet))

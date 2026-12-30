@@ -1,6 +1,15 @@
 /// How widgets look, and what they react to.
 namespace bolts
 
+/// Clockwise from the top left. Unspecified corners inherit [[Style.radius]].
+@derive(Eq, Show, Copy, std.Json)
+pub struct CornerRadii {
+    pub tl: Option<f32> = .None
+    pub tr: Option<f32> = .None
+    pub br: Option<f32> = .None
+    pub bl: Option<f32> = .None
+}
+
 /// How something looks, for [[Panel.styled]] and [[Label.style]]. What isn't set stays as it is
 /// elsewhere. Sizes are in logical pixels.
 @derive(Eq, Show, std.Json)
@@ -16,6 +25,7 @@ pub struct Style {
     /// Where a text, or what is in a container, is if there is more room.
     pub align: Option<Align> = .None
     pub radius: Option<f32> = .None
+    pub radii: Option<CornerRadii> = .None
     pub bg: Option<bolts.settings.Color> = .None
     /// The background while the pointer is on it, if a click on it does something.
     pub hover_bg: Option<bolts.settings.Color> = .None
@@ -35,7 +45,11 @@ pub struct Style {
 
 /// Without what isn't a number, which would never be equal to the style from before.
 fn Style.cleaned(s: Style) -> Style {
+    let radii: Option<CornerRadii> = if s.radii is .Some(r) {
+        .Some(CornerRadii { tl: number(r.tl), tr: number(r.tr), br: number(r.br), bl: number(r.bl) })
+    } else { .None }
     Style {
+        radii
         pad: number(s.pad), margin: number(s.margin), width: number(s.width), height: number(s.height), gap: number(s.gap)
         radius: number(s.radius), opacity: number(s.opacity), font_size: number(s.font_size), ..s.clone()
     }

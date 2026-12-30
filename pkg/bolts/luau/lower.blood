@@ -25,7 +25,7 @@ priv fn validate_surface(s: LuauSurface, path: str) fails { Error } {
 
 priv fn validate_node(n: LuauNode, path: str) fails { Error } {
     match n.kind {
-        "box" | "row" | "col" | "grid" | "scroll" | "spacer" | "text" | "button"
+        "box" | "row" | "col" | "stack" | "grid" | "scroll" | "spacer" | "text" | "button"
         | "separator" | "progress" | "ring" | "sparkline" | "bars" | "slider"
         | "field" | "workspaces" | "title" | "clock" | "tray" | "path" => ()
         other => fail Error { kind: .Schema, message: "$path.kind: unknown node kind '$other'" }
@@ -176,6 +176,12 @@ priv fn node_label(n: LuauNode, text: str) -> bolts.Label {
 
 priv fn lower_bar_node(mut b: bolts.Bar<u32>, n: LuauNode, state: bolts.State, out: bolts.Output, fallback_id: str) {
     let nid = n.id ?? fallback_id
+    if n.kind == "stack" {
+        b.stacked(nid, convert_style_unchecked(n.style ?? LuauStyle {}), build_on(n.events ?? LuauEvents {}, false)) { mut layers =>
+            lower_layers(mut layers, n, state, out, nid)
+        }
+        return
+    }
     let has_ev = n.events is .Some(ev) && has_any_event(ev, n.kind == "button")
     if has_ev {
         let ev = n.events ?? LuauEvents {}
@@ -265,8 +271,26 @@ priv fn lower_bar_node_plain(mut b: bolts.Bar<u32>, n: LuauNode, state: bolts.St
     }
 }
 
+priv fn lower_layers(mut layers: bolts.Panel<u32>, n: LuauNode, state: bolts.State, out: bolts.Output, nid: str) {
+    for i in 0..n.children.len() {
+        let child = n.children[i]
+        // Preserve an unstyled column as a single layer instead of flattening its children.
+        if (child.kind == "box" || child.kind == "col") && child.style is .None {
+            lower_panel_node(mut layers, LuauNode { style: .Some(LuauStyle {}), ..child.clone() }, state, out, "$nid.$i")
+        } else {
+            lower_panel_node(mut layers, child, state, out, "$nid.$i")
+        }
+    }
+}
+
 priv fn lower_panel_node(mut p: bolts.Panel<u32>, n: LuauNode, state: bolts.State, out: bolts.Output, fallback_id: str) {
     let nid = n.id ?? fallback_id
+    if n.kind == "stack" {
+        p.stacked(nid, convert_style_unchecked(n.style ?? LuauStyle {}), build_on(n.events ?? LuauEvents {}, false)) { mut layers =>
+            lower_layers(mut layers, n, state, out, nid)
+        }
+        return
+    }
     let has_ev = n.events is .Some(ev) && has_any_event(ev, n.kind == "button")
     if has_ev {
         let ev = n.events ?? LuauEvents {}
@@ -519,6 +543,7 @@ priv fn convert_style(st: LuauStyle, path: str) -> bolts.Style fails { Error } {
         gap: st.gap
         align
         radius: st.radius
+        radii: st.radii
         bg
         hover_bg
         fg

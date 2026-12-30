@@ -321,6 +321,27 @@ pub fn Panel.grid<Msg>(mut p: Panel<Msg>, columns: Vec<Track>, body: |mut Panel<
 /// Widgets on top of each other, the last one in front. Each is in the middle.
 pub fn Panel.stack<Msg>(mut p: Panel<Msg>, body: |mut Panel<Msg>| -> ()) { p.part(.Stack, body) }
 
+/// A named, styled stack. Its children are centered, with the last in front.
+pub fn Panel.stacked<Msg>(mut p: Panel<Msg>, id: str, style: Style, move on: On<Msg>, body: |mut Panel<Msg>| -> ()) {
+    p.sheet.stacked(id, style, move on, body)
+}
+
+/// Like [[Panel.stacked]], sized to its largest child unless given a width.
+pub fn Bar.stacked<Msg>(mut b: Bar<Msg>, id: str, style: Style, move on: On<Msg>, body: |mut Panel<Msg>| -> ()) {
+    b.sheet.stacked(id, style, move on, body)
+}
+
+priv fn Sheet.stacked<Msg>(mut s: Sheet<Msg>, id: str, style: Style, move on: On<Msg>, body: |mut Panel<Msg>| -> ()) {
+    let key = s.named_key(id)
+    let (target, reacts) = s.reacts(move on)
+    let inner = Panel<Msg> { sheet: s.part(key) }
+    body(mut inner)
+    s.join_item(bolts.boundary.Item {
+        key, label: Label {}, kind: .Stack, target, style: .Some(style.clone())
+        on: if (reacts == bolts.boundary.Reacts {}) { .None } else { .Some(move reacts) }
+    }, move inner.sheet)
+}
+
 priv fn Panel.part<Msg>(mut p: Panel<Msg>, kind: bolts.boundary.Kind, body: |mut Panel<Msg>| -> ()) {
     let key = p.sheet.next_key()
     let inner = Panel<Msg> { sheet: p.sheet.part(key) }
