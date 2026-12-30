@@ -7,6 +7,7 @@ test "a closed meter does nothing" {
         let m = Meter { ctx: 0 }
         assert m.wakeup_fd() == -1 && m.is_lost()
         assert !m.watch(42, .Output) && !m.unwatch(42) && m.read().is_empty()
+        assert !m.watch_spectrum(42, .Output) && !m.unwatch_spectrum() && m.read_spectrum().is_empty()
         m.close()
         m.close()
     }
@@ -91,11 +92,152 @@ test "a private daemon: at most 8 streams, and its end" {
         let readings = m.read()
         assert readings.len() == MAX_STREAMS && readings.all({ r => r.peak == 0.0 })
         assert m.unwatch(9003) && !m.unwatch(9003) && m.watch(9099, .Output)
+        assert m.read_spectrum().is_empty()
+        assert m.watch_spectrum(9100, .Output)
+        assert m.watch_spectrum(9100, .Output)
+        let spec = m.read_spectrum()
+        assert spec.len() == SPECTRUM_BANDS && spec.all({ v => v == 0.0 })
+        assert m.watch_spectrum(9101, .Output)
+        assert m.unwatch_spectrum() && !m.unwatch_spectrum() && m.read_spectrum().is_empty()
         assert !m.is_lost()
 
         child.abort()
         assert becomes_lost(m)
         assert m.unwatch(9000)
         m.close()
+    }
+}
+
+priv const TEST_FFT_SIZE: u64 = 1024
+priv const TEST_SAMPLE_RATE: u32 = 48000
+priv const TAU: f32 = 6.283185307179586
+
+priv fn sine_frame(freq_hz: f32, amp: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(TEST_FFT_SIZE)
+    for i in 0..TEST_FFT_SIZE {
+        let t = i.to_f32() / TEST_SAMPLE_RATE.to_f32()
+        out.push(amp * std.f32.sin(TAU * freq_hz * t))
+    }
+    out
+}
+
+priv fn white_noise_frame(amp: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(TEST_FFT_SIZE)
+    let state: u32 = 0x1234_5678
+    for _ in 0..TEST_FFT_SIZE {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 17)
+        state = state ^ (state << 5)
+        let unit = ((state >> 8) & 0x00FF_FFFF).to_f32() / 16777215.0
+        out.push((unit * 2.0 - 1.0) * amp)
+    }
+    out
+}
+
+priv fn argmax(xs: [f32]) -> u64 {
+    let best: u64 = 0
+    for i in 1..xs.len() {
+        if xs[i] > xs[best] { best = i }
+    }
+    best
+}
+
+priv fn run_fft(samples: [f32]) -> Vec<f32> needs { Native } {
+    let bands: Vec<f32> = [0.0 for _ in 0..SPECTRUM_BANDS]
+    Native.bolts_pwmeter_spectrum_fft(samples, samples.len().to_i32(), TEST_SAMPLE_RATE, mut bands, SPECTRUM_BANDS.to_i32())
+    bands
+}
+
+test "spectrum fft resolves 440 Hz, 2 kHz, white noise, silence, clamping, and NaN" {
+    provide { Native } {
+        let b47 = run_fft(sine_frame(47.0, 0.8))
+        let b94 = run_fft(sine_frame(94.0, 0.8))
+        assert argmax(b47) == 0 && b47[0] > b47[1]
+        assert argmax(b94) == 1 && b94[1] > b94[0]
+
+        let b440 = run_fft(sine_frame(440.0, 0.8))
+        let peak440 = argmax(b440)
+        assert peak440 == 6 && b440[peak440] > 0.7 && b440[0] < 0.1 && b440[15] < 0.1
+
+        let b2k = run_fft(sine_frame(2000.0, 0.8))
+        let peak2k = argmax(b2k)
+        assert peak2k == 10 && b2k[peak2k] > 0.7 && peak2k > peak440 && b2k[0] < 0.1
+
+        let noise = run_fft(white_noise_frame(0.5))
+        let nonzero: u64 = 0
+        for v in noise {
+            assert !std.f32.is_nan(v) && v >= 0.0 && v <= 1.0
+            if v > 0.1 { nonzero += 1 }
+        }
+        assert nonzero >= 12
+
+        let silence: Vec<f32> = [0.0 for _ in 0..TEST_FFT_SIZE]
+        let bsil = run_fft(silence)
+        assert bsil.len() == SPECTRUM_BANDS && bsil.all({ v => v == 0.0 })
+
+        let overdriven = run_fft(sine_frame(440.0, 10.0))
+        assert overdriven.all({ v => !std.f32.is_nan(v) && v >= 0.0 && v <= 1.0 })
+        assert overdriven[6] == 1.0
+
+        let bad = sine_frame(440.0, 0.5)
+        let zero_f: f32 = 0.0
+        bad[0] = zero_f / zero_f
+        bad[17] = 1.0 / zero_f
+        bad[33] = -1.0 / zero_f
+        let bbad = run_fft(bad)
+        assert bbad.all({ v => !std.f32.is_nan(v) && v >= 0.0 && v <= 1.0 })
+        assert bbad[6] > 0.5
+    }
+}
+
+test "spectrum decays smoothly and pauses with zero wakeups after 1200 ms of silence" {
+    provide { Native } {
+        let eng = Native.bolts_pwmeter_spectrum_new(TEST_SAMPLE_RATE)
+        assert eng != 0
+        defer Native.bolts_pwmeter_spectrum_free(eng)
+
+        let tone = sine_frame(440.0, 0.8)
+        let silence: Vec<f32> = [0.0 for _ in 0..TEST_FFT_SIZE]
+        let bands: Vec<f32> = [0.0 for _ in 0..SPECTRUM_BANDS]
+
+        let now: i64 = 1_000_000_000
+        let step_ns: i64 = 25_000_000
+        let woke = Native.bolts_pwmeter_spectrum_feed(eng, tone, TEST_FFT_SIZE.to_i32(), now, mut bands, SPECTRUM_BANDS.to_i32())
+        assert woke == 1 && bands[6] > 0.5 && Native.bolts_pwmeter_spectrum_is_paused(eng) == 0
+
+        let peak_after_tone = bands[6]
+        now += step_ns
+        let _ = Native.bolts_pwmeter_spectrum_feed(eng, silence, TEST_FFT_SIZE.to_i32(), now, mut bands, SPECTRUM_BANDS.to_i32())
+        assert bands[6] < peak_after_tone && bands[6] > 0.0
+        assert Native.bolts_pwmeter_spectrum_is_paused(eng) == 0
+
+        for _ in 0..43 {
+            now += step_ns
+            let _ = Native.bolts_pwmeter_spectrum_feed(eng, silence, TEST_FFT_SIZE.to_i32(), now, mut bands, SPECTRUM_BANDS.to_i32())
+        }
+        assert Native.bolts_pwmeter_spectrum_is_paused(eng) == 0
+        assert bands.all({ v => v == 0.0 })
+
+        for _ in 0..6 {
+            now += step_ns
+            let _ = Native.bolts_pwmeter_spectrum_feed(eng, silence, TEST_FFT_SIZE.to_i32(), now, mut bands, SPECTRUM_BANDS.to_i32())
+        }
+        assert Native.bolts_pwmeter_spectrum_is_paused(eng) == 1
+        assert bands.all({ v => v == 0.0 })
+
+        for _ in 0..20 {
+            now += step_ns
+            let w = Native.bolts_pwmeter_spectrum_feed(eng, silence, TEST_FFT_SIZE.to_i32(), now, mut bands, SPECTRUM_BANDS.to_i32())
+            assert w == 0 && Native.bolts_pwmeter_spectrum_is_paused(eng) == 1
+        }
+
+        let w_resume: i32 = 0
+        for q in 0..4 {
+            now += step_ns
+            let chunk: Vec<f32> = [tone[q * 256 + i] for i in 0..256]
+            let w = Native.bolts_pwmeter_spectrum_feed(eng, chunk, 256, now, mut bands, SPECTRUM_BANDS.to_i32())
+            if w != 0 { w_resume = w }
+        }
+        assert w_resume == 1 && Native.bolts_pwmeter_spectrum_is_paused(eng) == 0 && bands[6] > 0.5
     }
 }
