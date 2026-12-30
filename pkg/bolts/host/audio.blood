@@ -209,9 +209,8 @@ fn AudioLink.hear_levels(mut a: AudioLink, now: u64, mut state: bolts.State) -> 
 }
 
 priv fn AudioLink.take_levels(mut a: AudioLink, mut state: bolts.State) -> bool needs { pwmeter.Native } {
-    let (readings, raw_bands): (Vec<pwmeter.Reading>, Vec<f32>) = if a.meter is .Some(m) { m.read_both() } else { ([], []) }
+    let (readings, bands): (Vec<pwmeter.Reading>, Vec<f32>) = if a.meter is .Some(m) { m.read_both(a.spectrum_node != 0) } else { ([], []) }
     let peaks: Vec<(u32, f32)> = [(r.node_id, r.peak) for r in readings]
-    let bands: Vec<f32> = if a.spectrum_node != 0 { raw_bands } else { [] }
     let .Some(x) = a.audio.take() else {
         if state.audio_spectrum.is_empty() { return false }
         state.audio_spectrum = []
@@ -278,7 +277,7 @@ priv fn TestPipeWire.start() -> TestPipeWire needs { std.sys.Fs, std.sys.Process
     let conf = "${folder.path()}/pw.conf"
     std.sys.write_text(conf, TEST_PIPEWIRE_CONF.replace("__SOCKET__", path)) catch { e => { folder.close_quiet(); fail e } }
     let bin = pipewire_tool("pipewire")
-    let words: Vec<str> = [bin, "-c", conf]
+    let words: Vec<str> = ["timeout", "--foreground", "-k", "1", "30", bin, "-c", conf]
     let argv: Vec<std.bytes.Bytes> = []
     for w in words { let b = std.bytes.Bytes.new(); b.push_str(w); argv.push(b) }
     let child = std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions {
@@ -296,14 +295,18 @@ priv fn TestPipeWire.start() -> TestPipeWire needs { std.sys.Fs, std.sys.Process
     TestPipeWire { folder, child, path }
 }
 
-priv fn TestPipeWire.kill(d: TestPipeWire) needs { std.sys.Process } {
+priv fn TestPipeWire.kill(d: TestPipeWire) needs { std.sys.Process, std.sys.Fs } {
     let pid = d.child.pid()
-    let _ = std.sys.Process.run(std.sys.Command { args: ["-KILL", "$pid"], ..std.sys.command("kill") }) catch {
+    let kids = (std.sys.Fs.read_text("/proc/$pid/task/$pid/children") ?? "").trim()
+    if kids.is_empty() { return }
+    let daemon_pid = kids.split(" ")[0]
+    let _ = std.sys.Process.run(std.sys.Command { args: ["-c", "kill -KILL $daemon_pid"], ..std.sys.command("sh") }) catch {
         std.sys.IoError { .. } | std.sys.Nonzero { .. } => return
     }
 }
 
 priv fn TestPipeWire.stop(move d: TestPipeWire) needs { std.sys.Fs, std.sys.Process } {
+    d.kill()
     let TestPipeWire { folder, child, .. } = move d
     child.abort()
     folder.close_quiet()

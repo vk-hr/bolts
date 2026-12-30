@@ -101,6 +101,8 @@ test "a private daemon: at most 8 streams, and its end" {
         assert spec.len() == SPECTRUM_BANDS && spec.all({ v => v == 0.0 })
         let (both_p, both_b) = m.read_both()
         assert both_p.len() == MAX_STREAMS && both_b.len() == SPECTRUM_BANDS
+        let (peak_only_p, peak_only_b) = m.read_both(false)
+        assert peak_only_p.len() == MAX_STREAMS && peak_only_b.is_empty()
         assert m.watch_spectrum(9101, .Output)
         assert m.unwatch_spectrum() && !m.unwatch_spectrum() && m.read_spectrum().is_empty()
         let (after_p, after_b) = m.read_both()

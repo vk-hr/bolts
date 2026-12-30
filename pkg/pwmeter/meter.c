@@ -1023,15 +1023,17 @@ int32_t bolts_pwmeter_unwatch_spectrum(void *ctx) {
     return was_active ? 1 : 0;
 }
 
-int32_t bolts_pwmeter_read_spectrum(void *ctx, float *out_bands, int32_t max_n) {
+static int32_t read_spectrum_snapshot(void *ctx, float *out_bands, int32_t max_n, bool drain) {
     struct bolts_pwmeter *m = (struct bolts_pwmeter *)ctx;
     if (m == NULL) {
         return 0;
     }
 
-    uint64_t drained = 0;
-    ssize_t rd = read(m->wake_fd, &drained, sizeof(drained));
-    (void)rd;
+    if (drain) {
+        uint64_t drained = 0;
+        ssize_t rd = read(m->wake_fd, &drained, sizeof(drained));
+        (void)rd;
+    }
 
     if (out_bands == NULL || max_n <= 0) {
         return 0;
@@ -1048,47 +1050,10 @@ int32_t bolts_pwmeter_read_spectrum(void *ctx, float *out_bands, int32_t max_n) 
     return count;
 }
 
-void bolts_pwmeter_read_both(
-    void *ctx,
-    uint32_t *out_ids,
-    float *out_peaks,
-    int32_t max_peaks,
-    int32_t *out_counts,
-    float *out_bands,
-    int32_t max_bands
-) {
-    if (out_counts == NULL) {
-        return;
-    }
-    out_counts[0] = 0;
-    out_counts[1] = 0;
-    struct bolts_pwmeter *m = (struct bolts_pwmeter *)ctx;
-    if (m == NULL) {
-        return;
-    }
+int32_t bolts_pwmeter_read_spectrum(void *ctx, float *out_bands, int32_t max_n) {
+    return read_spectrum_snapshot(ctx, out_bands, max_n, true);
+}
 
-    uint64_t drained = 0;
-    ssize_t rd = read(m->wake_fd, &drained, sizeof(drained));
-    (void)rd;
-
-    if (out_ids != NULL && out_peaks != NULL && max_peaks > 0) {
-        int32_t count = 0;
-        for (size_t i = 0; i < MAX_PEAK_STREAMS && count < max_peaks; i++) {
-            if (atomic_load_explicit(&m->slots[i].active, memory_order_acquire)) {
-                out_ids[count] = atomic_load_explicit(&m->slots[i].node_id, memory_order_relaxed);
-                out_peaks[count] = clamp_peak(bits_to_f32(atomic_load_explicit(&m->slots[i].peak_bits, memory_order_acquire)));
-                count++;
-            }
-        }
-        out_counts[0] = count;
-    }
-
-    if (out_bands != NULL && max_bands > 0 && atomic_load_explicit(&m->spectrum.active, memory_order_acquire)) {
-        int32_t count = max_bands < SPECTRUM_BANDS ? max_bands : SPECTRUM_BANDS;
-        for (int32_t i = 0; i < count; i++) {
-            uint32_t bits = atomic_load_explicit(&m->spectrum.band_bits[i], memory_order_acquire);
-            out_bands[i] = clamp_peak(bits_to_f32(bits));
-        }
-        out_counts[1] = count;
-    }
+int32_t bolts_pwmeter_peek_spectrum(void *ctx, float *out_bands, int32_t max_n) {
+    return read_spectrum_snapshot(ctx, out_bands, max_n, false);
 }
