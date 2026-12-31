@@ -649,7 +649,7 @@ fn translate(i: bolts.windows.Input) -> bolts.boundary.Input {
 
 priv fn same_button(b: bolts.windows.Button) -> bolts.boundary.MouseButton { match b { .Left => .Left, .Middle => .Middle, .Right => .Right } }
 
-priv fn Host.act(mut h: Host, action: bolts.Action, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs {
+fn Host.act(mut h: Host, action: bolts.Action, fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs {
     Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost, bolts.windows.Native, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
 } {
     let now = std.sys.Clock.now()
@@ -685,7 +685,7 @@ priv fn Host.act(mut h: Host, action: bolts.Action, fonts: bolts.gfx.Fonts, mut 
     }
 }
 
-priv fn Host.sync_idle_inhibit(mut h: Host, mut windows: bolts.windows.Windows) needs { std.sys.Stdio } {
+fn Host.sync_idle_inhibit(mut h: Host, mut windows: bolts.windows.Windows) needs { std.sys.Stdio } {
     h.inhibit.mpris_inhibit = h.idle.mpris_inhibit
     h.inhibit.any_playing = h.services.any_media_playing()
     let effective = h.inhibit.effective()
@@ -837,7 +837,7 @@ priv fn Host.load_luau(mut h: Host, build: u64, dir: str, fonts: bolts.gfx.Fonts
 /// If the supervisor is gone, the next wait says so.
 priv fn tell(m: bolts.control.FromShell) needs { Native } { let _ = send_all(SUPERVISOR, m.encode()) }
 
-priv fn Host.read_settings(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } {
+fn Host.read_settings(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } {
     let old = h.state.theme.clone()
     let read = read_settings(h.config, old, h.services.enabled)
     read.check_icons(h.config)
