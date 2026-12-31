@@ -26,9 +26,9 @@ struct Tooltip {
 
 /// Puts a tooltip of this size next to `about`, a place on the surface `id`, which is as large as `on`.
 ///
-/// As a popup it would take the keyboard after a click on the surface, like a menu. So it is a panel
-/// that is as far from the edges of the monitor as it has to be. Only the compositor knows where menus,
-/// overlays and windows are, so there it is a popup, like a submenu.
+/// On a bar or in a corner it is a panel, as far from the edges of the monitor as it has to be. Only
+/// the compositor knows where other surfaces are, so there it is a popup, like a submenu. It passes
+/// input through, so it never takes the keyboard.
 fn place_tooltip(parent: Shape, id: str, options: bolts.SurfaceOptions, about: Area, size: Extent, on: Extent, output: bolts.Output) -> (Place, bolts.SurfaceOptions) {
     let Extent { width, height } = size
     let through = bolts.SurfaceOptions { pass_through: true, layer: .Some(.Overlay), exclusive_zone: .None }
@@ -47,7 +47,7 @@ fn place_tooltip(parent: Shape, id: str, options: bolts.SurfaceOptions, about: A
             }
             (.Panel { corner, width, height }, bolts.SurfaceOptions { margins: .Some(margins), ..through })
         }
-        .Panel { corner, .. } => {
+        .Panel { corner, .. } if options.anchor is .None => {
             let margins = near(corner, options.margins ?? bolts.Margins.all(MARGIN.to_i32()), about, size, on, output)
             (.Panel { corner, width, height }, bolts.SurfaceOptions { margins: .Some(margins), ..through })
         }

@@ -42,6 +42,73 @@ test "a tooltip is next to its widget, and never past the edge of the monitor" {
     assert at == .Popup { parent: "o", button: Area { x: 1, y: 2, width: 3, height: 4 }, side: .Bottom, width: 100, height: 30 } && o.pass_through
 }
 
+test "a tooltip on an edge-anchored panel is a popup of the sheet" {
+    let about = Area { x: 40, y: 12, width: 60, height: 20 }
+    let on = Extent { width: 320, height: 120 }
+    let margins = bolts.Margins { top: 13, right: 27, bottom: 19, left: 31 }
+    for edge in [bolts.Edge.Top, .Bottom, .Left, .Right] {
+        for corner in [bolts.Corner.TopLeft, .BottomRight] {
+            let options = bolts.SurfaceOptions { anchor: .Some(edge), margins: .Some(margins), exclusive_zone: .Ignore }
+            let (at, o) = place_tooltip(.Panel { corner, width: 320 }, "sheet", options, about, SMALL, on, SCREEN)
+            assert at == .Popup { parent: "sheet", button: about, side: .Bottom, width: 100, height: 30 }
+            assert o == bolts.SurfaceOptions { pass_through: true }
+        }
+    }
+}
+
+test "tooltips on bars, corner panels, overlays and popups keep their placement" {
+    let about = Area { x: 120, y: 50, width: 60, height: 20 }
+    let on = Extent { width: 300, height: 200 }
+    let uneven = bolts.Margins { top: 11, right: 23, bottom: 17, left: 29 }
+    let tip_opts = bolts.SurfaceOptions {
+        pass_through: true, layer: .Some(.Overlay), exclusive_zone: .None
+    }
+    for (corner, expected) in [
+        (bolts.Corner.TopLeft, bolts.Margins { top: 85, left: 129 }),
+        (.TopRight, bolts.Margins { top: 85, right: 123 }),
+        (.BottomLeft, bolts.Margins { bottom: 113, left: 129 }),
+        (.BottomRight, bolts.Margins { bottom: 113, right: 123 }),
+    ] {
+        let options = bolts.SurfaceOptions { margins: .Some(uneven), corner: .Some(corner) }
+        let (at, o) = place_tooltip(.Panel { corner, width: 300 }, "corner", options, about, SMALL, on, SCREEN)
+        assert at == .Panel { corner, width: 100, height: 30 }
+        assert o == bolts.SurfaceOptions { margins: .Some(expected), ..tip_opts.clone() }
+    }
+    let (at, o) = place_tooltip(.Panel { corner: .BottomRight, width: 300 }, "corner", bolts.SurfaceOptions {}, about, SMALL, on, SCREEN)
+    assert at == .Panel { corner: .BottomRight, width: 100, height: 30 }
+    assert o == bolts.SurfaceOptions { margins: .Some(bolts.Margins { bottom: 104, right: 108 }), ..tip_opts.clone() }
+
+    let top_opts = bolts.SurfaceOptions { margins: .Some(bolts.Margins { top: 3, right: 9, bottom: 2, left: 7 }) }
+    let (bat, bo) = place_tooltip(.Bar { edge: .Top, size: 32, length: 1000 }, "bar", top_opts, Area { x: 400, y: 0, width: 40, height: 32 }, SMALL, Extent { width: 1000, height: 32 }, SCREEN)
+    assert bat == .Panel { corner: .TopLeft, width: 100, height: 30 }
+    assert bo == bolts.SurfaceOptions { margins: .Some(bolts.Margins { top: 7, left: 377 }), ..tip_opts.clone() }
+
+    let bottom_opts = bolts.SurfaceOptions { exclusive_zone: .Ignore, margins: .Some(bolts.Margins { top: 5, right: 6, bottom: 13, left: 17 }) }
+    let (bat2, bo2) = place_tooltip(.Bar { edge: .Bottom, size: 28, length: 1000 }, "bar", bottom_opts, Area { x: 100, y: 0, width: 30, height: 28 }, SMALL, Extent { width: 1000, height: 28 }, SCREEN)
+    assert bat2 == .Panel { corner: .BottomLeft, width: 100, height: 30 }
+    assert bo2 == bolts.SurfaceOptions { margins: .Some(bolts.Margins { bottom: 45, left: 82 }), ..tip_opts.clone() }
+
+    let left_opts = bolts.SurfaceOptions { margins: .Some(bolts.Margins { top: 9, right: 4, bottom: 3, left: 6 }) }
+    let (bat3, bo3) = place_tooltip(.Bar { edge: .Left, size: 40, length: 800 }, "bar", left_opts, Area { x: 0, y: 200, width: 40, height: 30 }, SMALL, Extent { width: 40, height: 800 }, SCREEN)
+    assert bat3 == .Panel { corner: .TopLeft, width: 100, height: 30 }
+    assert bo3 == bolts.SurfaceOptions { margins: .Some(bolts.Margins { left: 10, top: 209 }), ..tip_opts.clone() }
+
+    let right_opts = bolts.SurfaceOptions { margins: .Some(bolts.Margins { top: 9, right: 12, bottom: 3, left: 4 }) }
+    let (bat4, bo4) = place_tooltip(.Bar { edge: .Right, size: 36, length: 800 }, "bar", right_opts, Area { x: 0, y: 200, width: 36, height: 30 }, SMALL, Extent { width: 36, height: 800 }, SCREEN)
+    assert bat4 == .Panel { corner: .TopRight, width: 100, height: 30 }
+    assert bo4 == bolts.SurfaceOptions { margins: .Some(bolts.Margins { right: 16, top: 209 }), ..tip_opts.clone() }
+
+    for (shape, options) in [
+        (Shape.Overlay { overlay_id: "launcher", width: 480 }, bolts.SurfaceOptions {}),
+        (Shape.Overlay { overlay_id: "drawer", width: 480 }, bolts.SurfaceOptions { corner: .Some(.BottomLeft), anchor: .None }),
+        (Shape.Popup { parent: "bar", side: .Bottom, width: .None }, bolts.SurfaceOptions { margins: .Some(uneven) }),
+    ] {
+        let (pat, po) = place_tooltip(shape, "menu", options, about, SMALL, on, SCREEN)
+        assert pat == .Popup { parent: "menu", button: about, side: .Bottom, width: 100, height: 30 }
+        assert po == bolts.SurfaceOptions { pass_through: true }
+    }
+}
+
 priv fn drawn(body: |mut bolts.Panel| -> ()) -> Canvas {
     let s = bolts.State { outputs: [SCREEN], clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
     let v = bolts.Shell.new<()>(s, [])
