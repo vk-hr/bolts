@@ -700,7 +700,7 @@ priv fn Host.sync_idle_inhibit(mut h: Host, mut windows: bolts.windows.Windows) 
     }
 }
 
-priv fn Host.handle_idle(mut h: Host, ev: bolts.windows.IdleEvent, now: u64) needs {
+fn Host.handle_idle(mut h: Host, ev: bolts.windows.IdleEvent, now: u64) needs {
     Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix
 } {
     match ev {

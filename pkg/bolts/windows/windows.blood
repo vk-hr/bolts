@@ -110,6 +110,15 @@ pub enum IdleEvent {
     HibernateIdle
 }
 
+@derive(Copy)
+priv struct IdleMarks {
+    dim: bool = false
+    lock: bool = false
+    dpms: bool = false
+}
+
+priv fn IdleEvent.is_idle(e: IdleEvent) -> bool { !(e is .DimResumed | .LockResumed | .DpmsResumed) }
+
 /// A clipboard event from `ext_data_control_v1`.
 @derive(Eq, Show)
 pub enum ClipboardEvent {
@@ -226,12 +235,14 @@ pub linear struct Windows {
     priv clip_source: Option<ClipSource>
     priv clip_events: std.VecDeque<ClipboardEvent>
     priv idle_timeouts: IdleTimeouts
+    priv idle_applied: IdleTimeouts
     priv idle_dim: Option<wayland.protocols.ExtIdleNotificationV1>
     priv idle_lock: Option<wayland.protocols.ExtIdleNotificationV1>
     priv idle_dpms: Option<wayland.protocols.ExtIdleNotificationV1>
     priv idle_suspend: Option<wayland.protocols.ExtIdleNotificationV1>
     priv idle_hibernate: Option<wayland.protocols.ExtIdleNotificationV1>
     priv idle_events: std.VecDeque<IdleEvent>
+    priv idle_marks: IdleMarks
     priv idle_inhibited: bool
     priv idle_inhibitor: Option<(u64, wayland.protocols.ZwpIdleInhibitorV1)>
     priv copy_pool: CopyPool
@@ -272,8 +283,8 @@ fn Windows.connect(move conn: wayland.libwayland.Connection, name: str, mut foun
         pointer: Pointer {}, over: .None, mouse: .None, pressed: .None, moves: 0, cursor: .Arrow, events: std.VecDeque.new(), reading: false
         keyboard: .None, kb_focus: .None, text_input: .None, ti_focus: .None, ti_state: TextInputState {}, raw_kb: std.VecDeque.new()
         clip_enabled: false, clip_device: .None, clip_pending: [], clip_current: .None, clip_source: .None, clip_events: std.VecDeque.new()
-        idle_timeouts: IdleTimeouts {}, idle_dim: .None, idle_lock: .None, idle_dpms: .None, idle_suspend: .None, idle_hibernate: .None
-        idle_events: std.VecDeque.new()
+        idle_timeouts: IdleTimeouts {}, idle_applied: IdleTimeouts {}, idle_dim: .None, idle_lock: .None, idle_dpms: .None, idle_suspend: .None, idle_hibernate: .None
+        idle_events: std.VecDeque.new(), idle_marks: IdleMarks {}
         idle_inhibited: false, idle_inhibitor: .None, copy_pool: CopyPool.new(), force_copy: false, copy_reason: .None
         wm: WmState.new(), capture, blur, global_shortcuts: [], shortcut_events: std.VecDeque.new(), focus_grab: .None
     }
@@ -581,26 +592,38 @@ priv fn idle_timeout_ms(seconds: u32) -> u32 {
     if ms > std.u32.MAX.to_u64() { std.u32.MAX } else { ms.to_u32() }
 }
 
-/// Configures idle notification timeouts via `ext_idle_notifier_v1`. Notification objects are only
-/// destroyed and recreated when their timeout changes.
+/// Configures idle notification timeouts via `ext_idle_notifier_v1`. While inhibited only the
+/// configured values are stored; notifications are created again when inhibition ends.
 pub fn Windows.set_idle_timeouts(mut w: Windows, timeouts: IdleTimeouts) fails { wayland.Error } {
-    let old = w.idle_timeouts
     w.idle_timeouts = timeouts
-    if old.dim_seconds != timeouts.dim_seconds {
-        w.idle_dim = replace_idle_notification(mut w.conn, w.globals.idle_notifier, w.globals.seat, timeouts.dim_seconds, w.idle_dim)?
+    w.apply_idle_timeouts()?
+}
+
+priv fn Windows.apply_idle_timeouts(mut w: Windows) fails { wayland.Error } {
+    let want = if w.idle_inhibited { IdleTimeouts {} } else { w.idle_timeouts }
+    let old = w.idle_applied
+    if old.dim_seconds != want.dim_seconds {
+        if w.idle_marks.dim { w.idle_events.push_back(.DimResumed) }
+        w.idle_marks.dim = false
+        w.idle_dim = replace_idle_notification(mut w.conn, w.globals.idle_notifier, w.globals.seat, want.dim_seconds, w.idle_dim)?
     }
-    if old.lock_seconds != timeouts.lock_seconds {
-        w.idle_lock = replace_idle_notification(mut w.conn, w.globals.idle_notifier, w.globals.seat, timeouts.lock_seconds, w.idle_lock)?
+    if old.lock_seconds != want.lock_seconds {
+        if w.idle_marks.lock { w.idle_events.push_back(.LockResumed) }
+        w.idle_marks.lock = false
+        w.idle_lock = replace_idle_notification(mut w.conn, w.globals.idle_notifier, w.globals.seat, want.lock_seconds, w.idle_lock)?
     }
-    if old.dpms_seconds != timeouts.dpms_seconds {
-        w.idle_dpms = replace_idle_notification(mut w.conn, w.globals.idle_notifier, w.globals.seat, timeouts.dpms_seconds, w.idle_dpms)?
+    if old.dpms_seconds != want.dpms_seconds {
+        if w.idle_marks.dpms { w.idle_events.push_back(.DpmsResumed) }
+        w.idle_marks.dpms = false
+        w.idle_dpms = replace_idle_notification(mut w.conn, w.globals.idle_notifier, w.globals.seat, want.dpms_seconds, w.idle_dpms)?
     }
-    if old.suspend_seconds != timeouts.suspend_seconds {
-        w.idle_suspend = replace_idle_notification(mut w.conn, w.globals.idle_notifier, w.globals.seat, timeouts.suspend_seconds, w.idle_suspend)?
+    if old.suspend_seconds != want.suspend_seconds {
+        w.idle_suspend = replace_idle_notification(mut w.conn, w.globals.idle_notifier, w.globals.seat, want.suspend_seconds, w.idle_suspend)?
     }
-    if old.hibernate_seconds != timeouts.hibernate_seconds {
-        w.idle_hibernate = replace_idle_notification(mut w.conn, w.globals.idle_notifier, w.globals.seat, timeouts.hibernate_seconds, w.idle_hibernate)?
+    if old.hibernate_seconds != want.hibernate_seconds {
+        w.idle_hibernate = replace_idle_notification(mut w.conn, w.globals.idle_notifier, w.globals.seat, want.hibernate_seconds, w.idle_hibernate)?
     }
+    w.idle_applied = want
 }
 
 priv fn replace_idle_notification(
@@ -613,15 +636,23 @@ priv fn replace_idle_notification(
     .None
 }
 
-/// The next idle notification event, if any.
-pub fn Windows.next_idle(mut w: Windows) -> Option<IdleEvent> { w.idle_events.pop_front() }
+/// The next idle notification event, if any. Idle stages do not surface while inhibited.
+pub fn Windows.next_idle(mut w: Windows) -> Option<IdleEvent> {
+    while w.idle_events.pop_front() is .Some(ev) {
+        if w.idle_inhibited && ev.is_idle() { continue }
+        return .Some(ev)
+    }
+    .None
+}
 
 // --- Idle inhibitor (`zwp_idle_inhibit_manager_v1`) ---
 
 /// Enables or disables inhibiting compositor idle timers ("caffeinate") via `zwp_idle_inhibit_manager_v1`.
-/// Attaches the inhibitor to an open surface and automatically moves it if that surface closes.
+/// Attaches the inhibitor to an open surface and moves it if that surface closes. While inhibited, idle
+/// notifications are not registered at all, so stages also hold when no Bolts surface is shown.
 pub fn Windows.set_idle_inhibited(mut w: Windows, inhibited: bool) fails { wayland.Error } {
     w.idle_inhibited = inhibited
+    w.apply_idle_timeouts()?
     w.sync_idle_inhibitor()?
 }
 
@@ -1420,22 +1451,40 @@ priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Nativ
     }
     if w.idle_dim is .Some(n) && n.event(e) is .Some(event) {
         match event {
-            .Idled => w.idle_events.push_back(.DimIdle)
-            .Resumed => w.idle_events.push_back(.DimResumed)
+            .Idled => if !w.idle_inhibited {
+                w.idle_marks.dim = true
+                w.idle_events.push_back(.DimIdle)
+            }
+            .Resumed => {
+                w.idle_marks.dim = false
+                w.idle_events.push_back(.DimResumed)
+            }
         }
         return
     }
     if w.idle_lock is .Some(n) && n.event(e) is .Some(event) {
         match event {
-            .Idled => w.idle_events.push_back(.LockIdle)
-            .Resumed => w.idle_events.push_back(.LockResumed)
+            .Idled => if !w.idle_inhibited {
+                w.idle_marks.lock = true
+                w.idle_events.push_back(.LockIdle)
+            }
+            .Resumed => {
+                w.idle_marks.lock = false
+                w.idle_events.push_back(.LockResumed)
+            }
         }
         return
     }
     if w.idle_dpms is .Some(n) && n.event(e) is .Some(event) {
         match event {
-            .Idled => w.idle_events.push_back(.DpmsIdle)
-            .Resumed => w.idle_events.push_back(.DpmsResumed)
+            .Idled => if !w.idle_inhibited {
+                w.idle_marks.dpms = true
+                w.idle_events.push_back(.DpmsIdle)
+            }
+            .Resumed => {
+                w.idle_marks.dpms = false
+                w.idle_events.push_back(.DpmsResumed)
+            }
         }
         return
     }
