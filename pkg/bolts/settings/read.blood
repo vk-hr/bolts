@@ -24,21 +24,26 @@ pub struct Reading {
     /// The scheme file that the settings name, as written there. Read it and pass its text to
     /// [[read_scheme]] with this `theme`, which has the old colors until then.
     pub scheme: Option<str> = .None
+    /// `idle.lock_seconds` couldn't be read: the file or `[idle]` was broken or unreadable, or the
+    /// value was wrong. `idle.lock_seconds` is then `idling`'s.
+    pub lock_seconds_unread: bool = false
     /// In the order of the file, and at most 20.
     pub problems: Vec<Problem> = []
 }
 
-/// Reads `settings.toml`. A setting that isn't there gets its default. One with a wrong value
-/// keeps the value from `current` or `running`, and so does everything if the text isn't TOML.
-/// What the lock screen tells others about media is off instead, see [[LockConfig.private]].
-pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
-    let (root, found) = try { open(text)? } catch { p => return Reading { theme: current.clone(), services: running, lock: LockConfig.private(), problems: [p.clone()] } }
+/// Reads `settings.toml`. A setting that isn't there gets its default. One with a wrong value keeps
+/// its value in `current`, `running` or `idling`, and so does all of `[idle]` if the text isn't TOML
+/// or `[idle]` isn't a table. What the lock screen tells others about media is off instead, see
+/// [[LockConfig.private]].
+pub fn read(text: [u8], current: Theme, running: Services, idling: IdleConfig = IdleConfig {}) -> Reading {
+    let (root, found) = try { open(text)? } catch { p => return Reading { theme: current.clone(), services: running, lock: LockConfig.private(), idle: idling, lock_seconds_unread: true, problems: [p.clone()] } }
     let theme = Theme.default()
     let services = Services {}
     let lock = LockConfig {}
     let idle = IdleConfig {}
     let greeter = GreeterConfig {}
     let scheme: Option<str> = .None
+    let lock_seconds_unread = false
     for section in root {
         let name = section.key
         if !(name == "theme" || name == "services" || name == "lock" || name == "idle" || name == "greeter") {
@@ -50,6 +55,7 @@ pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
             if name == "theme" { theme = current.clone() }
             if name == "services" { services = running }
             if name == "lock" { lock = LockConfig.private() }
+            if name == "idle" { idle = idling; lock_seconds_unread = true }
             continue
         }
         for e in entries {
@@ -115,19 +121,22 @@ pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
                     greeter.sessions_dir = plain_text(e.value)
                     if greeter.sessions_dir is .None { found.report(path, "must be the path of a folder") }
                 }
-                "idle.lock_seconds" => idle.lock_seconds = found.seconds(path, e.value)
-                "idle.dim_seconds" => idle.dim_seconds = found.seconds(path, e.value)
-                "idle.dpms_seconds" => idle.dpms_seconds = found.seconds(path, e.value)
-                "idle.suspend_seconds" => idle.suspend_seconds = found.seconds(path, e.value)
-                "idle.hibernate_seconds" => idle.hibernate_seconds = found.seconds(path, e.value)
-                "idle.lock_on_sleep" => idle.lock_on_sleep = found.yes_or_no(path, e.value, true)
-                "idle.lock_on_lid" => idle.lock_on_lid = found.yes_or_no(path, e.value, false)
-                "idle.mpris_inhibit" => idle.mpris_inhibit = found.yes_or_no(path, e.value, false)
+                "idle.lock_seconds" => {
+                    if !is_seconds(e.value) { lock_seconds_unread = true }
+                    idle.lock_seconds = found.seconds(path, e.value, idling.lock_seconds)
+                }
+                "idle.dim_seconds" => idle.dim_seconds = found.seconds(path, e.value, idling.dim_seconds)
+                "idle.dpms_seconds" => idle.dpms_seconds = found.seconds(path, e.value, idling.dpms_seconds)
+                "idle.suspend_seconds" => idle.suspend_seconds = found.seconds(path, e.value, idling.suspend_seconds)
+                "idle.hibernate_seconds" => idle.hibernate_seconds = found.seconds(path, e.value, idling.hibernate_seconds)
+                "idle.lock_on_sleep" => idle.lock_on_sleep = found.yes_or_no(path, e.value, idling.lock_on_sleep)
+                "idle.lock_on_lid" => idle.lock_on_lid = found.yes_or_no(path, e.value, idling.lock_on_lid)
+                "idle.mpris_inhibit" => idle.mpris_inhibit = found.yes_or_no(path, e.value, idling.mpris_inhibit)
                 _ => found.unknown(path)
             }
         }
     }
-    Reading { theme, services, lock, idle, greeter, scheme, problems: found.finish(text) }
+    Reading { theme, services, lock, idle, greeter, scheme, lock_seconds_unread, problems: found.finish(text) }
 }
 
 /// The line that sets `key` in the table `section` of `settings.toml`, or 1 without one. For problems
@@ -222,10 +231,12 @@ priv fn Found.yes_or_no(mut f: Found, path: Vec<str>, value: toml.Value, current
     current
 }
 
-priv fn Found.seconds(mut f: Found, path: Vec<str>, value: toml.Value) -> u32 {
-    if value is .Int { v } && v >= 0 && v <= 86_400 { return v.to_u32() }
+priv fn is_seconds(value: toml.Value) -> bool { value is .Int { v } && v >= 0 && v <= 86_400 }
+
+priv fn Found.seconds(mut f: Found, path: Vec<str>, value: toml.Value, current: u32) -> u32 {
+    if value is .Int { v } && is_seconds(value) { return v.to_u32() }
     f.report(path, "must be a whole number from 0 to 86400")
-    0
+    current
 }
 
 priv fn Found.path_of(mut f: Found, path: Vec<str>, value: toml.Value) -> Option<str> {

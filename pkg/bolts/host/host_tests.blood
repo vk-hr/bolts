@@ -90,7 +90,7 @@ test "settings are read with their scheme, and problems name the file and line" 
         assert named.problems == ["settings.toml:3: there is no icon theme called No such theme"]
 
         std.sys.write_text("$dir/settings.toml", "[theme]\nfont_size = 0\nscheme = \"colors.toml\"\n[idle]\ndim_seconds = 60\nlock_seconds = 300\ndpms_seconds = 400\nsuspend_seconds = 600\nhibernate_seconds = 28800\nmpris_inhibit = true\nlock_on_lid = true\n")?
-        let Settings { theme, services, idle, problems } = read_settings(dir, old, ON)
+        let Settings { theme, services, idle, problems, .. } = read_settings(dir, old, ON)
         assert theme.font_size == 20 && services == bolts.settings.Services {}
         assert idle == bolts.settings.IdleConfig {
             dim_seconds: 60, lock_seconds: 300, dpms_seconds: 400, suspend_seconds: 600, hibernate_seconds: 28800
@@ -752,5 +752,354 @@ test "idle dim restores the original brightness on either resume event" {
             h.handle_idle(resume, 1)
             assert std.sys.Fs.read_text("$device/brightness")?.trim() == "730"
         }
+    }
+}
+
+const IDLE_LOCK_OFF_LINE: str = "Idle locking is off because lock_seconds can't be read."
+
+/// Client requests flushed to the compositor socket: `(target, opcode, arg0, arg1)`. Reads `fd` once.
+priv fn wire_calls(mut w: bolts.windows.Windows, fd: std.os.Fd) -> Vec<(u32, u32, u32, u32)> needs {
+    wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native, std.os.Libc
+} fails { wayland.Error } {
+    let _ = w.prepare()?
+    w.finish(false)?
+    let raw: Vec<u8> = [0 for _ in 0..8192]
+    let n = fd.read(mut raw) catch { std.os.Errno { .. } => return [] }
+    let words = [raw[i * 4].to_u32() | raw[i * 4 + 1].to_u32() << 8 | raw[i * 4 + 2].to_u32() << 16 | raw[i * 4 + 3].to_u32() << 24 for i in 0..n / 4]
+    let out: Vec<(u32, u32, u32, u32)> = []
+    let i: u64 = 0
+    while i + 2 <= words.len() {
+        let size_words = (words[i + 1] >> 16).to_u64() / 4
+        if size_words < 2 || i + size_words > words.len() { break }
+        let a = if size_words > 2 { words[i + 2] } else { 0 }
+        let b = if size_words > 3 { words[i + 3] } else { 0 }
+        out.push((words[i], words[i + 1] & 0xffff, a, b))
+        i += size_words
+    }
+    out
+}
+
+priv fn timer_created(wires: Vec<(u32, u32, u32, u32)>, notifier_id: u32) -> Vec<(u32, u32)> {
+    [(c.2, c.3) for c in wires if c.0 == notifier_id && c.1 == 1]
+}
+
+priv fn timer_destroys(wires: Vec<(u32, u32, u32, u32)>, ids: Vec<u32>) -> Vec<u32> {
+    [c.0 for c in wires if ids.contains(c.0) && c.1 == 0]
+}
+
+priv fn no_timer_churn(mut w: bolts.windows.Windows, theirs: std.os.Fd, notifier_id: u32, ids: Vec<u32>) needs {
+    wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native, std.os.Libc
+} fails { wayland.Error } {
+    let calls = wire_calls(mut w, theirs)?
+    assert timer_created(calls, notifier_id).is_empty() && timer_destroys(calls, ids).is_empty()
+}
+
+test "Host.read_settings keeps unchanged idle stages, dim, sleep lock and lid lock on broken settings" {
+    provide { std.sys.Host, std.sys.ProcSys, Native, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts-idle-keep")?
+        defer t.close_quiet()
+        let dir = t.path()
+        let device = "$dir/intel_backlight"
+        std.sys.Fs.make_dir_all(device)?
+        std.sys.write_text("$device/max_brightness", "1000")?
+        std.sys.write_text("$device/brightness", "730")?
+        let settings = std.path.join(dir, "settings.toml")
+        let good = "[idle]\ndim_seconds = 10\nlock_seconds = 20\ndpms_seconds = 30\nsuspend_seconds = 40\nhibernate_seconds = 50\nlock_on_sleep = true\nlock_on_lid = true\n"
+        std.sys.write_text(settings, good)?
+
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let w = bolts.windows.idle_windows(move ours, theirs)?
+        defer w.close()
+        std.os.set_nonblocking(theirs)?
+        let _ = wire_calls(mut w, theirs)?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let h = idle_host(dir)
+        h.services.brightness = bolts.services.Brightness.new(dir)
+        h.services.custom_backlight = true
+        h.state.brightness = .Some(bolts.Brightness { device: "intel_backlight", percent: 73, max: 1000 })
+
+        h.read_settings(mut fonts, mut w)
+        let first = wire_calls(mut w, theirs)?
+        let notifier_id = (first.filter({ c => c.1 == 1 && c.3 == 20_000 })[0]).0
+        let made = timer_created(first, notifier_id)
+        assert made.len() == 5 && [c.1 for c in made] == [10_000u32, 20_000, 30_000, 40_000, 50_000]
+        let stage_ids = [c.0 for c in made]
+        assert h.idle == bolts.settings.IdleConfig {
+            dim_seconds: 10, lock_seconds: 20, dpms_seconds: 30, suspend_seconds: 40, hibernate_seconds: 50
+            lock_on_sleep: true, lock_on_lid: true
+        }
+        assert h.problems.settings.is_empty()
+
+        // The screen is dim, and a sleep inhibitor fd and a pending Inhibit call are held.
+        bolts.windows.send_idle_events(mut w, theirs, [stage_ids[0]], false)?
+        while w.next_idle() is .Some(ev) { h.handle_idle(ev, 0) }
+        assert std.sys.Fs.read_text("$device/brightness")?.trim() == "200" && h.saved_brightness == .Some(73)
+        let p: [i32; 2] = [-1, -1]
+        assert Native.pipe2(mut p, O_CLOEXEC | O_NONBLOCK) == 0
+        h.sleep.hold_fd = p[1]
+        defer h.sleep.close()
+        h.sleep.inhibit_serial = 77
+        let sys_out = h.services.system.connection.output().len()
+
+        for bad in [
+            "[idle\nlock_seconds = "
+            "idle = 7\n"
+            "[idle]\ndim_seconds = \"bad\"\nlock_seconds = \"bad\"\nlock_on_sleep = 1\nlock_on_lid = \"no\"\ndpms_seconds = 30\nsuspend_seconds = 40\nhibernate_seconds = 50\n"
+        ] {
+            std.sys.write_text(settings, bad)?
+            h.read_settings(mut fonts, mut w)
+            while w.next_idle() is .Some(ev) { h.handle_idle(ev, 1) }
+            no_timer_churn(mut w, theirs, notifier_id, stage_ids)?
+            assert h.idle == bolts.settings.IdleConfig {
+                dim_seconds: 10, lock_seconds: 20, dpms_seconds: 30, suspend_seconds: 40, hibernate_seconds: 50
+                lock_on_sleep: true, lock_on_lid: true
+            }
+            // Dim stays on and its timer wasn't replaced, so later input on it restores brightness.
+            assert std.sys.Fs.read_text("$device/brightness")?.trim() == "200" && h.saved_brightness == .Some(73)
+            assert h.sleep.hold_fd == p[1] && h.sleep.inhibit_serial == 77
+            let buf: [u8; 4] = [0; 4]
+            assert Native.read(p[0], mut buf) < 0
+            assert h.services.system.connection.output().len() == sys_out
+            assert !h.problems.settings.is_empty() && !h.problems.settings.contains(IDLE_LOCK_OFF_LINE)
+            assert h.problems.settings.all({ l => l.starts_with("settings.toml:") })
+        }
+
+        bolts.windows.send_idle_events(mut w, theirs, [stage_ids[0]], true)?
+        while w.next_idle() is .Some(ev) { h.handle_idle(ev, 1) }
+        assert std.sys.Fs.read_text("$device/brightness")?.trim() == "730" && h.saved_brightness.is_none()
+
+        // Deliberate changes and removals do replace stages, turn off the sleep and lid locks, and clear problems.
+        std.sys.write_text(settings, "[idle]\nlock_seconds = 25\nlock_on_sleep = false\nlock_on_lid = false\n")?
+        h.read_settings(mut fonts, mut w)
+        let calls = wire_calls(mut w, theirs)?
+        assert timer_destroys(calls, [stage_ids[0], stage_ids[1]]).len() == 2
+        assert timer_created(calls, notifier_id).len() == 1
+        let created = timer_created(calls, notifier_id)
+        assert created[0].1 == 25_000u32 && created[0].0 != stage_ids[1]
+        assert h.idle == bolts.settings.IdleConfig { lock_seconds: 25, lock_on_sleep: false }
+        assert h.problems.settings.is_empty() && !h.idle.lock_on_sleep && !h.idle.lock_on_lid
+        assert h.sleep.hold_fd == -1 && h.sleep.inhibit_serial == 0 && !h.sleep.enabled
+        let eof: [u8; 4] = [0; 4]
+        assert Native.read(p[0], mut eof) == 0
+    }
+}
+
+test "Host.read_settings keeps mpris and manual idle inhibition on broken settings" {
+    provide { std.sys.Host, std.sys.ProcSys, Native, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts-idle-inhib")?
+        defer t.close_quiet()
+        let settings = std.path.join(t.path(), "settings.toml")
+        std.sys.write_text(settings, "[idle]\nmpris_inhibit = true\ndim_seconds = 10\n")?
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let w = bolts.windows.idle_windows(move ours, theirs)?
+        defer w.close()
+        std.os.set_nonblocking(theirs)?
+        let _ = wire_calls(mut w, theirs)?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let h = idle_host(t.path())
+        let f = bolts.services.battery_tests.Fake.new()?
+        bolts.services.media_tests.add(mut f, "mpv", ":1.5", "mpv", bolts.services.media_tests.able("Playing"))
+        h.services.media = .Some(bolts.services.Media.new(mut f.bus)?)
+
+        h.read_settings(mut fonts, mut w)
+        let first = wire_calls(mut w, theirs)?
+        let notifier_id = (first.filter({ c => c.1 == 1 })[0]).0
+        let ids = [c.0 for c in timer_created(first, notifier_id)]
+        assert ids.len() == 1 && !w.idle_inhibited()
+        check_playback(mut h, mut w, mut f, true)?
+        let _ = wire_calls(mut w, theirs)?
+
+        for bad in ["[idle\nmpris_inhibit = ", "[idle]\nmpris_inhibit = 1\ndim_seconds = \"x\"\n"] {
+            std.sys.write_text(settings, bad)?
+            h.read_settings(mut fonts, mut w)
+            assert w.idle_inhibited() && h.state.idle_inhibited && h.idle.mpris_inhibit
+            no_timer_churn(mut w, theirs, notifier_id, ids)?
+            assert !h.problems.settings.is_empty()
+        }
+
+        // Turning mpris_inhibit off cleanly ends playback's inhibition once manual is off too.
+        std.sys.write_text(settings, "[idle]\nmpris_inhibit = false\n")?
+        h.read_settings(mut fonts, mut w)
+        assert !w.idle_inhibited() && h.problems.settings.is_empty()
+
+        h.inhibit.manual = true
+        h.sync_idle_inhibit(mut w)
+        assert w.idle_inhibited()
+        std.sys.write_text(settings, "[idle]\nmpris_inhibit = 3\n")?
+        h.read_settings(mut fonts, mut w)
+        assert w.idle_inhibited() && h.inhibit.manual && !h.idle.mpris_inhibit
+        playback(mut f, ":1.5", "Paused")?
+        check_playback(mut h, mut w, mut f, true)?
+        h.inhibit.manual = false
+        h.sync_idle_inhibit(mut w)
+        assert !w.idle_inhibited()
+    }
+}
+
+test "starting with broken settings turns idle timers off with the locking-off line first until fixed" {
+    provide { std.sys.Host, std.sys.ProcSys, Native, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts-idle-start")?
+        defer t.close_quiet()
+        let settings = std.path.join(t.path(), "settings.toml")
+        std.sys.write_text(settings, "[idle\nlock_seconds = 300")?
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let w = bolts.windows.idle_windows(move ours, theirs)?
+        defer w.close()
+        std.os.set_nonblocking(theirs)?
+        let _ = wire_calls(mut w, theirs)?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let h = idle_host(t.path())
+
+        h.read_settings(mut fonts, mut w)
+        assert h.idle == bolts.settings.IdleConfig {}
+        assert h.problems.settings[0] == IDLE_LOCK_OFF_LINE && h.problems.lines()[0] == IDLE_LOCK_OFF_LINE
+        assert wire_calls(mut w, theirs)?.all({ c => c.1 != 1 })
+        let checked = check_settings(t.path())
+        assert !checked.is_empty() && checked.all({ p => p.starts_with("settings.toml:") && p != IDLE_LOCK_OFF_LINE })
+
+        // Further broken saves keep the line first, and other valid fields still apply.
+        std.sys.write_text(settings, "[idle]\nlock_seconds = \"soon\"\ndim_seconds = 60\n")?
+        h.read_settings(mut fonts, mut w)
+        assert h.idle == bolts.settings.IdleConfig { dim_seconds: 60 }
+        assert h.problems.settings[0] == IDLE_LOCK_OFF_LINE
+        let calls = wire_calls(mut w, theirs)?
+        let notifier_id = (calls.filter({ c => c.1 == 1 && c.3 == 60_000 })[0]).0
+        assert timer_created(calls, notifier_id).len() == 1
+
+        // A non-table [idle] keeps the line too.
+        std.sys.write_text(settings, "idle = 7\n")?
+        h.read_settings(mut fonts, mut w)
+        assert h.idle.dim_seconds == 60 && h.idle.lock_seconds == 0
+        assert h.problems.settings[0] == IDLE_LOCK_OFF_LINE
+
+        // An error elsewhere with a working lock_seconds doesn't show the line.
+        std.sys.write_text(settings, "[idle]\nlock_seconds = 20\ndim_seconds = \"bad\"\n")?
+        h.read_settings(mut fonts, mut w)
+        assert h.idle.lock_seconds == 20 && h.problems.settings.len() == 1
+        assert !h.problems.settings.contains(IDLE_LOCK_OFF_LINE)
+        assert !check_settings(t.path()).contains(IDLE_LOCK_OFF_LINE)
+        let _ = wire_calls(mut w, theirs)?
+
+        // Fixed settings register the stages and take the line away.
+        std.sys.write_text(settings, "[idle]\nlock_seconds = 45\n")?
+        h.read_settings(mut fonts, mut w)
+        assert h.idle == bolts.settings.IdleConfig { lock_seconds: 45 } && h.problems.settings.is_empty()
+        let fixed_calls = wire_calls(mut w, theirs)?
+        assert [c.1 for c in timer_created(fixed_calls, notifier_id)] == [45_000u32]
+    }
+}
+
+test "a dangling settings symlink keeps idle settings while a deleted file resets them" {
+    provide { std.sys.Host, std.sys.ProcSys, Native, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts-idle-link")?
+        defer t.close_quiet()
+        let dir = t.path()
+        let target = std.path.join(dir, "real.toml")
+        let settings = std.path.join(dir, "settings.toml")
+        std.sys.write_text(target, "[idle]\nlock_seconds = 20\ndim_seconds = 10\nlock_on_sleep = false\nlock_on_lid = true\nmpris_inhibit = true\n")?
+        std.sys.Fs.symlink(target, settings)?
+
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let w = bolts.windows.idle_windows(move ours, theirs)?
+        defer w.close()
+        std.os.set_nonblocking(theirs)?
+        let _ = wire_calls(mut w, theirs)?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let h = idle_host(dir)
+        h.read_settings(mut fonts, mut w)
+        let first = wire_calls(mut w, theirs)?
+        let notifier_id = (first.filter({ c => c.1 == 1 && c.3 == 20_000 })[0]).0
+        let ids = [c.0 for c in timer_created(first, notifier_id)]
+        assert ids.len() == 2 && h.idle.lock_seconds == 20 && h.idle.lock_on_lid
+
+        // The target is gone: the link is broken, not removed.
+        std.sys.Fs.remove(target)?
+        h.read_settings(mut fonts, mut w)
+        assert h.idle.lock_seconds == 20 && h.idle.dim_seconds == 10 && h.idle.lock_on_lid && !h.idle.lock_on_sleep && h.idle.mpris_inhibit
+        no_timer_churn(mut w, theirs, notifier_id, ids)?
+        assert h.problems.settings.len() == 1 && h.problems.settings[0].starts_with("settings.toml:")
+        assert !h.problems.settings.contains(IDLE_LOCK_OFF_LINE)
+
+        // Deleting settings.toml itself is deliberate: defaults return and the timers turn off.
+        std.sys.Fs.remove(settings)?
+        h.read_settings(mut fonts, mut w)
+        assert h.idle == bolts.settings.IdleConfig {}
+        assert timer_destroys(wire_calls(mut w, theirs)?, ids).len() == 2
+        assert h.problems.settings.is_empty()
+
+        // A fresh start with only that dangling link has no previous values and says idle locking is off.
+        std.sys.Fs.symlink(target, settings)?
+        let fresh = idle_host(dir)
+        fresh.read_settings(mut fonts, mut w)
+        assert fresh.idle == bolts.settings.IdleConfig {} && fresh.problems.settings[0] == IDLE_LOCK_OFF_LINE
+    }
+}
+
+test "idle settings and the locking-off line follow settings.toml through any order of states" {
+    provide { std.sys.Host, std.sys.ProcSys, Native, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts-idle-orders")?
+        defer t.close_quiet()
+        let dir = t.path()
+        let settings = std.path.join(dir, "settings.toml")
+        std.sys.write_text(std.path.join(dir, "ok.toml"), "base00 = \"#000000\"\n")?
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let w = bolts.windows.idle_windows(move ours, theirs)?
+        defer w.close()
+        std.os.set_nonblocking(theirs)?
+        let _ = wire_calls(mut w, theirs)?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let h = idle_host(dir)
+        let seed: u64 = 12345
+        let (shown, kept): (u64, u64) = (0, 0)
+        for _ in 0..400 {
+            let was = h.idle
+            let off = bolts.settings.IdleConfig {}
+            // Each is a text or what it links to, whether `lock_seconds` can't be read, and what is in use then.
+            let states: [(str, str, bool, bolts.settings.IdleConfig); 13] = [
+                ("", "", false, off)
+                ("", "$dir", true, was)
+                ("", "$dir/gone.toml", true, was)
+                ("[idle\n", "", true, was)
+                ("idle = 3\n[theme]\nfont = \"No such font\"\nicons = \"No such icons\"\n", "", true, was)
+                ("[theme]\nfont_size = 14\n", "", false, off)
+                ("[idle]\nlock_seconds = 0\nlock_secnds = 4\n", "", false, off)
+                ("[idle]\nlock_seconds = 300\ndim_seconds = 60\nlock_on_lid = true\nlock_on_sleep = false\nmpris_inhibit = true\n", "", false
+                    bolts.settings.IdleConfig { lock_seconds: 300, dim_seconds: 60, lock_on_lid: true, lock_on_sleep: false, mpris_inhibit: true })
+                ("[idle]\nlock_seconds = 20\ndpms_seconds = 5\nsuspend_seconds = 7\nhibernate_seconds = 9\n", "", false
+                    bolts.settings.IdleConfig { lock_seconds: 20, dpms_seconds: 5, suspend_seconds: 7, hibernate_seconds: 9 })
+                ("[idle]\nlock_seconds = 1.5\ndim_seconds = 60\n", "", true, bolts.settings.IdleConfig { lock_seconds: was.lock_seconds, dim_seconds: 60 })
+                ("[idle]\ndim_seconds = \"x\"\nlock_on_sleep = 0\n", "", false
+                    bolts.settings.IdleConfig { dim_seconds: was.dim_seconds, lock_on_sleep: was.lock_on_sleep })
+                ("[theme]\nscheme = \"gone.toml\"\n[idle]\nlock_seconds = -4\n", "", true, bolts.settings.IdleConfig { lock_seconds: was.lock_seconds })
+                ("[theme]\nscheme = \"ok.toml\"\n[idle]\nlock_seconds = \"a\"\nlock_on_lid = 4\n", "", true
+                    bolts.settings.IdleConfig { lock_seconds: was.lock_seconds, lock_on_lid: was.lock_on_lid })
+            ]
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let (text, link, unread, now) = states[(seed / 65536) % 13]
+            let _ = try { std.sys.Fs.remove(settings)? }
+            if link != "" { std.sys.Fs.symlink(link, settings)? } else if text != "" { std.sys.write_text(settings, text)? }
+            h.read_settings(mut fonts, mut w)
+            assert h.idle == now
+            let line = unread && now.lock_seconds == 0
+            assert h.problems.settings.contains(IDLE_LOCK_OFF_LINE) == line
+            if line { assert h.problems.settings[0] == IDLE_LOCK_OFF_LINE; shown += 1 } else if unread { kept += 1 }
+            // Only the timers of stages that changed start again.
+            let changed = [b * 1000 for (a, b) in [
+                (was.dim_seconds, now.dim_seconds), (was.lock_seconds, now.lock_seconds), (was.dpms_seconds, now.dpms_seconds)
+                (was.suspend_seconds, now.suspend_seconds), (was.hibernate_seconds, now.hibernate_seconds)
+            ] if a != b && b != 0]
+            assert [c.3 for c in wire_calls(mut w, theirs)? if c.1 == 1 && c.3 >= 5_000 && c.3 <= 300_000 && c.3 % 1000 == 0].len() == changed.len()
+        }
+        assert shown > 20 && kept > 20
     }
 }

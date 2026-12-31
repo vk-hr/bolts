@@ -837,11 +837,18 @@ priv fn Host.load_luau(mut h: Host, build: u64, dir: str, fonts: bolts.gfx.Fonts
 /// If the supervisor is gone, the next wait says so.
 priv fn tell(m: bolts.control.FromShell) needs { Native } { let _ = send_all(SUPERVISOR, m.encode()) }
 
+/// Applies `settings.toml`. Idle settings that can't be read keep their value in use, and the first
+/// line says so if idle locking is off because of it.
 fn Host.read_settings(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } {
     let old = h.state.theme.clone()
-    let read = read_settings(h.config, old, h.services.enabled)
+    let read = read_settings(h.config, old, h.services.enabled, h.idle)
     read.check_icons(h.config)
-    let Settings { theme, services, idle, problems } = move read
+    let Settings { theme, services, idle, lock_seconds_unread, problems } = move read
+    if lock_seconds_unread && idle.lock_seconds == 0 {
+        let first: Vec<str> = ["Idle locking is off because lock_seconds can't be read."]
+        for p in problems { first.push(p.clone()) }
+        problems = first
+    }
     if theme.font != old.font && theme.font is .Some(name) && !use_font(name, mut fonts, mut windows) {
         let text = std.sys.Fs.read(std.path.join(h.config, "settings.toml")) ?? []
         problems.push("settings.toml:${bolts.settings.line_of(text, "theme", "font")}: there is no font called $name")
