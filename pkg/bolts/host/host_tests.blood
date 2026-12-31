@@ -574,18 +574,15 @@ priv fn login1_methods(bytes: view std.bytes.Bytes) -> Vec<str> fails { dbus.Inv
     out
 }
 
-test "Host.handle_idle maps DPMS, suspend and hibernate stages to their monitor power and login1 calls" {
+test "Host.handle_idle maps DPMS to monitor power calls" {
     provide { std.sys.Host, std.sys.ProcSys, Native } {
         let t = std.r#test.TempDir.with_prefix("bolts-idle-map")?
         defer std.r#test.TempDir.close_quiet(move t)
         let path = "${t.path()}/niri.sock"
         let listener = std.sys.Unix.listen(path, 4)?
         defer std.sys.Net.close_quiet(move listener)
-        let h = Host {
-            config: "", runner: ConfigRunner.none(), actions: std.VecDeque.new(), io_cmds: std.VecDeque.new()
-            wm: WmLink.from_backend(.Niri { path }), services: Services.new(), io: IoRuntime.new(), inbox: bolts.control.Reader.new()
-            state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
-        }
+        let h = idle_host("")
+        h.wm = WmLink.from_backend(.Niri { path })
 
         for (ev, wire) in [
             (bolts.windows.IdleEvent.DpmsIdle, "{\"Action\":{\"PowerOffMonitors\":{}}}\n")
@@ -599,7 +596,24 @@ test "Host.handle_idle maps DPMS, suspend and hibernate stages to their monitor 
             assert (buf.to_str() ?? "") == wire
         }
         h.wm.close()
+    }
+}
 
+test "idle settings suspend before hibernating" {
+    provide { std.sys.Host, std.sys.ProcSys, Native, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts-idle")?
+        defer t.close_quiet()
+        std.sys.write_text("${t.path()}/settings.toml", "[idle]\nsuspend_seconds = 600\nhibernate_seconds = 28800\n")?
+        let h = idle_host(t.path())
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let w = bolts.windows.idle_windows(move ours, theirs)?
+        defer w.close()
+        h.read_settings(mut fonts, mut w)
+        let requests = bolts.windows.idle_requests(mut w, theirs)?
+        assert requests.len() == 2
         h.services.system.connection.feed(std.bytes.of_str("DATA\r\nOK 0123456789abcdef0123456789abcdef\r\n"))
         assert h.services.system.connection.next()? is .None
         h.services.system.connection.sent(h.services.system.connection.output().len())
@@ -614,11 +628,129 @@ test "Host.handle_idle maps DPMS, suspend and hibernate stages to their monitor 
         h.services.logind = .Some(sess)
         h.services.system.connection.sent(h.services.system.connection.output().len())
 
-        h.handle_idle(.SuspendIdle, 0)
-        assert login1_methods(h.services.system.connection.output())? == ["Suspend"]
-        h.services.system.connection.sent(h.services.system.connection.output().len())
+        for ms in [600_000u32, 28_800_000] {
+            let ids = [r.id for r in requests if r.ms == ms]
+            assert ids.len() == 1
+            bolts.windows.send_idle_events(mut w, theirs, ids, false)?
+            let .Some(event) = w.next_idle() else { assert false; return }
+            assert event is .SuspendIdle | .HibernateIdle
+            h.handle_idle(event, 0)
+        }
+        assert login1_methods(h.services.system.connection.output())? == ["Suspend", "Hibernate"]
+    }
+}
 
-        h.handle_idle(.HibernateIdle, 0)
-        assert login1_methods(h.services.system.connection.output())? == ["Hibernate"]
+priv fn idle_host(config: str) -> Host needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    Host {
+        config: config.clone(), runner: ConfigRunner.none(), actions: std.VecDeque.new(), io_cmds: std.VecDeque.new()
+        wm: WmLink {}, services: Services.new(), io: IoRuntime.new(), inbox: bolts.control.Reader.new()
+        state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    }
+}
+
+priv fn check_playback(mut h: Host, mut w: bolts.windows.Windows, mut f: bolts.services.battery_tests.Fake, inhibited: bool) needs { std.sys.Stdio } fails { dbus.Ended, dbus.Invalid } {
+    let .Some(m) = h.services.media.take() else { assert false; return }
+    let _ = bolts.services.media_tests.run(mut f, mut m)?
+    h.services.media = .Some(m)
+    h.sync_idle_inhibit(mut w)
+    assert w.idle_inhibited() == inhibited && h.state.idle_inhibited == inhibited
+}
+
+priv fn playback(mut f: bolts.services.battery_tests.Fake, owner: str, status: str) fails { dbus.Invalid } {
+    f.change(owner, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", [("PlaybackStatus", .Str(status.clone()))])?
+}
+
+test "idle playback follows the setting and pauses" {
+    provide { std.sys.Host, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let w = bolts.windows.idle_windows(move ours, theirs)?
+        defer w.close()
+        let h = idle_host("")
+        let f = bolts.services.battery_tests.Fake.new()?
+        bolts.services.media_tests.add(mut f, "mpv", ":1.5", "mpv", bolts.services.media_tests.able("Playing"))
+        h.services.media = .Some(bolts.services.Media.new(mut f.bus)?)
+        check_playback(mut h, mut w, mut f, false)?
+        h.idle.mpris_inhibit = true
+        check_playback(mut h, mut w, mut f, true)?
+        playback(mut f, ":1.5", "Paused")?
+        check_playback(mut h, mut w, mut f, false)?
+    }
+}
+
+test "idle toggle changes only manual inhibition during playback" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, std.sys.ProcSys, Native, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let w = bolts.windows.idle_windows(move ours, theirs)?
+        defer w.close()
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let h = idle_host("")
+        h.idle.mpris_inhibit = true
+        h.act(.ToggleIdleInhibit, fonts, mut w)
+        assert w.idle_inhibited() && h.state.idle_inhibited
+        let f = bolts.services.battery_tests.Fake.new()?
+        bolts.services.media_tests.add(mut f, "mpv", ":1.5", "mpv", bolts.services.media_tests.able("Playing"))
+        h.services.media = .Some(bolts.services.Media.new(mut f.bus)?)
+        check_playback(mut h, mut w, mut f, true)?
+        h.act(.ToggleIdleInhibit, fonts, mut w)
+        assert w.idle_inhibited() && h.state.idle_inhibited
+        playback(mut f, ":1.5", "Paused")?
+        check_playback(mut h, mut w, mut f, false)?
+    }
+    }
+}
+
+test "idle inhibition lasts until the last player pauses or leaves" {
+    provide { std.sys.Host, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let w = bolts.windows.idle_windows(move ours, theirs)?
+        defer w.close()
+        let h = idle_host("")
+        h.idle.mpris_inhibit = true
+        let f = bolts.services.battery_tests.Fake.new()?
+        for (name, owner) in [("mpv", ":1.5"), ("vlc", ":1.6")] {
+            bolts.services.media_tests.add(mut f, name, owner, name, bolts.services.media_tests.able("Paused"))
+        }
+        h.services.media = .Some(bolts.services.Media.new(mut f.bus)?)
+        check_playback(mut h, mut w, mut f, false)?
+        for owner in [":1.5", ":1.6"] {
+            playback(mut f, owner, "Playing")?
+            check_playback(mut h, mut w, mut f, true)?
+        }
+        // The most recent player stays first even when paused.
+        playback(mut f, ":1.6", "Paused")?
+        check_playback(mut h, mut w, mut f, true)?
+        playback(mut f, ":1.5", "Paused")?
+        check_playback(mut h, mut w, mut f, false)?
+        playback(mut f, ":1.6", "Playing")?
+        check_playback(mut h, mut w, mut f, true)?
+        f.own("org.mpris.MediaPlayer2.vlc", "")?
+        check_playback(mut h, mut w, mut f, false)?
+    }
+}
+
+test "idle dim restores the original brightness on either resume event" {
+    provide { std.sys.Host, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts-dim")?
+        defer t.close_quiet()
+        let device = "${t.path()}/intel_backlight"
+        std.sys.Fs.make_dir_all(device)?
+        std.sys.write_text("$device/max_brightness", "1000")?
+        let h = idle_host("")
+        h.services.brightness = bolts.services.Brightness.new(t.path())
+        h.services.custom_backlight = true
+        for resume in [bolts.windows.IdleEvent.DimResumed, .DpmsResumed] {
+            std.sys.write_text("$device/brightness", "730")?
+            h.state.brightness = .Some(bolts.Brightness { device: "intel_backlight", percent: 73, max: 1000 })
+            h.handle_idle(.DimIdle, 0)
+            assert std.sys.Fs.read_text("$device/brightness")?.trim() == "200"
+            h.services.brightness.fill(mut h.services.pictures, mut h.state)
+            h.handle_idle(resume, 1)
+            assert std.sys.Fs.read_text("$device/brightness")?.trim() == "730"
+        }
     }
 }

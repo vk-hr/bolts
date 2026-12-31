@@ -155,27 +155,202 @@ end)
     }
 }
 
-test "a tooltip on an attached Luau sheet stays over a left-edge sheet" {
+priv fn tooltip_in(r: bolts.boundary.Reply) -> Option<bolts.boundary.Surface> {
+    for s in r.surfaces { if s.id == "tooltip" { return .Some(s.clone()) } }
+    .None
+}
+
+priv fn surface_ending_in(ids: [str], suffix: str) -> str {
+    for id in ids { if id.ends_with(suffix) { return id.clone() } }
+    ""
+}
+
+test "a tooltip on an edge-anchored Luau sheet is a popup of the sheet" {
     provide { std.Unsafe } {
     provide { std.sys.Host, Native, bolts.gfx.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
-        let dir = std.r#test.TempDir.with_prefix("bolts-tip-")?
+        let dir = std.r#test.TempDir.with_prefix("bolts-tip-edge-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
 local bolts = require("./bolts")
-bolts.run(function()
-    return { bolts.surface({ id = "side", place = "attached", edge = "left", width = 300,
-        body = bolts.text("Hover me", { tooltip = "Help" }) }) }
-end)
+local surfaces = {}
+for _, place in { "toasts", "attached", "panel" } do
+    for _, anchor in { "top", "bottom", "left", "right" } do
+        for _, mode in { "default", "uneven" } do
+            local tag = place .. "-" .. anchor .. "-" .. mode
+            local opts = {
+                id = tag, place = place, anchor = anchor, width = 280,
+                body = bolts.text("Hover " .. tag, { tooltip = "Tip " .. tag }),
+            }
+            if mode == "uneven" then
+                opts.margins = { top = 13, right = 27, bottom = 19, left = 31 }
+            end
+            table.insert(surfaces, bolts.surface(opts))
+        end
+    end
+end
+table.insert(surfaces, bolts.surface({ id = "toasts-default", place = "toasts", width = 280,
+    body = bolts.text("Toast", { tooltip = "Tip toasts-default" }) }))
+table.insert(surfaces, bolts.surface({ id = "attached-edge", place = "attached", edge = "left", width = 280,
+    body = bolts.text("Left", { tooltip = "Tip attached-edge" }) }))
+bolts.run(function() return surfaces end)
 """)?
         let fonts = bolts.gfx.Fonts.open()?
         defer fonts.close()
         let (session, initial) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
         defer session.close()
-        let _ = session.input_at(initial.surfaces[0].surface.id, .Motion { x: 150.0, y: 25.0 }, 1_000_000)?
-        let shown = session.input_at("", .Tick { now_ns: 900_000_000 }, 900_000_000)?
-        assert shown.surfaces.len() == 2
-        assert shown.surfaces[1].place is .Panel { corner: .TopLeft, .. }
-        assert (shown.surfaces[1].options.margins ?? bolts.Margins {}).left < 300
+        let ids = [d.surface.id.clone() for d in initial.surfaces]
+        let tags: Vec<str> = []
+        for place in ["toasts", "attached", "panel"] {
+            for anchor in ["top", "bottom", "left", "right"] {
+                for mode in ["default", "uneven"] { tags.push("${place}-${anchor}-${mode}") }
+            }
+        }
+        tags.push("toasts-default")
+        tags.push("attached-edge")
+        let now: u64 = 1_000_000_000
+        for tag in tags {
+            let sid = surface_ending_in(ids, ":panel:${tag}")
+            assert sid != ""
+            let _ = session.input_at(sid, .Motion { x: 20.0, y: 10.0 }, now)?
+            let shown = session.input_at("", .Tick { now_ns: now + 600_000_000 }, now + 600_000_000)?
+            now += 1_000_000_000
+            if tooltip_in(shown) is .Some(tip) {
+                if tip.place is .Popup { parent, button, side, .. } {
+                    assert parent == sid && side is .Bottom && button.width > 0 && button.height > 0
+                } else { assert false }
+                assert tip.options == bolts.SurfaceOptions { pass_through: true }
+                assert tip.keyboard == .None
+            } else { assert false }
+        }
+    }
+    }
+}
+
+test "a tooltip on an anchored or centered overlay Luau sheet is a popup" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-tip-ov-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+local bolts = require("./bolts")
+local surfaces = {}
+for _, anchor in { "top", "bottom", "left", "right", "top_left", "top_right", "bottom_left", "bottom_right", "center" } do
+    for _, mode in { "default", "uneven" } do
+        local tag = "ov-" .. anchor .. "-" .. mode
+        local opts = {
+            id = tag, place = "overlay", width = 280,
+            body = bolts.text("Hover " .. tag, { tooltip = "Tip " .. tag }),
+        }
+        if anchor ~= "center" then opts.anchor = anchor end
+        if mode == "uneven" then
+            opts.margins = { top = 13, right = 27, bottom = 19, left = 31 }
+        end
+        table.insert(surfaces, bolts.surface(opts))
+    end
+end
+bolts.run(function() return surfaces end)
+""")?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let (session, _) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
+        defer session.close()
+        let now: u64 = 1_000_000_000
+        for anchor in ["top", "bottom", "left", "right", "top_left", "top_right", "bottom_left", "bottom_right", "center"] {
+            for mode in ["default", "uneven"] {
+                let tag = "ov-${anchor}-${mode}"
+                let opened = session.input_at("", .ToggleOverlay { id: tag.clone() }, now)?
+                let ids = [s.id.clone() for s in opened.surfaces]
+                let sid = surface_ending_in(ids, ":overlay:${tag}")
+                assert sid != ""
+                let _ = session.input_at(sid, .Motion { x: 20.0, y: 10.0 }, now + 1)?
+                let shown = session.input_at("", .Tick { now_ns: now + 600_000_000 }, now + 600_000_000)?
+                if tooltip_in(shown) is .Some(tip) {
+                    if tip.place is .Popup { parent, button, side, .. } {
+                        assert parent == sid && side is .Bottom && button.width > 0 && button.height > 0
+                    } else { assert false }
+                    assert tip.options == bolts.SurfaceOptions { pass_through: true }
+                    assert tip.keyboard == .None
+                } else { assert false }
+                let _ = session.input_at(sid, .Leave, now + 600_000_001)?
+                let after = session.input_at("", .ToggleOverlay { id: tag.clone() }, now + 700_000_000)?
+                assert surface_ending_in([s.id.clone() for s in after.surfaces], ":overlay:${tag}") == ""
+                now += 1_000_000_000
+            }
+        }
+    }
+    }
+}
+
+test "tooltips on corner-anchored Luau panels and bars keep their panel placement" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-tip-corner-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+local bolts = require("./bolts")
+local surfaces = {}
+for _, place in { "toasts", "attached", "panel" } do
+    for _, anchor in { "top_left", "top_right", "bottom_left", "bottom_right" } do
+        for _, mode in { "default", "uneven" } do
+            local tag = place .. "-" .. anchor .. "-" .. mode
+            local opts = {
+                id = tag, place = place, anchor = anchor, width = 280,
+                body = bolts.text("Hover " .. tag, { tooltip = "Tip " .. tag }),
+            }
+            if mode == "uneven" then
+                opts.margins = { top = 13, right = 27, bottom = 19, left = 31 }
+            end
+            table.insert(surfaces, bolts.surface(opts))
+        end
+    end
+end
+table.insert(surfaces, bolts.surface({ id = "plain-panel", place = "panel", width = 280,
+    body = bolts.text("Panel", { tooltip = "Tip plain-panel" }) }))
+table.insert(surfaces, bolts.surface({ id = "top-bar", place = "bar", edge = "top", height = 36,
+    margins = { top = 5, left = 20 }, body = bolts.text("Bar", { tooltip = "Tip top-bar" }) }))
+bolts.run(function() return surfaces end)
+""")?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let (session, initial) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
+        defer session.close()
+        let ids = [d.surface.id.clone() for d in initial.surfaces]
+        let cases: Vec<(str, bolts.Corner)> = []
+        for place in ["toasts", "attached", "panel"] {
+            for (anchor, corner) in [
+                ("top_left", bolts.Corner.TopLeft), ("top_right", .TopRight),
+                ("bottom_left", .BottomLeft), ("bottom_right", .BottomRight),
+            ] {
+                for mode in ["default", "uneven"] { cases.push(("${place}-${anchor}-${mode}", corner)) }
+            }
+        }
+        cases.push(("plain-panel", .TopRight))
+        let now: u64 = 1_000_000_000
+        for (tag, corner) in cases {
+            let sid = surface_ending_in(ids, ":panel:${tag}")
+            assert sid != ""
+            let _ = session.input_at(sid, .Motion { x: 20.0, y: 10.0 }, now)?
+            let shown = session.input_at("", .Tick { now_ns: now + 600_000_000 }, now + 600_000_000)?
+            now += 1_000_000_000
+            if tooltip_in(shown) is .Some(tip) {
+                if tip.place is .Panel { corner: got, .. } {
+                    assert got == corner
+                } else { assert false }
+                assert tip.options.pass_through && tip.options.layer == .Some(.Overlay) && tip.options.exclusive_zone == .None
+                assert tip.keyboard == .None
+            } else { assert false }
+        }
+        let bar_sid = ""
+        for d in initial.surfaces { if d.surface.place is .Bar { .. } { bar_sid = d.surface.id.clone() } }
+        assert bar_sid != ""
+        let _ = session.input_at(bar_sid, .Motion { x: 20.0, y: 10.0 }, now)?
+        let shown = session.input_at("", .Tick { now_ns: now + 600_000_000 }, now + 600_000_000)?
+        if tooltip_in(shown) is .Some(tip) {
+            assert tip.place is .Panel { corner: .TopLeft, .. }
+            assert tip.options.pass_through && tip.options.layer == .Some(.Overlay) && tip.options.exclusive_zone == .None
+            assert (tip.options.margins ?? bolts.Margins {}).top == 9
+            assert tip.keyboard == .None
+        } else { assert false }
     }
     }
 }
