@@ -273,4 +273,7 @@ pub fn measure_text(host: u64, text: [u8], size: f32, face: u64, family: [u8]) -
 pub fn font_metrics(host: u64, size: f32, face: u64, mut out: [f32]) -> u64 {
     provide { std.Unsafe } { provide { bolts.boundary.Calls } { bolts.boundary.metrics(host, size, face, mut out) } }
 }
+
+@export("blood_ui_field_offsets")
+pub fn field_offsets(_host: u64, _text: [u8], _size: f32, _face: u64, _bytes: [u64], mut _out: [f32]) -> u64 { 0 }
 "#

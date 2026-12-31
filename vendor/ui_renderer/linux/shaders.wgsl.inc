@@ -505,32 +505,11 @@ fn txb_text_coverage(cov: f32, luminance: f32, pol: u32) -> f32 {
     return mix(txb_srgb_cov(a, ink_lin, ink_srgb, 0.94), txb_srgb_cov(a, ink_lin, ink_srgb, 0.06), t);
 }
 
-// The coverage of a glyph, or of the part of a colour glyph that is 'right' texels further right.
-fn glyph_cov(in: GlyphVOut, right: f32) -> f32 {
-    let uv = in.uv + vec2<f32>(right / f32(textureDimensions(atlas).x), 0.0);
-    var cov = textureSampleLevel(atlas, atlas_samp, uv, 0.0).r;
-    if (in.frac.x > 0.0 || in.frac.y > 0.0) {
-        // The glyph is frac of a pixel right of and below this pixel grid, so each pixel takes its
-        // own texel and the ones to the left and above, weighted by frac: the bitmap moved by a
-        // fraction of a pixel. A texel outside the glyph's own bitmap counts as empty, whatever
-        // the atlas holds there.
-        let texel = 1.0 / vec2<f32>(textureDimensions(atlas));
-        let here = step(in.cell, in.size);
-        let back = step(vec2<f32>(1.0), in.cell);
-        let c00 = cov * here.x * here.y;
-        let c10 = textureSampleLevel(atlas, atlas_samp, uv - vec2<f32>(texel.x, 0.0), 0.0).r * back.x * here.y;
-        let c01 = textureSampleLevel(atlas, atlas_samp, uv - vec2<f32>(0.0, texel.y), 0.0).r * here.x * back.y;
-        let c11 = textureSampleLevel(atlas, atlas_samp, uv - texel, 0.0).r * back.x * back.y;
-        cov = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
-    }
-    return cov;
-}
-
 @fragment
 fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
     var coverage_scale = 1.0;
     let pol = in.clip_ix >> 30u;
-    let slot = in.clip_ix & 0x7FFFu;
+    let slot = in.clip_ix & 0xFFFFu;
     if (slot < arrayLength(&clips)) {
         let pt = frag_pt(in.pos.xy);
         let cr = clips[slot];
@@ -544,16 +523,7 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
         }
     }
-    if ((in.clip_ix & 0x8000u) != 0u) {
-        // Blue, green, red and alpha side by side, multiplied by alpha in sRGB. Only the run's own
-        // alpha applies.
-        let a = glyph_cov(in, 3.0 * in.size.x);
-        if (a <= 0.002) { discard; }
-        let c = vec3<f32>(glyph_cov(in, 2.0 * in.size.x), glyph_cov(in, in.size.x), glyph_cov(in, 0.0)) / a;
-        let ink = vec3<f32>(txb_srgb_decode(min(c.r, 1.0)), txb_srgb_decode(min(c.g, 1.0)), txb_srgb_decode(min(c.b, 1.0)));
-        return vec4<f32>(ink * a, a) * in.color.a * coverage_scale;
-    }
-    let cov = glyph_cov(in, 0.0);
+    let cov = sample_glyph_tex(atlas, atlas_samp, in).r;
     if (cov <= 0.002) { discard; }
     // Unpremultiply the linear run colour to judge polarity, then apply polarity-aware coverage.
     let lin = in.color;
@@ -562,6 +532,57 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
     let boosted = txb_text_coverage(cov, luminance, pol) * coverage_scale;
     if (boosted <= 0.002) { discard; }
     return lin * boosted;
+}
+
+fn sample_glyph_tex(tex: texture_2d<f32>, samp: sampler, in: GlyphVOut) -> vec4<f32> {
+    var c = textureSampleLevel(tex, samp, in.uv, 0.0);
+    if (in.frac.x > 0.0 || in.frac.y > 0.0) {
+        // The glyph is frac of a pixel right of and below this pixel grid, so each pixel takes its
+        // own texel and the ones to the left and above, weighted by frac: the bitmap moved by a
+        // fraction of a pixel. A texel outside the glyph's own bitmap counts as empty, whatever
+        // the atlas holds there.
+        let texel = 1.0 / vec2<f32>(textureDimensions(tex));
+        let here = step(in.cell, in.size);
+        let back = step(vec2<f32>(1.0), in.cell);
+        let c00 = c * here.x * here.y;
+        let c10 = textureSampleLevel(tex, samp, in.uv - vec2<f32>(texel.x, 0.0), 0.0) * back.x * here.y;
+        let c01 = textureSampleLevel(tex, samp, in.uv - vec2<f32>(0.0, texel.y), 0.0) * here.x * back.y;
+        let c11 = textureSampleLevel(tex, samp, in.uv - texel, 0.0) * back.x * back.y;
+        c = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
+    }
+    return c;
+}
+
+// One color-glyph instance (e.g. Noto Color Emoji) from the sRGB-premultiplied BGRA8 color-glyph
+// atlas bound at group 1 (image_tex / image_samp with nearest filtering), sharing glyph_vs,
+// clip/feather handling, and fractional-pixel motion with glyph_fs while keeping @group(0)
+// unchanged. text_linux.c encodes the run's opacity as -in.color.a.
+@fragment
+fn color_glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
+    var clip_cov = 1.0;
+    let slot = in.clip_ix & 0xFFFFu;
+    if (slot < arrayLength(&clips)) {
+        let pt = frag_pt(in.pos.xy);
+        let cr = clips[slot];
+        let cc = clip_coverage(cr, pt, 0.5 / max(u.scale, 1.0));
+        if (cc <= 0.0005) { discard; }
+        clip_cov = cc;
+        let box = cr.rect;
+        let feather = (in.clip_ix >> 16u) & 0x3FFFu;
+        if (feather != 0u) {
+            let edge = min(pt.y - box.y, box.y + box.w - pt.y);
+            clip_cov = clip_cov * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
+            if (clip_cov <= 0.0005) { discard; }
+        }
+    }
+    let tex = sample_glyph_tex(image_tex, image_samp, in);
+    if (tex.a <= 0.002) { discard; }
+    let alpha = clamp(-in.color.a, 0.0, 1.0);
+    let scale = alpha * clip_cov;
+    if (tex.a * scale <= 0.002) { discard; }
+    let sr = clamp(tex.rgb / tex.a, vec3<f32>(0.0), vec3<f32>(1.0));
+    let tex_lin = vec3<f32>(txb_srgb_decode(sr.r), txb_srgb_decode(sr.g), txb_srgb_decode(sr.b)) * tex.a;
+    return vec4<f32>(tex_lin, tex.a) * scale;
 }
 
 struct StrokeVOut {

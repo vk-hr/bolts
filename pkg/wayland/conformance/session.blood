@@ -45,14 +45,14 @@ pub fn Session.start<B: wayland.Backend>(mut conn: B, move pixels: std.os.Fd) ->
 }
 
 /// Handles every event that has arrived.
-pub fn Session.run<B: wayland.Backend>(mut s: Session, mut conn: B) fails { wayland.Error } {
+pub fn Session.run<B: wayland.Backend>(mut s: Session, mut conn: B) needs { std.os.Libc } fails { wayland.Error } {
     while wayland.Backend.next<B>(mut conn)? is .Some(e) {
         s.log.push(s.describe(e))
         s.handle(mut conn, e)?
     }
 }
 
-priv fn Session.handle<B: wayland.Backend>(mut s: Session, mut conn: B, e: wayland.Event) fails { wayland.Error } {
+priv fn Session.handle<B: wayland.Backend>(mut s: Session, mut conn: B, e: wayland.Event) needs { std.os.Libc } fails { wayland.Error } {
     if s.registry.event(e) is .Some(.Global { name, interface, version }) {
         // The oldest versions that have what this uses, so that a newer compositor changes little.
         match interface {
@@ -95,7 +95,7 @@ priv fn Session.handle<B: wayland.Backend>(mut s: Session, mut conn: B, e: wayla
     }
 }
 
-priv fn Session.open<B: wayland.Backend>(mut s: Session, mut conn: B) fails { wayland.Error } {
+priv fn Session.open<B: wayland.Backend>(mut s: Session, mut conn: B) needs { std.os.Libc } fails { wayland.Error } {
     if s.compositor is .Some(compositor) && s.shm is .Some(shm) && s.shell is .Some(shell) {
         let surface = compositor.create_surface(mut conn)?
         let layer = shell.get_layer_surface(mut conn, surface, .None, .Top, "conformance")?

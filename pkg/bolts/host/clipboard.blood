@@ -30,7 +30,7 @@ struct ClipboardIo {
 fn ClipboardIo.new() -> ClipboardIo { ClipboardIo {} }
 
 /// Starts a non-blocking pipe transfer for `mime` from `windows`.
-fn ClipboardIo.start_receive(mut io: ClipboardIo, mime: str, now: u64, mut windows: bolts.windows.Windows) needs { Native, bolts.windows.Native } fails { wayland.Error } {
+fn ClipboardIo.start_receive(mut io: ClipboardIo, mime: str, now: u64, mut windows: bolts.windows.Windows) needs { std.os.Libc, Native, bolts.windows.Native } fails { wayland.Error } {
     let fds: [i32; 2] = [-1, -1]
     if Native.pipe2(mut fds, O_CLOEXEC | O_NONBLOCK) != 0 { return }
     let read_fd = fds[0]

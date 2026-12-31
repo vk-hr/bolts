@@ -2,10 +2,9 @@ Multiply transparent pixels by alpha after sRGB encoding, as Wayland and X11 exp
 translucent colours look too light: white at half opacity on 204060 shows as CBDBEB, not 90A0B0.
 
 diff --git a/ui_renderer/linux/wgpu_linux.c b/ui_renderer/linux/wgpu_linux.c
-index 7cfda05..1339570 100644
 --- a/ui_renderer/linux/wgpu_linux.c
 +++ b/ui_renderer/linux/wgpu_linux.c
-@@ -122,6 +122,12 @@ struct UiGpu {
+@@ -129,6 +129,12 @@
      WGPUTextureView     target_view;
      WGPUBuffer          readback_buf;
      uint64_t            readback_cap;
@@ -16,9 +15,9 @@ index 7cfda05..1339570 100644
 +    WGPUBindGroup       scene_bg;
 +    uint32_t            scene_w, scene_h;
      // Instances that fit each buffer and its CPU copy, and the largest storage buffer a shader may read.
-     uint32_t            quad_cap, tri_cap, stroke_cap;
+     uint32_t            quad_cap, tri_cap, stroke_cap, image_cap;
      uint64_t            max_storage;
-@@ -904,6 +910,96 @@ static WGPUTextureView acquire(UiGpu *g, WGPUTexture *frame_tex) {
+@@ -1353,6 +1359,96 @@
      return NULL;
  }
  
@@ -115,7 +114,7 @@ index 7cfda05..1339570 100644
  static uint64_t present_elapsed_us(bool presented, uint64_t t0, uint64_t t1) {
      if (!presented) return 0uLL;
      uint64_t us = t1 > t0 ? (t1 - t0) / 1000uLL : 0uLL;
-@@ -1116,8 +1212,13 @@ uint64_t ui_gpu_render_scene(
+@@ -1628,8 +1724,13 @@
  
      bool transparent = g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||
                         g->alpha_mode == WGPUCompositeAlphaMode_Inherit;
@@ -130,7 +129,7 @@ index 7cfda05..1339570 100644
      ca.loadOp = WGPULoadOp_Clear;
      ca.storeOp = WGPUStoreOp_Store;
      ca.clearValue = (transparent || g->post_next) ? (WGPUColor){0}
-@@ -1480,6 +1581,7 @@ uint64_t ui_gpu_render_scene(
+@@ -1661,6 +1762,7 @@
          ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
      wgpuRenderPassEncoderEnd(rp);
      wgpuRenderPassEncoderRelease(rp);
@@ -138,8 +137,8 @@ index 7cfda05..1339570 100644
      if (g->post_next && !is_device_lost(g)) {
          UiLinuxPostPass fn = g->post_next;
          void *ctx = g->post_ctx;
-@@ -1553,6 +1655,8 @@ void ui_gpu_destroy(UiGpu *g) {
-     if (g->tri_buf) wgpuBufferRelease(g->tri_buf);
+@@ -2117,6 +2219,8 @@
+     if (g->target_px_buf) wgpuBufferRelease(g->target_px_buf);
      if (g->tri_pso) wgpuRenderPipelineRelease(g->tri_pso);
      free(g->quads); free(g->glyphs); free(g->clips); free(g->strokes); free(g->imgs);
 +    drop_scene(g);

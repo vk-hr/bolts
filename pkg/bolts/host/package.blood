@@ -20,7 +20,7 @@ Package {
         Dep { name: "pwmeter", allow_ffi: true }
         Dep { name: "sway" }
         Dep { name: "ui", allow_ffi: true }
-        Dep { name: "wayland" }
+        Dep { name: "wayland", allow_ffi: true }
         Dep { name: "wayland.libwayland", allow_ffi: true }
         Dep { name: "xdg", caps: [.Env, .Fs] }
         Dep { name: "xkb", allow_ffi: true }

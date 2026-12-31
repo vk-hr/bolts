@@ -144,6 +144,31 @@ test "font metrics match what is drawn" {
 const ARABIC: str = "هذا نص من اليمين إلى اليسار مع English في الوسط و ١٢٣ ثم المزيد من الكلمات"
 const FAMILY: str = "👨‍👩‍👧‍👦"
 
+test "caret stops of a field are where its text is drawn" {
+    provide { Native, TestEnv, std.sys.Host, ui.WindowHost } {
+        only_test_fonts()?
+        let fonts = Fonts.open()?
+        defer fonts.close()
+        let h = fonts.handle(Scale { in_120ths: 180 })
+        let stops: Vec<f32> = []
+
+        let latin: Vec<u8> = []
+        latin.push_str("Wide i")
+        assert ui.host_field_offsets(h, latin, 14.0, 0, [0, 1, 4, 6], mut stops) == 4
+        for (stop, before) in [(0u64, ""), (1, "W"), (2, "Wide"), (3, "Wide i")] {
+            assert std.f32.abs(stops[stop] - measure_text(h, before, 14.0, 0, "")) < 0.1
+        }
+
+        // Hebrew runs from right to left: the first stop is at the right end of the word.
+        let hebrew: Vec<u8> = []
+        hebrew.push_str("שלום")
+        assert ui.host_field_offsets(h, hebrew, 14.0, 0, [0, 2, 8], mut stops) == 3
+        for (stop, after) in [(0u64, "שלום"), (1, "לום"), (2, "")] {
+            assert std.f32.abs(stops[stop] - measure_text(h, after, 14.0, 0, "")) < 0.1
+        }
+    }
+}
+
 test "text in other scripts looks right" {
     provide { Native, TestEnv, std.sys.Host } {
         let r = open(Size { width: 300, height: 260 }, Scale { in_120ths: 180 }, false)?

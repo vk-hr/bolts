@@ -293,7 +293,7 @@ priv fn SurfaceRenderer.close(move sr: SurfaceRenderer) needs { bolts.gfx.Native
 /// `ext_session_lock_v1.locked` is received and at least one lock surface has been drawn. If another lock
 /// screen is there already it is a `2`, and if locking isn't possible, a text that says why.
 pub fn run(config_dir: str, ready_fd: Option<i32> = .None) -> u8 needs {
-    Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native
+    std.os.Libc, Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio
 } {
     let pending_ready = ready_fd
@@ -344,7 +344,7 @@ priv fn run_locked(
     mut custom: CustomLock
     mut pending_ready: Option<i32>
 ) -> u8 needs {
-    Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native
+    std.os.Libc, Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio
 } fails { wayland.Error } {
     let found: Vec<(str, u32, u32)> = []

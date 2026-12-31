@@ -100,7 +100,7 @@ priv fn padded(mut r: std.bytes.Reader, len: u32) -> Vec<u8> fails { Error } {
 priv fn broken(what: str) -> Error { .Closed { reason: "received something that isn't Wayland: $what" } }
 
 /// Gives up the descriptors that nobody took.
-pub fn Inbox.close(move i: Inbox) -> Vec<std.os.Fd> {
+pub fn Inbox.close(move i: Inbox) -> Vec<std.os.Fd> needs { std.os.Libc } {
     let fds: Vec<i32> = []
     while i.fds.pop_front() is .Some(raw) { fds.push(raw) }
     own(fds)
@@ -149,11 +149,11 @@ pub struct Output {
 }
 
 /// Takes over descriptors that were kept as numbers.
-pub fn Output.from_raw(move bytes: Vec<u8>, fds: [i32], unused: [i32]) -> Output {
+pub fn Output.from_raw(move bytes: Vec<u8>, fds: [i32], unused: [i32]) -> Output needs { std.os.Libc } {
     Output { bytes: move bytes, fds: own(fds), unused: own(unused) }
 }
 
-fn own(raw: [i32]) -> Vec<std.os.Fd> {
+fn own(raw: [i32]) -> Vec<std.os.Fd> needs { std.os.Libc } {
     let out = Vec.new_linear<std.os.Fd>()
     for fd in raw { out.push_linear(std.os.from_raw(fd)) }
     out

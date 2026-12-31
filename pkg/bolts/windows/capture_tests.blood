@@ -152,7 +152,7 @@ priv fn ev_sc_buffer_done(frame: wayland.protocols.ZwlrScreencopyFrameV1) -> way
 }
 
 test "ext_image_copy_capture_v1 output persistent session reuses wl_shm buffer and reallocates on resize" {
-    provide { Native } {
+    provide { std.os.Libc, Native } {
         let conn = FakeCaptureBackend {}
         defer conn.close_fds()
         let shm = wayland.protocols.WlShm { id: conn.register(10, 1) }
@@ -244,7 +244,7 @@ test "ext_image_copy_capture_v1 output persistent session reuses wl_shm buffer a
 }
 
 test "ext_image_copy_capture_v1 toplevel session handles BufferConstraints retry in both event orderings" {
-    provide { Native } {
+    provide { std.os.Libc, Native } {
         let conn = FakeCaptureBackend {}
         defer conn.close_fds()
         let shm = wayland.protocols.WlShm { id: conn.register(10, 1) }
@@ -321,7 +321,7 @@ test "ext_image_copy_capture_v1 toplevel session handles BufferConstraints retry
 }
 
 test "zwlr_screencopy_manager_v1 v3 waits for BufferDone, uses copy_with_damage, flips Y_INVERT, handles stride and reuse" {
-    provide { Native } {
+    provide { std.os.Libc, Native } {
         let conn = FakeCaptureBackend {}
         defer conn.close_fds()
         let shm = wayland.protocols.WlShm { id: conn.register(10, 1) }
@@ -391,7 +391,7 @@ test "zwlr_screencopy_manager_v1 v3 waits for BufferDone, uses copy_with_damage,
 }
 
 test "zwlr_screencopy_manager_v1 v1 uses copy and v2 uses copy_with_damage on Buffer without BufferDone" {
-    provide { Native } {
+    provide { std.os.Libc, Native } {
         let conn = FakeCaptureBackend {}
         defer conn.close_fds()
         let shm = wayland.protocols.WlShm { id: conn.register(10, 1) }
@@ -417,7 +417,7 @@ test "zwlr_screencopy_manager_v1 v1 uses copy and v2 uses copy_with_damage on Bu
 }
 
 test "BufferConstraints retry is bounded and tears down after MAX_CONSTRAINT_RETRIES" {
-    provide { Native } {
+    provide { std.os.Libc, Native } {
         let conn = FakeCaptureBackend {}
         defer conn.close_fds()
         let shm = wayland.protocols.WlShm { id: conn.register(10, 1) }
@@ -450,7 +450,7 @@ test "BufferConstraints retry is bounded and tears down after MAX_CONSTRAINT_RET
 }
 
 test "streaming 4K (3840x2160) -> 512x288 downsample pixel accuracy, aspect ratio, and box averaging" {
-    provide { Native } {
+    provide { std.os.Libc, Native } {
         // Aspect ratio helper checks.
         assert preview_dimensions(3840, 2160, 512, 512) == (512, 288)
         assert preview_dimensions(1920, 1080, 512, 512) == (512, 288)
@@ -542,7 +542,7 @@ test "streaming 4K (3840x2160) -> 512x288 downsample pixel accuracy, aspect rati
 }
 
 test "SHM single-buffer cap (64 MiB), total SHM cap (128 MiB), and MAX_CAPTURE_JOBS (8) are enforced" {
-    provide { Native } {
+    provide { std.os.Libc, Native } {
         assert MAX_CAPTURE_JOBS == 8
         assert MAX_SHM_BYTES == 67_108_864
         assert MAX_TOTAL_SHM_BYTES == 134_217_728
@@ -602,7 +602,7 @@ test "SHM single-buffer cap (64 MiB), total SHM cap (128 MiB), and MAX_CAPTURE_J
 }
 
 test "cancel_preview tears down ext_image_copy_capture_v1 and zwlr_screencopy_v1 sessions and shm cleanly" {
-    provide { Native } {
+    provide { std.os.Libc, Native } {
         let conn = FakeCaptureBackend {}
         defer conn.close_fds()
         let shm = wayland.protocols.WlShm { id: conn.register(10, 1) }

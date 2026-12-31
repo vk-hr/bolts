@@ -119,7 +119,7 @@ pub fn Compositor.next(mut c: Compositor) -> Option<Request> fails { wayland.Err
 }
 
 /// Keeps a descriptor from the last request. Call it before the next [[Compositor.next]].
-pub fn Compositor.take_fd(mut c: Compositor, raw: i32) -> Option<std.os.Fd> {
+pub fn Compositor.take_fd(mut c: Compositor, raw: i32) -> Option<std.os.Fd> needs { std.os.Libc } {
     let before = c.fds.len()
     c.fds.retain({ fd => fd != raw })
     if c.fds.len() == before { .None } else { .Some(std.os.from_raw(raw)) }
@@ -177,7 +177,7 @@ pub fn Compositor.refuse(mut c: Compositor, object: u32, code: u32, message: str
 }
 
 /// What to send to the client.
-pub fn Compositor.take_output(mut c: Compositor) -> wayland.Output {
+pub fn Compositor.take_output(mut c: Compositor) -> wayland.Output needs { std.os.Libc } {
     let bytes = std.mem.replace(mut c.out, std.bytes.Bytes.new()).into_vec()
     let sending = std.mem.take(mut c.sending)
     let unused = std.mem.take(mut c.unused)
@@ -185,7 +185,7 @@ pub fn Compositor.take_output(mut c: Compositor) -> wayland.Output {
 }
 
 /// Returns every descriptor it still has, for you to close.
-pub fn Compositor.close(move c: Compositor) -> Vec<std.os.Fd> {
+pub fn Compositor.close(move c: Compositor) -> Vec<std.os.Fd> needs { std.os.Libc } {
     let all = c.inbox.close()
     for fds in [c.sending, c.unused, c.fds] { for raw in fds { all.push_linear(std.os.from_raw(raw)) } }
     all

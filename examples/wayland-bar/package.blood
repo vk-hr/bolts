@@ -5,7 +5,7 @@ Package {
     caps: [.Stdio]
     deps: [
         Dep { name: "bar" }
-        Dep { name: "wayland" }
+        Dep { name: "wayland", allow_ffi: true }
         Dep { name: "wayland.protocols" }
         Dep { name: "wayland.libwayland", allow_ffi: true }
     ]

@@ -6,9 +6,9 @@ Package {
     caps: [.Env, .Stdio]
     test_caps: [.Fs]
     deps: [
-        Dep { name: "wayland" }
+        Dep { name: "wayland", allow_ffi: true }
         Dep { name: "wayland.protocols" }
-        Dep { name: "wayland.fake" }
+        Dep { name: "wayland.fake", allow_ffi: true }
         Dep { name: "wayland.libwayland", allow_ffi: true }
         Dep { name: "fdio", allow_ffi: true }
     ]

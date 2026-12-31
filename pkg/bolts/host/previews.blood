@@ -379,7 +379,7 @@ fn PreviewScheduler.tick(
     now: u64,
     state_toplevels: Vec<bolts.Toplevel>,
     mut windows: bolts.windows.Windows
-) needs { bolts.windows.Native, std.sys.Stdio } {
+) needs { std.os.Libc, bolts.windows.Native, std.sys.Stdio } {
     if ps.entries.is_empty() { return }
     ps.give_up(now) { key => windows.waits_for_preview(key) }
     let needs_wm = ps.entries.any({ e => !e.in_flight && e.capture_key is .None && e.target is .Toplevel { .. } && now >= e.next_capture_at })
