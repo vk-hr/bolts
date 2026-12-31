@@ -30,4 +30,4 @@ The cost hardly matters, because it is paid once per reload. The rest of the tim
 
 Restarting the shell on every reload. Simpler and fully isolated, but windows close and the desktop jumps on every save.
 
-**Cost:** a stable boundary between host and library, described in the [reload spec](../specs/reload.md). `State` can't hold tuples, fixed arrays, sets, or maps with keys that aren't text. The build needs a linker flag that Blood refuses in a manifest, so we wrap the C compiler.
+**Cost:** a stable boundary between host and library, described in the [reload spec](../specs/reload.md). `State` can't hold fixed arrays, sets, or maps with keys that aren't text.

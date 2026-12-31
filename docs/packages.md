@@ -64,9 +64,9 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 | Launcher search | `fuzzy` |
 | JSON, polling, Unix sockets, tasks | `std` |
 
-Not `watch`: it contains another package, and Blood 0.0.19 and `dev` at `bfc2f66` compute different lock hashes for those, so one `package.lock` can't serve both. The supervisor uses `inotify` directly.
+Not `watch`: the supervisor uses `inotify` directly, and also follows the links that Home Manager puts in a config.
 
-None of these list C sources in their manifests at upstream commit `464a2ad`. Check that again before adding another, since external packages with C sources don't build on NixOS.
+None of these list C sources in their manifests in Blood `0.0.29`. Check that again before adding another, since external packages with C sources don't build on NixOS.
 
 ## Protocols we need
 
