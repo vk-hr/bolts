@@ -533,7 +533,7 @@ fn init_luau_dir(config: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write(std.path.join(types_dir, "init.luau"), std.bytes.of_str(bolts.luau.BOLTS_LUAU_PRELUDE))?
     let luaurc = std.path.join(config, ".luaurc")
     if !std.sys.Fs.exists(luaurc)? {
-        std.sys.Fs.write(luaurc, std.bytes.of_str("{\"aliases\":{\"bolts\":\".bolts\"}}\n"))?
+        std.sys.Fs.write(luaurc, std.bytes.of_str("{\"aliases\":{\"bolts\":\"./.bolts\"}}\n"))?
     }
     let settings = std.path.join(config, "settings.toml")
     if !std.sys.Fs.exists(settings)? { std.sys.Fs.write(settings, std.bytes.of_str(SETTINGS))? }

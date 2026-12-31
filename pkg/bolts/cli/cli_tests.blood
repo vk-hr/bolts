@@ -149,3 +149,28 @@ test "bolts init --luau writes a lean starter without copying bolts.luau and bol
         assert out.stderr.is_empty()
     }
 }
+
+test "bolts init --luau writes a .luaurc alias so luau-analyze resolves @bolts types" {
+    provide { std.sys.Host, bolts.luau.Native } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-cli-luau-alias-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        init_luau_dir(dir.path())?
+        std.sys.write_text(std.path.join(dir.path(), "probe_ok.luau"), "--!strict\nlocal b = require(\"@bolts\")\nreturn function(s: b.State): boolean\n\treturn s.idle_inhibited\nend\n")?
+        std.sys.write_text(std.path.join(dir.path(), "probe_bad.luau"), "--!strict\nlocal b = require(\"@bolts\")\nlocal s: b.State = 5\nreturn s\n")?
+
+        let ok = std.sys.Process.run_status(std.sys.Command {
+            args: ["--mode=strict", "probe_ok.luau"], cwd: dir.path()
+            ..std.sys.command("luau-analyze")
+        })?
+        assert ok.status == .Code { code: 0 } && ok.stdout.trim().is_empty() && ok.stderr.trim().is_empty()
+
+        let bad = std.sys.Process.run_status(std.sys.Command {
+            args: ["--mode=strict", "probe_bad.luau"], cwd: dir.path()
+            ..std.sys.command("luau-analyze")
+        })?
+        let bad_text = "${bad.stdout}${bad.stderr}"
+        assert bad.status == .Code { code: 1 }
+        assert bad_text.contains("TypeError: Expected this to be 'State'") && !bad_text.contains("Unknown require")
+    }
+}
