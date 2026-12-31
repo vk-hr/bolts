@@ -979,6 +979,9 @@ b.run(function(s)
 			b.picture_file("/bad" .. string.char(0), 16),
 			b.notification(note),
 			b.notification(s.notifications[2]),
+			b.picture_file("", 48, { pad = 12 }),
+			b.picture_file("", 48, { pad = -4, pad_x = 3, pad_insets = { left = 5, bottom = 7 } }),
+			b.picture_file("", 48, { pad = 12, width = 50 }),
 		})
 	end
 	return { b.surface({ id = "bar", place = "bar", body = b.row(nil, {
@@ -1023,6 +1026,11 @@ end)
             assert items[4].kind == .Card { tone: .Accent } && items[4].items[1].items[0].label.text == "Read"
             assert items[4].items[2].kind is .TextField { .. } && items[4].items[2].placeholder == "Answer"
             assert items[5].items.len() == 1
+            let sides: Vec<(f32, f32)> = [(72.0, 72.0), (56.0, 55.0), (50.0, 72.0)]
+            for i in 0..sides.len() {
+                let (w, h) = sides[i]
+                assert items[6 + i].style is .Some(padded) && padded.width == .Some(w) && padded.height == .Some(h)
+            }
         }
     }
 }

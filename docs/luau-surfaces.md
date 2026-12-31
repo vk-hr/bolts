@@ -63,9 +63,9 @@ Run `bolts preview --open drawer --inspect` to show the drawer and outline input
 `bolts.picture(picture, size, opts?)` shows a host picture, such as a notification's
 `icon`. An ID of zero takes no room unless the style sets dimensions.
 `bolts.picture_file(path, size, opts?)` requests a local PNG or JPEG by absolute
-path. It reserves a square even before the file loads. Set `width` or `height`
-to override either dimension. Both widgets take an `id`, `style` and `events`,
-or the usual flat style and event options.
+path. It reserves a square even before the file loads, and padding adds to it.
+Set `width` or `height` to override either outer dimension. Both widgets take an
+`id`, `style` and `events`, or the usual flat style and event options.
 
 Use `bg` as a fallback and keep requesting the file while its ID is zero.
 `state.file_pictures` lists each requested path once. Its `picture.id` is zero

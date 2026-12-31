@@ -352,14 +352,20 @@ priv fn file_path(n: LuauNode) -> Option<str> {
     .None
 }
 
-/// Keeps the picture's room while there is nothing to show.
+/// Keeps the picture's room while there is nothing to show. Padding goes around that room.
 priv fn file_slot(n: LuauNode) -> bolts.Style {
     let st = convert_style_unchecked(n.style ?? LuauStyle {})
     let side = (n.size ?? 24).to_f32()
-    if st.width.is_none() { st.width = .Some(side) }
-    if st.height.is_none() { st.height = .Some(side) }
+    let own = st.pad_insets ?? bolts.Insets {}
+    let x = st.pad_x ?? st.pad ?? 0.0
+    let y = st.pad_y ?? st.pad ?? 0.0
+    if st.width.is_none() { st.width = .Some(side + room(own.left ?? x) + room(own.right ?? x)) }
+    if st.height.is_none() { st.height = .Some(side + room(own.top ?? y) + room(own.bottom ?? y)) }
     st
 }
+
+/// Drawing takes a negative padding as none.
+priv fn room(pad: f32) -> f32 { std.f32.max(pad, 0.0) }
 
 priv fn node_path(n: LuauNode) -> bolts.Path {
     let p = bolts.Path {}
