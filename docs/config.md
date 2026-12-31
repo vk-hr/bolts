@@ -486,12 +486,12 @@ What Bolts can do when a button is clicked, or when `update` calls `cmds.run`:
 | `.ToggleOverlay { id }` | Opens or closes a `v.overlay` by id |
 | `.Lock` | Launches `bolts lock` to lock the session |
 | `.RespondPolkit { cookie, accept, password }` | Submits or cancels an active Polkit authorization prompt |
-| `.SetIdleInhibit { active }`, `.ToggleIdleInhibit` | Inhibits or allows compositor idle timers (`zwp_idle_inhibit_manager_v1`), reflected in `s.idle_inhibited` |
+| `.SetIdleInhibit { active }`, `.ToggleIdleInhibit` | Sets or toggles manual idle inhibition. The combined result holds all five idle stages and is shown in `s.idle_inhibited` |
 | `.SetPowerProfile { profile }` | Switches `power-profiles-daemon` profile (`power-saver`, `balanced`, `performance`) |
 | `.Suspend`, `.Hibernate`, `.Reboot`, `.PowerOff` | Triggers `logind` session power actions |
 | `.Emit { target, payload }` | Sends a custom IPC event to the config's `on_io` handler |
 
-`bolts ctl` sends actions on this same path from the command line (`bolts ctl volume +5%`, `bolts ctl mute`, `bolts ctl brightness -10%`, `bolts ctl toggle launcher`, `bolts ctl inhibit [on|off|toggle]`, `bolts ctl dnd [on|off|toggle]`, `bolts ctl lock`, `bolts ctl emit <target> [payload]`, `bolts ctl action '<json>'`). There is no `unlock` action or subcommand, and `ctl.sock` rejects credential-bearing actions.
+`bolts ctl` sends actions on this same path from the command line (`bolts ctl volume +5%`, `bolts ctl mute`, `bolts ctl brightness -10%`, `bolts ctl toggle launcher`, `bolts ctl inhibit [on|off|toggle]`, `bolts ctl dnd [on|off|toggle]`, `bolts ctl lock`, `bolts ctl emit <target> [payload]`, `bolts ctl action '<json>'`). `bolts ctl inhibit` with no argument toggles manual idle inhibition, and `on` or `off` sets it. There is no `unlock` action or subcommand, and `ctl.sock` rejects credential-bearing actions.
 
 An action keeps what you give it, so copy text out of the state with `.clone()`: `.PlayPause { player: p.id.clone() }`. Without that, the compiler says something about `BorrowedWrite`.
 
@@ -525,15 +525,28 @@ logo = "logo.png"
 [idle]
 dim_seconds = 0               # 0 disables dimming
 lock_seconds = 0              # 0 disables idle locking
+dpms_seconds = 0              # 0 disables turning monitors off on idle (niri only)
+suspend_seconds = 0           # 0 disables suspend on idle
+hibernate_seconds = 0         # 0 disables hibernate on idle
 lock_on_sleep = true          # hold a logind sleep delay inhibitor and lock before suspend
 lock_on_lid = false           # lock when UPower reports the laptop lid closed
+mpris_inhibit = false         # also hold idle timers while an MPRIS player is playing
 ```
 
 - A service that is switched off gives its name on the bus back at once, so another program can take over. If another program has the name of the notifications, Bolts says so on screen and waits for it.
 - Settings reload without compiling. Bolts notices changes of files that are directly in the config folder.
 - A scheme's path starts at the config folder.
-- A wrong value is reported on screen, and the previous value stays in use. The lock screen has no previous value. It says so on stderr and uses the default, but shows no media if `show_media` or the whole file can't be read. Names have to be exact: `[Lock]` is only an unknown setting, and leaves media on.
+- A wrong value is reported on screen, and the previous value stays in use. `[idle]` is different: a wrong value there gets its default, and if the file isn't valid TOML or can't be read, all of `[idle]` does. The idle timers are then off until you fix it. The lock screen has no previous value. It says so on stderr and uses the default, but shows no media if `show_media` or the whole file can't be read. Names have to be exact: `[Lock]` is only an unknown setting, and leaves media on.
 - `lock_on_sleep` can delay suspend for a few seconds, but not prevent it. If the screen can't be locked, the computer sleeps anyway, and Bolts shows on screen what went wrong.
+- The five idle timers (`dim_seconds`, `lock_seconds`, `dpms_seconds`, `suspend_seconds`, `hibernate_seconds`) are whole seconds from 0 to 86400, default 0. 0 turns that stage off. All five use `ext_idle_notifier_v1`: on a compositor without it, none of them fire.
+- Each timer counts separately from the last input activity, not from another stage. The order is whatever the numbers say, so with `suspend_seconds` smaller than `lock_seconds` the suspend stage comes before the lock stage.
+- Dimming saves the current brightness and sets it to 20%, or half of it when it is already 40% or less. If brightness is unknown, it does nothing. The saved brightness comes back on input, on a DPMS resume, or when dimming is undone by a timeout change or by idle inhibition.
+- Idle locking starts `bolts lock`, like `.Lock` and `bolts ctl lock`. Input after it fires does not unlock the screen.
+- `dpms_seconds` turns the monitors off and input turns them back on. Bolts only sends monitor power requests to niri, so on other compositors this stage has no monitor effect. A DPMS resume also restores brightness saved by dimming.
+- `suspend_seconds` calls logind `Suspend` and `hibernate_seconds` calls logind `Hibernate`. Neither locks first by itself. With `lock_on_sleep = true` (the default), Bolts still locks on logind's `PrepareForSleep` and holds the sleep inhibitor until locked or timed out. Nothing counts while the computer sleeps, so a suspended computer does not hibernate later because of `hibernate_seconds`. Activity after waking starts the timers again.
+- Idle inhibition holds all five idle stages, including Bolts' own timers, and also registers a `zwp_idle_inhibit_manager_v1` inhibitor when the compositor has one. It does not turn off `lock_on_sleep` or `lock_on_lid`. Inhibition is on when the manual setting is on, or when `mpris_inhibit = true` and at least one followed MPRIS player reports `Playing` (`playerctld` is not followed). `mpris_inhibit` defaults to `false`.
+- When inhibition starts, dimming already done is undone and monitors turned off by DPMS are turned back on (on niri). A screen already locked stays locked, and a suspend or hibernate already sent is not cancelled. When inhibition ends, the timers are registered again with their configured timeouts and count from then.
+- `bolts ctl inhibit on|off|toggle`, `.SetIdleInhibit { active }` and `.ToggleIdleInhibit` change only the manual setting. The manual setting starts off when Bolts starts and stays across settings reloads. With `mpris_inhibit = true`, `inhibit off` does not override playing media. To stop playback from holding idle timers, pause or stop the player, or set `mpris_inhibit = false`. `s.idle_inhibited` shows the combined result, `true` while inhibited.
 - Colors use Base16 names: `base00` to `base0F`. Configs read roles, which map to them: `s.theme.fg()`, `bg()`, `muted()`, `accent()` and `urgent()`.
 - The lock screen (`bolts lock`) is a program of its own. It reads `settings.toml` once, when it starts, and never loads your bar. Only a [custom lock screen](#custom-lock-screen-locklockblood) is code of yours that it runs.
 - The lock screen shows its color first, and the wallpaper as soon as that is loaded. Its pictures can't be SVG. All but the wallpaper are shown with at most 256 pixels on their longer side.
