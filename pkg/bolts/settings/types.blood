@@ -65,6 +65,10 @@ pub struct GreeterConfig {
 pub struct IdleConfig {
     pub lock_seconds: u32 = 0
     pub dim_seconds: u32 = 0
+    pub dpms_seconds: u32 = 0
+    pub suspend_seconds: u32 = 0
+    pub hibernate_seconds: u32 = 0
     pub lock_on_sleep: bool = true
     pub lock_on_lid: bool = false
+    pub mpris_inhibit: bool = false
 }

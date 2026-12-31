@@ -113,6 +113,31 @@ test "SwayLink connects, subscribes, receives workspaces and window" {
     }
 }
 
+test "WmLink.power_monitors sends Niri PowerOffMonitors and PowerOnMonitors IPC requests" {
+    provide { std.sys.Host, Native } {
+        let t = std.r#test.TempDir.with_prefix("niri-dpms")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/niri.sock"
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        let w = WmLink.from_backend(.Niri { path: path.clone() })
+        defer w.close()
+
+        for (on, wire) in [(false, "{\"Action\":{\"PowerOffMonitors\":{}}}\n"), (true, "{\"Action\":{\"PowerOnMonitors\":{}}}\n")] {
+            w.power_monitors(on)
+            let peer = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let buf = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(peer, mut buf, 100)?
+            assert (buf.to_str() ?? "") == wire
+            std.sys.Net.send(peer, b"{\"Ok\":\"Handled\"}\n")?
+        }
+        let wayland_only = WmLink { kind: .Wayland }
+        wayland_only.power_monitors(false)
+        wayland_only.power_monitors(true)
+    }
+}
+
 /// Answers the next question to Hyprland, and returns what it was.
 priv fn answer_hyprland(listener: std.os.Fd, text: str) -> str needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.Malformed } {
     let peer = std.sys.Unix.accept(listener)?

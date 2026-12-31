@@ -363,8 +363,8 @@ test "real dbus-daemon: logind PrepareForSleep/Lock, UPower LidIsClosed, spoof r
         let evs = pump_session(mut shell, mut login1_new, mut upower_new, mut svc)?
         assert evs.contains(.Lock) && evs.contains(.LidClosed)
 
-        // Session.act sends Suspend/Reboot to the restarted logind over the real bus.
         assert svc.act(mut shell.bus, .Suspend)
+        assert svc.act(mut shell.bus, .Hibernate)
         assert svc.act(mut shell.bus, .Reboot)
         let received: Vec<(str, Vec<dbus.Value>)> = []
         for _ in 0..6 {
@@ -376,6 +376,6 @@ test "real dbus-daemon: logind PrepareForSleep/Lock, UPower LidIsClosed, spoof r
                 }
             }
         }
-        assert received == [("Suspend", [.Bool(true)]), ("Reboot", [.Bool(true)])]
+        assert received == [("Suspend", [.Bool(true)]), ("Hibernate", [.Bool(true)]), ("Reboot", [.Bool(true)])]
     }
 }

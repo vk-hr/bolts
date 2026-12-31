@@ -89,10 +89,13 @@ test "settings are read with their scheme, and problems name the file and line" 
         named.check_icons(dir)
         assert named.problems == ["settings.toml:3: there is no icon theme called No such theme"]
 
-        std.sys.write_text("$dir/settings.toml", "[theme]\nfont_size = 0\nscheme = \"colors.toml\"\n[idle]\ndim_seconds = 60\nlock_seconds = 300\nlock_on_lid = true\n")?
+        std.sys.write_text("$dir/settings.toml", "[theme]\nfont_size = 0\nscheme = \"colors.toml\"\n[idle]\ndim_seconds = 60\nlock_seconds = 300\ndpms_seconds = 400\nsuspend_seconds = 600\nhibernate_seconds = 28800\nmpris_inhibit = true\nlock_on_lid = true\n")?
         let Settings { theme, services, idle, problems } = read_settings(dir, old, ON)
         assert theme.font_size == 20 && services == bolts.settings.Services {}
-        assert idle == bolts.settings.IdleConfig { dim_seconds: 60, lock_seconds: 300, lock_on_sleep: true, lock_on_lid: true }
+        assert idle == bolts.settings.IdleConfig {
+            dim_seconds: 60, lock_seconds: 300, dpms_seconds: 400, suspend_seconds: 600, hibernate_seconds: 28800
+            lock_on_sleep: true, lock_on_lid: true, mpris_inhibit: true
+        }
         assert problems.len() == 2 && problems[0].starts_with("settings.toml:2: theme.font_size: must be") && problems[1].starts_with("settings.toml:3: can't read colors.toml: ")
 
         let good = ["base0$d = \"#010203\"\n" for d in std.text.split("0 1 2 3 4 5 6 7 8 9 A B C D E", " ")]
@@ -530,4 +533,92 @@ test "blur leaves the corners of a panel out" {
     assert !rects.any({ r => r.x == 0 && r.y == 0 })
     assert rects.all({ r => r.x >= 0 && r.y >= 0 && r.x + r.width.to_i32() <= 100 && r.y + r.height.to_i32() <= 50 })
     assert rounded(4, 1, 10) == [bolts.windows.Rect { x: 0, y: 0, width: 4, height: 1 }]
+}
+
+test "IdleInhibit composes manual and mpris_inhibit as manual OR (mpris_inhibit AND any_playing)" {
+    for manual in [false, true] {
+        for mpris_inhibit in [false, true] {
+            for any_playing in [false, true] {
+                let s = IdleInhibit { manual, mpris_inhibit, any_playing }
+                assert s.effective() == (manual || (mpris_inhibit && any_playing))
+            }
+        }
+    }
+
+    let s = IdleInhibit { mpris_inhibit: true, any_playing: true }
+    s.manual = false
+    assert s.effective()
+    s.manual = true
+    assert s.effective()
+    s.any_playing = false
+    assert s.effective()
+    s.manual = false
+    assert !s.effective()
+    s.mpris_inhibit = false
+    s.any_playing = true
+    assert !s.effective()
+}
+
+priv fn login1_methods(bytes: view std.bytes.Bytes) -> Vec<str> fails { dbus.Invalid } {
+    let raw = bytes.view_of()
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let size = dbus.Message.size(raw[at..])? ?? raw.len()
+        if size == 0 || at + size > raw.len() { break }
+        if dbus.Message.decode(raw[at..at + size])? is .Some(m) {
+            if m.kind is .Call && m.interface == "org.freedesktop.login1.Manager" { out.push(m.member.clone()) }
+        }
+        at += size
+    }
+    out
+}
+
+test "Host.handle_idle maps DPMS, suspend and hibernate stages to their monitor power and login1 calls" {
+    provide { std.sys.Host, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("bolts-idle-map")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/niri.sock"
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        let h = Host {
+            config: "", runner: ConfigRunner.none(), actions: std.VecDeque.new(), io_cmds: std.VecDeque.new()
+            wm: WmLink.from_backend(.Niri { path }), services: Services.new(), io: IoRuntime.new(), inbox: bolts.control.Reader.new()
+            state: bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+        }
+
+        for (ev, wire) in [
+            (bolts.windows.IdleEvent.DpmsIdle, "{\"Action\":{\"PowerOffMonitors\":{}}}\n")
+            (.DpmsResumed, "{\"Action\":{\"PowerOnMonitors\":{}}}\n")
+        ] {
+            h.handle_idle(ev, 0)
+            let peer = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let buf = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(peer, mut buf, 100)?
+            assert (buf.to_str() ?? "") == wire
+        }
+        h.wm.close()
+
+        h.services.system.connection.feed(std.bytes.of_str("DATA\r\nOK 0123456789abcdef0123456789abcdef\r\n"))
+        assert h.services.system.connection.next()? is .None
+        h.services.system.connection.sent(h.services.system.connection.output().len())
+        let sess = bolts.services.Session.new(mut h.services.system.connection)?
+        let owner = dbus.Message {
+            kind: .Signal, serial: 1, sender: "org.freedesktop.DBus", path: "/org/freedesktop/DBus"
+            interface: "org.freedesktop.DBus", member: "NameOwnerChanged"
+            body: [.Str("org.freedesktop.login1"), .Str(""), .Str(":1.77")]
+        }
+        h.services.system.connection.feed(owner.encode(.Little)?.view_of())
+        while h.services.system.connection.next()? is .Some(e) { let _ = sess.handle(mut h.services.system.connection, e) }
+        h.services.logind = .Some(sess)
+        h.services.system.connection.sent(h.services.system.connection.output().len())
+
+        h.handle_idle(.SuspendIdle, 0)
+        assert login1_methods(h.services.system.connection.output())? == ["Suspend"]
+        h.services.system.connection.sent(h.services.system.connection.output().len())
+
+        h.handle_idle(.HibernateIdle, 0)
+        assert login1_methods(h.services.system.connection.output())? == ["Hibernate"]
+    }
 }

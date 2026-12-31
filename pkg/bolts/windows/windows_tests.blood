@@ -111,7 +111,7 @@ test "ext_idle_notifier_v1 sets timeouts, delivers Idled/Resumed, and disables o
         let _ = read_words(theirs)?
 
         // Configure dim (120s) and lock (300s) timeouts.
-        w.set_idle_timeouts(120, 300)?
+        w.set_idle_timeouts(IdleTimeouts { dim_seconds: 120, lock_seconds: 300 })?
         let .Some(dim_n) = w.idle_dim else { assert false; return }
         let .Some(lock_n) = w.idle_lock else { assert false; return }
         let dim_id = dim_n.id.raw.to_u32()
@@ -123,7 +123,7 @@ test "ext_idle_notifier_v1 sets timeouts, delivers Idled/Resumed, and disables o
         assert has_message(reqs, [notifier_id, 20 << 16 | 1, lock_id, 300_000, seat_id])
 
         // Re-applying identical timeouts is a no-op (keeps the same notification objects).
-        w.set_idle_timeouts(120, 300)?
+        w.set_idle_timeouts(IdleTimeouts { dim_seconds: 120, lock_seconds: 300 })?
         assert w.idle_dim == .Some(dim_n) && w.idle_lock == .Some(lock_n)
 
         // Deliver Idled and Resumed events for both dim and lock notifications.
@@ -147,7 +147,7 @@ test "ext_idle_notifier_v1 sets timeouts, delivers Idled/Resumed, and disables o
         w.finish(false)?
 
         // Disable dim (0s) and update lock (600s): destroys old notifications and creates new lock.
-        w.set_idle_timeouts(0, 600)?
+        w.set_idle_timeouts(IdleTimeouts { lock_seconds: 600 })?
         assert w.idle_dim == .None
         let .Some(lock_n2) = w.idle_lock else { assert false; return }
         let lock2_id = lock_n2.id.raw.to_u32()
@@ -160,7 +160,7 @@ test "ext_idle_notifier_v1 sets timeouts, delivers Idled/Resumed, and disables o
         assert has_message(upd, [notifier_id, 20 << 16 | 1, lock2_id, 600_000, seat_id])
 
         // Disable lock (0s): destroys lock_n2.
-        w.set_idle_timeouts(0, 0)?
+        w.set_idle_timeouts(IdleTimeouts {})?
         assert w.idle_dim == .None && w.idle_lock == .None
         assert w.prepare()?
         w.finish(false)?
@@ -183,8 +183,9 @@ test "set_idle_timeouts is a safe no-op when ext_idle_notifier_v1 is absent" {
         defer w.close()
 
         assert w.globals.idle_notifier == .None
-        w.set_idle_timeouts(60, 120)?
+        w.set_idle_timeouts(IdleTimeouts { dim_seconds: 60, lock_seconds: 120 })?
         assert w.idle_dim == .None && w.idle_lock == .None
+        assert w.idle_dpms == .None && w.idle_suspend == .None && w.idle_hibernate == .None
         assert w.next_idle() == .None
     }
 }
@@ -221,5 +222,299 @@ test "zwp_idle_inhibit_manager_v1 creates, moves, and destroys inhibitor across 
         w.set_idle_inhibited(false)?
         assert !w.idle_inhibited()
         assert w.idle_inhibitor is .None
+    }
+}
+
+test "ext_idle_notifier_v1 manages all five stages and tears them down on change and disable" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, ["wl_compositor", "zwlr_layer_shell_v1", "wl_seat", "xdg_wm_base", "ext_idle_notifier_v1"])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+        let .Some(notifier) = w.globals.idle_notifier else { assert false; return }
+        let notifier_id = notifier.id.raw.to_u32()
+        let seat_id = w.globals.seat.id.raw.to_u32()
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words(theirs)?
+
+        let timeouts = IdleTimeouts { dim_seconds: 10, lock_seconds: 20, dpms_seconds: 30, suspend_seconds: 40, hibernate_seconds: 50 }
+        w.set_idle_timeouts(timeouts)?
+        let .Some(dim_n) = w.idle_dim else { assert false; return }
+        let .Some(lock_n) = w.idle_lock else { assert false; return }
+        let .Some(dpms_n) = w.idle_dpms else { assert false; return }
+        let .Some(suspend_n) = w.idle_suspend else { assert false; return }
+        let .Some(hibernate_n) = w.idle_hibernate else { assert false; return }
+        let ids = [dim_n.id.raw.to_u32(), lock_n.id.raw.to_u32(), dpms_n.id.raw.to_u32(), suspend_n.id.raw.to_u32(), hibernate_n.id.raw.to_u32()]
+        assert w.prepare()?
+        w.finish(false)?
+        let reqs = read_words(theirs)?
+        for (id, ms) in [(ids[0], 10_000u32), (ids[1], 20_000u32), (ids[2], 30_000u32), (ids[3], 40_000u32), (ids[4], 50_000u32)] {
+            assert has_message(reqs, [notifier_id, 20 << 16 | 1, id, ms, seat_id])
+        }
+
+        let evs = std.bytes.Bytes.new()
+        for id in ids { evs.push_u32_le(id); evs.push_u32_le(8 << 16 | 0) }
+        for id in ids { evs.push_u32_le(id); evs.push_u32_le(8 << 16 | 1) }
+        std.os.write_all(theirs, evs.view_of())?
+        assert w.prepare()?
+        w.finish(true)?
+        assert !w.prepare()?
+        w.finish(false)?
+        assert w.next_idle() == .Some(.DimIdle)
+        assert w.next_idle() == .Some(.LockIdle)
+        assert w.next_idle() == .Some(.DpmsIdle)
+        assert w.next_idle() == .Some(.SuspendIdle)
+        assert w.next_idle() == .Some(.HibernateIdle)
+        assert w.next_idle() == .Some(.DimResumed)
+        assert w.next_idle() == .Some(.LockResumed)
+        assert w.next_idle() == .Some(.DpmsResumed)
+        assert w.next_idle() == .None
+
+        w.set_idle_timeouts(IdleTimeouts { dim_seconds: 10, lock_seconds: 20, dpms_seconds: 30, suspend_seconds: 0, hibernate_seconds: 50 })?
+        assert w.idle_dim == .Some(dim_n) && w.idle_lock == .Some(lock_n) && w.idle_dpms == .Some(dpms_n)
+        assert w.idle_suspend == .None && w.idle_hibernate == .Some(hibernate_n)
+        assert w.prepare()?
+        w.finish(false)?
+        let dis = read_words(theirs)?
+        assert has_message(dis, [ids[3], 8 << 16 | 0])
+
+        w.set_idle_timeouts(IdleTimeouts {})?
+        assert w.idle_dim == .None && w.idle_lock == .None && w.idle_dpms == .None
+        assert w.idle_suspend == .None && w.idle_hibernate == .None
+        assert w.prepare()?
+        w.finish(false)?
+        let closing = read_words(theirs)?
+        for id in [ids[0], ids[1], ids[2], ids[4]] { assert has_message(closing, [id, 8 << 16 | 0]) }
+    }
+}
+
+priv fn read_words_or_empty(fd: std.os.Fd) -> Vec<u32> needs { std.os.Libc } {
+    let raw: Vec<u8> = [0 for _ in 0..8192]
+    let n = fd.read(mut raw) catch { std.os.Errno { .. } => return [] }
+    [raw[i * 4].to_u32() | raw[i * 4 + 1].to_u32() << 8 | raw[i * 4 + 2].to_u32() << 16 | raw[i * 4 + 3].to_u32() << 24 for i in 0..n / 4]
+}
+
+@derive(Copy)
+priv struct IdleReq { id: u32, ms: u32 }
+
+priv fn idle_created(words: Vec<u32>, notifier_id: u32) -> Vec<IdleReq> {
+    let out: Vec<IdleReq> = []
+    let i: u64 = 0
+    while i + 5 <= words.len() {
+        let size_words = (words[i + 1] >> 16).to_u64() / 4
+        if size_words < 2 || i + size_words > words.len() { break }
+        if words[i] == notifier_id && (words[i + 1] & 0xffff) == 1 && size_words == 5 { out.push(IdleReq { id: words[i + 2], ms: words[i + 3] }) }
+        i += size_words
+    }
+    out
+}
+
+priv fn drain_idle(mut w: Windows) -> Vec<IdleEvent> {
+    let out: Vec<IdleEvent> = []
+    while w.next_idle() is .Some(ev) { out.push(ev) }
+    out
+}
+
+priv fn send_idle_events(mut w: Windows, theirs: std.os.Fd, ids: Vec<u32>, resumed: bool) needs { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } fails { wayland.Error, std.os.Errno } {
+    let evs = std.bytes.Bytes.new()
+    for id in ids {
+        evs.push_u32_le(id)
+        evs.push_u32_le(8 << 16 | (if resumed { 1 } else { 0 }))
+    }
+    std.os.write_all(theirs, evs.view_of())?
+    let _ = w.prepare()?
+    w.finish(true)?
+}
+
+test "idle inhibition removes all five notifications and restores configured timeouts from zero" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        std.os.set_nonblocking(theirs)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, ["wl_compositor", "zwlr_layer_shell_v1", "wl_seat", "xdg_wm_base", "wl_output", "ext_idle_notifier_v1", "zwp_idle_inhibit_manager_v1"])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+        let .Some(notifier) = w.globals.idle_notifier else { assert false; return }
+        let notifier_id = notifier.id.raw.to_u32()
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words_or_empty(theirs)
+
+        w.set_idle_timeouts(IdleTimeouts { dim_seconds: 10, lock_seconds: 20, dpms_seconds: 30, suspend_seconds: 40, hibernate_seconds: 50 })?
+        let old_ids: Vec<u32> = []
+        for n in [w.idle_dim, w.idle_lock, w.idle_dpms, w.idle_suspend, w.idle_hibernate] {
+            if n is .Some(n) { old_ids.push(n.id.raw.to_u32()) } else { assert false }
+        }
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words_or_empty(theirs)
+
+        let output: wayland.protocols.WlOutput = w.globals.registry.bind(mut w.conn, 6, 1)?
+        w.screens.push(Screen { global: 6, output, logical: .None, details: Details { name: "eDP-1" } })
+        let _ = w.plan.connect(6, Output { name: "eDP-1", width: 1920, height: 1080 })
+        w.want([Surface { id: "bar", output: "eDP-1", place: .Bar { edge: .Top, size: 32, reserve: true } }])
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words_or_empty(theirs)
+        w.set_idle_inhibited(true)?
+        assert w.idle_inhibited()
+        assert w.idle_inhibitor is .Some(_)
+        assert w.idle_dim == .None && w.idle_lock == .None && w.idle_dpms == .None
+        assert w.idle_suspend == .None && w.idle_hibernate == .None
+        assert w.prepare()?
+        w.finish(false)?
+        let off = read_words_or_empty(theirs)
+        for id in old_ids { assert has_message(off, [id, 8 << 16 | 0]) }
+        assert idle_created(off, notifier_id).is_empty()
+
+        w.set_idle_inhibited(false)?
+        assert !w.idle_inhibited() && w.idle_inhibitor is .None
+        let new_ids: Vec<u32> = []
+        for n in [w.idle_dim, w.idle_lock, w.idle_dpms, w.idle_suspend, w.idle_hibernate] {
+            if n is .Some(n) { new_ids.push(n.id.raw.to_u32()) } else { assert false }
+        }
+        assert w.prepare()?
+        w.finish(false)?
+        let created = idle_created(read_words_or_empty(theirs), notifier_id)
+        assert created.len() == 5
+        for r in created {
+            assert new_ids.contains(r.id)
+            assert !old_ids.contains(r.id)
+        }
+        assert [r.ms for r in created] == [10_000, 20_000, 30_000, 40_000, 50_000]
+    }
+}
+
+test "settings changes while inhibited only store timeouts and apply on uninhibit" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        std.os.set_nonblocking(theirs)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, ["wl_compositor", "zwlr_layer_shell_v1", "wl_seat", "xdg_wm_base", "ext_idle_notifier_v1"])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+        let .Some(notifier) = w.globals.idle_notifier else { assert false; return }
+        let notifier_id = notifier.id.raw.to_u32()
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words_or_empty(theirs)
+
+        w.set_idle_timeouts(IdleTimeouts { dim_seconds: 10, lock_seconds: 20, dpms_seconds: 30, suspend_seconds: 40, hibernate_seconds: 50 })?
+        w.set_idle_inhibited(true)?
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words_or_empty(theirs)
+
+        for timeouts in [
+            IdleTimeouts { dim_seconds: 11, lock_seconds: 22, suspend_seconds: 0, hibernate_seconds: 55 }
+            IdleTimeouts { dim_seconds: 12, lock_seconds: 0, dpms_seconds: 33, suspend_seconds: 44, hibernate_seconds: 0 }
+        ] {
+            w.set_idle_timeouts(timeouts)?
+            assert w.idle_dim == .None && w.idle_lock == .None && w.idle_dpms == .None
+            assert w.idle_suspend == .None && w.idle_hibernate == .None
+            assert w.prepare()?
+            w.finish(false)?
+            assert idle_created(read_words_or_empty(theirs), notifier_id).is_empty()
+        }
+
+        w.set_idle_inhibited(false)?
+        assert w.idle_lock == .None && w.idle_hibernate == .None
+        assert w.idle_dim is .Some(_) && w.idle_dpms is .Some(_) && w.idle_suspend is .Some(_)
+        assert w.prepare()?
+        w.finish(false)?
+        assert [r.ms for r in idle_created(read_words_or_empty(theirs), notifier_id)] == [12_000, 33_000, 44_000]
+    }
+}
+
+test "replacing or disabling a notification queues Resumed only for a stage that went idle" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        std.os.set_nonblocking(theirs)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, ["wl_compositor", "zwlr_layer_shell_v1", "wl_seat", "xdg_wm_base", "ext_idle_notifier_v1"])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words_or_empty(theirs)
+
+        w.set_idle_timeouts(IdleTimeouts { dim_seconds: 10, lock_seconds: 20, dpms_seconds: 30 })?
+        let .Some(dim1) = w.idle_dim else { assert false; return }
+        let .Some(lock1) = w.idle_lock else { assert false; return }
+        send_idle_events(mut w, theirs, [dim1.id.raw.to_u32(), lock1.id.raw.to_u32()], false)?
+        assert drain_idle(mut w) == [IdleEvent.DimIdle, .LockIdle]
+
+        w.set_idle_timeouts(IdleTimeouts { dim_seconds: 0, lock_seconds: 20, dpms_seconds: 35 })?
+        assert w.idle_dim == .None
+        assert drain_idle(mut w) == [IdleEvent.DimResumed]
+
+        send_idle_events(mut w, theirs, [lock1.id.raw.to_u32()], true)?
+        assert drain_idle(mut w) == [IdleEvent.LockResumed]
+        let .Some(dpms2) = w.idle_dpms else { assert false; return }
+        send_idle_events(mut w, theirs, [dpms2.id.raw.to_u32()], false)?
+        assert drain_idle(mut w) == [IdleEvent.DpmsIdle]
+
+        w.set_idle_timeouts(IdleTimeouts { dim_seconds: 0, lock_seconds: 20, dpms_seconds: 0 })?
+        assert w.idle_dpms == .None
+        assert drain_idle(mut w) == [IdleEvent.DpmsResumed]
+        assert drain_idle(mut w) == []
+    }
+}
+
+test "inhibition queues Resumed for idle stages only and drops an Idled already queued in the loop" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let conn = wayland.libwayland.Connection.from_fd(move ours)?
+        std.os.set_nonblocking(theirs)?
+        let out = std.bytes.Bytes.new()
+        push_globals(mut out, ["wl_compositor", "zwlr_layer_shell_v1", "wl_seat", "xdg_wm_base", "ext_idle_notifier_v1"])
+        std.os.write_all(theirs, out.view_of())?
+
+        let found: Vec<(str, u32, u32)> = []
+        let w = Windows.connect(move conn, "test", mut found)?
+        defer w.close()
+        assert w.prepare()?
+        w.finish(false)?
+        let _ = read_words_or_empty(theirs)
+
+        w.set_idle_timeouts(IdleTimeouts { dim_seconds: 10, lock_seconds: 20, dpms_seconds: 30, suspend_seconds: 40, hibernate_seconds: 50 })?
+        let .Some(dim1) = w.idle_dim else { assert false; return }
+        let .Some(lock1) = w.idle_lock else { assert false; return }
+        let .Some(suspend1) = w.idle_suspend else { assert false; return }
+        send_idle_events(mut w, theirs, [lock1.id.raw.to_u32()], false)?
+        send_idle_events(mut w, theirs, [lock1.id.raw.to_u32()], true)?
+        assert drain_idle(mut w) == [IdleEvent.LockIdle, .LockResumed]
+
+        send_idle_events(mut w, theirs, [dim1.id.raw.to_u32(), suspend1.id.raw.to_u32()], false)?
+        w.set_idle_inhibited(true)?
+        assert drain_idle(mut w) == [IdleEvent.DimResumed]
+
+        w.set_idle_inhibited(false)?
+        assert w.idle_dim is .Some(_) && w.idle_lock is .Some(_) && w.idle_suspend is .Some(_)
+        w.set_idle_inhibited(true)?
+        assert drain_idle(mut w) == []
     }
 }

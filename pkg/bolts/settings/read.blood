@@ -115,16 +115,14 @@ pub fn read(text: [u8], current: Theme, running: Services) -> Reading {
                     greeter.sessions_dir = plain_text(e.value)
                     if greeter.sessions_dir is .None { found.report(path, "must be the path of a folder") }
                 }
-                "idle.lock_seconds" => {
-                    if e.value is .Int { v } && v >= 0 && v <= 86_400 { idle.lock_seconds = v.to_u32() }
-                    else { found.report(path, "must be a whole number from 0 to 86400") }
-                }
-                "idle.dim_seconds" => {
-                    if e.value is .Int { v } && v >= 0 && v <= 86_400 { idle.dim_seconds = v.to_u32() }
-                    else { found.report(path, "must be a whole number from 0 to 86400") }
-                }
+                "idle.lock_seconds" => idle.lock_seconds = found.seconds(path, e.value)
+                "idle.dim_seconds" => idle.dim_seconds = found.seconds(path, e.value)
+                "idle.dpms_seconds" => idle.dpms_seconds = found.seconds(path, e.value)
+                "idle.suspend_seconds" => idle.suspend_seconds = found.seconds(path, e.value)
+                "idle.hibernate_seconds" => idle.hibernate_seconds = found.seconds(path, e.value)
                 "idle.lock_on_sleep" => idle.lock_on_sleep = found.yes_or_no(path, e.value, true)
                 "idle.lock_on_lid" => idle.lock_on_lid = found.yes_or_no(path, e.value, false)
+                "idle.mpris_inhibit" => idle.mpris_inhibit = found.yes_or_no(path, e.value, false)
                 _ => found.unknown(path)
             }
         }
@@ -222,6 +220,12 @@ priv fn Found.yes_or_no(mut f: Found, path: Vec<str>, value: toml.Value, current
     if value is .Bool { v } { return v }
     f.report(path, "must be true or false")
     current
+}
+
+priv fn Found.seconds(mut f: Found, path: Vec<str>, value: toml.Value) -> u32 {
+    if value is .Int { v } && v >= 0 && v <= 86_400 { return v.to_u32() }
+    f.report(path, "must be a whole number from 0 to 86400")
+    0
 }
 
 priv fn Found.path_of(mut f: Found, path: Vec<str>, value: toml.Value) -> Option<str> {
