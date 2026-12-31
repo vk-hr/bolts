@@ -6,6 +6,8 @@
 
 **Why:** tests run on recorded bytes with nothing else present. Any program can use them with its own event loop. Their manifests can declare `caps: []`, which shows users they touch nothing.
 
+`wayland` also declares `ffi: Ffi {}`, because Blood 0.0.29 wants `std.os.Libc` wherever a number becomes an owned descriptor again; it still declares no C function of its own.
+
 **Cost:** each user writes a small amount of socket code. Every library ships an example of it.
 
 ## Exception: the `libwayland` backend

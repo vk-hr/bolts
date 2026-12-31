@@ -25,7 +25,7 @@ Requests and events are the same with both, so code that takes any `B: wayland.B
 
 ## Use in pure Blood
 
-`Client` turns requests into bytes, and bytes into events. You move them:
+Add it with `allow_ffi: true`, which `std.os.Libc` needs. `Client` turns requests into bytes, and bytes into events. You move them:
 
 ```blood
 provide { fdio.Native, std.os.Libc } {
