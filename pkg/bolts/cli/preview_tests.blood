@@ -52,3 +52,30 @@ test "inspection clips input regions to the scaled surface and marks pass-throug
     inspect_surface(mut buf, size, scale, frame, .Empty)
     assert buf[2] == 255 && buf[3] == 255
 }
+
+test "preview accepts one overlay id" {
+    let .Some(a) = parse(["preview", "--open", "drawer", "--inspect"]) else { assert false; return }
+    assert a.preview.overlay == .Some("drawer") && a.preview.inspect
+    assert parse(["preview", "--open"]) == .None
+    assert parse(["preview", "--open", "--inspect"]) == .None
+    assert parse(["preview", "--open", "a", "--open", "b"]) == .None
+    assert parse(["run", "--open", "a"]) == .None
+}
+
+test "preview anchors sheets within margins below a reserving bar" {
+    let size = bolts.gfx.Size { width: 800, height: 600 }
+    let bar = bolts.windows.Surface { id: "bar", output: "A", place: .Bar { edge: .Top, size: 40, reserve: true } }
+    let margins = bolts.windows.Margins { top: 12, right: 8, bottom: 12, left: 8 }
+    for (edge, x, y) in [(bolts.windows.Edge.Top, 300i64, 52i64), (.Bottom, 300, 488), (.Left, 8, 270), (.Right, 592, 270)] {
+        let sheet = bolts.windows.Surface {
+            id: "edge", output: "A", place: .Attached { edge, width: 200, height: 100 }, margins: .Some(margins)
+        }
+        assert preview_layout([sheet, bar.clone()], size)[0] == Bounds { x, y, w: 200, h: 100 }
+    }
+    for (corner, x, y) in [(bolts.windows.Corner.TopLeft, 8i64, 52i64), (.TopRight, 592, 52), (.BottomLeft, 8, 488), (.BottomRight, 592, 488)] {
+        let sheet = bolts.windows.Surface {
+            id: "corner", output: "A", place: .Corner { corner, width: 200, height: 100, margin: 8 }, margins: .Some(margins)
+        }
+        assert preview_layout([sheet, bar.clone()], size)[0] == Bounds { x, y, w: 200, h: 100 }
+    }
+}

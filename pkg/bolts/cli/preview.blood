@@ -1,9 +1,10 @@
 /// Offscreen rendering for Luau shells, with a single simulated output.
 namespace bolts.cli
 
-const PREVIEW_USAGE: str = "usage: bolts preview [--config DIR] [--output FILE] [--width N] [--height N] [--scale N] [--inspect]
+const PREVIEW_USAGE: str = "usage: bolts preview [--config DIR] [--output FILE] [--width N] [--height N] [--scale N] [--inspect] [--open ID]
   Render a Luau shell to preview.png (1920 by 1080 logical pixels by default).
   Scale is 0.5 to 4 (default 1). Each axis is at most 8192 pixels, 16 Mi pixels total.
+  --open ID shows the named overlay.
   --inspect outlines layout in cyan and input regions in green (red for pass-through)."
 
 @derive(Eq, Show)
@@ -12,6 +13,7 @@ struct PreviewOptions {
     size: bolts.gfx.Size = bolts.gfx.Size { width: 1920, height: 1080 }
     scale: bolts.gfx.Scale = bolts.gfx.Scale {}
     inspect: bool = false
+    overlay: Option<str> = .None
 }
 
 fn parse_preview(args: [str]) -> Option<Args> {
@@ -29,6 +31,7 @@ fn parse_preview(args: [str]) -> Option<Args> {
         i += 1
         match key {
             "--config" => out.config = .Some(v.clone())
+            "--open" => out.preview.overlay = .Some(v.clone())
             "--output" => out.preview.output = v.clone()
             "--width" | "--height" => {
                 let n = std.num.parse_u64(v) ?? 0
@@ -71,6 +74,14 @@ fn preview(config: str, options: PreviewOptions) -> u8 needs {
     let handle = fonts.handle(options.scale)
     let (session, opened) = bolts.host.LuauSession.open(dir, handle, state)?
     defer session.close()
+    if options.overlay is .Some(id) {
+        let reply = session.input_at("", .ToggleOverlay { id: id.clone() }, 0)?
+        if !reply.problems.is_empty() { return failed(reply.problems[0]) }
+        if !reply.surfaces.any({ s => s.id == "${s.output}:overlay:$id" }) {
+            return failed("unknown overlay '$id'")
+        }
+        opened.surfaces = [bolts.library.Drawn { surface: s.clone(), frame: session.draw(s.id)? } for s in reply.surfaces]
+    }
     let surfaces = bolts.host.preview_surfaces(opened, state)
     if surfaces.is_empty() { return failed("the Luau shell returned no surfaces") }
     let px = options.size.at(options.scale)

@@ -1233,7 +1233,7 @@ priv fn Windows.apply_extras(mut w: Windows, i: u64, surface: Surface) -> bool f
     }
     w.extras[i].focus_grab = surface.focus_grab
     w.extras[i].reuse_renderer = surface.focus_grab && surface.keyboard == .Exclusive
-        && (surface.place is .Overlay { .. } | .Attached { .. })
+        && (surface.place is .Overlay { .. } | .Attached { .. } | .Corner { .. })
         && w.globals.shm.is_some() && w.globals.focus_grab.is_none()
     needs_commit
 }

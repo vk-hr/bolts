@@ -100,3 +100,82 @@ end)
     }
     }
 }
+
+test "Luau toast and OSD defaults preserve input policy and corner overlays dismiss" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-sheets-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+local bolts = require("./bolts")
+bolts.run(function()
+    return {
+        bolts.surface({ id = "alerts", place = "toasts", body = bolts.text("Alert") }),
+        bolts.surface({ id = "volume", place = "osd", pass_through = false, body = bolts.field("level") }),
+        bolts.surface({ id = "corner", place = "osd", anchor = "bottom_left", layer = "top",
+            margins = { left = 20 }, body = bolts.text("Level") }),
+        bolts.surface({ id = "legacy", place = "panel", body = bolts.text("Legacy") }),
+        bolts.surface({ id = "sidebar", place = "attached", anchor = "top_left", body = bolts.text("Left") }),
+        bolts.surface({ id = "notes", place = "panel", anchor = "bottom_right", body = bolts.text("Notes") }),
+        bolts.surface({ id = "drawer", place = "overlay", anchor = "top_right",
+            focus_grab = true, body = bolts.text("Drawer") }),
+    }
+end)
+""")?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let state = luau_test_state()
+        let (session, initial) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), state)?
+        defer session.close()
+        let sheets = preview_surfaces(initial, state)
+        assert sheets.len() == 6
+        let inset = bolts.windows.Margins { top: 8, right: 8, bottom: 8, left: 8 }
+        assert sheets[0].place is .Attached { edge: .Top, width: 360, .. }
+        assert sheets[0].effective_layer() == .Top && sheets[0].effective_input_mask() == .Full
+        assert sheets[0].effective_margins() == inset
+        assert sheets[1].place is .Attached { edge: .Bottom, width: 260, .. }
+        assert sheets[1].effective_layer() == .Overlay && sheets[1].effective_margins() == inset
+        assert sheets[1].pass_through && sheets[1].effective_input_mask() == .Empty && sheets[1].keyboard == .None
+        assert sheets[2].place is .Corner { corner: .BottomLeft, .. }
+        assert sheets[2].effective_layer() == .Top && sheets[2].effective_margins() == bolts.windows.Margins { left: 20 }
+        assert sheets[3].place is .Corner { corner: .TopRight, width: 320, .. }
+        assert sheets[4].place is .Corner { corner: .TopLeft, .. }
+        assert sheets[5].place is .Corner { corner: .BottomRight, .. }
+        let opened = session.input_at("", .ToggleOverlay { id: "drawer" }, 1)?
+        assert opened.surfaces.len() == 8 && opened.surfaces[6].input_only
+        let drawer = opened.surfaces[7]
+        assert drawer.place is .Panel { corner: .TopRight, .. } && drawer.keyboard == .Exclusive
+        assert drawer.options.layer == .Some(.Overlay) && drawer.options.focus_grab
+        let closed = session.input_at(opened.surfaces[6].id, .Press { button: .Left }, 2)?
+        assert closed.surfaces.len() == 6
+        let _ = session.input_at("", .ToggleOverlay { id: "drawer" }, 3)?
+        let escaped = session.input_at(drawer.id, .Key { sym: bolts.boundary.KEY_ESCAPE, text: "" }, 4)?
+        assert escaped.surfaces.len() == 6
+    }
+    }
+}
+
+test "a tooltip on an attached Luau sheet stays over a left-edge sheet" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-tip-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+local bolts = require("./bolts")
+bolts.run(function()
+    return { bolts.surface({ id = "side", place = "attached", edge = "left", width = 300,
+        body = bolts.text("Hover me", { tooltip = "Help" }) }) }
+end)
+""")?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let (session, initial) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
+        defer session.close()
+        let _ = session.input_at(initial.surfaces[0].surface.id, .Motion { x: 150.0, y: 25.0 }, 1_000_000)?
+        let shown = session.input_at("", .Tick { now_ns: 900_000_000 }, 900_000_000)?
+        assert shown.surfaces.len() == 2
+        assert shown.surfaces[1].place is .Panel { corner: .TopLeft, .. }
+        assert (shown.surfaces[1].options.margins ?? bolts.Margins {}).left < 300
+    }
+    }
+}
