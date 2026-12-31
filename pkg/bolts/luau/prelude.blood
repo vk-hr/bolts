@@ -95,6 +95,11 @@ export type Picture = {
 	id: number,
 }
 
+export type FilePicture = {
+	path: string,
+	picture: Picture,
+}
+
 export type Charge = "Charging" | "Discharging" | "Full" | "Waiting"
 
 export type Battery = {
@@ -414,6 +419,7 @@ export type State = {
 	polkit: PolkitPrompt?,
 	idle_inhibited: boolean,
 	previews: { Preview },
+	file_pictures: { FilePicture },
 	keyboard_layout: string?,
 	dnd: boolean,
 	clock: Clock,
@@ -586,13 +592,34 @@ export type Action = {
 	payload: string?,
 }
 
-export type ActionResult = Action | { Action } | nil
+export type IoCmdKind = "exec" | "after" | "every" | "cancel_timer" | "read_file" | "write_file" | "watch_file" | "unwatch_file"
+export type IoCmd = {
+	kind: IoCmdKind,
+	id: string,
+	command: { string }?,
+	ms: number?,
+	path: string?,
+	content: string?,
+}
+
+export type ActionOrIo = Action | IoCmd
+export type ActionResult = Action | IoCmd | { Action } | { IoCmd } | { ActionOrIo } | nil
 export type Callback = (arg: string) -> ActionResult
 
 export type IpcEvent = { target: string, payload: string }
 export type IpcReply = { ok: boolean, data: string }
 export type KeyEvent = { surface: string, sym: number, key: string, text: string, shift: boolean, ctrl: boolean, alt: boolean }
 export type DismissEvent = { surface: string }
+export type IoEvent = {
+	kind: ("started" | "exec" | "timer" | "file_read" | "file_written" | "file_changed"),
+	id: string?,
+	ok: boolean?,
+	code: number?,
+	stdout: string?,
+	stderr: string?,
+	content: string?,
+	path: string?,
+}
 -- Pass these as the second argument to run. Surface names are the native IDs
 -- (for example eDP-1:overlay:launcher). Key events precede native editing and
 -- navigation. Use field.on_submit for Enter to avoid handling it twice.
@@ -601,6 +628,7 @@ export type Handlers = {
 	on_ipc_call: ((event: IpcEvent) -> IpcReply)?,
 	on_key: ((event: KeyEvent) -> ActionResult)?,
 	on_dismiss: ((event: DismissEvent) -> ActionResult)?,
+	on_io: ((event: IoEvent) -> ActionResult)?,
 }
 
 export type Events = {
@@ -1089,6 +1117,33 @@ bolts.action = {
 	end,
 	launch = function(id: string): Action
 		return { kind = "launch_app", id = id }
+	end,
+}
+
+bolts.cmd = {
+	exec = function(id: string, argv: { string }): IoCmd
+		return { kind = "exec", id = id, command = argv }
+	end,
+	after = function(id: string, ms: number): IoCmd
+		return { kind = "after", id = id, ms = ms }
+	end,
+	every = function(id: string, ms: number): IoCmd
+		return { kind = "every", id = id, ms = ms }
+	end,
+	cancel_timer = function(id: string): IoCmd
+		return { kind = "cancel_timer", id = id }
+	end,
+	read_file = function(id: string, path: string): IoCmd
+		return { kind = "read_file", id = id, path = path }
+	end,
+	write_file = function(id: string, path: string, content: string): IoCmd
+		return { kind = "write_file", id = id, path = path, content = content }
+	end,
+	watch_file = function(id: string, path: string): IoCmd
+		return { kind = "watch_file", id = id, path = path }
+	end,
+	unwatch_file = function(id: string): IoCmd
+		return { kind = "unwatch_file", id = id }
 	end,
 }
 
@@ -1677,9 +1732,10 @@ type Request = {
 	call: IpcEvent?,
 	key: KeyEvent?,
 	dismiss: DismissEvent?,
+	io: IoEvent?,
 }
 
-function bolts.__dispatch(req: Request): { Action } | IpcReply | nil
+function bolts.__dispatch(req: Request): { ActionOrIo } | IpcReply | nil
 	local res: ActionResult = nil
 	if req.call then
 		local fn = _handlers.on_ipc_call
@@ -1696,6 +1752,9 @@ function bolts.__dispatch(req: Request): { Action } | IpcReply | nil
 		local fn = _handlers.on_dismiss
 		if not fn then return nil end
 		res = fn(req.dismiss)
+	elseif req.io then
+		local fn = _handlers.on_io
+		if fn then res = fn(req.io) end
 	else
 		local cb = _callbacks[req.id]
 		if cb then res = cb(req.arg) end
@@ -1704,9 +1763,9 @@ function bolts.__dispatch(req: Request): { Action } | IpcReply | nil
 		return {}
 	end
 	if type((res :: any).kind) == "string" then
-		return { res :: Action }
+		return { res :: ActionOrIo }
 	end
-	return res :: { Action }
+	return res :: { ActionOrIo }
 end
 
 return bolts

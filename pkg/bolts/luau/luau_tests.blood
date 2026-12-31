@@ -791,3 +791,164 @@ end)
         if res is .Err(e) { assert e.kind == .Schema }
     }
 }
+
+test "LuauAction.to_io_cmd decodes all eight IoCmd kinds and rejects invalid arguments" {
+    let exec = LuauAction { kind: "exec", id: .Some("e1"), command: ["echo", "hi"] }.to_io_cmd("actions[0]")?
+    assert exec == .Exec { id: "e1", command: ["echo", "hi"] }
+    let after = LuauAction { kind: "after", id: .Some("t1"), ms: .Some(50) }.to_io_cmd("actions[0]")?
+    assert after == .After { id: "t1", ms: 50 }
+    let every = LuauAction { kind: "every", id: .Some("t2"), ms: .Some(200) }.to_io_cmd("actions[0]")?
+    assert every == .Every { id: "t2", ms: 200 }
+    let cancel = LuauAction { kind: "cancel_timer", id: .Some("t2") }.to_io_cmd("actions[0]")?
+    assert cancel == .CancelTimer { id: "t2" }
+    let read = LuauAction { kind: "read_file", id: .Some("r1"), path: .Some("/tmp/a") }.to_io_cmd("actions[0]")?
+    assert read == .ReadFile { id: "r1", path: "/tmp/a" }
+    let write = LuauAction { kind: "write_file", id: .Some("w1"), path: .Some("/tmp/b"), content: .Some("") }.to_io_cmd("actions[0]")?
+    assert write == .WriteFile { id: "w1", path: "/tmp/b", content: "" }
+    let watch = LuauAction { kind: "watch_file", id: .Some("wf1"), path: .Some("/tmp/c") }.to_io_cmd("actions[0]")?
+    assert watch == .WatchFile { id: "wf1", path: "/tmp/c" }
+    let unwatch = LuauAction { kind: "unwatch_file", id: .Some("wf1") }.to_io_cmd("actions[0]")?
+    assert unwatch == .UnwatchFile { id: "wf1" }
+
+    let invalid = [
+        (LuauAction { kind: "exec", command: ["true"] }, "id")
+        (LuauAction { kind: "exec", id: .Some(""), command: ["true"] }, "id")
+        (LuauAction { kind: "exec", id: .Some("e") }, "command")
+        (LuauAction { kind: "exec", id: .Some("e"), command: [""] }, "command")
+        (LuauAction { kind: "after", id: .Some("t") }, "ms")
+        (LuauAction { kind: "after", id: .Some("t"), ms: .Some(0) }, "ms")
+        (LuauAction { kind: "every", id: .Some("t"), ms: .Some(0) }, "ms")
+        (LuauAction { kind: "every", id: .Some("t") }, "ms")
+        (LuauAction { kind: "cancel_timer" }, "id")
+        (LuauAction { kind: "read_file", id: .Some("r") }, "path")
+        (LuauAction { kind: "read_file", id: .Some("r"), path: .Some("") }, "path")
+        (LuauAction { kind: "write_file", id: .Some("w"), path: .Some("/tmp/x") }, "content")
+        (LuauAction { kind: "write_file", id: .Some("w"), content: .Some("x") }, "path")
+        (LuauAction { kind: "watch_file", id: .Some("wf") }, "path")
+        (LuauAction { kind: "unwatch_file" }, "id")
+    ]
+    for (a, field) in invalid {
+        let res = try a.to_io_cmd("actions[3]")
+        assert res is .Err(e) && e.kind == .Schema && e.message.contains("actions[3].${field}")
+    }
+}
+
+test "strict Luau bolts.cmd and on_io pass luau-analyze --mode=strict" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-luau-io-strict-")?
+        defer { let _ = try dir.close() }
+        std.sys.write_text(std.path.join(dir.path(), "bolts.luau"), BOLTS_LUAU_PRELUDE)?
+        let path = std.path.join(dir.path(), "io_strict.luau")
+        std.sys.write_text(path, """
+--!strict
+local b = require("./bolts")
+
+local state_note = "idle"
+
+b.run(function(_s: b.State): { b.Surface }
+	return { b.surface({ id = "bar", place = "bar", body = b.text(state_note) }) }
+end, {
+	on_io = function(e: b.IoEvent): b.ActionResult
+		if e.kind == "started" then
+			return {
+				b.cmd.every("tick", 200),
+				b.cmd.after("once", 50),
+				b.cmd.exec("hello", { "echo", "ok" }),
+				b.cmd.read_file("rf", "/etc/hostname"),
+				b.cmd.write_file("wf", "/tmp/bolts-strict-out", "data"),
+				b.cmd.watch_file("wf1", "/tmp"),
+			}
+		elseif e.kind == "timer" then
+			if e.id == "tick" then
+				return b.cmd.cancel_timer("once")
+			end
+			return nil
+		elseif e.kind == "exec" then
+			state_note = (e.stdout or "") .. tostring(e.code or -1) .. tostring(e.ok)
+			return b.cmd.unwatch_file("wf1")
+		elseif e.kind == "file_read" then
+			state_note = e.content or ""
+			return b.action.toggle_mute()
+		elseif e.kind == "file_written" then
+			return { b.cmd.cancel_timer("tick"), b.action.set_dnd(true) }
+		elseif e.kind == "file_changed" then
+			state_note = e.path or ""
+			return b.cmd.read_file("rf2", e.path or "")
+		end
+		return nil
+	end,
+	on_ipc = function(e: b.IpcEvent): b.ActionResult
+		return b.cmd.exec("ipc-exec", { "echo", e.payload })
+	end,
+})
+""")?
+        let out1 = std.sys.Process.run(std.sys.Command { args: ["--mode=strict", std.path.join(dir.path(), "bolts.luau")], ..std.sys.command("luau-analyze") })?
+        assert out1.stderr.is_empty()
+        let out2 = std.sys.Process.run(std.sys.Command { args: ["--mode=strict", path], ..std.sys.command("luau-analyze") })?
+        assert out2.stderr.is_empty()
+    }
+}
+
+test "LuauRuntime delivers six IoEvents to on_io and rejects malformed IoCmd returns" {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+        rt.eval("on_io.luau", """
+--!strict
+local b = require("bolts")
+local seen = "none"
+
+b.run(function(_s: b.State): { b.Surface }
+	return { b.surface({ id = "s", place = "bar", body = b.text(seen) }) }
+end, {
+	on_io = function(e: b.IoEvent): b.ActionResult
+		if e.kind == "started" then
+			return b.cmd.every("t", 200)
+		elseif e.kind == "timer" then
+			seen = "timer:" .. (e.id or "")
+			return { b.cmd.after("a", 25), b.action.toggle_mute() }
+		elseif e.kind == "exec" then
+			seen = "exec:" .. tostring(e.ok) .. ":" .. tostring(e.code) .. ":" .. (e.stdout or "") .. ":" .. (e.stderr or "")
+			return nil
+		elseif e.kind == "file_read" then
+			seen = "read:" .. tostring(e.ok) .. ":" .. (e.content or "")
+			return b.cmd.cancel_timer("t")
+		elseif e.kind == "file_written" then
+			seen = "written:" .. tostring(e.ok)
+		elseif e.kind == "file_changed" then
+			seen = "changed:" .. (e.path or "")
+		end
+		return nil
+	end,
+})
+""")?
+        let cmds = bolts.Cmds.new<u32>()
+        rt.on_io(.Started, mut cmds)?
+        rt.on_io(.Timer { id: "t" }, mut cmds)?
+        rt.on_io(.ExecDone { id: "e", code: 7, stdout: "out", stderr: "err" }, mut cmds)?
+        let s1 = rt.eval_surfaces(sample_state())?
+        assert s1[0].body.text == .Some("exec:false:7:out:err")
+        rt.on_io(.ExecDone { id: "e", code: 0, stdout: "ok\n", stderr: "" }, mut cmds)?
+        assert rt.eval_surfaces(sample_state())?[0].body.text == .Some("exec:true:0:ok\n:")
+        rt.on_io(.FileRead { id: "r", ok: true, content: "file-body" }, mut cmds)?
+        assert rt.eval_surfaces(sample_state())?[0].body.text == .Some("read:true:file-body")
+        rt.on_io(.FileWritten { id: "w", ok: false }, mut cmds)?
+        assert rt.eval_surfaces(sample_state())?[0].body.text == .Some("written:false")
+        rt.on_io(.FileChanged { id: "w", path: "/tmp/changed" }, mut cmds)?
+        assert rt.eval_surfaces(sample_state())?[0].body.text == .Some("changed:/tmp/changed")
+
+        let bad_returns = [
+            "return { kind = 'after', id = 'x', ms = 0 }",
+            "return { kind = 'exec', id = '', command = {} }",
+            "return { kind = 'write_file', id = 'w', path = '/tmp/x' }",
+            "return { kind = 'every', id = 'x', ms = -3 }",
+            "return { kind = 'read_file', path = '/tmp/x' }",
+            "return { kind = 'bogus_cmd', id = 'x' }"
+        ]
+        for src in bad_returns {
+            rt.eval("bad_io.luau", "local b = require('bolts'); b.run(function(_s) return {} end, { on_io = function(e) local _ = e; ${src} end })")?
+            let res = try rt.on_io(.Started, mut cmds)
+            assert res is .Err(e) && e.kind == .Schema
+        }
+    }
+}
