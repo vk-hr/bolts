@@ -160,6 +160,7 @@ pub fn abi() -> u64 {
             length: .Some(0), volume: .Some(0), shuffle: .Some(false), loop_status: .Some(.Playlist)
         }]
         notifications: [bolts.Notification { id: 0, app: "", title: "", choices: [bolts.Choice { key: "", label: "" }], unix: 0, timeout_ms: .Some(0) }]
+        notification_seq: 1
         tray: [bolts.TrayItem { id: "", title: "", menu: [bolts.MenuItem { id: 0, label: "", checked: .Some(false) }] }]
         audio: bolts.Audio {
             sink: .Some(bolts.AudioNode { id: 0, name: "", description: "", peak: 0.0, channel_volumes: [0], device_id: .Some(0) })

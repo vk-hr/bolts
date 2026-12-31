@@ -445,6 +445,8 @@ local bolts = require("./prelude")
 local clicks = 0
 
 bolts.run(function(state: bolts.State): { bolts.Surface }
+	local temp: number? = state.system.cpu_temp_c
+	local seq: number = state.notification_seq
 	local series: bolts.SeriesOpts = { width = 64, height = 24 }
 	local title_text = if state.window ~= nil then state.window.title else "Desktop"
 	local cpu_text = if state.system.cpu ~= nil then tostring(state.system.cpu.percent) .. "%" else "--"
@@ -471,7 +473,13 @@ bolts.run(function(state: bolts.State): { bolts.Surface }
 					}),
 					bolts.text(cpu_text .. " " .. mem_text .. " " .. disk_text),
 					bolts.ring(0.45, { size = 28, tone = "accent", wave = true, wave_amp = 0.9, stroke_width = 2 }),
-					bolts.bars({ 0.5 }, series),
+					bolts.bars(state.audio_spectrum, series),
+					bolts.card({ tone = "accent", radius = 8 }, {
+						bolts.text(tostring(temp) .. tostring(seq)),
+						bolts.picture_file("/tmp/thumb.png", 24, { bg = "#112233" }),
+						bolts.picture(state.file_pictures[1].picture, 24, { tooltip = "Thumbnail" }),
+						bolts.notification(state.notifications[1]),
+					}),
 					bolts.bars({ 0.2, 0.6, 1.0 }, { width = 64, height = 24, tone = "accent", centered = true }),
 					bolts.spacer(),
 					bolts.button("Count: " .. tostring(clicks), {
@@ -949,6 +957,72 @@ end, {
             rt.eval("bad_io.luau", "local b = require('bolts'); b.run(function(_s) return {} end, { on_io = function(e) local _ = e; ${src} end })")?
             let res = try rt.on_io(.Started, mut cmds)
             assert res is .Err(e) && e.kind == .Schema
+        }
+    }
+}
+
+test "Luau pictures, cards and native notifications in bars and panels" {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+        rt.eval("pictures.luau", """
+local b = require("bolts")
+b.run(function(s)
+	local function body()
+		local note = table.clone(s.notifications[1])
+		note.title = "Changed"
+		return b.card({ tone = "urgent", radius = 7, tooltip = "Open",
+			on_click = function() return b.action.toggle_dnd() end }, {
+			b.picture(note.icon, 22),
+			b.picture_file("/thumb.png", 32, { bg = "#123456" }),
+			b.picture_file("relative", 16, { style = { width = 28 } }),
+			b.picture_file("/bad" .. string.char(0), 16),
+			b.notification(note),
+			b.notification(s.notifications[2]),
+		})
+	end
+	return { b.surface({ id = "bar", place = "bar", body = b.row(nil, {
+		body(), b.picture({ id = 19 }, 12), b.picture_file("", 20), b.notification(s.notifications[2]),
+	}) }),
+		b.surface({ id = "panel", place = "panel", body = body() }) }
+end)
+""")?
+        let state = sample_state()
+        state.notifications = [
+            bolts.Notification { id: 7, app: "Mail", title: "Original", unix: 1, icon: bolts.Picture { id: 42 },
+                choices: [bolts.Choice { key: "mark", label: "Read" }], can_reply: true, reply_placeholder: "Answer", timeout_ms: .Some(100) }
+            bolts.Notification { id: 8, app: "Chat", title: "Plain", unix: 2 }
+        ]
+        let surfaces = rt.eval_surfaces(state)?
+        let children = surfaces[1].body.children
+        assert children[4].notification == .Some(bolts.Notification { title: "Changed", ..state.notifications[0].clone() })
+        assert children[5].notification == .Some(state.notifications[1].clone())
+        let shell = bolts.Shell.new<u32>(state, [])
+        lower_surfaces(surfaces, state, mut shell)
+        let drawn = shell.into_surfaces()
+        assert drawn.len() == 2
+        let bar = drawn[0].items
+        assert bar[1].kind == .Picture && bar[1].label.picture.id == 19
+        assert bar[2].style is .Some(empty) && empty.width == .Some(20.0) && empty.height == .Some(20.0)
+        assert bar[3].items[0].kind == .Card { tone: .Accent }
+        for surface in drawn {
+            assert surface.file_pictures == [bolts.FilePictureRequest { path: "/thumb.png", size: 32 }]
+            let group = surface.items[0]
+            assert group.on is .Some(on) && on.tooltip == "Open"
+            let .Some(target) = group.target else { assert false; return }
+            let .Send(cb) = surface.targets[target.to_u64()] else { assert false; return }
+            assert rt.dispatch(cb, "")? == [bolts.Action.ToggleDnd]
+            let inner = group.items[0]
+            let card = if inner.kind == .Column { inner.items[0] } else { inner }
+            assert card.kind == .Card { tone: .Urgent } && card.style is .Some(st) && st.radius == .Some(7.0)
+            let items = card.items
+            assert items[0].kind == .Picture && items[0].label.picture.id == 42 && items[0].label.size == 22
+            assert items[1].style is .Some(slot) && slot.width == .Some(32.0) && slot.height == .Some(32.0) && slot.bg.is_some()
+            assert items[1].items[0].label.picture.id == 0
+            assert items[2].style is .Some(relative) && relative.width == .Some(28.0) && relative.height == .Some(16.0)
+            assert items[4].kind == .Card { tone: .Accent } && items[4].items[1].items[0].label.text == "Read"
+            assert items[4].items[2].kind is .TextField { .. } && items[4].items[2].placeholder == "Answer"
+            assert items[5].items.len() == 1
         }
     }
 }

@@ -322,6 +322,14 @@ pub fn Panel.card<Msg>(mut p: Panel<Msg>, id: str, tone: Tone, move click: Optio
     p.sheet.join(key, .Card { tone }, place, move c.sheet)
 }
 
+/// Like [[Panel.card]], with `style` over how a card looks.
+pub fn Panel.card_styled<Msg>(mut p: Panel<Msg>, id: str, tone: Tone, style: Style, body: |mut Panel<Msg>| -> ()) {
+    let key = p.sheet.named_key(id)
+    let c = Panel<Msg> { sheet: p.sheet.part(key) }
+    body(mut c)
+    p.sheet.join_styled(key, .Card { tone }, .None, .Some(style.clone()), move c.sheet)
+}
+
 /// A scrollable vertical container capped at `max_height` logical pixels.
 pub fn Panel.scroll<Msg>(mut p: Panel<Msg>, id: str, max_height: f32, body: |mut Panel<Msg>| -> ()) {
     let key = p.sheet.named_key(id)

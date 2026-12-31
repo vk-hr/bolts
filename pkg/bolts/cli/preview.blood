@@ -80,6 +80,13 @@ fn preview(config: str, options: PreviewOptions) -> u8 needs {
         if !reply.surfaces.any({ s => s.id == "${s.output}:overlay:$id" }) {
             return failed("unknown overlay '$id'")
         }
+        opened.file_pictures = reply.file_pictures.clone()
+        opened.surfaces = [bolts.library.Drawn { surface: s.clone(), frame: session.draw(s.id)? } for s in reply.surfaces]
+    }
+    let images = bolts.host.preview_files(opened.file_pictures, options.scale, mut state)
+    if !state.file_pictures.is_empty() {
+        let reply = session.set_state(state)?
+        if !reply.problems.is_empty() { return failed(reply.problems[0]) }
         opened.surfaces = [bolts.library.Drawn { surface: s.clone(), frame: session.draw(s.id)? } for s in reply.surfaces]
     }
     let surfaces = bolts.host.preview_surfaces(opened, state)
@@ -102,6 +109,11 @@ fn preview(config: str, options: PreviewOptions) -> u8 needs {
             defer r.close()
             if state.theme.font is .Some(name) { let _ = r.use_font(bolts.boundary.THEME_FACE, name, ui.FACE_REGULAR) }
             for f in reply.fonts { let _ = r.use_font(f.face, f.name, f.weight) }
+            for (id, dimensions, rgba) in images {
+                if frame.buffers.images.any({ shown => shown.image == id }) {
+                    r.put_image(ui.ImageId { raw: id }, dimensions, rgba)?
+                }
+            }
             r.draw(frame.buffers, frame.text)?
             let real = size.at(options.scale)
             let buf: Vec<u8> = [0 for _ in 0..real.width.to_u64() * real.height.to_u64() * 4]

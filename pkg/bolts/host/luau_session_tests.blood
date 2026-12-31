@@ -360,7 +360,9 @@ b.run(function(s: b.State): { b.Surface }
 	for i, fp in ipairs(s.file_pictures) do
 		parts[i] = fp.path .. "#" .. tostring(fp.picture.id)
 	end
-	return { b.surface({ id = "bar", place = "bar", height = 32, body = b.text(table.concat(parts, ",")) }) }
+	return { b.surface({ id = "bar", place = "bar", height = 32, body = b.row(nil, {
+		b.text(table.concat(parts, ",")), b.picture_file("/tmp/thumb-one.png", 24),
+	}) }) }
 end)
 """)?
 
@@ -374,12 +376,20 @@ end)
         let analyzed = std.sys.Process.run(std.sys.Command { args: ["--mode=strict", std.path.join(dir.path(), "shell.luau")], ..std.sys.command("luau-analyze") })?
         assert analyzed.stderr.is_empty()
         let bar = switched.surfaces[0].surface.id.clone()
+        let requests = [bolts.FilePictureRequest { path: "/tmp/thumb-one.png", size: 24 }]
+        assert switched.file_pictures == requests
         assert frame_text_strings(switched.surfaces[0].frame).contains("/tmp/thumb-one.png#41")
 
         state.file_pictures.push(bolts.FilePicture { path: "/tmp/thumb-two.png", picture: bolts.Picture { id: 99 } })
         let _ = runner.set_state(state)?
         let f2 = runner.draw(bar)?
         assert frame_text_strings(f2).contains("/tmp/thumb-one.png#41,/tmp/thumb-two.png#99")
+        let _ = runner.input_at(bar, .Resize { width: 600, height: 32, fonts: fonts.handle(bolts.gfx.Scale {}) }, 1)?
+        let .Luau(old) = runner else { assert false; return }
+        let (next, reloaded) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), state, old.sizes)?
+        defer next.close()
+        assert reloaded.file_pictures == requests
+        assert reloaded.surfaces[0].frame.buffers.images.any({ image => image.image == 41 })
     }
     }
 }

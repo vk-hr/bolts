@@ -53,6 +53,8 @@ pub struct Notifications {
     priv held: Vec<Held> = []
     /// Do not disturb. See [[Notifications.set_dnd]].
     priv dnd: bool = false
+    /// Audible arrivals since the last fill, including replacements.
+    priv arrived: u64 = 0
     /// The last number we gave out.
     priv last: u32 = 0
     /// When we last said that something changed, and whether something did since.
@@ -142,6 +144,8 @@ pub fn Notifications.fill(mut n: Notifications, mut pictures: Pictures, mut stat
         out.push(note)
     }
     state.notifications = out
+    // The total lives on State because each bus connection gets new Notifications.
+    state.notification_seq += std.mem.take(mut n.arrived)
 }
 
 /// Does what the user asked for. Actions that aren't for notifications do nothing here.
@@ -284,6 +288,7 @@ priv fn Notifications.notify(mut n: Notifications, mut bus: dbus.Connection, m: 
         else if timeout < 0 { .Some(TOAST_TIME) }
         else { .Some(timeout.to_u64() * MS) }
     let asked = m.body[1].u32() ?? 0
+    if !n.dnd || urgency == .Critical { n.arrived += 1 }
     let place = if asked == 0 { Option<u64>.None } else { n.held.find_index({ h => h.note.id == asked }) }
     let id = n.number(asked)
     let (choices, clickable, can_reply) = read_actions(m.body[5])

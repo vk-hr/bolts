@@ -340,6 +340,7 @@ export type System = {
 	cpu: CpuUsage?,
 	memory: MemoryUsage?,
 	disk: DiskUsage?,
+	cpu_temp_c: number?,
 }
 
 export type CpuUsage = {
@@ -407,8 +408,10 @@ export type State = {
 	players: { Player },
 	-- Newest first. Filter by toast for visible popups.
 	notifications: { Notification },
+	notification_seq: number,
 	tray: { TrayItem },
 	audio: Audio,
+	audio_spectrum: { number },
 	network: Network,
 	bluetooth: Bluetooth,
 	brightness: Brightness?,
@@ -683,6 +686,9 @@ export type Node = {
 	wave_amp: number?,
 	stroke_width: number?,
 	centered: boolean?,
+	picture: Picture?,
+	path: string?,
+	notification: Notification?,
 }
 
 export type Surface = {
@@ -817,6 +823,8 @@ local function _serialize_margins(m: Margins?): Margins?
 end
 
 local function _serialize_node(node: Node): { [string]: any }
+	-- Leave invalid inputs out so schema validation can report the full node path.
+	local note = node.notification
 	local out: { [string]: any } = {
 		kind = node.kind,
 		id = node.id,
@@ -846,6 +854,10 @@ local function _serialize_node(node: Node): { [string]: any }
 		wave_amp = node.wave_amp,
 		stroke_width = node.stroke_width,
 		centered = node.centered,
+		picture = if type(node.picture) == "table" and type(node.picture.id) == "number" then node.picture else nil,
+		path = if type(node.path) == "string" then node.path else nil,
+		notification = if type(note) == "table" and type(note.id) == "number" and type(note.app) == "string"
+			and type(note.title) == "string" and type(note.unix) == "number" then note else nil,
 	}
 	if node.children ~= nil then
 		local kids: { { [string]: any } } = {}
@@ -1461,9 +1473,8 @@ function bolts.spacer(): Node
 	return { kind = "spacer" }
 end
 
-export type TextOpts = {
+export type PictureOpts = {
 	id: string?,
-	tone: string?,
 	style: Style?,
 	events: Events?,
 	pad: (number | Insets)?,
@@ -1500,6 +1511,7 @@ export type TextOpts = {
 	on_leave: Callback?,
 	tooltip: string?,
 }
+export type TextOpts = PictureOpts & { tone: string? }
 export type ButtonOpts = {
 	id: string?,
 	tone: string?,
@@ -1704,6 +1716,34 @@ end
 function bolts.path(ink: string, cmds: { PathCmd }, opts: IdOpts?): Node
 	local o: IdOpts = opts or {}
 	return { kind = "path", id = o.id, ink = ink, cmds = cmds }
+end
+
+function bolts.picture(picture: Picture, size: number, opts: PictureOpts?): Node
+	local o: PictureOpts = opts or {}
+	return { kind = "picture", id = o.id, picture = picture, size = size, style = _merge_style(o), events = _merge_events(o) }
+end
+
+function bolts.picture_file(path: string, size: number, opts: PictureOpts?): Node
+	local o: PictureOpts = opts or {}
+	return { kind = "picture_file", id = o.id, path = path, size = size, style = _merge_style(o), events = _merge_events(o) }
+end
+
+function bolts.notification(notification: Notification): Node
+	return { kind = "notification", notification = notification }
+end
+
+export type CardOpts = ContainerOpts & { tone: string? }
+
+function bolts.card(opts: CardOpts?, children: { Node }?): Node
+	local o: CardOpts = opts or {}
+	return {
+		kind = "card",
+		id = o.id,
+		tone = o.tone,
+		style = _merge_style(o),
+		events = _merge_events(o),
+		children = children or o.children,
+	}
 end
 
 function bolts.run(fn: RenderFn, handlers: Handlers?)

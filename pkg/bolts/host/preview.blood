@@ -10,3 +10,41 @@ pub fn preview_theme(config: str) -> bolts.settings.Theme needs { std.sys.Fs } f
 pub fn preview_surfaces(opened: bolts.library.Switched, state: bolts.State) -> Vec<bolts.windows.Surface> {
     wanted([d.surface.clone() for d in opened.surfaces], 0, state)
 }
+
+/// Decode once before the second render, then upload only the images each surface draws.
+pub fn preview_files(requests: Vec<bolts.FilePictureRequest>, scale: bolts.gfx.Scale, mut state: bolts.State) -> Vec<(u32, bolts.gfx.Size, Vec<u8>)> needs { std.sys.Fs } {
+    let files: Vec<bolts.FilePictureRequest> = []
+    for req in requests {
+        if !req.path.starts_with("/") || req.path.contains("\0") || req.path.len() > 4096 { continue }
+        if files.find_index({ f => f.path == req.path }) is .Some(i) {
+            files[i].size = std.num.max(files[i].size, req.size)
+        } else if files.len() < 64 {
+            files.push(req.clone())
+        }
+    }
+    let images: Vec<(u32, bolts.gfx.Size, Vec<u8>)> = []
+    state.file_pictures = []
+    for req in files {
+        let size = std.num.clamp(req.size, 1, bolts.pictures.MAX_SIDE)
+        let side = std.num.clamp(scale.pixels(size), 1, bolts.pictures.MAX_SIDE)
+        let picture = bolts.Picture {}
+        if file(req.path, side) is .Some(p) {
+            picture.id = images.len().to_u32() + 1
+            let side = std.num.max(p.width, p.height)
+            images.push((picture.id, bolts.gfx.Size { width: side, height: side }, squared(p, side.to_u64())))
+        }
+        state.file_pictures.push(bolts.FilePicture { path: req.path.clone(), picture })
+    }
+    images
+}
+
+/// Empty sides around a picture that isn't square, as `Windows.put_picture` gives it.
+priv fn squared(p: bolts.pictures.Pixels, side: u64) -> Vec<u8> {
+    let (width, height) = (p.width.to_u64(), p.height.to_u64())
+    let (left, top) = ((side - width) / 2, (side - height) / 2)
+    let out: Vec<u8> = [0 for _ in 0..side * side * 4]
+    for y in 0..height {
+        for x in 0..width * 4 { out[((top + y) * side + left) * 4 + x] = p.rgba[y * width * 4 + x] }
+    }
+    out
+}
