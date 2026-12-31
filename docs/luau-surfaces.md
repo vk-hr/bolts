@@ -98,3 +98,20 @@ bursts between renders. During do not disturb only critical arrivals count.
 Closing, expiry, actions, replies and toggling do not disturb leave the count
 unchanged. It survives config reloads and session bus reconnects and starts
 at zero when the shell starts.
+
+## Drawing colors
+
+On `bars`, `ring`, `sparkline`, and panel `progress`, set `fg` to override `tone`.
+A parent's `fg` has no effect. Set `bg` to change the track from `base02`.
+On a sparkline, `bg` fills the box. Use `opacity` to fade both colors.
+
+You can also put these fields in `style`. Set `size` on a ring and `width` and `height` directly on bars or a sparkline.
+Drawings ignore dimensions inside `style`. Progress fills the available width.
+
+Luau counts from 1, so `base0E` is the fifteenth color. Read it on each render to follow theme changes.
+
+```luau
+local c = state.theme.colors[15]
+local mauve = string.format("#%02x%02x%02x", c.red, c.green, c.blue)
+local visualizer = bolts.bars(samples, { width = 96, height = 24, centered = true, fg = mauve })
+```

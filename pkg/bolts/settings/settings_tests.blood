@@ -277,3 +277,59 @@ test "idle five-stage timeouts and mpris_inhibit parse, default to 0 and false, 
     ]
     assert bad.idle == bolts.settings.IdleConfig {}
 }
+
+fn idle_field(c: bolts.settings.IdleConfig, i: u64) -> u64 {
+    if i == 0 { return c.lock_seconds.to_u64() }
+    if i == 1 { return c.dim_seconds.to_u64() }
+    if i == 2 { return c.dpms_seconds.to_u64() }
+    if i == 3 { return c.suspend_seconds.to_u64() }
+    if i == 4 { return c.hibernate_seconds.to_u64() }
+    if i == 5 { return if c.lock_on_sleep { 1 } else { 0 } }
+    if i == 6 { return if c.lock_on_lid { 1 } else { 0 } }
+    if c.mpris_inhibit { 1 } else { 0 }
+}
+
+test "idle keeps the last working value on broken TOML, non-table [idle] or wrong field, and defaults for absent" {
+    let idling = bolts.settings.IdleConfig {
+        lock_seconds: 300, dim_seconds: 120, dpms_seconds: 600, suspend_seconds: 1800, hibernate_seconds: 28800
+        lock_on_sleep: false, lock_on_lid: true, mpris_inhibit: true
+    }
+    let good = bolts.settings.IdleConfig {
+        lock_seconds: 42, dim_seconds: 15, dpms_seconds: 30, suspend_seconds: 60, hibernate_seconds: 90
+        lock_on_sleep: true, lock_on_lid: false, mpris_inhibit: false
+    }
+    let current = current()
+    for bad_text in ["[idle\nlock_seconds = ", "idle = 5\n"] {
+        let r = bolts.settings.read(bad_text, current, RUNNING, idling)
+        assert r.idle == idling && r.lock_seconds_unread && !r.problems.is_empty()
+        assert bolts.settings.read(bad_text, current, RUNNING).idle == bolts.settings.IdleConfig {}
+    }
+
+    let keys = ["lock_seconds", "dim_seconds", "dpms_seconds", "suspend_seconds", "hibernate_seconds", "lock_on_sleep", "lock_on_lid", "mpris_inhibit"]
+    let goods = ["42", "15", "30", "60", "90", "true", "false", "false"]
+    let bads = ["-1", "\"120\"", "86401", "\"600\"", "true", "\"yes\"", "1", "\"on\""]
+    for i in 0..8u64 {
+        let text = "[idle]\n"
+        for j in 0..8u64 { text.push("${keys[j]} = ${if j == i { bads[j] } else { goods[j] }}\n") }
+        let r = bolts.settings.read(text, current, RUNNING, idling)
+        let msg = if i < 5 { "must be a whole number from 0 to 86400" } else { "must be true or false" }
+        assert problems(r) == ["${i + 2}:1 idle.${keys[i]}: $msg"]
+        assert r.lock_seconds_unread == (i == 0)
+        for j in 0..8u64 {
+            assert idle_field(r.idle, j) == (if j == i { idle_field(idling, j) } else { idle_field(good, j) })
+        }
+        // With no earlier values the defaults result for the wrong field.
+        assert idle_field(bolts.settings.read(text, current, RUNNING).idle, i) == idle_field(bolts.settings.IdleConfig {}, i)
+    }
+
+    // Removed fields and 0 give defaults and turn timers off. Unknown keys report and remove as before.
+    let removed = bolts.settings.read("[idle]\nlock_seconds = 0\nlock_secnds = 10\n", current, RUNNING, idling)
+    assert removed.idle == bolts.settings.IdleConfig {}
+    assert !removed.lock_seconds_unread
+    assert problems(removed) == ["3:1 idle.lock_secnds: unknown setting"]
+
+    // An error elsewhere does not mark lock_seconds unread.
+    let elsewhere = bolts.settings.read("[idle]\nlock_seconds = 25\ndim_seconds = \"x\"\n", current, RUNNING, idling)
+    assert elsewhere.idle == bolts.settings.IdleConfig { lock_seconds: 25, dim_seconds: 120 }
+    assert !elsewhere.lock_seconds_unread
+}

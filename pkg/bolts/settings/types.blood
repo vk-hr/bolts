@@ -60,7 +60,8 @@ pub struct GreeterConfig {
     pub sessions_dir: Option<str> = .None
 }
 
-/// Settings for idle, sleep and lid handling (`[idle]` table). 0 disables a timer.
+/// Settings for idle, sleep and lid handling (`[idle]` table). 0 disables a timer. On a reload a
+/// wrong value keeps the value in use, and removing a key gives its default.
 @derive(Eq, Show, Copy)
 pub struct IdleConfig {
     pub lock_seconds: u32 = 0

@@ -56,6 +56,38 @@ end)
     }
 }
 
+test "a title leaves room for drawings with their own size, padding and margin, whatever width their style says" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-title-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+local b = require("./bolts")
+b.run(function()
+    local style = { width = 2000, height = 90, pad = 6, margin = 3 }
+    return { b.surface({ id = "bar", place = "bar", height = 40, body = b.row({ children = {
+        b.title(),
+        b.ring(0.5, { size = 5000, style = style }),
+        b.bars({ 0.5 }, { width = 40, height = 20, style = style }),
+        b.sparkline({ 0.2, 0.8 }, { width = 40, height = 20, style = style }),
+    } }) }) }
+end)
+""")?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let state = bolts.State { window: .Some(bolts.Window { title: "a long title ".repeat(200), app: "" }), ..luau_test_state() }
+        let (session, initial) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), state)?
+        defer session.close()
+        let id = initial.surfaces[0].surface.id.clone()
+        let _ = session.input_at(id, .Resize { width: 3000, height: 40, fonts: fonts.handle(bolts.gfx.Scale {}) }, 1)?
+        let strokes = session.draw(id)?.buffers.strokes
+        // The line ends a pixel before the edge of its drawing. The bar has 8 pixels of room at its end.
+        let right = std.simd.f32x4.to_array(strokes[strokes.len() - 1].end_w)[0] + 1.0 + 6.0 + 3.0
+        assert right <= 2992.0 && right > 2992.0 - 24.0
+    }
+    }
+}
+
 test "Luau surface anchors preserve panel margins and grabbed overlay dismissal" {
     provide { std.Unsafe } {
     provide { std.sys.Host, Native, bolts.gfx.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {

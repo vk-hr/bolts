@@ -579,7 +579,8 @@ priv fn put(items: Vec<Item>, l: Look, stacked: bool, mut v: ui.View<u32>) {
         let around = item.margin_insets()
         if !stacked && !has_margin(around) { lay_item(item, l, marks, mut v); continue }
         let (w, h): (ui.Sizing, ui.Sizing) = if stacked { (.Fill, .Fill) } else if item.takes_the_row(l.way) { (.Fill, .Hug) } else { (.Hug, .Hug) }
-        v.col(item.box_key(), ui.Box { w, h, align: .Center, justify: .Center, pad: around }) { mut v => lay_item(item, l, marks, mut v) }
+        let least = if has_margin(around) { item.least(around) } else { ui.Size { w: 0.0, h: 0.0 } }
+        v.col(item.box_key(), ui.Box { w, h, min_w: least.w, min_h: least.h, align: .Center, justify: .Center, pad: around }) { mut v => lay_item(item, l, marks, mut v) }
     }
 }
 
@@ -800,28 +801,36 @@ priv fn lay_item(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
                 v.text_box(item.key, label.text, w, h, v.style(look))
             }
         }
-        .Slider { value, max } => put_bar(item.key, value, max, color(l.theme.accent()), item.target, l, mut v)
+        .Slider { value, max } => put_bar(item.key, value, max, color(l.theme.accent()), color(l.theme.colors[2]), item.target, ui.StyleId.none(), mut v)
         .Progress { value, max, muted } => {
-            let ink = if muted { color(l.theme.muted()) } else { drawing_color(label.tone, l.theme) }
-            put_bar(item.key, value, max, ink, .None, l, mut v)
+            let (ink, track, own) = drawing_style(item, l.theme, mut v)
+            put_bar(item.key, value, max, if muted { color(l.theme.muted()) } else { ink }, track, .None, own, mut v)
         }
         .Ring { size } => {
             let side = side_of(size)
-            let (ink, track) = (drawing_color(label.tone, l.theme), color(l.theme.colors[2]))
-            let own = container(item, mut v)
-            v.canvas_static_styled(item.key, ui.Size { w: side, h: side }, own) { mut c => paint_ring(mut c, side, item.samples[0], ink, track, label.shape) }
+            let (ink, track, own) = drawing_style(item, l.theme, mut v)
+            let size = ui.Size { w: side, h: side }
+            if label.shape.wave && apply_style(ui.Style {}, item.style).opacity < 1.0 {
+                // Its strokes overlap, which shows when they fade.
+                let arc = fill_wave(side, item.samples[0], ink, label.shape)
+                let least = item.least()
+                v.col(item.key, ui.Box { style: own, w: .Hug, h: .Hug, min_w: least.w, min_h: least.h }) { mut v => v.stack("drawing", ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
+                    v.canvas_static("track", size) { mut c => paint_ring(mut c, side, 0.0, ink, track, label.shape) }
+                    v.col("arc", ui.Box { w: .Fill, h: .Fill }) { mut v => v.tris(arc) }
+                } }
+            } else {
+                put_drawing(mut v, item, size, own) { mut c => paint_ring(mut c, side, item.samples[0], ink, track, label.shape) }
+            }
         }
         .Bars { width, height } => {
             let size = ui.Size { w: side_of(width), h: side_of(height) }
-            let (ink, track) = (drawing_color(label.tone, l.theme), color(l.theme.colors[2]))
-            let own = container(item, mut v)
-            v.canvas_static_styled(item.key, size, own) { mut c => paint_bars(mut c, size, item.samples, ink, track, label.shape.centered) }
+            let (ink, track, own) = drawing_style(item, l.theme, mut v)
+            put_drawing(mut v, item, size, own) { mut c => paint_bars(mut c, size, item.samples, ink, track, label.shape.centered) }
         }
         .Sparkline { width, height } => {
             let size = ui.Size { w: side_of(width), h: side_of(height) }
-            let ink = drawing_color(label.tone, l.theme)
-            let own = container(item, mut v)
-            v.canvas_static_styled(item.key, size, own) { mut c => paint_sparkline(mut c, size, item.samples, ink) }
+            let (ink, _, own) = drawing_style(item, l.theme, mut v)
+            put_drawing(mut v, item, size, own) { mut c => paint_sparkline(mut c, size, item.samples, ink) }
         }
         .TextField { focused, .. } => {
             let border_col = if focused { color(l.theme.accent()) } else { color(l.theme.colors[3]) }
@@ -852,15 +861,46 @@ priv fn put_group(item: Item, inside: Look, mut v: ui.View<u32>) {
 
 priv fn side_of(size: u32) -> f32 { std.num.clamp(size, 1, MAX_SIDE).to_f32() }
 
-/// Drawings stand out unless they have another tone.
-priv fn drawing_color(tone: bolts.Tone, theme: bolts.settings.Theme) -> ui.Color { tone_color(if tone == .Normal { .Accent } else { tone }, theme) }
+/// The ink, the track and the box of a drawing. Without a `fg` of its own, it has the color of its tone, or the accent.
+priv fn drawing_style(item: Item, theme: bolts.settings.Theme, mut v: ui.View<u32>) -> (ui.Color, ui.Color, ui.StyleId) {
+    let tone = item.label.tone
+    let ink = tone_color(if tone == .Normal { .Accent } else { tone }, theme)
+    let track = color(theme.colors[2])
+    if item.style is .None { return (ink, track, ui.StyleId.none()) }
+    let own = apply_style(ui.Style {}, item.style)
+    // Only a sparkline paints its background behind the whole drawing.
+    if !(item.kind is .Sparkline { .. }) {
+        track = own.bg ?? track
+        own.bg = .None
+    }
+    (own.color ?? ink, track, v.style(own))
+}
+
+// A canvas is a spacer. Its parent paints the background and border and adds the padding.
+priv fn put_drawing(mut v: ui.View<u32>, item: Item, size: ui.Size, style: ui.StyleId, paint: |mut ui.canvas.Ctx| -> ()) {
+    if style == ui.StyleId.none() { return v.canvas_static(item.key, size, paint) }
+    let least = item.least()
+    v.col(item.key, ui.Box { style, w: .Hug, h: .Hug, min_w: least.w, min_h: least.h }) { mut v => v.canvas_static("drawing", size, paint) }
+}
+
+/// The smallest box for a drawing with its padding and `around` it. In a row that is too full, a canvas
+/// keeps its size, but the boxes that it is in would shrink. Other widgets have none.
+priv fn Item.least(item: Item, around: ui.Insets = ui.Insets.zero()) -> ui.Size {
+    let (w, h) = match item.kind {
+        .Ring { size } => (size, size)
+        .Bars { width, height } | .Sparkline { width, height } => (width, height)
+        _ => return ui.Size { w: 0.0, h: 0.0 }
+    }
+    let pad = apply_style(ui.Style {}, item.style).pad
+    ui.Size { w: side_of(w) + pad.left + pad.right + around.left + around.right, h: side_of(h) + pad.top + pad.bottom + around.top + around.bottom }
+}
 
 /// The columns share the track, because only the layout knows how wide it is.
-priv fn put_bar(key: str, value: u32, max: u32, ink: ui.Color, target: Option<u32>, l: Look, mut v: ui.View<u32>) {
+priv fn put_bar(key: str, value: u32, max: u32, ink: ui.Color, track: ui.Color, target: Option<u32>, style: ui.StyleId, mut v: ui.View<u32>) {
     let full = if max == 0 { 0.0 } else { share(value.to_f32() / max.to_f32()) }
-    let track_style = v.style(ui.Style { bg: .Some(color(l.theme.colors[2])), radius: 3.0 })
+    let track_style = v.style(ui.Style { bg: .Some(track), radius: 3.0 })
     let fill_style = v.style(ui.Style { bg: .Some(ink), radius: 3.0 })
-    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, align: .Center, pad: ui.Insets.xy(INSIDE, 0.0) }) { mut v =>
+    v.row(key, ui.Box { style, w: .Fill, h: .Fixed { pt: 18.0 }, align: .Center, pad: ui.Insets.xy(INSIDE, 0.0) }) { mut v =>
         if target is .Some(t) { v.on_click(t) }
         let parts: Vec<ui.GridTrack> = if full > 0.0 && full < 1.0 { [.Fr { n: full }, .Fr { n: 1.0 - full }] } else { [.Fr { n: 1.0 }] }
         v.grid("track", ui.Box { style: track_style, w: .Fill, h: .Fixed { pt: 6.0 } }, parts) { mut v =>
@@ -908,7 +948,8 @@ priv fn width_of(items: Vec<Item>, gap: f32, letters: Lettering, l: Look, host: 
             .Title => { titles += 1; 0.0 }
             .Spacer | .Separator | .Row | .Column | .Scroll { .. } | .Card { .. } | .Grid { .. } | .Stack | .Slider { .. } | .Progress { .. } | .TextField { .. } => 0.0
             .Picture => item.label.size.to_f32()
-            .Preview { width, .. } | .Bars { width, .. } | .Sparkline { width, .. } | .Ring { size: width } => width.to_f32()
+            .Preview { width, .. } => width.to_f32()
+            .Bars { width, .. } | .Sparkline { width, .. } | .Ring { size: width } => side_of(width)
             .Text => text_width(item.label.text, font, host)
             .Group => std.f32.max(width_of(item.items, points(st.gap) ?? GAP, own, l, host, mut titles), 0.0)
             _ => {
