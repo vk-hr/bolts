@@ -167,16 +167,18 @@ pub fn Bar.on<Msg>(mut b: Bar<Msg>, id: str, move on: On<Msg>, body: |mut Bar<Ms
 }
 
 /// Like [[Panel.ring]].
-pub fn Bar.ring<Msg>(mut b: Bar<Msg>, share: f32, size: u32, tone: Tone, wave: bool = false, wave_amp: Option<f32> = .None, stroke_width: Option<f32> = .None) {
-    b.sheet.ring(share, size, tone, ShapeOptions { wave, wave_amp, stroke_width })
+pub fn Bar.ring<Msg>(mut b: Bar<Msg>, share: f32, size: u32, tone: Tone, wave: bool = false, wave_amp: Option<f32> = .None, stroke_width: Option<f32> = .None, style: Style = Style {}) {
+    b.sheet.samples([share], .Ring { size }, tone, style, ShapeOptions { wave, wave_amp, stroke_width })
 }
 
 /// Like [[Panel.sparkline]].
-pub fn Bar.sparkline<Msg>(mut b: Bar<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone) { b.sheet.samples(samples, .Sparkline { width, height }, tone) }
+pub fn Bar.sparkline<Msg>(mut b: Bar<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone, style: Style = Style {}) {
+    b.sheet.samples(samples, .Sparkline { width, height }, tone, style)
+}
 
 /// Like [[Panel.bars]].
-pub fn Bar.bars<Msg>(mut b: Bar<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone, centered: bool = false) {
-    b.sheet.samples(samples, .Bars { width, height }, tone, ShapeOptions { centered })
+pub fn Bar.bars<Msg>(mut b: Bar<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone, centered: bool = false, style: Style = Style {}) {
+    b.sheet.samples(samples, .Bars { width, height }, tone, style, ShapeOptions { centered })
 }
 
 /// Buttons of the tray in a bar. More would push everything else out of it.
@@ -397,22 +399,24 @@ pub fn Panel.on<Msg>(mut p: Panel<Msg>, id: str, move on: On<Msg>, body: |mut Pa
 
 /// A ring that is full when `share` is 1, `size` logical pixels wide and high. With `wave`, the filled arc
 /// ripples radially by `wave_amp` logical pixels around its mean radius at `stroke_width` thickness, over a smooth track.
-pub fn Panel.ring<Msg>(mut p: Panel<Msg>, share: f32, size: u32, tone: Tone, wave: bool = false, wave_amp: Option<f32> = .None, stroke_width: Option<f32> = .None) {
-    p.sheet.ring(share, size, tone, ShapeOptions { wave, wave_amp, stroke_width })
+pub fn Panel.ring<Msg>(mut p: Panel<Msg>, share: f32, size: u32, tone: Tone, wave: bool = false, wave_amp: Option<f32> = .None, stroke_width: Option<f32> = .None, style: Style = Style {}) {
+    p.sheet.samples([share], .Ring { size }, tone, style, ShapeOptions { wave, wave_amp, stroke_width })
 }
 
 /// A bar as wide as the panel that is full when `share` is 1.
-pub fn Panel.progress<Msg>(mut p: Panel<Msg>, share: f32, tone: Tone) {
-    p.sheet.add(Label { tone }, .Progress { value: (bolts.boundary.share(share) * 10_000.0).to_u32(), max: 10_000, muted: false })
+pub fn Panel.progress<Msg>(mut p: Panel<Msg>, share: f32, tone: Tone, style: Style = Style {}) {
+    p.sheet.add(Label { tone, style: style.for_drawing() }, .Progress { value: (bolts.boundary.share(share) * 10_000.0).to_u32(), max: 10_000, muted: false })
 }
 
 /// A line through `samples`, which are from 0 to 1. Of more than 64 it shows the last ones.
-pub fn Panel.sparkline<Msg>(mut p: Panel<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone) { p.sheet.samples(samples, .Sparkline { width, height }, tone) }
+pub fn Panel.sparkline<Msg>(mut p: Panel<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone, style: Style = Style {}) {
+    p.sheet.samples(samples, .Sparkline { width, height }, tone, style)
+}
 
 /// A bar for each of `samples`, side by side. They are as for [[Panel.sparkline]]. With `centered`, each bar
 /// grows symmetrically up and down from the vertical midpoint instead of from the bottom.
-pub fn Panel.bars<Msg>(mut p: Panel<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone, centered: bool = false) {
-    p.sheet.samples(samples, .Bars { width, height }, tone, ShapeOptions { centered })
+pub fn Panel.bars<Msg>(mut p: Panel<Msg>, samples: Vec<f32>, width: u32, height: u32, tone: Tone, centered: bool = false, style: Style = Style {}) {
+    p.sheet.samples(samples, .Bars { width, height }, tone, style, ShapeOptions { centered })
 }
 
 /// A live preview image box (`width` × `height` logical pixels). Shows `picture` when loaded
@@ -815,13 +819,16 @@ priv fn Sheet.reaction<Msg>(mut s: Sheet<Msg>, move r: Reaction<Msg>) -> Option<
     }
 }
 
-priv fn Sheet.ring<Msg>(mut s: Sheet<Msg>, share: f32, size: u32, tone: Tone, shape: ShapeOptions) { s.samples([share], .Ring { size }, tone, shape) }
+// The drawing sets its own size. Keep style dimensions out of title measurement too.
+priv fn Style.for_drawing(style: Style) -> Style { Style { width: .None, height: .None, ..style.clone() } }
 
-priv fn Sheet.samples<Msg>(mut s: Sheet<Msg>, samples: Vec<f32>, kind: bolts.boundary.Kind, tone: Tone, shape: ShapeOptions = ShapeOptions {}) {
+priv fn Sheet.samples<Msg>(mut s: Sheet<Msg>, samples: Vec<f32>, kind: bolts.boundary.Kind, tone: Tone, style: Style, shape: ShapeOptions = ShapeOptions {}) {
     let key = s.next_key()
     // Without what isn't a number, because that is never equal to what was there before.
     let last = [bolts.boundary.share(x) for x in samples[samples.len().saturating_sub(bolts.boundary.MAX_SAMPLES)..]]
-    s.push(bolts.boundary.Item { key, label: Label { tone, shape }, kind, target: .None, samples: last })
+    let own = style.for_drawing()
+    let look: Option<Style> = if own == (Style {}) { .None } else { .Some(move own) }
+    s.push(bolts.boundary.Item { key, label: Label { tone, shape }, kind, target: .None, samples: last, style: look })
 }
 
 /// Adds what a click does, and returns its number.

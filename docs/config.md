@@ -121,14 +121,18 @@ Three finished configs are in [`examples/widgets`](../examples/widgets): a syste
 |---|---|
 | `p.grid([.Fill, .Fill, .Auto]) { mut p => ... }` | What you put in it, in rows with these columns. `.Fill` shares the room that is left, `.Auto` is as wide as what is in it |
 | `p.stack { mut p => ... }` | Everything at the same place, the last one in front |
-| `p.ring(share, size, tone)` | A circle that fills up, for a `share` from 0 to 1 |
-| `p.progress(share, tone)` | The same as a line |
-| `p.sparkline(samples, width, height, tone)` | A line through the last 64 of these values from 0 to 1 |
-| `p.bars(samples, width, height, tone)` | A bar for each of them |
+| `p.ring(share, size, tone, wave, wave_amp, stroke_width, style)` | A circle that fills up, for a `share` from 0 to 1 |
+| `p.progress(share, tone, style)` | The same as a line |
+| `p.sparkline(samples, width, height, tone, style)` | A line through the last 64 of these values from 0 to 1 |
+| `p.bars(samples, width, height, tone, centered, style)` | A bar for each of them |
 | `p.styled(id, style) { mut p => ... }` | What you put in it, with this look |
 | `p.on(id, reactions) { mut p => ... }` | What you put in it, which reacts to the pointer |
 
 Bars have `b.ring`, `b.sparkline`, `b.bars`, `b.styled` and `b.on`.
+
+All arguments after `tone` are optional. Set `wave` to ripple the filled arc or `centered` to grow bars from the middle.
+
+On these drawings, the widget's own `bolts.Style.fg` overrides `tone`. A parent's `fg` has no effect. Use `bg` for the track of a ring, bars, or progress. The default track is `base02`. On a sparkline, `bg` fills the box. `opacity` fades the whole widget. Drawings ignore `width` and `height` in the style. Use the drawing's size arguments. Progress fills the available width.
 
 A `bolts.Style` can have `pad`, `margin`, `width`, `height`, `gap`, `align`, `radius`, `bg`, `hover_bg`, `fg`, `border`, `opacity`, `font`, `font_size`, `font_weight`, and `clip: true` to cut off what goes over its edge, also at round corners. A label can have one too:
 

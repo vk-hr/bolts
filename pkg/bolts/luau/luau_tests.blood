@@ -1034,3 +1034,106 @@ end)
         }
     }
 }
+
+test "Luau drawing colors follow the theme in bars and panels" {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+        rt.eval("colors.luau", """
+local b = require("bolts")
+b.run(function(state)
+	local c = state.theme.colors[15]
+	local opts = {
+		style = { bg = "#123456", opacity = 0.5 },
+		fg = string.format("#%02x%02x%02x", c.red, c.green, c.blue),
+		animate_ms = 100,
+	}
+	local series = table.clone(opts)
+	series.width, series.height = 48, 24
+	local function drawings()
+		return { b.ring(.5, opts), b.bars({.3}, series), b.sparkline({.7}, series) }
+	end
+	local panel = drawings()
+	table.insert(panel, b.progress(.6, opts))
+	return {
+		b.surface({ id = "top", place = "bar", height = 40, body = b.row({ children = drawings() }) }),
+		b.surface({ id = "panel", place = "panel", body = b.col({ children = panel }) }),
+	}
+end)
+""")?
+        let state = sample_state()
+        for fg in [state.theme.colors[14], state.theme.accent()] {
+            state.theme.colors[14] = fg
+            let surfaces = rt.eval_surfaces(state)?
+            assert surfaces[0].body.children[1].style is .Some(st) && st.width.is_none() && st.height.is_none()
+            let shell = bolts.Shell.new<u32>(state, [])
+            rt.render(state, mut shell)?
+            let drawn = shell.into_surfaces()
+            assert drawn.len() == 2
+            for i in 0..2 {
+                assert drawn[i].items.len() == 3 + i
+                for item in drawn[i].items {
+                    assert item.style == .Some(bolts.Style {
+                        fg: .Some(fg), bg: .Some(bolts.settings.Color { red: 18, green: 52, blue: 86 })
+                        opacity: .Some(0.5), animate_ms: 100
+                    })
+                }
+            }
+        }
+    }
+}
+
+test "Luau drawing colors report the full path for invalid hex" {
+    provide { Native } {
+        for widget in ["bars", "sparkline", "ring", "progress"] {
+            let value = if widget == "bars" || widget == "sparkline" { "{.5}" } else { ".5" }
+            let rt = LuauRuntime.new("")?
+            defer rt.close()
+            rt.eval("invalid.luau", """
+local b = require("bolts")
+b.run(function()
+	return { b.surface({ id = "panel", place = "panel", body = b.col({ children = {
+		b.text("ok"), b.$widget($value, { fg = "#zzzzzz" }),
+	} }) }) }
+end)
+""")?
+            let res = try rt.eval_surfaces(sample_state())
+            assert res is .Err(e) && e.kind == .Schema && e.message.contains("surfaces[0].body.children[1].style.fg")
+        }
+    }
+}
+
+test "each style shorthand of bars and sparkline works alone, over the style's own value" {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+        rt.eval("alone.luau", """
+local b = require("bolts")
+b.run(function()
+	local drawings = {}
+	for _, opts in {
+		{}, { fg = "#010203" }, { bg = "#010203" }, { opacity = .25 }, { animate_ms = 90 },
+	} do
+		opts.style = { opacity = .5, pad = 3 }
+		table.insert(drawings, b.bars({ .5 }, opts))
+		table.insert(drawings, b.sparkline({ .5 }, opts))
+	end
+	return { b.surface({ id = "top", place = "bar", height = 40, body = b.row({ children = drawings }) }) }
+end)
+""")?
+        let shell = bolts.Shell.new<u32>(sample_state(), [])
+        rt.render(sample_state(), mut shell)?
+        let color = bolts.settings.Color { red: 1, green: 2, blue: 3 }
+        let own = bolts.Style { opacity: .Some(0.5), pad: .Some(3.0) }
+        let expected = [
+            own
+            bolts.Style { fg: .Some(color), ..own.clone() }
+            bolts.Style { bg: .Some(color), ..own.clone() }
+            bolts.Style { opacity: .Some(0.25), ..own.clone() }
+            bolts.Style { animate_ms: 90, ..own.clone() }
+        ]
+        let items = shell.into_surfaces()[0].items
+        assert items.len() == 10
+        for i in 0..10 { assert items[i].style == .Some(expected[i / 2].clone()) }
+    }
+}

@@ -257,6 +257,11 @@ test "wavy ring and centered bars never overflow the 256 stroke canvas budget" {
                 let c = ring_ctx(side, full, bolts.ShapeOptions { wave: true, wave_amp: .Some(amp), stroke_width: .Some(2.0) })
                 assert c.len() <= 256
                 assert c.dropped() == 0
+                let faded = fill_wave(side, full, ui.Color.srgb(255, 128, 50, 1.0), bolts.ShapeOptions { wave: true, wave_amp: .Some(amp), stroke_width: .Some(2.0) })
+                assert faded.is_empty() == (full == 0.0)
+                for t in faded {
+                    for p in [t.a, t.b, t.c] { for x in std.simd.f32x2.to_array(p) { assert x >= -1.0 && x <= side + 1.0 } }
+                }
             }
         }
     }
@@ -264,4 +269,182 @@ test "wavy ring and centered bars never overflow the 256 stroke canvas budget" {
     let ctx = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 64.0, 24.0), 0)
     paint_bars(mut ctx, ui.Size { w: 64.0, h: 24.0 }, ones, ui.Color.srgb(255, 0, 0, 1.0), ui.Color.srgb(50, 50, 50, 1.0), true)
     assert ctx.len() == 128 && ctx.len() <= 256 && ctx.dropped() == 0
+}
+
+priv fn half_color(ink: simd<f16, 4>, channel: u64) -> bool {
+    let rgba = std.simd.f16x4.to_array(ink)
+    rgba[channel].to_f32() == 0.5 && rgba[3].to_f32() == 0.5
+}
+
+test "drawing colors override tone and fade with the widget in bars and panels" {
+    let s = bolts.State { theme: bolts.settings.Theme.default(), clock: bolts.Clock { unix: 0, offset: 0 } }
+    let out = bolts.Output { name: "A", width: 640, height: 480 }
+    let style = bolts.Style {
+        fg: .Some(bolts.settings.Color { red: 255, green: 0, blue: 0 })
+        bg: .Some(bolts.settings.Color { red: 0, green: 255, blue: 0 })
+        opacity: .Some(0.5), width: .Some(2.0), height: .Some(2.0)
+    }
+    let v = bolts.Shell.new<()>(s, [])
+    v.bar(out, .Top, 48) { mut b =>
+        b.bars([0.5], 30, 20, .Urgent, true, style)
+        b.sparkline([0.2, 0.8], 40, 20, .Urgent, style)
+        b.ring(0.5, 28, .Urgent, true, .None, .None, style)
+    }
+    v.panel("draw", out, .TopRight, 240) { mut p =>
+        p.bars([0.5], 30, 20, .Urgent, true, style)
+        p.sparkline([0.2, 0.8], 40, 20, .Urgent, style)
+        p.ring(0.5, 28, .Urgent, true, .None, .None, style)
+        p.progress(0.5, .Urgent, style)
+    }
+    let surfaces = v.into_surfaces()
+    for i in 0..2 {
+        let c = Canvas.open(surfaces[i].items, s.theme, if i == 0 { .Along } else { .Sheet }, 240, 160)
+        c.update_headless()
+        assert c.with_frame { f =>
+            let lines = f.strokes
+            assert lines.len() == 4
+            assert half_color(lines[0].ink, 1) && half_color(lines[1].ink, 0)
+            assert (end_of(lines[1]).y - start_of(lines[1]).y - 10.0).abs() < 0.01
+            assert half_color(lines[2].ink, 0)
+            assert is_arc(lines[3]) && half_color(lines[3].ink, 1)
+            assert f.tris.any { t => half_color(t.ink_c, 0) }
+            // Only the sparkline has a background. Progress adds its track and fill.
+            assert f.quads.filter({ q => half_color(q.fill, 1) }).len() == 1 + i
+            assert f.quads.filter({ q => half_color(q.fill, 0) }).len() == i
+            true
+        }
+    }
+}
+
+/// A color as the frame has it.
+priv fn ink_of(c: bolts.settings.Color) -> [f32; 4] { rgba(ui.engine.tri_solid(0.0, 0.0, 1.0, 0.0, 0.0, 1.0, color(c), 1.0, ui.engine.NO_CLIP, 0).ink_a) }
+priv fn rgba(ink: simd<f16, 4>) -> [f32; 4] { let c = std.simd.f16x4.to_array(ink); [c[0].to_f32(), c[1].to_f32(), c[2].to_f32(), c[3].to_f32()] }
+
+test "drawing colors follow a theme change without inheriting the group foreground" {
+    let s = bolts.State { theme: bolts.settings.Theme.default(), clock: bolts.Clock { unix: 0, offset: 0 } }
+    let v = bolts.Shell.new<()>(s, [])
+    v.panel("draw", bolts.Output { name: "A", width: 640, height: 480 }, .TopRight, 240) { mut p =>
+        p.styled("group", bolts.Style { fg: .Some(s.theme.urgent()) }) { mut p =>
+            p.bars([0.5], 30, 20, .Accent)
+            p.ring(0.5, 28, .Accent)
+            p.sparkline([0.2, 0.8], 40, 20, .Accent)
+            p.progress(0.5, .Accent)
+        }
+    }
+    let items = v.into_surfaces()[0].items
+    let c = Canvas.open(items, s.theme, .Sheet, 240, 160)
+    let next = s.theme.clone()
+    next.colors[13] = bolts.settings.Color { red: 255, green: 0, blue: 0 }
+    next.colors[2] = bolts.settings.Color { red: 0, green: 255, blue: 0 }
+    for theme in [s.theme.clone(), next] {
+        c.show(items, theme)
+        c.update_headless()
+        let (ink, track) = (ink_of(theme.accent()), ink_of(theme.colors[2]))
+        assert c.with_frame { f =>
+            [rgba(st.ink) for st in f.strokes] == [track, ink, track, ink, ink] && [rgba(q.fill) for q in f.quads if rgba(q.fill) == ink || rgba(q.fill) == track] == [track, ink]
+        }
+    }
+}
+
+test "a drawing with a style but no foreground keeps the color of its tone" {
+    let s = bolts.State { theme: bolts.settings.Theme.default(), clock: bolts.Clock { unix: 0, offset: 0 } }
+    for (tone, ink) in [(bolts.Tone.Urgent, s.theme.urgent()), (bolts.Tone.Normal, s.theme.accent())] {
+        let v = bolts.Shell.new<()>(s, [])
+        v.bar(bolts.Output { name: "A", width: 640, height: 480 }, .Top, 48) { mut b =>
+            b.ring(0.5, 24, tone, false, .None, .None, bolts.Style { bg: .Some(bolts.settings.Color { red: 0, green: 255, blue: 0 }) })
+        }
+        let strokes = strokes_of(v.into_surfaces()[0].items, bolts.SurfaceOptions {}, s.theme, 240, 48)
+        assert strokes.len() == 2 && rgba(strokes[1].ink) == ink_of(ink)
+    }
+}
+
+priv fn styled_line(style: bolts.Style, way: Way, length: u32, thick: u32 = 48) -> Vec<(ui.canvas.Pt, ui.canvas.Pt)> {
+    let s = bolts.State { theme: bolts.settings.Theme.default(), clock: bolts.Clock { unix: 0, offset: 0 } }
+    let v = bolts.Shell.new<()>(s, [])
+    v.bar(bolts.Output { name: "A", width: 640, height: 480 }, .Top, 48) { mut b =>
+        b.ring(0.5, 24, .Accent, true, .None, .None, bolts.Style { opacity: .Some(0.5), ..style.clone() })
+        b.ring(0.5, 24, .Accent, false, .None, .None, style)
+        b.bars([0.5, 1.0], 40, 20, .Accent, false, style)
+        b.sparkline([0.2, 0.8], 40, 20, .Accent, style)
+    }
+    let bar = v.into_surfaces()[0]
+    let c = if way is .Upright { Canvas.open(bar.items, s.theme, way, thick, length) } else { Canvas.open(bar.items, s.theme, way, length, thick) }
+    c.set_options(bar.options)
+    c.update_headless()
+    c.with_frame { f => [(start_of(st), end_of(st)) for st in f.strokes] }
+}
+
+test "drawings with a style keep their size and place in a row or column that is too full" {
+    let red: Option<bolts.settings.Color> = .Some(bolts.settings.Color { red: 255, green: 0, blue: 0 })
+    for way in [Way.Along, .Upright] {
+        // The second is thinner than its drawings.
+        for thick in [48u32, 12] { assert styled_line(bolts.Style { fg: red }, way, 70, thick) == styled_line(bolts.Style {}, way, 70, thick) }
+        for style in [
+            bolts.Style { fg: red }
+            bolts.Style { pad: .Some(5.0) }
+            bolts.Style { border: red, pad_x: .Some(3.0) }
+            bolts.Style { margin: .Some(5.0) }
+        ] {
+            let (full, roomy) = (styled_line(style, way, 70), styled_line(style, way, 640))
+            let end = roomy[roomy.len() - 1].1
+            assert (if way is .Upright { end.y } else { end.x }) > 70.0
+            assert full == roomy
+        }
+    }
+}
+
+/// How opaque the arc of a wavy ring is at a point, with everything blended that covers it there.
+priv fn arc_alpha(f: ui.engine.FrameBuffers, at: ui.canvas.Pt) -> f32 {
+    let through: f32 = 1.0
+    for s in f.strokes {
+        if is_line(s) && distance(s, at) <= half_width_of(s) { through *= 1.0 - std.simd.f16x4.to_array(s.ink)[3].to_f32() }
+    }
+    for t in f.tris {
+        let (a, b, c) = (std.simd.f32x2.to_array(t.a), std.simd.f32x2.to_array(t.b), std.simd.f32x2.to_array(t.c))
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        if area == 0.0 { continue }
+        let v = ((at.x - a[0]) * (c[1] - a[1]) - (at.y - a[1]) * (c[0] - a[0])) / area
+        let w = ((b[0] - a[0]) * (at.y - a[1]) - (b[1] - a[1]) * (at.x - a[0])) / area
+        if v < 0.0 || w < 0.0 || v + w > 1.0 { continue }
+        let inks = [std.simd.f16x4.to_array(ink)[3].to_f32() for ink in [t.ink_a, t.ink_b, t.ink_c]]
+        through *= 1.0 - (inks[0] * (1.0 - v - w) + inks[1] * v + inks[2] * w)
+    }
+    1.0 - through
+}
+
+priv fn distance(s: ui.engine.StrokeInst, at: ui.canvas.Pt) -> f32 {
+    let (a, b) = (start_of(s), end_of(s))
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let along = share(((at.x - a.x) * dx + (at.y - a.y) * dy) / (dx * dx + dy * dy))
+    at.dist(a.translate(dx * along, dy * along))
+}
+
+test "a wavy ring fades as one shape, the same one that its strokes have" {
+    let s = bolts.State { theme: bolts.settings.Theme.default(), clock: bolts.Clock { unix: 0, offset: 0 } }
+    // Thick ones fold over themselves at the crests, and the ends of a nearly full one meet.
+    for (width, full) in [(2.0f32, 0.7f32), (5.0, 0.7), (5.0, 0.03), (5.0, 0.97), (5.0, 1.0)] {
+        let canvases: Vec<Canvas> = []
+        for opacity in [1.0f32, 0.5] {
+            let v = bolts.Shell.new<()>(s, [])
+            v.bar(bolts.Output { name: "A", width: 640, height: 480 }, .Top, 60) { mut b =>
+                b.ring(full, 48, .Accent, true, .None, .Some(width), bolts.Style { opacity: .Some(opacity) })
+            }
+            let c = Canvas.open(v.into_surfaces()[0].items, s.theme, .Along, 80, 60)
+            c.update_headless()
+            canvases.push(move c)
+        }
+        let lines = canvases[0].with_frame { f => f.strokes.filter { st => is_line(st) } }
+        assert !lines.is_empty() && canvases[0].with_frame { f => f.tris.is_empty() }
+        let solid: u64 = 0
+        for i in 0..100 * 100 {
+            let at = ui.canvas.Pt.new(3.0137 + (i % 100).to_f32() * 0.6011, 0.0171 + (i / 100).to_f32() * 0.6007)
+            let near: f32 = 1000.0
+            for line in lines { near = std.f32.min(near, distance(line, at)) }
+            let alpha = canvases[1].with_frame { f => arc_alpha(f, at) }
+            assert alpha <= 0.505
+            if near <= width / 2.0 - 0.65 { solid += 1; assert alpha >= 0.495 }
+            if near >= width / 2.0 + 0.65 { assert alpha <= 0.005 }
+        }
+        assert solid > 20
+    }
 }

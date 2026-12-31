@@ -252,6 +252,12 @@ priv fn node_label(n: LuauNode, text: str) -> bolts.Label {
     bolts.Label { text: text.clone(), tone, style, tooltip }
 }
 
+priv fn drawing_options(n: LuauNode) -> (bolts.Tone, bolts.Style) {
+    let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
+    let style = if n.style is .Some(st) { convert_style_unchecked(st) } else { bolts.Style {} }
+    (tone, style)
+}
+
 priv fn lower_bar_node(mut b: bolts.Bar<u32>, n: LuauNode, state: bolts.State, out: bolts.Output, fallback_id: str) {
     let nid = n.id ?? fallback_id
     if n.kind == "stack" {
@@ -315,16 +321,16 @@ priv fn lower_bar_node_plain(mut b: bolts.Bar<u32>, n: LuauNode, state: bolts.St
             }
         }
         "ring" => {
-            let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
-            b.ring(n.value ?? 0.0, n.size ?? 18, tone, n.wave, n.wave_amp, n.stroke_width)
+            let (tone, style) = drawing_options(n)
+            b.ring(n.value ?? 0.0, n.size ?? 18, tone, n.wave, n.wave_amp, n.stroke_width, style)
         }
         "sparkline" => {
-            let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
-            b.sparkline(n.points, n.width ?? 48, n.height ?? 18, tone)
+            let (tone, style) = drawing_options(n)
+            b.sparkline(n.points, n.width ?? 48, n.height ?? 18, tone, style)
         }
         "bars" => {
-            let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
-            b.bars(n.points, n.width ?? 48, n.height ?? 18, tone, n.centered)
+            let (tone, style) = drawing_options(n)
+            b.bars(n.points, n.width ?? 48, n.height ?? 18, tone, n.centered, style)
         }
         "workspaces" => b.workspaces(out)
         "title" => b.title()
@@ -496,20 +502,20 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
         }
         "separator" => p.separator()
         "progress" => {
-            let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
-            p.progress(n.value ?? 0.0, tone)
+            let (tone, style) = drawing_options(n)
+            p.progress(n.value ?? 0.0, tone, style)
         }
         "ring" => {
-            let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
-            p.ring(n.value ?? 0.0, n.size ?? 24, tone, n.wave, n.wave_amp, n.stroke_width)
+            let (tone, style) = drawing_options(n)
+            p.ring(n.value ?? 0.0, n.size ?? 24, tone, n.wave, n.wave_amp, n.stroke_width, style)
         }
         "sparkline" => {
-            let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
-            p.sparkline(n.points, n.width ?? 120, n.height ?? 32, tone)
+            let (tone, style) = drawing_options(n)
+            p.sparkline(n.points, n.width ?? 120, n.height ?? 32, tone, style)
         }
         "bars" => {
-            let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Accent }
-            p.bars(n.points, n.width ?? 120, n.height ?? 32, tone, n.centered)
+            let (tone, style) = drawing_options(n)
+            p.bars(n.points, n.width ?? 120, n.height ?? 32, tone, n.centered, style)
         }
         "slider" => {
             let val = (n.value ?? 0.0).to_u32()

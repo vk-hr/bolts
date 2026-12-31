@@ -43,24 +43,93 @@ fn paint_ring(mut c: ui.canvas.Ctx, side: f32, full: f32, ink: ui.Color, track: 
         if level > 0.0 { c.arc(middle, radius, top, top + around * level, stroke(width, ink)) }
         return
     }
+    let w = Wave.new(side, level, shape)
+    c.arc(w.middle, w.radius, top, top + around, stroke(w.width, track))
+    for i in 1..w.line.len() { c.line(w.line[i - 1], w.line[i], stroke(w.width, ink)) }
+}
+
+/// The filled arc of a wavy ring. `line` is empty for a `level` of 0, and `step` is the angle between its points.
+priv struct Wave { middle: ui.canvas.Pt, radius: f32, width: f32, step: f32 = 0.0, line: Vec<ui.canvas.Pt> = [] }
+
+priv fn Wave.new(side: f32, level: f32, shape: bolts.ShapeOptions) -> Wave {
+    let middle = ui.canvas.Pt.new(side / 2.0, side / 2.0)
+    let around = std.f32.PI * 2.0
     // Keep every crest and half stroke width a pixel inside the box so antialiasing never clips.
-    let width = std.num.clamp(finite_or(shape.stroke_width, base_width), 1.0, std.f32.max(side * 0.5, 1.0))
+    let width = std.num.clamp(finite_or(shape.stroke_width, std.f32.max(side / 10.0, 2.0)), 1.0, std.f32.max(side * 0.5, 1.0))
     let outer = std.f32.max((side - width) * 0.5 - 1.0, 0.0)
     let amp = std.num.clamp(finite_or(shape.wave_amp, WAVE_DEFAULT_AMP), 0.0, outer * 0.5)
     let radius = outer - amp
-    c.arc(middle, radius, top, top + around, stroke(width, track))
-    if level <= 0.0 { return }
+    if level <= 0.0 { return Wave { middle, radius, width } }
     let cycles = std.num.clamp(std.f32.max(5.0, std.f32.round(around * radius / WAVE_WAVELENGTH)).to_u64(), 5, MAX_WAVE_SEGMENTS / 8)
     let full_segs = std.num.min(cycles * WAVE_SEGMENTS_PER_CYCLE, MAX_WAVE_SEGMENTS)
     let segs = std.num.clamp(std.f32.round(full_segs.to_f32() * level).to_u64(), 1, MAX_WAVE_SEGMENTS)
     let step = around * level / segs.to_f32()
-    let line = stroke(width, ink)
-    let prev = wave_point(middle, top, radius, amp, cycles, 0.0)
-    for i in 1..segs + 1 {
-        let next = wave_point(middle, top, radius, amp, cycles, step * i.to_f32())
-        c.line(prev, next, line)
-        prev = next
+    Wave { middle, radius, width, step, line: [wave_point(middle, -std.f32.PI / 2.0, radius, amp, cycles, step * i.to_f32()) for i in 0..segs + 1] }
+}
+
+/// Where a ray from the middle enters and leaves the line drawn `by` thick on each side, with round ends.
+priv fn Wave.span(w: Wave, ray: ui.canvas.Pt, by: f32) -> Option<(f32, f32)> {
+    let (low, high) = (std.f32.INFINITY, 0.0f32)
+    let last = w.line[0]
+    for p in w.line {
+        let (x, y) = (p.x - w.middle.x, p.y - w.middle.y)
+        let (along, across) = (x * ray.x + y * ray.y, x * ray.y - y * ray.x)
+        let half = std.f32.sqrt(std.f32.max(by * by - across * across, 0.0))
+        if across.abs() <= by && along + half > 0.0 { low = std.f32.min(low, along - half); high = std.f32.max(high, along + half) }
+        let n = normal_of(last, p)
+        for side in [by, -by] {
+            let (a, b) = (last.translate(n.x * side - w.middle.x, n.y * side - w.middle.y), ui.canvas.Pt.new(x + n.x * side, y + n.y * side))
+            let (from, to) = (a.x * ray.y - a.y * ray.x, b.x * ray.y - b.y * ray.x)
+            if (from > 0.0) == (to > 0.0) { continue }
+            let at = ((a.x * ray.x + a.y * ray.y) * to - (b.x * ray.x + b.y * ray.y) * from) / (to - from)
+            if at > 0.0 { low = std.f32.min(low, at); high = std.f32.max(high, at) }
+        }
+        last = p
     }
+    if low > high { .None } else { .Some((std.f32.max(low, 0.0), high)) }
+}
+
+/// The filled arc of a wavy ring in triangles that don't overlap, for ink that fades. Rays from the
+/// middle cut it into slices, each with a one-point alpha ramp at its edges.
+fn fill_wave(side: f32, full: f32, ink: ui.Color, shape: bolts.ShapeOptions) -> Vec<ui.engine.TriInst> {
+    let w = Wave.new(side, share(full), shape)
+    if w.line.is_empty() { return [] }
+    let (by, around, end) = (w.width / 2.0 + 0.5, std.f32.PI * 2.0, std.f32.PI * 2.0 * share(full))
+    let turns: Vec<f32> = [w.step * i.to_f32() for i in 0..w.line.len()]
+    // The round ends reach past the arc. Once they meet, the slices go around once.
+    let (first, last) = (0.0f32, end)
+    for i in 0..w.line.len() {
+        let r = w.line[i].dist(w.middle)
+        let wide = if r > by { std.f32.asin(by / r) } else { std.f32.PI }
+        first = std.f32.min(first, turns[i] - wide)
+        last = std.f32.max(last, turns[i] + wide)
+    }
+    if last - first >= around { first = 0.0; last = around }
+    for i in 1..9 {
+        let part = std.f32.sin(i.to_f32() * std.f32.PI / 16.0)
+        turns.push(first * part)
+        turns.push(end + (last - end) * part)
+    }
+    turns.sort_by { a, b => if a < b { .Less } else if b < a { .Greater } else { .Equal } }
+    let tris: Vec<ui.engine.TriInst> = []
+    let before: Vec<(ui.canvas.Pt, ui.Color)> = []
+    for turn in turns {
+        let ray = ui.canvas.Pt.new(std.f32.sin(turn), -std.f32.cos(turn))
+        let .Some((low, high)) = w.span(ray, by) else { continue }
+        let half = (high - low) / 2.0
+        // Past the solid part of a round end, only its ramp is left.
+        let (a, b) = w.span(ray, by - 1.0) ?? (low + half, low + half)
+        let solid = ui.Color { a: ink.a * share(by - std.f32.sqrt(std.f32.max(by * by - half * half, 0.0))), ..ink }
+        let clear = ui.Color { a: 0.0, ..ink }
+        let here = [(w.middle.translate(ray.x * r, ray.y * r), c) for (r, c) in [(low, clear), (a, solid), (b, solid), (high, clear)]]
+        for i in 1..before.len() {
+            for (p, q, r) in [(before[i - 1], before[i], here[i]), (before[i - 1], here[i], here[i - 1])] {
+                tris.push(ui.engine.tri_inst(p.0.x, p.0.y, q.0.x, q.0.y, r.0.x, r.0.y, p.1, q.1, r.1, 1.0, ui.engine.NO_CLIP, 0))
+            }
+        }
+        before = move here
+    }
+    tris
 }
 
 /// A line from the first sample to the last, over the whole width.
