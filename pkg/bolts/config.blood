@@ -882,7 +882,10 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
                 let button = if c.place(parent) is .Some(p) { c.button(p, c.drawn[i].id, side) } else { Area { x: 0, y: 0, width: 1, height: 1 } }
                 .Popup { parent: parent.clone(), button, side, width, height }
             }
-            .Overlay { .. } => if options.anchor is .Some(edge) {
+            .Overlay { .. } => if options.corner is .Some(corner) {
+                if options.layer.is_none() { options.layer = .Some(.Overlay) }
+                .Panel { corner, width, height }
+            } else if options.anchor is .Some(edge) {
                 if options.layer.is_none() { options.layer = .Some(.Overlay) }
                 .Attached { edge, width, height }
             } else { .Overlay { width, height } }
@@ -899,7 +902,7 @@ priv fn Config.answer<My, Msg>(c: Config<My, Msg>, host: Host, ctx: u64, move ac
             .Overlay { .. } => .Exclusive
             .Background { .. } | .Tooltip { .. } => .None
             .Window { .. } => .OnDemand
-            .Panel { .. } | .Popup { .. } => if has_text_field(c.drawn[i].targets) { .OnDemand } else { .None }
+            .Panel { .. } | .Popup { .. } => if !options.no_keyboard && has_text_field(c.drawn[i].targets) { .OnDemand } else { .None }
         }
         let moving = c.moving(c.drawn[i].id)
         let animating = moving || c.canvases[i].is_animating()

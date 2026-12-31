@@ -24,16 +24,36 @@ Keep the surface ID, bar order on the same output edge, and node IDs stable. Ano
 
 Keep the bar tall enough for the entire animation. Surface size, widget layout and colors change immediately. Separate bars advance on their own frame events.
 
-## Attached sheets and dismissal
+## Anchors and margins
 
-Set `anchor` to `"left"`, `"right"`, `"top"` or `"bottom"` on a panel, attached surface or overlay. This centers the sheet along the selected edge, overriding corner placement. For `place = "attached"`, the fallback is `edge`, then `"top"`. Margins and `exclusive_zone` still apply.
+Set `anchor` to `"top"`, `"bottom"`, `"left"`, or `"right"` to center a sheet along an edge. For a corner, use `"top_left"`, `"top_right"`, `"bottom_left"`, or `"bottom_right"`. The anchor overrides the default position. Bars and backgrounds reject `anchor`.
+
+| `place` | Position without `anchor` | Default width | Default layer |
+| --- | --- | ---: | --- |
+| `"panel"` | `corner` or top right | 320 | Top |
+| `"attached"` | `edge` or top | 320 | Top |
+| `"overlay"` | Center | 480 | Overlay |
+| `"toasts"` | Top | 360 | Top |
+| `"osd"` | Bottom | 260 | Overlay |
+
+Set `layer` to override the default. Margins start at the edges of the area that reserving bars leave. Use `exclusive_zone = "ignore"` to measure from the output edges instead. If you supply `margins`, omitted sides are zero. Otherwise, corners, toasts, and OSDs have 8 logical pixels on each side. Other sheets have zero.
 
 ```luau
 bolts.surface({
-    id = "dashboard", place = "panel", anchor = "left", width = 360,
-    margins = { top = 40, left = 4, bottom = 8 }, exclusive_zone = "ignore",
-    radius = 16, border_width = 0, body = bolts.text("Dashboard"),
+    id = "drawer", place = "overlay", anchor = "top_right",
+    margins = { top = 12, right = 16 }, focus_grab = true,
+    body = bolts.text("Quick settings"),
 })
 ```
 
+## Toasts and OSDs
+
+Supply the `body` and return the sheet for as long as it should stay visible. Toasts take pointer input only on their sheet. Gaps between cards inside the sheet also catch clicks. The OSD always passes pointer input through and never takes keyboard focus, even with `pass_through = false`.
+
+Both places reject `edge`, `corner`, and `focus_grab = true`. Use `anchor` for placement and an overlay for a focus grab.
+
+## Dismissal and preview
+
 Panels remain visible while returned by the render function. Remove a panel in your own close handler. For host-managed dismissal, always declare a `place = "overlay"` surface, then return `bolts.action.toggle_overlay(id)` from a callback. Escape closes the overlay after any popup. With `focus_grab = true` and pointer input enabled, an outside press is consumed and closes the overlay. A grab on a panel depends on compositor support and leaves visibility under config control. `inhibit_shortcuts = true` separately requests compositor shortcut inhibition.
+
+Run `bolts preview --open drawer --inspect` to show the drawer and outline input regions. Without `--open`, overlays stay closed. An unknown overlay ID exits with status 1. A missing ID or a repeated `--open` exits with status 2.

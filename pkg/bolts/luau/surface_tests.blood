@@ -51,3 +51,20 @@ end)
     }
     }
 }
+
+test "Luau rejects misplaced anchors and incompatible toast and OSD options" {
+    let base = LuauSurface { id: "a", place: "background", body: LuauNode { kind: "text" } }
+    let bg = try validate_surfaces([LuauSurface { anchor: .Some("top_left"), ..base.clone() }])
+    assert bg is .Err(e) && e.kind == .Schema && e.message.contains("surfaces[0].anchor")
+    for place in ["toasts", "osd"] {
+        let s = LuauSurface { place: place.clone(), ..base.clone() }
+        let bad = try validate_surfaces([LuauSurface { anchor: .Some("left_top"), ..s.clone() }])
+        assert bad is .Err(e) && e.message.contains("surfaces[0].anchor")
+        let edge = try validate_surfaces([LuauSurface { edge: .Some("top"), ..s.clone() }])
+        assert edge is .Err(e) && e.message.contains("surfaces[0].edge") && e.message.contains("anchor")
+        let corner = try validate_surfaces([LuauSurface { corner: .Some("top_left"), ..s.clone() }])
+        assert corner is .Err(e) && e.message.contains("surfaces[0].corner") && e.message.contains("anchor")
+        let grab = try validate_surfaces([LuauSurface { focus_grab: true, ..s.clone() }])
+        assert grab is .Err(e) && e.message.contains("surfaces[0].focus_grab") && e.message.contains("overlay")
+    }
+}

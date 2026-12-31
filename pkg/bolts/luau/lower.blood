@@ -14,13 +14,20 @@ priv fn validate_surface(s: LuauSurface, path: str) fails { Error } {
     }
     match s.place {
         "bar" | "panel" | "overlay" | "attached" | "background" => ()
+        "toasts" | "osd" => {
+            if s.edge.is_some() { fail Error { kind: .Schema, message: "$path.edge: use anchor on ${s.place}" } }
+            if s.corner.is_some() { fail Error { kind: .Schema, message: "$path.corner: use anchor on ${s.place}" } }
+            if s.focus_grab { fail Error { kind: .Schema, message: "$path.focus_grab: use an overlay to grab focus" } }
+        }
         other => fail Error { kind: .Schema, message: "$path.place: unknown place '$other'" }
     }
     if s.edge is .Some(e) { let _ = parse_edge(e, "$path.edge")? }
     if s.anchor is .Some(a) {
-        let _ = parse_edge(a, "$path.anchor")?
+        if parse_anchor(a).is_none() {
+            fail Error { kind: .Schema, message: "$path.anchor: unknown edge or corner '$a'" }
+        }
         if s.place == "bar" || s.place == "background" {
-            fail Error { kind: .Schema, message: "$path.anchor requires a panel, attached surface or overlay" }
+            fail Error { kind: .Schema, message: "$path.anchor is unsupported on ${s.place}" }
         }
     }
     if s.transition.is_some() && s.place != "bar" {
@@ -90,20 +97,11 @@ pub fn lower_surfaces(surfaces: Vec<LuauSurface>, state: bolts.State, mut shell:
                     }
                 }
             }
-            "panel" => {
-                let corner = parse_corner_unchecked(s.corner ?? "top_right")
-                let width = s.width ?? 320
+            "panel" | "attached" | "toasts" | "osd" => {
+                let corner = opts.corner ?? parse_corner_unchecked(s.corner ?? "top_right")
+                let width = s.width ?? match s.place { "toasts" => 360, "osd" => 260, _ => 320 }
                 shell.panel(s.id, out, corner, width) { mut p =>
                     p.options(opts)
-                    lower_panel_node(mut p, s.body, state, out, "root")
-                }
-            }
-            "attached" => {
-                let edge = parse_edge_unchecked(s.anchor ?? s.edge ?? "top")
-                let width = s.width ?? 320
-                let attached_opts = bolts.SurfaceOptions { anchor: .Some(edge), ..opts }
-                shell.panel(s.id, out, .TopLeft, width) { mut p =>
-                    p.options(attached_opts)
                     lower_panel_node(mut p, s.body, state, out, "root")
                 }
             }
@@ -187,9 +185,23 @@ priv fn build_surface_options(s: LuauSurface) -> bolts.SurfaceOptions {
         .None
     }
     let ez = if s.exclusive_zone is .Some(z) { parse_exclusive_zone_unchecked(z) } else { bolts.ExclusiveZone.Auto }
+    let osd = s.place == "osd"
+    if osd && layer.is_none() { layer = .Some(.Overlay) }
+    if (osd || s.place == "toasts") && margins.is_none() {
+        margins = .Some(bolts.Margins { top: 8, right: 8, bottom: 8, left: 8 })
+    }
+    let anchor: Option<Anchor> = if s.anchor is .Some(a) { parse_anchor(a) } else {
+        match s.place {
+            "attached" => .Some(Anchor.Edge(parse_edge_unchecked(s.edge ?? "top")))
+            "toasts" => .Some(Anchor.Edge(.Top))
+            "osd" => .Some(Anchor.Edge(.Bottom))
+            _ => .None
+        }
+    }
     bolts.SurfaceOptions {
         opacity: s.opacity ?? 1.0
-        pass_through: s.pass_through
+        pass_through: osd || s.pass_through
+        no_keyboard: osd
         input_regions
         layer
         margins
@@ -200,7 +212,8 @@ priv fn build_surface_options(s: LuauSurface) -> bolts.SurfaceOptions {
         sheet_border_width: s.border_width
         focus_grab: s.focus_grab
         inhibit_shortcuts: s.inhibit_shortcuts
-        anchor: if s.anchor is .Some(a) { .Some(parse_edge_unchecked(a)) } else { .None }
+        anchor: if anchor is .Some(.Edge(e)) { .Some(e) } else { .None }
+        corner: if anchor is .Some(.Corner(c)) { .Some(c) } else { .None }
     }
 }
 
@@ -471,6 +484,15 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
 }
 
 // --- Parsers (checked for validation + unchecked after validation) ---
+
+@derive(Copy)
+priv enum Anchor { Edge(bolts.Edge), Corner(bolts.Corner) }
+
+priv fn parse_anchor(s: str) -> Option<Anchor> {
+    if (try parse_edge(s, "")) is .Ok(e) { return .Some(.Edge(e)) }
+    if (try parse_corner(s, "")) is .Ok(c) { return .Some(.Corner(c)) }
+    .None
+}
 
 priv fn parse_edge(s: str, path: str) -> bolts.Edge fails { Error } {
     match s {

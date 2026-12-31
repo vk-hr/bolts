@@ -693,3 +693,22 @@ test "a moving bar commits its mask with each frame including the last" {
     p.want([b])
     assert done(mut p) == ["change 1"]
 }
+
+test "plan fits anchored sheets to the output and preserves the anchor beside a bar" {
+    for edge in [Edge.Top, .Bottom, .Left, .Right] {
+        let p = on_screen()
+        let place = Place.Attached { edge, width: 2000, height: 60 }
+        p.want([bar("bar", "A"), Surface { id: "sheet", output: "A", place }])
+        let .Open { surface, .. } = p.todo[0] else { assert false; return }
+        assert surface.place == .Attached { edge, width: 1920, height: 60 }
+        assert surface.effective_margins() == Margins {}
+    }
+    for corner in [Corner.TopLeft, .TopRight, .BottomLeft, .BottomRight] {
+        let p = on_screen()
+        let place = Place.Corner { corner, width: 240, height: 1200, margin: 8 }
+        p.want([bar("bar", "A"), Surface { id: "sheet", output: "A", place }])
+        let .Open { surface, .. } = p.todo[0] else { assert false; return }
+        assert surface.place == .Corner { corner, width: 240, height: 1080, margin: 8 }
+        assert surface.effective_margins() == Margins { top: 8, right: 8, bottom: 8, left: 8 }
+    }
+}

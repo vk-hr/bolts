@@ -61,6 +61,10 @@ pub struct SurfaceOptions {
     pub layer: Option<Layer> = .None
     /// Center a panel or overlay along this edge, overriding its default placement.
     pub anchor: Option<Edge> = .None
+    /// Place an overlay in this corner.
+    pub corner: Option<Corner> = .None
+    /// Keep a display-only panel out of keyboard focus even when it contains a field.
+    pub no_keyboard: bool = false
     /// Optional layer-shell margins override.
     pub margins: Option<Margins> = .None
     /// Exclusive zone policy for layer-shell surfaces.

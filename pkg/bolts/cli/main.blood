@@ -9,7 +9,7 @@ const USAGE: str = "usage: bolts COMMAND [--config DIR] [--name NAME]
 
   run     shows the desktop that the config describes, and follows its changes
   check   validates the config once and prints what is wrong with it
-  preview renders a Luau shell to PNG without a compositor (see bolts preview --help)
+  preview renders a Luau shell to PNG, optionally with --open ID (see bolts preview --help)
   init    writes an example config, unless there is one (pass --luau for a Luau starter)
   types   writes Luau type definitions for editor autocomplete (--output FILE, or stdout)
   lock    locks the session with the standalone ext_session_lock_v1 screen
