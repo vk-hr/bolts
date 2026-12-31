@@ -538,3 +538,43 @@ fn idle_requests(mut w: Windows, theirs: std.os.Fd) -> Vec<IdleReq> needs {
     w.finish(false)?
     idle_created(read_words(theirs)?, n.id.raw.to_u32())
 }
+
+test "queued idle stages expire when inhibition starts even if it ends before the drain" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let w = idle_windows(move ours, theirs)?
+        defer w.close()
+        let timeouts = IdleTimeouts { dim_seconds: 10, lock_seconds: 20, dpms_seconds: 30, suspend_seconds: 40, hibernate_seconds: 50 }
+        w.set_idle_timeouts(timeouts)?
+        let requests = idle_requests(mut w, theirs)?
+        assert requests.len() == 5
+        send_idle_events(mut w, theirs, [r.id for r in requests], false)?
+        w.set_idle_inhibited(true)?
+        w.set_idle_inhibited(false)?
+        assert drain_idle(mut w) == [IdleEvent.DimResumed, .LockResumed, .DpmsResumed]
+
+        let fresh = idle_requests(mut w, theirs)?
+        assert fresh.len() == 5
+        send_idle_events(mut w, theirs, [r.id for r in fresh], false)?
+        w.set_idle_timeouts(timeouts)?
+        assert drain_idle(mut w) == [IdleEvent.DimIdle, .LockIdle, .DpmsIdle, .SuspendIdle, .HibernateIdle]
+        w.set_idle_inhibited(true)?
+        assert drain_idle(mut w) == [IdleEvent.DimResumed, .LockResumed, .DpmsResumed]
+    }
+}
+
+test "queued idle stages survive only for unchanged timeouts" {
+    provide { wayland.libwayland.Native, bolts.gfx.Native, Native, std.os.Libc } {
+        let (ours, theirs) = std.os.unix_pair()?
+        defer std.os.close_quiet(move theirs)
+        let w = idle_windows(move ours, theirs)?
+        defer w.close()
+        w.set_idle_timeouts(IdleTimeouts { dim_seconds: 10, lock_seconds: 20, dpms_seconds: 30, suspend_seconds: 40, hibernate_seconds: 50 })?
+        let requests = idle_requests(mut w, theirs)?
+        assert requests.len() == 5
+        send_idle_events(mut w, theirs, [r.id for r in requests], false)?
+        w.set_idle_timeouts(IdleTimeouts { dim_seconds: 10, lock_seconds: 0, dpms_seconds: 35, suspend_seconds: 45, hibernate_seconds: 0 })?
+        assert drain_idle(mut w) == [IdleEvent.DimIdle, .LockResumed, .DpmsResumed]
+    }
+}

@@ -602,6 +602,20 @@ pub fn Windows.set_idle_timeouts(mut w: Windows, timeouts: IdleTimeouts) fails {
 priv fn Windows.apply_idle_timeouts(mut w: Windows) fails { wayland.Error } {
     let want = if w.idle_inhibited { IdleTimeouts {} } else { w.idle_timeouts }
     let old = w.idle_applied
+    // Inhibition can end before the host drains the queue. Retire each old
+    // notification's Idled now, but keep Resumed so the screen can recover.
+    for _ in 0..w.idle_events.len() {
+        let .Some(ev) = w.idle_events.pop_front() else { break }
+        let keep = match ev {
+            .DimIdle => old.dim_seconds == want.dim_seconds
+            .LockIdle => old.lock_seconds == want.lock_seconds
+            .DpmsIdle => old.dpms_seconds == want.dpms_seconds
+            .SuspendIdle => old.suspend_seconds == want.suspend_seconds
+            .HibernateIdle => old.hibernate_seconds == want.hibernate_seconds
+            .DimResumed | .LockResumed | .DpmsResumed => true
+        }
+        if keep { w.idle_events.push_back(ev) }
+    }
     if old.dim_seconds != want.dim_seconds {
         if w.idle_marks.dim { w.idle_events.push_back(.DimResumed) }
         w.idle_marks.dim = false
