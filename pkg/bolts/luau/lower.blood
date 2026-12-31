@@ -98,7 +98,9 @@ pub fn lower_surfaces(surfaces: Vec<LuauSurface>, state: bolts.State, mut shell:
                 }
             }
             "panel" | "attached" | "toasts" | "osd" => {
-                let corner = opts.corner ?? parse_corner_unchecked(s.corner ?? "top_right")
+                // Tooltips are measured from this corner, even on a sheet that its edge places.
+                let fallback = if s.place == "attached" { bolts.Corner.TopLeft } else { parse_corner_unchecked(s.corner ?? "top_right") }
+                let corner = opts.corner ?? fallback
                 let width = s.width ?? match s.place { "toasts" => 360, "osd" => 260, _ => 320 }
                 shell.panel(s.id, out, corner, width) { mut p =>
                     p.options(opts)

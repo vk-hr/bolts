@@ -154,3 +154,28 @@ end)
     }
     }
 }
+
+test "a tooltip on an attached Luau sheet stays over a left-edge sheet" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-tip-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+local bolts = require("./bolts")
+bolts.run(function()
+    return { bolts.surface({ id = "side", place = "attached", edge = "left", width = 300,
+        body = bolts.text("Hover me", { tooltip = "Help" }) }) }
+end)
+""")?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let (session, initial) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
+        defer session.close()
+        let _ = session.input_at(initial.surfaces[0].surface.id, .Motion { x: 150.0, y: 25.0 }, 1_000_000)?
+        let shown = session.input_at("", .Tick { now_ns: 900_000_000 }, 900_000_000)?
+        assert shown.surfaces.len() == 2
+        assert shown.surfaces[1].place is .Panel { corner: .TopLeft, .. }
+        assert (shown.surfaces[1].options.margins ?? bolts.Margins {}).left < 300
+    }
+    }
+}
