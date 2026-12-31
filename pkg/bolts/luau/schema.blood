@@ -171,6 +171,9 @@ pub struct LuauNode {
     pub wave_amp: Option<f32> = .None
     pub stroke_width: Option<f32> = .None
     pub centered: bool = false
+    pub picture: Option<bolts.Picture> = .None
+    pub path: Option<str> = .None
+    pub notification: Option<bolts.Notification> = .None
 }
 
 /// Compositor-driven bar path and input mask interpolation.

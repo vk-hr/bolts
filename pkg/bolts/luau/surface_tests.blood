@@ -68,3 +68,24 @@ test "Luau rejects misplaced anchors and incompatible toast and OSD options" {
         assert grab is .Err(e) && e.message.contains("surfaces[0].focus_grab") && e.message.contains("overlay")
     }
 }
+
+test "missing and mistyped picture and notification inputs identify the child" {
+    provide { Native } {
+        for (expr, field) in [
+            ("picture(nil, 16)", "picture"), ("picture(false, 16)", "picture"),
+            ("picture_file(nil, 16)", "path"), ("picture_file(1, 16)", "path"),
+            ("notification(nil)", "notification"), ("notification(42)", "notification")
+        ] {
+            let rt = LuauRuntime.new("")?
+            defer rt.close()
+            rt.eval("bad.luau", """
+bolts.run(function()
+    return { bolts.surface({ id="test", place="bar", body=bolts.row(nil, { bolts.$expr }) }) }
+end)
+""")?
+            let state = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+            let result = try rt.eval_surfaces(state)
+            assert result is .Err(e) && e.kind == .Schema && e.message.contains("surfaces[0].body.children[0].$field")
+        }
+    }
+}

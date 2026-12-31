@@ -100,6 +100,7 @@ test "a toast ends in time, and the notification stays" {
     assert !d.n.wake(mut d.bus, SECOND)
     assert d.n.wake(mut d.bus, SECOND * 3 / 2)
     assert d.ids() == [critical, never, normal]
+    assert d.state.notification_seq == 4
     assert d.signals()? == [":1.7 NotificationClosed $short 1"]
     assert d.n.wake_at() == .Some(5 * SECOND)
     assert d.n.wake(mut d.bus, 5 * SECOND)
@@ -230,6 +231,7 @@ test "a flood is told 20 times a second, and nothing is missed" {
     assert d.n.wake_at() == .Some(SECOND)
     assert d.n.wake(mut d.bus, SECOND)
     assert d.shown()[0].title == "999"
+    assert d.state.notification_seq == 1000
     // What the user does shows at once.
     let _ = d.notify(Note {}, SECOND + 1)?
     assert d.n.act(mut d.bus, .CloseNotification { id: 1000 }, SECOND + 2)
@@ -422,4 +424,29 @@ test "a program takes a written answer" {
     }
     assert !d.n.act(mut d.bus, .ChooseNotification { id: resident, key: "inline-reply" }, 4 * SECOND)
     assert d.signals()? == [] && d.ids() == [plain, resident]
+    assert d.state.notification_seq == 3
+}
+
+test "notification_seq counts audible arrivals across replacements and bus reconnects" {
+    let d = Desk.new()?
+    assert d.state.notification_seq == 0
+    let id = d.notify(Note {}, 0)?
+    assert d.ids() == [id] && d.state.notification_seq == 1
+    assert d.notify(Note { replaces: id }, 0)? == id
+    assert d.ids() == [id] && d.state.notification_seq == 2
+    let _ = d.n.set_dnd(mut d.bus, true, SECOND)
+    let quiet = d.notify(Note {}, SECOND)?
+    assert d.notify(Note { replaces: id }, SECOND)? == id
+    assert d.ids() == [quiet, id] && d.state.notification_seq == 2
+    let loud = d.notify(Note { hints: [("urgency", .Byte(2))] }, SECOND)?
+    assert d.ids()[0] == loud && d.state.notification_seq == 3
+    assert d.notify(Note { replaces: id, hints: [("urgency", .Byte(2))] }, SECOND)? == id
+    let _ = d.n.set_dnd(mut d.bus, false, 2 * SECOND)
+    assert d.n.act(mut d.bus, .CloseNotification { id }, 2 * SECOND)
+    assert d.ids() == [loud, quiet] && d.state.notification_seq == 4
+
+    d.n = bolts.services.Notifications.new(mut d.bus)?
+    assert d.ids().is_empty() && d.state.notification_seq == 4
+    let _ = d.notify(Note {}, 3 * SECOND)?
+    assert d.ids().len() == 1 && d.state.notification_seq == 5
 }

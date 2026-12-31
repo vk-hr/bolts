@@ -22,6 +22,9 @@ pub struct State {
     pub players: Vec<Player> = []
     /// Newest first. Only with `services.notifications`.
     pub notifications: Vec<Notification> = []
+    /// Goes up by one for each notification that arrives, also when it replaces one, unless do not disturb
+    /// silences it. Critical ones always count. Starts at 0 with the shell and never goes down.
+    pub notification_seq: u64 = 0
     /// Only with `services.tray_watcher`.
     pub tray: Vec<TrayItem> = []
     /// Outputs, inputs and streams from PipeWire.

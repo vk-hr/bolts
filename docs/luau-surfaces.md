@@ -57,3 +57,44 @@ Both places reject `edge`, `corner`, and `focus_grab = true`. Use `anchor` for p
 Panels remain visible while returned by the render function. Remove a panel in your own close handler. For host-managed dismissal, always declare a `place = "overlay"` surface, then return `bolts.action.toggle_overlay(id)` from a callback. Escape closes the overlay after any popup. With `focus_grab = true` and pointer input enabled, an outside press is consumed and closes the overlay. A grab on a panel depends on compositor support and leaves visibility under config control. `inhibit_shortcuts = true` separately requests compositor shortcut inhibition.
 
 Run `bolts preview --open drawer --inspect` to show the drawer and outline input regions. Without `--open`, overlays stay closed. An unknown overlay ID exits with status 1. A missing ID or a repeated `--open` exits with status 2.
+
+## Pictures and cards
+
+`bolts.picture(picture, size, opts?)` shows a host picture, such as a notification's
+`icon`. An ID of zero takes no room unless the style sets dimensions.
+`bolts.picture_file(path, size, opts?)` requests a local PNG or JPEG by absolute
+path. It reserves a square even before the file loads, and padding adds to it.
+Set `width` or `height` to override either outer dimension. Both widgets take an
+`id`, `style` and `events`, or the usual flat style and event options.
+
+Use `bg` as a fallback and keep requesting the file while its ID is zero.
+`state.file_pictures` lists each requested path once. Its `picture.id` is zero
+both while loading and if the file is missing or cannot be decoded. Only the
+first 64 distinct absolute paths of at most 4096 bytes count. Relative paths,
+paths containing NUL and paths outside those limits leave an empty slot and
+have no entry. Preview loads the requested files and renders again with the
+result in `state.file_pictures`.
+
+```luau
+bolts.card({ tone = "accent", radius = 12, pad = 8, tooltip = "Album" }, {
+    bolts.picture_file("/home/ada/cover.jpg", 64, { bg = "#334455" }),
+    bolts.text("Now playing"),
+})
+```
+
+A card accepts container options and a `tone` for its edge. Style applies to
+the frame. Children can go in `opts.children` or the second argument.
+
+## Notifications
+
+With `services.notifications` enabled, pass an entry from `state.notifications`
+to `bolts.notification(n)` to show its native card, choices and reply field.
+For a custom title, clone the entry with `table.clone(n)` and change `title`
+before passing it in.
+
+Use the first `state.notification_seq` you see as your baseline. Its increase
+since the previous render counts new arrivals, including replacements and
+bursts between renders. During do not disturb only critical arrivals count.
+Closing, expiry, actions, replies and toggling do not disturb leave the count
+unchanged. It survives config reloads and session bus reconnects and starts
+at zero when the shell starts.

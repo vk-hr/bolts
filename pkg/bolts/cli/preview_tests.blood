@@ -79,3 +79,29 @@ test "preview anchors sheets within margins below a reserving bar" {
         assert preview_layout([sheet, bar.clone()], size)[0] == Bounds { x, y, w: 200, h: 100 }
     }
 }
+
+test "preview loads the largest requested size once, keeps its shape and leaves missing files empty" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-preview-files-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "picture.png")
+        let png = image.png_encode(image.Image { w: 8, h: 4, pixels: [255 for _ in 0..128] })?
+        std.sys.Fs.write(path, png)?
+        let requests: Vec<bolts.FilePictureRequest> = [
+            bolts.FilePictureRequest { path: "relative", size: 1 },
+            bolts.FilePictureRequest { path: "/bad\0name", size: 1 },
+            bolts.FilePictureRequest { path: path.clone(), size: 1 },
+            bolts.FilePictureRequest { path: path.clone(), size: 4 }
+        ]
+        for i in 0..64 { requests.push(bolts.FilePictureRequest { path: "$path.$i", size: 8 }) }
+        let state = dry_run_state()
+        let images = bolts.host.preview_files(requests, bolts.gfx.Scale { in_120ths: 240 }, mut state)
+        assert state.file_pictures.len() == 64 && state.file_pictures[0].path == path
+        assert images.len() == 1
+        let (id, size, rgba) = images[0]
+        assert size == bolts.gfx.Size { width: 8, height: 8 }
+        assert rgba == [if i / 32 >= 2 && i / 32 < 6 { 255u8 } else { 0u8 } for i in 0..256]
+        assert id != 0 && state.file_pictures[0].picture.id == id
+        assert state.file_pictures[63].path == "$path.62" && state.file_pictures[63].picture.id == 0
+    }
+}
