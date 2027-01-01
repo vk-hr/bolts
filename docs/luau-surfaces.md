@@ -95,16 +95,59 @@ end
 
 For a Bluetooth PIN or passkey, use `action = bolts.action.respond_bluetooth(true)` while `state.bluetooth.prompt.kind` is `"Pin"` or `"Passkey"`.
 
-- A field takes only these two actions. It can't have `on_change` or `on_submit` as well, because those would get the text.
+- A field takes only these actions and `respond_polkit`, which the next section is about. It can't have `on_change` or `on_submit` as well, because those would get the text.
 - The button and its field must be on the same surface. The button can't have `action` or `on_click`.
 - A field with an action needs an ID. In a list of networks, give each field its own.
 - Fields with the same ID share their text, on all surfaces and monitors. If one of them has an action, the others need the same action. This also counts for the ID that Bolts gives a field without one, such as `root.1`, and for the reply field of `bolts.notification(n)`, which is `reply` and the notification's ID.
 - While such a field takes the typing, `on_key` doesn't hear of keys that type something. Shortcuts and named keys such as Escape and Left still arrive. If the field goes away or the config is loaded again while someone types, the keys after that can go to `on_key` and to another field.
-- The field is emptied when it is submitted, when it or its surface goes away, when the config is loaded again, and when its action changes, for example to another network. That includes getting an action or losing it. A pairing code is also emptied when another device asks. The field keeps the focus, so what is typed after that is for the new network or device.
+- The field is emptied when it is submitted, when it or its surface goes away, when the config is loaded again, and when its action changes, for example to another network. That includes getting an action or losing it. A pairing code is also emptied when another device asks, and a password when another Polkit request comes. The field keeps the focus, so what is typed after that is for the new one.
 - An empty field isn't submitted. For an open or saved network, use a button with `connect_wifi(ssid)`.
 - Without `password = true` the text can be read on screen.
 
 `connect_wifi(ssid)` from a button sets `state.network.prompt` if the network needs a password. The prompt goes away when a password is submitted, and comes back with an `error` if NetworkManager refuses the connection at once. A wrong password often shows only later: the network doesn't connect, and no error comes. `state.bluetooth.prompt` goes away once it is answered. A code that isn't a number up to 999999 rejects a passkey request.
+
+### Polkit
+
+`state.polkit` is set while a program waits for the user to allow something, such as `pkexec`. Return a panel for it, since only a panel can show up by itself.
+
+```luau
+-- Above `bolts.run`.
+local cookie: string? = nil
+
+-- In the view.
+local p = state.polkit
+cookie = if p then p.cookie else nil
+if p then
+    table.insert(surfaces, bolts.surface({
+        id = "polkit",
+        place = "panel",
+        width = 360,
+        body = bolts.col({ gap = 8, pad = 16 }, {
+            bolts.text(p.message),
+            bolts.text(if p.checking then "Checking" else p.error or `Password for {p.user}`),
+            bolts.field("polkit-password", { password = true, action = bolts.action.respond_polkit(p.cookie, true) }),
+            bolts.row({ gap = 8 }, {
+                bolts.button("Authenticate", { submit = "polkit-password" }),
+                bolts.button("Cancel", { action = bolts.action.respond_polkit(p.cookie, false) }),
+            }),
+        }),
+    }))
+end
+
+-- In the events of `bolts.run`.
+on_key = function(e: bolts.KeyEvent): bolts.ActionResult
+    return if e.key == "Escape" and cookie then bolts.action.respond_polkit(cookie, false) else nil
+end,
+```
+
+- `user` is the login name whose password is asked for. That is the user who is logged in if they may allow it, or else the first user who may.
+- `checking` is true while Polkit checks a password. Another one doesn't count until that is done.
+- After a wrong password `error` is set, and the same request goes on with the same `cookie`. What was typed meanwhile stays. After the right one `state.polkit` goes away.
+- `respond_polkit(cookie, true)` only works on a field. From a button or a callback it is an error, because there is no password. `respond_polkit(cookie, false)` cancels from anywhere, such as `on_dismiss` if you show the request in an overlay. It also works during a check, and the program is told at once.
+- An answer with the `cookie` of a request that is over or was replaced does nothing.
+- Enter sends the password from its field. It never presses a button for the request that nobody chose.
+
+Requests only come with `services.polkit_agent = true` in `settings.toml`. **Turn that on only if your config shows `state.polkit`.** Bolts can't tell whether a prompt is on the screen. A request that gets no answer for 60 seconds is cancelled, the program is told so, and Bolts writes a line to stderr. Each password that is sent gives it 60 seconds more.
 
 ## Pictures and cards
 

@@ -62,9 +62,9 @@ priv fn has_other_field(n: LuauNode, fallback: str, id: str, action: Option<Luau
 /// Luau must not get the text of a field with an action, so such a field has no callbacks.
 priv fn validate_field_action(n: LuauNode, action: bolts.Action, path: str, all: Vec<LuauSurface>) fails { Error } {
     match action {
-        .ConnectWifi { .. } | .RespondBluetooth { accept: true, .. } => ()
-        .RespondBluetooth { .. } => fail Error { kind: .Schema, message: "$path.action.accept must be true on a field" }
-        _ => fail Error { kind: .Schema, message: "$path.action: a field can only submit connect_wifi or respond_bluetooth" }
+        .ConnectWifi { .. } | .RespondBluetooth { accept: true, .. } | .RespondPolkit { accept: true, .. } => ()
+        .RespondBluetooth { .. } | .RespondPolkit { .. } => fail Error { kind: .Schema, message: "$path.action.accept must be true on a field" }
+        _ => fail Error { kind: .Schema, message: "$path.action: a field can only submit connect_wifi, respond_bluetooth or respond_polkit" }
     }
     if n.on_change.is_some() { fail Error { kind: .Schema, message: "$path.on_change: a field with an action keeps its text from Luau" } }
     if n.on_submit.is_some() { fail Error { kind: .Schema, message: "$path.on_submit: a field with an action keeps its text from Luau" } }
@@ -96,7 +96,7 @@ priv fn validate_node(n: LuauNode, path: str, body: LuauNode, all: Vec<LuauSurfa
     if n.style is .Some(st) { let _ = convert_style(st, "$path.style")? }
     if n.action is .Some(act) {
         let action = act.to_bolts("$path.action")?
-        if n.kind == "field" { validate_field_action(n, action, path, all)? }
+        if n.kind == "field" { validate_field_action(n, action, path, all)? } else { reject_empty_accept(action, "$path.action")? }
     }
     if n.kind == "button" && n.submit is .Some(field) { validate_submit(n, field, path, body)? }
     if n.ink is .Some(hex) { let _ = parse_color(hex, "$path.ink")? }

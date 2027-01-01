@@ -94,12 +94,16 @@ test "wrong field actions and submit buttons name the widget" {
     provide { Native } {
         let wifi = "bolts.field('pw', { action = bolts.action.connect_wifi('Cafe') })"
         for (first, second, message) in [
-            ("bolts.field('pw', { action = bolts.action.lock() })", "", "[0].action: a field can only submit connect_wifi or respond_bluetooth")
-            ("bolts.field('pw', { action = bolts.action.start_hotspot('Cafe') })", "", "[0].action: a field can only submit connect_wifi or respond_bluetooth")
+            ("bolts.field('pw', { action = bolts.action.lock() })", "", "[0].action: a field can only submit connect_wifi, respond_bluetooth or respond_polkit")
+            ("bolts.field('pw', { action = bolts.action.start_hotspot('Cafe') })", "", "[0].action: a field can only submit connect_wifi, respond_bluetooth or respond_polkit")
             ("bolts.field('pw', { action = bolts.action.connect_wifi(nil) })", "", "[0].action.ssid required")
             ("bolts.field('pw', { action = bolts.action.connect_wifi('') })", "", "[0].action.ssid must be non-empty")
             ("bolts.field('pw', { action = bolts.action.respond_bluetooth(nil) })", "", "[0].action.accept required")
             ("bolts.field('pw', { action = bolts.action.respond_bluetooth(false) })", "", "[0].action.accept must be true on a field")
+            ("bolts.field('pw', { action = bolts.action.respond_polkit(nil, true) })", "", "[0].action.cookie required")
+            ("bolts.field('pw', { action = bolts.action.respond_polkit('c', nil) })", "", "[0].action.accept required")
+            ("bolts.field('pw', { action = bolts.action.respond_polkit('c', false) })", "", "[0].action.accept must be true on a field")
+            ("bolts.button('Go', { action = bolts.action.respond_polkit('c', true) })", "", "[0].action.accept must be false except on a field")
             ("bolts.field('pw', { action = bolts.action.connect_wifi('Cafe'), on_change = print })", "", "[0].on_change: a field with an action keeps its text from Luau")
             ("bolts.field('pw', { action = bolts.action.connect_wifi('Cafe'), on_submit = print })", "", "[0].on_submit: a field with an action keeps its text from Luau")
             (wifi.clone(), ", bolts.field('pw', { on_change = print })", "[0].id: another field 'pw' doesn't have the same action")
