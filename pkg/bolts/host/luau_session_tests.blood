@@ -1020,8 +1020,110 @@ test "a Luau field submits a Wi-Fi password or a pairing code that Luau never ge
         assert e.text().contains("<65361 Left >")
         for said in r.replies {
             assert !said.contains(secret) && !said.contains("837462")
-            for i in 0..secret.len() { assert !said.contains(" ${secret[i..i + 1]} ") }
+            // As the name of a key, and as its text.
+            for i in 0..secret.len() { assert !said.contains(" ${secret[i..i + 1]} ") && !said.contains(" ${secret[i..i + 1]}>") }
         }
     }
     }
+}
+
+test "a Luau field with an action needs an ID that no field with callbacks has" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-luau-field-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let secret = "{ password = true, action = b.action.connect_wifi('Cafe') }"
+        let heard = "{ on_change = function(text) return b.action.emit('change', text) end, on_submit = function(text) return b.action.emit('submit', text) end }"
+        let note = "b.notification({ id = 7, app = 'Chat', title = 'Hi', unix = 0, can_reply = true })"
+        for (first, second, at, why) in [
+            ("b.field('root.1', $heard)", "b.field(nil, $secret)", "children[1].id", "required")
+            ("b.field('a', $heard)", "b.field('', $secret)", "children[1].id", "must be non-empty")
+            ("b.field('a', $heard)", "b.field('a', $secret)", "children[1].id", "another field '")
+            // Without an ID, a field gets one from its place.
+            ("b.field(nil, $heard)", "b.field('root.0', $secret)", "children[1].id", "another field '")
+            ("b.field('root.1.0', $secret)", "b.col({}, { b.field(nil, $heard) })", "children[0].id", "another field '")
+            ("b.field('root.1.in.0', $secret)", "b.col({ tooltip = 'x' }, { b.field(nil, $heard) })", "children[0].id", "another field '")
+            ("b.field('pane.0', $secret)", "b.stack({ id = 'pane', tooltip = 'x' }, { b.field(nil, $heard) })", "children[0].id", "another field '")
+            // The answer to a notification goes to the program that sent it.
+            ("b.field('reply 7', $secret)", note, "children[0].id", "another field '")
+        ] {
+            let opened = try open_luau(dir.path(), "return { b.surface({ id = 'ov', place = 'overlay', body = b.col({}, { $first, $second }) }) }", fonts)
+            assert opened is .Err(e) && e.message.contains("surfaces[0].body.$at") && e.message.contains(why)
+        }
+        // On another surface, and on a monitor that isn't there.
+        let opened = try open_luau(dir.path(), """
+return {
+    b.surface({ id = "a", place = "overlay", body = b.field("root.0", $secret) }),
+    b.surface({ id = "b", place = "panel", output = "DP-9", body = b.row({}, { b.field(nil, $heard) }) }),
+}
+""", fonts)
+        assert opened is .Err(e) && e.message.contains("surfaces[0].body.id: another field 'root.0'")
+
+        // Without an action, a field still does without one.
+        let session = open_luau(dir.path(), "return { b.surface({ id = 'ov', place = 'overlay', body = b.col({}, { b.field(nil, $heard), b.field('wifi', $secret) }) }) }", fonts)?
+        defer session.close()
+        let _ = session.input_at("", .ToggleOverlay { id: "ov" }, 1)?
+        let ov = "eDP-1:overlay:ov"
+        assert session.input_at(ov, .Key { sym: 0x61, text: "a" }, 2)?.actions == [.Emit { target: "change", payload: "a" }]
+        assert session.input_at(ov, .Key { sym: bolts.boundary.KEY_RETURN, text: "\r" }, 3)?.actions == [.Emit { target: "submit", payload: "a" }]
+    }
+    }
+}
+
+test "a field that turns private or stops being private loses its text and keeps the focus" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-luau-field-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let session = open_luau(dir.path(), """
+local opts = { on_submit = function(text) return b.action.emit("submit", text) end }
+if mode == "wifi" then opts = { action = b.action.connect_wifi("Cafe") } end
+if mode == "pair" then opts = { action = b.action.respond_bluetooth(true) } end
+return { b.surface({ id = "ov", place = "overlay", body = b.col({}, { b.field("first"), b.field("shared", opts), b.button("Send", if opts.action then { submit = "shared" } else {}) }) }) }
+""", fonts)?
+        let r = SecretRun { runner: .Luau(move session) }
+        defer r.runner.close()
+        let ov = "eDP-1:overlay:ov"
+        let _ = r.send("", .ToggleOverlay { id: "ov" })?
+        r.click_above(ov, "Send")?
+        for (mode, sent) in [
+            ("wifi", bolts.Action.ConnectWifi { ssid: "Cafe", password: .Some("xv7") })
+            ("plain", .Emit { target: "submit", payload: "xv7" })
+            ("pair", .RespondBluetooth { accept: true, text: "xv7" })
+            ("plain", .Emit { target: "submit", payload: "xv7" })
+        ] {
+            for by_button in [false, true] {
+                if by_button && mode == "plain" { continue }
+                let _ = r.send("", .Io { event: .Ipc { target: "mode", payload: if mode == "plain" { "wifi" } else { "plain" } } })?
+                r.type_text(ov, "zq")?
+                let _ = r.send("", .Io { event: .Ipc { target: "mode", payload: mode.clone() } })?
+                let old = if by_button { r.click(ov, "Send")? } else { r.send(ov, .Key { sym: bolts.boundary.KEY_RETURN, text: "\r" })?.actions }
+                assert old.is_empty() || old == [.Emit { target: "submit", payload: "" }]
+                // The focus is still here, not in the first field.
+                r.type_text(ov, "xv7")?
+                assert r.send(ov, .Key { sym: bolts.boundary.KEY_RETURN, text: "\r" })?.actions == [sent.clone()]
+            }
+        }
+    }
+    }
+}
+
+/// A config in `dir` whose render function has this `body`. Its `mode` is what `on_ipc` got last.
+priv fn open_luau(dir: str, body: str, fonts: bolts.gfx.Fonts) -> LuauSession needs { std.sys.Fs, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.luau.Error } {
+    let shell = """
+local b = require("./bolts")
+local mode = ""
+b.run(function(_state)
+$body
+end, { on_ipc = function(e) mode = e.payload end })
+"""
+    for (name, text) in [("bolts.luau", bolts.luau.BOLTS_LUAU_PRELUDE), ("shell.luau", shell)] {
+        std.sys.write_text(std.path.join(dir, name), text) catch { std.sys.IoError { .. } => assert false }
+    }
+    let (session, _) = LuauSession.open(dir, fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
+    session
 }

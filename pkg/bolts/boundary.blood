@@ -362,6 +362,9 @@ pub fn SliderAction.to_action(a: SliderAction, value: u32) -> bolts.Action {
     }
 }
 
+/// The ID of the field that [[bolts.Panel.notification]] has for an answer.
+pub fn reply_field(notification: u32) -> str { "reply $notification" }
+
 /// What a click or interaction does.
 pub enum Target<Msg> {
     Run(bolts.Action)

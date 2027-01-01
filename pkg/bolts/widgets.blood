@@ -473,7 +473,7 @@ priv fn Sheet.notification<Msg>(mut s: Sheet<Msg>, n: Notification) {
     }
     if n.can_reply {
         let hint = if n.reply_placeholder == "" { "Reply" } else { short(one_line(n.reply_placeholder), 60) }
-        card.text_field("reply ${n.id}", hint, false, .Some(.ReplyNotification { id: n.id, text: "" }))
+        card.text_field(bolts.boundary.reply_field(n.id), hint, false, .Some(.ReplyNotification { id: n.id, text: "" }))
     }
     s.join(key, .Card { tone }, place, move card)
 }
@@ -533,7 +533,8 @@ pub fn Panel.password_field<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, m
 }
 
 /// Like [[Panel.text_field_with]], for a text that callbacks must not get. They don't hear of the keys
-/// that type it. It is cleared if `on_submit` changes, and an empty one isn't submitted.
+/// that type it. It is cleared if `on_submit` changes or if it wasn't private before, and an empty one
+/// isn't submitted.
 pub fn Panel.private_field<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, password: bool, move on_submit: Action) {
     p.sheet.text_field(id, placeholder, password, .Some(move on_submit), .None, .None, true)
 }

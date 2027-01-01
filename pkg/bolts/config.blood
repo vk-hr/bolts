@@ -416,10 +416,11 @@ priv fn broken<T>() -> T {
 priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) needs { Calls, ui.WindowHost } {
     let all = c.build_surfaces(draw)
     let again = false
-    // What was typed for one network must not go to another, or to a field that callbacks can read.
+    // What was typed for one network must not go to another, or to a field that callbacks can read. Nor
+    // may a field's text become a password.
     // The focus stays, or the rest of it would go to the first field.
     for fid in [id.clone() for id in c.fields.keys_view()] {
-        if private_action(c.drawn, fid) is .Some(before) && private_action(all, fid) != .Some(before.clone()) {
+        if private_action(c.drawn, fid) != private_action(all, fid) {
             let _ = c.fields.remove(fid)
             again = true
         }
@@ -662,20 +663,28 @@ priv fn Config.active_field_on<My, Msg>(c: Config<My, Msg>, surface_idx: u64) ->
     .None
 }
 
-priv fn Config.types_privately<My, Msg>(c: Config<My, Msg>, i: u64) -> bool {
-    let .Some(fid) = c.active_field_on(i) else { return false }
-    c.drawn[i].targets.any { t => t is .TextField { id, private: true, .. } && id == fid }
-}
-
-priv fn Config.field_event<My, Msg: std.Clone>(c: Config<My, Msg>, i: u64, submit: bool) -> Option<CallbackEvent<Msg>> {
-    let .Some(fid) = c.active_field_on(i) else { return .None }
-    for t in c.drawn[i].targets {
-        if t is .TextField { id, changed, submitted, .. } && id == fid {
-            let .Some(callback) = (if submit { submitted } else { changed }) else { return .None }
-            return .Some(.Field { callback: callback.clone(), text: c.field_mut(id).text })
+/// The text field that takes what is typed on the surface at `i`. If fields share an ID, a private one
+/// counts, because they share its text too.
+priv fn Config.typed_into<My, Msg>(c: Config<My, Msg>, i: u64) -> Option<u64> {
+    let fid = c.active_field_on(i)?
+    let found: Option<u64> = .None
+    for at in 0..c.drawn[i].targets.len() {
+        if c.drawn[i].targets[at] is .TextField { id, private, .. } && id == fid {
+            if private { return .Some(at) }
+            if found is .None { found = .Some(at) }
         }
     }
-    .None
+    found
+}
+
+fn Config.types_privately<My, Msg>(c: Config<My, Msg>, i: u64) -> bool {
+    c.typed_into(i) is .Some(at) && c.drawn[i].targets[at] is .TextField { private: true, .. }
+}
+
+fn Config.field_event<My, Msg: std.Clone>(c: Config<My, Msg>, i: u64, submit: bool) -> Option<CallbackEvent<Msg>> {
+    let .TextField { id, changed, submitted, private: false, .. } = c.drawn[i].targets[c.typed_into(i)?] else { return .None }
+    let .Some(callback) = (if submit { submitted } else { changed }) else { return .None }
+    .Some(.Field { callback: callback.clone(), text: c.field_mut(id).text })
 }
 
 priv fn Config.sync_highlights<My, Msg>(mut c: Config<My, Msg>) {

@@ -79,9 +79,10 @@ For a Bluetooth PIN or passkey, use `action = bolts.action.respond_bluetooth(tru
 
 - A field takes only these two actions. It can't have `on_change` or `on_submit` as well, because those would get the text.
 - The button and its field must be on the same surface. The button can't have `action` or `on_click`.
-- Fields with the same ID share their text, on all surfaces. If one of them has an action, the others need the same action. In a list of networks, give each field its own ID.
+- A field with an action needs an ID. In a list of networks, give each field its own.
+- Fields with the same ID share their text, on all surfaces and monitors. If one of them has an action, the others need the same action. This also counts for the ID that Bolts gives a field without one, such as `root.1`, and for the reply field of `bolts.notification(n)`, which is `reply` and the notification's ID.
 - While such a field takes the typing, `on_key` doesn't hear of keys that type something. Shortcuts and named keys such as Escape and Left still arrive. If the field goes away or the config is loaded again while someone types, the keys after that can go to `on_key` and to another field.
-- The field is emptied when it is submitted, when it or its surface goes away, when the config is loaded again, and when its action changes, for example to another network. A pairing code is also emptied when another device asks. The field keeps the focus, so what is typed after that is for the new network or device.
+- The field is emptied when it is submitted, when it or its surface goes away, when the config is loaded again, and when its action changes, for example to another network. That includes getting an action or losing it. A pairing code is also emptied when another device asks. The field keeps the focus, so what is typed after that is for the new network or device.
 - An empty field isn't submitted. For an open or saved network, use a button with `connect_wifi(ssid)`.
 - Without `password = true` the text can be read on screen.
 

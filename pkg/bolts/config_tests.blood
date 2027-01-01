@@ -277,3 +277,16 @@ test "seek slider follows track seconds and omits unavailable targets" {
         assert action.to_action(val) == .SetPosition { player: "mpv", seconds }
     }
 }
+
+test "callbacks don't hear a private field, whatever else has its ID" {
+    for private_first in [false, true] {
+        let v = bolts.Shell.new<u32>(test_state(), [])
+        v.panel("p", test_state().primary(), .TopLeft, 300) { mut p =>
+            if private_first { p.private_field("x", "", true, .ConnectWifi { ssid: "Cafe" }) }
+            p.text_field("x", "", false, .Some(1), .Some(2))
+            if !private_first { p.private_field("x", "", true, .ConnectWifi { ssid: "Cafe" }) }
+        }
+        let c = Config<Nothing, u32> { state: test_state(), my: Nothing {}, open: [], fields: Map.new(), drawn: v.into_surfaces(), canvases: [] }
+        assert c.types_privately(0) && c.field_event(0, false) is .None && c.field_event(0, true) is .None
+    }
+}

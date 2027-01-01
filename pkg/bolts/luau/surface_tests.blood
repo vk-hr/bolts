@@ -141,3 +141,39 @@ test "fields with one ID have one action on all surfaces" {
     let other = try validate_surfaces(two_fields(.Some("Library"), .Some("Cafe")))
     assert other is .Err(e) && e.message == "surfaces[0].body.id: another field 'pw' doesn't have the same action"
 }
+
+priv fn field_ids(items: Vec<bolts.boundary.Item>, targets: Vec<bolts.boundary.Target<u32>>, mut out: Vec<str>) {
+    for item in items {
+        if item.target is .Some(t) && targets[t.to_u64()] is .TextField { id, .. } { out.push(id.clone()) }
+        field_ids(item.items, targets, mut out)
+    }
+}
+
+test "a private field can't have the ID that a field without one gets, whatever is around that" {
+    let state = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default(), outputs: [bolts.Output { name: "eDP-1", width: 1920, height: 1080 }] }
+    let field = LuauNode { kind: "field", on_change: .Some(7), on_submit: .Some(8) }
+    let around: Vec<LuauNode> = []
+    for kind in ["col", "box", "row", "grid", "scroll", "card", "stack"] {
+        for id in [Option<str>.None, .Some("pane")] {
+            for events in [Option<LuauEvents>.None, .Some(LuauEvents { tooltip: .Some("x") })] {
+                around.push(LuauNode { kind: kind.clone(), id: id.clone(), events: events.clone(), cols: ["fill"] })
+            }
+        }
+    }
+    for outer in around {
+        for inner in around {
+            let body = LuauNode { children: [LuauNode { children: [field.clone()], ..inner.clone() }], ..outer.clone() }
+            for place in ["bar", "overlay", "panel"] {
+                let surface = LuauSurface { id: "heard", place: place.clone(), body: body.clone() }
+                let shell = bolts.Shell.new_with<u32>(state, [], ["heard"], Map.new(), .None)
+                lower_surfaces([surface.clone()], state, mut shell)
+                let ids: Vec<str> = []
+                for d in shell.into_surfaces() { field_ids(d.items, d.targets, mut ids) }
+                assert ids.len() == 1
+                let secret = LuauNode { kind: "field", id: .Some(ids[0].clone()), action: .Some(LuauAction { kind: "connect_wifi", ssid: .Some("Cafe") }) }
+                let checked = try validate_surfaces([surface, LuauSurface { id: "secret", place: "overlay", body: secret }])
+                assert checked is .Err(e) && e.message.contains("surfaces[1].body.id: another field")
+            }
+        }
+    }
+}
