@@ -11,7 +11,7 @@ Package {
     deps: [
         Dep { name: "bolts.gfx", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }
-        Dep { name: "wayland" }
+        Dep { name: "wayland", allow_ffi: true }
         Dep { name: "wayland.protocols" }
         Dep { name: "wayland.libwayland", allow_ffi: true }
         Dep { name: "xkb", allow_ffi: true }

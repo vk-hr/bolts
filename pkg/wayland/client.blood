@@ -78,7 +78,7 @@ pub fn Client.feed(mut c: Client, bytes: [u8], move fds: Vec<std.os.Fd>) fails {
 }
 
 /// What to send, and which descriptors to close. Call it after using the client, before waiting.
-pub fn Client.take_output(mut c: Client) -> Output {
+pub fn Client.take_output(mut c: Client) -> Output needs { std.os.Libc } {
     let bytes = std.mem.replace(mut c.out, std.bytes.Bytes.new()).into_vec()
     let sending = std.mem.take(mut c.sending)
     let unused = std.mem.take(mut c.unused)
@@ -87,14 +87,14 @@ pub fn Client.take_output(mut c: Client) -> Output {
 
 /// Keeps a descriptor from the last event. Call it before the next [[Backend.next]], which
 /// gives up the ones you didn't take.
-pub fn Client.take_fd(mut c: Client, raw: i32) -> Option<std.os.Fd> {
+pub fn Client.take_fd(mut c: Client, raw: i32) -> Option<std.os.Fd> needs { std.os.Libc } {
     let before = c.fds.len()
     c.fds.retain({ fd => fd != raw })
     if c.fds.len() == before { .None } else { .Some(std.os.from_raw(raw)) }
 }
 
 /// Ends the connection. Returns every descriptor it still has, for you to close.
-pub fn Client.close(move c: Client) -> Vec<std.os.Fd> {
+pub fn Client.close(move c: Client) -> Vec<std.os.Fd> needs { std.os.Libc } {
     let all = c.inbox.close()
     for fds in [c.sending, c.unused, c.fds] { for raw in fds { all.push_linear(std.os.from_raw(raw)) } }
     all

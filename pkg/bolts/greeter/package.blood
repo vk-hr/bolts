@@ -9,7 +9,7 @@ Package {
         Dep { name: "bolts.settings" }
         Dep { name: "greetd" }
         Dep { name: "ui", allow_ffi: true }
-        Dep { name: "wayland" }
+        Dep { name: "wayland", allow_ffi: true }
         Dep { name: "wayland.libwayland", allow_ffi: true }
         Dep { name: "wayland.protocols" }
         Dep { name: "xdg", caps: [.Env, .Fs] }

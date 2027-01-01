@@ -34,7 +34,7 @@ fn CopyPool.new() -> CopyPool { CopyPool {} }
 fn CopyPool.upload<B: wayland.Backend>(
     mut cp: CopyPool, key: u64, width: u32, height: u32, pixels: [u8]
     shm: wayland.protocols.WlShm, mut conn: B
-) -> Option<wayland.protocols.WlBuffer> needs { Native } fails { wayland.Error } {
+) -> Option<wayland.protocols.WlBuffer> needs { std.os.Libc, Native } fails { wayland.Error } {
     let needed = width.to_u64() * height.to_u64() * 4
     if width == 0 || height == 0 || pixels.len() != needed || needed > MAX_SHM_BYTES { return .None }
 

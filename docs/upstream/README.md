@@ -19,7 +19,7 @@ None waiting.
 
 ## Issues we follow
 
-Checked 2026-12-23. All were open.
+Checked 2027-01-01. All were open.
 
 | Issue | Why it matters |
 |---|---|

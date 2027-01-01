@@ -36,7 +36,7 @@ The library exports one C function, `bolts_config`, which returns the addresses 
 | `bolts_host_frame` | Receives a frame as flat arrays: shapes, text, strokes, icons, images and clips |
 | `blood_ui_measure_text`, `blood_ui_font_metrics` | Size text |
 
-`ui` calls the last two by name. The library defines functions with those names, which call the host's. So it links and loads like any other library.
+`ui` calls the last two by name. The library defines functions with those names, which call the host's. It also defines `blood_ui_field_offsets`, which returns 0 so that `ui` finds caret positions from the widths. So it links and loads like any other library.
 
 **Never build the shell with `blood build --export-rt`.** The library would then call the host's functions of the same names instead of its own.
 

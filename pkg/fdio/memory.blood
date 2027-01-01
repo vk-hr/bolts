@@ -32,7 +32,7 @@ pub fn SharedMemory.write(mut m: SharedMemory, at: u64, bytes: [u8]) needs { Nat
 }
 
 /// A descriptor to send to another program. It stays good after [[SharedMemory.close]].
-pub fn SharedMemory.share(m: SharedMemory) -> std.os.Fd needs { Native } fails { std.os.Errno } { duplicate(m.fd)? }
+pub fn SharedMemory.share(m: SharedMemory) -> std.os.Fd needs { std.os.Libc, Native } fails { std.os.Errno } { duplicate(m.fd)? }
 
 /// Unmaps our side. The memory lives on while another program uses it.
 pub fn SharedMemory.close(move m: SharedMemory) needs { Native, std.os.Libc } {

@@ -74,6 +74,9 @@ pub fn ui_font_metrics(_host: u64, size: f32, _face: u64, mut out: [f32]) -> u64
     3
 }
 
+@export("blood_ui_field_offsets")
+pub fn ui_field_offsets(_host: u64, _text: [u8], _size: f32, _face: u64, _bytes: [u64], mut _out: [f32]) -> u64 { 0 }
+
 @export("bolts_luau_test_use_font")
 pub fn test_use_font(_fonts: u64, _face: u32, _name: [u8], _weight: u32) -> u32 { 1 }
 

@@ -9,7 +9,7 @@ Package {
         Dep { name: "ui", allow_ffi: true }
     ]
     ffi: Ffi {
-        symbols: ["bolts_luau_*", "bolts_luau_test_*", "blood_ui_measure_text", "blood_ui_font_metrics"]
+        symbols: ["bolts_luau_*", "bolts_luau_test_*", "blood_ui_measure_text", "blood_ui_font_metrics", "blood_ui_field_offsets"]
         linux: Link {
             libs: ["bolts_luau", "Luau.Compiler", "Luau.Bytecode", "Luau.Ast", "Luau.VM", "Luau.Common", "stdc++", "m"]
         }

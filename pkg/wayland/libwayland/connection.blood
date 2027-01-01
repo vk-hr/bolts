@@ -212,7 +212,7 @@ impl wayland.Backend for Connection {
 
 /// Keeps a descriptor from the last event. Call it before the next [[wayland.Backend.next]], which
 /// closes the ones you didn't take.
-pub fn Connection.take_fd(mut c: Connection, raw: i32) -> Option<std.os.Fd> {
+pub fn Connection.take_fd(mut c: Connection, raw: i32) -> Option<std.os.Fd> needs { std.os.Libc } {
     let before = c.fds.len()
     c.fds = [fd for fd in c.fds if fd != raw]
     if c.fds.len() == before { .None } else { .Some(std.os.from_raw(raw)) }

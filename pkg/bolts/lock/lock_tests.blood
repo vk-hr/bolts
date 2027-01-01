@@ -157,7 +157,7 @@ test "lock state machine transitions: typing -> checking -> denied -> retry -> o
 }
 
 test "refuses to lock when PAM service does not exist" {
-    provide { Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native, std.sys.Host } {
+    provide { std.os.Libc, Native, bolts.gfx.Native, pam.Native, wayland.libwayland.Native, xkb.Native, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bolts-lock-pam-")?
         defer { let _ = try { tmp.close()? } }
         std.sys.Fs.write_atomic(

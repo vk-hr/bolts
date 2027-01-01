@@ -258,7 +258,7 @@ pub linear struct Windows {
 
 /// Connects to the compositor and waits until it has described its monitors. `name` tells the
 /// compositor whose surfaces these are, for its layer rules.
-pub fn Windows.open(name: str) -> Windows needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error, Missing } {
+pub fn Windows.open(name: str) -> Windows needs { std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error, Missing } {
     Windows.start(wayland.libwayland.Connection.open()?, name)?
 }
 
@@ -295,7 +295,7 @@ fn Windows.connect(move conn: wayland.libwayland.Connection, name: str, mut foun
     w
 }
 
-fn Windows.start(move conn: wayland.libwayland.Connection, name: str) -> Windows needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error, Missing } {
+fn Windows.start(move conn: wayland.libwayland.Connection, name: str) -> Windows needs { std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error, Missing } {
     let found: Vec<(str, u32, u32)> = []
     let w = Windows.connect(move conn, name, mut found)?
     errdefer w.close()
@@ -772,7 +772,7 @@ pub fn Windows.request_toplevel_preview(mut w: Windows, ext_id: str, max_w: u32,
 }
 
 /// Triggers a fresh frame capture on an existing persistent preview session identified by `key`.
-pub fn Windows.retrigger_preview(mut w: Windows, key: str) -> bool needs { Native } fails { wayland.Error } {
+pub fn Windows.retrigger_preview(mut w: Windows, key: str) -> bool needs { std.os.Libc, Native } fails { wayland.Error } {
     w.capture.shm = w.globals.shm
     w.capture.retrigger_capture(key, mut w.conn)?
 }
@@ -871,7 +871,7 @@ pub fn Windows.prepare(mut w: Windows) -> bool needs { wayland.libwayland.Native
 
 /// Reads what the compositor sent, if the descriptor could be read. Then look at [[Windows.next]]
 /// and [[Windows.ready]].
-pub fn Windows.finish(mut w: Windows, readable: bool) needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error } {
+pub fn Windows.finish(mut w: Windows, readable: bool) needs { std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error } {
     if w.reading {
         w.reading = false
         w.conn.finish(readable)?
@@ -902,7 +902,7 @@ pub fn Windows.ready(w: Windows) -> Vec<Ready> { w.plan.ready() }
 /// The first frame of a surface takes much longer than the others, about 50 ms. A frame that isn't
 /// shown is no error, because the surface may be going away. It becomes ready again, and only the
 /// third failure in a row is reported.
-pub fn Windows.draw(mut w: Windows, id: str, frame: ui.engine.FrameBuffers, text: [u8]) needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error, bolts.gfx.Error } {
+pub fn Windows.draw(mut w: Windows, id: str, frame: ui.engine.FrameBuffers, text: [u8]) needs { std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error, bolts.gfx.Error } {
     let ready = w.plan.ready()
     let .Some(r) = ready.find_index({ r => r.id == id }) else { return }
     let .Some(s) = w.plan.shown.find_index({ s => s.surface.id == id }) else { return }
@@ -935,7 +935,7 @@ pub fn Windows.draw(mut w: Windows, id: str, frame: ui.engine.FrameBuffers, text
 
 /// Returns why the frame can't be shown, if so. Falls back to offscreen rendering + `wl_shm` copy
 /// when direct window presentation fails and `wl_shm` is available.
-priv fn Windows.present(mut w: Windows, i: u64, r: Ready, transparent: bool, frame: ui.engine.FrameBuffers, text: [u8]) -> Option<bolts.gfx.Error> needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error } {
+priv fn Windows.present(mut w: Windows, i: u64, r: Ready, transparent: bool, frame: ui.engine.FrameBuffers, text: [u8]) -> Option<bolts.gfx.Error> needs { std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error } {
     let window = w.windows[i]
     // A transient grab can reopen several times a second. Reuse one
     // offscreen renderer across grabs without keeping any Wayland surface,
@@ -979,7 +979,7 @@ priv fn Windows.present_direct(mut w: Windows, i: u64, r: Ready, transparent: bo
     .None
 }
 
-priv fn Windows.present_copy(mut w: Windows, i: u64, r: Ready, transparent: bool, frame: ui.engine.FrameBuffers, text: [u8]) -> Option<bolts.gfx.Error> needs { wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error } {
+priv fn Windows.present_copy(mut w: Windows, i: u64, r: Ready, transparent: bool, frame: ui.engine.FrameBuffers, text: [u8]) -> Option<bolts.gfx.Error> needs { std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, Native } fails { wayland.Error } {
     let .Some(shm) = w.globals.shm else { return .Some(.NotDrawn) }
     let window = w.windows[i]
     if w.drawing(window.key) is .Some(d) && (w.drawings[d].transparent != transparent || !w.drawings[d].copy) { w.close_drawing(window.key) }
@@ -1416,7 +1416,7 @@ priv fn Windows.close_window(mut w: Windows, key: u64) needs { bolts.gfx.Native,
 
 // --- Events ---
 
-priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { bolts.gfx.Native, Native } fails { wayland.Error } {
+priv fn Windows.handle(mut w: Windows, e: wayland.Event) needs { std.os.Libc, bolts.gfx.Native, Native } fails { wayland.Error } {
     if w.copy_pool.handle_event(e, mut w.conn)? { return }
     if w.globals.registry.event(e) is .Some(event) {
         match event {
@@ -1703,7 +1703,7 @@ priv fn Windows.use_keyboard(mut w: Windows, present: bool) fails { wayland.Erro
     }
 }
 
-priv fn Windows.handle_keyboard(mut w: Windows, event: wayland.protocols.WlKeyboard.Event) {
+priv fn Windows.handle_keyboard(mut w: Windows, event: wayland.protocols.WlKeyboard.Event) needs { std.os.Libc } {
     match event {
         .Keymap { format, fd, size } => {
             if format is .XkbV1 {
@@ -1770,7 +1770,7 @@ priv fn Windows.handle_text_input(mut w: Windows, event: wayland.protocols.ZwpTe
 priv const MAX_CLIP_OFFERS: u64 = 16
 priv const MAX_CLIP_MIMES: u64 = 64
 
-priv fn Windows.handle_clipboard(mut w: Windows, e: wayland.Event) -> bool fails { wayland.Error } {
+priv fn Windows.handle_clipboard(mut w: Windows, e: wayland.Event) -> bool needs { std.os.Libc } fails { wayland.Error } {
     if w.clip_device is .Some(dev) && dev.event(e) is .Some(event) {
         match event {
             .DataOffer { id } => {

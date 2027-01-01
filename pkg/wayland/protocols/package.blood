@@ -3,6 +3,6 @@ Package {
     name: "wayland.protocols"
     caps: []
     test_caps: [.Fs]
-    deps: [Dep { name: "wayland" }]
+    deps: [Dep { name: "wayland", allow_ffi: true }]
     test_deps: [Dep { name: "wayland.scan" }]
 }

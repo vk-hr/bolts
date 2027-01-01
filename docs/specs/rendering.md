@@ -83,9 +83,9 @@ Answered, on one Intel GPU:
 
 ## Building on NixOS
 
-The renderer includes `hb.h` and `ft2build.h` by their short names. Nix keeps them in subfolders, and Blood removes `CPATH` and similar variables before running the C compiler. So the flake sets `BLOOD_CC` to a small wrapper that adds the two folders.
+The renderer includes `hb.h` and `ft2build.h` by their short names. Nix keeps them in subfolders, and Blood removes `CPATH` and similar variables before running the C compiler. So the setup hook of `blood-ui`, from `blood-nix`, adds the two folders through `NIX_CFLAGS_COMPILE`.
 
-The wrapper also defines `UI_LINUX_HAS_WGPU=1` and `UI_LINUX_HAS_TEXT=1`. Without them a missing header isn't a build error. The program builds, then fails when it starts with only "could not build the renderer".
+The hook also defines `UI_LINUX_HAS_WGPU=1` and `UI_LINUX_HAS_TEXT=1`. Without them a missing header isn't a build error. The program builds, then fails when it starts with only "could not build the renderer".
 
 At run time the Vulkan loader must be on the library path.
 

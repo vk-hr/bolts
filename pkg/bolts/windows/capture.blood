@@ -245,7 +245,7 @@ fn CaptureManager.retrigger_capture<B: wayland.Backend>(
     mut cm: CaptureManager,
     key: str,
     mut conn: B
-) -> bool needs { Native } fails { wayland.Error } {
+) -> bool needs { std.os.Libc, Native } fails { wayland.Error } {
     for i in 0..cm.jobs.len() {
         if cm.jobs[i].target_id != key { continue }
         if cm.jobs[i].frame is .Some(_) { return false }
@@ -314,7 +314,7 @@ fn CaptureManager.handle_event<B: wayland.Backend>(
     e: wayland.Event,
     shm: Option<wayland.protocols.WlShm>,
     mut conn: B
-) -> bool needs { Native } fails { wayland.Error } {
+) -> bool needs { std.os.Libc, Native } fails { wayland.Error } {
     if shm is .Some(s) { cm.shm = .Some(s) }
     if cm.handle_copy_capture_event(e, shm, mut conn)? { return true }
     cm.handle_screencopy_event(e, shm, mut conn)?
@@ -325,7 +325,7 @@ priv fn CaptureManager.handle_copy_capture_event<B: wayland.Backend>(
     e: wayland.Event,
     shm: Option<wayland.protocols.WlShm>,
     mut conn: B
-) -> bool needs { Native } fails { wayland.Error } {
+) -> bool needs { std.os.Libc, Native } fails { wayland.Error } {
     for i in 0..cm.jobs.len() {
         if cm.jobs[i].session.event(e) is .Some(event) {
             cm.on_session_event(i, event, shm, mut conn)?
@@ -345,7 +345,7 @@ priv fn CaptureManager.on_session_event<B: wayland.Backend>(
     event: wayland.protocols.ExtImageCopyCaptureSessionV1.Event,
     shm: Option<wayland.protocols.WlShm>,
     mut conn: B
-) needs { Native } fails { wayland.Error } {
+) needs { std.os.Libc, Native } fails { wayland.Error } {
     match event {
         .BufferSize { width, height } => {
             cm.jobs[i].pending_width = width
@@ -387,7 +387,7 @@ priv fn CaptureManager.on_copy_frame_event<B: wayland.Backend>(
     event: wayland.protocols.ExtImageCopyCaptureFrameV1.Event,
     shm: Option<wayland.protocols.WlShm>,
     mut conn: B
-) needs { Native } fails { wayland.Error } {
+) needs { std.os.Libc, Native } fails { wayland.Error } {
     match event {
         .Transform { transform } => {
             cm.jobs[i].y_invert = transform is .Flipped180
@@ -458,7 +458,7 @@ priv fn CaptureManager.handle_screencopy_event<B: wayland.Backend>(
     e: wayland.Event,
     shm: Option<wayland.protocols.WlShm>,
     mut conn: B
-) -> bool needs { Native } fails { wayland.Error } {
+) -> bool needs { std.os.Libc, Native } fails { wayland.Error } {
     for i in 0..cm.screencopy_jobs.len() {
         let .Some(frame) = cm.screencopy_jobs[i].frame else { continue }
         let .Some(event) = frame.event(e) else { continue }
@@ -534,7 +534,7 @@ priv fn CaptureManager.begin_frame<B: wayland.Backend>(
     i: u64,
     shm: Option<wayland.protocols.WlShm>,
     mut conn: B
-) -> bool needs { Native } fails { wayland.Error } {
+) -> bool needs { std.os.Libc, Native } fails { wayland.Error } {
     let width = cm.jobs[i].width
     let height = cm.jobs[i].height
     let .Some(format) = cm.jobs[i].format else { return false }
@@ -581,7 +581,7 @@ priv fn CaptureManager.submit_screencopy<B: wayland.Backend>(
     shm: Option<wayland.protocols.WlShm>,
     version: u32,
     mut conn: B
-) -> bool needs { Native } fails { wayland.Error } {
+) -> bool needs { std.os.Libc, Native } fails { wayland.Error } {
     let .Some(format) = cm.screencopy_jobs[i].format else { return false }
     let spec = BufferSpec {
         width: cm.screencopy_jobs[i].width
@@ -635,7 +635,7 @@ priv fn alloc_capture_buffer<B: wayland.Backend>(
     spec: BufferSpec,
     current_total_shm: u64,
     mut conn: B
-) -> Option<CaptureBuffer> needs { Native } fails { wayland.Error } {
+) -> Option<CaptureBuffer> needs { std.os.Libc, Native } fails { wayland.Error } {
     if spec.width == 0 || spec.height == 0 { return .None }
     let min_stride = spec.width.to_u64() * 4
     if spec.stride.to_u64() < min_stride { return .None }

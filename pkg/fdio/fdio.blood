@@ -28,12 +28,12 @@ pub fn close_all(move fds: Vec<std.os.Fd>) needs { std.os.Libc } {
 }
 
 /// A second descriptor for the same file, closed in programs we start.
-priv fn duplicate(fd: i32) -> std.os.Fd needs { Native } fails { std.os.Errno } {
+priv fn duplicate(fd: i32) -> std.os.Fd needs { std.os.Libc, Native } fails { std.os.Errno } {
     std.os.from_raw(Native.fcntl(fd, F_DUPFD_CLOEXEC, 0)?)
 }
 const F_DUPFD_CLOEXEC: i32 = 1030
 
-priv fn wrap(raw: Vec<i32>) -> Vec<std.os.Fd> {
+priv fn wrap(raw: Vec<i32>) -> Vec<std.os.Fd> needs { std.os.Libc } {
     let out = Vec.new_linear<std.os.Fd>()
     for fd in raw { out.push_linear(std.os.from_raw(fd)) }
     out

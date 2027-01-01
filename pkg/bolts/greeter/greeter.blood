@@ -228,7 +228,7 @@ priv fn run_wayland(
     theme: bolts.settings.Theme
     background: Option<bolts.pictures.Pixels>
 ) -> u8 needs {
-    Native, bolts.gfx.Native, wayland.libwayland.Native, xkb.Native
+    std.os.Libc, Native, bolts.gfx.Native, wayland.libwayland.Native, xkb.Native
     std.sys.Clock, std.sys.Stdio
 } fails { wayland.Error } {
     let found: Vec<(str, u32, u32)> = []

@@ -72,3 +72,8 @@ pub fn font_metrics(handle: u64, size: f32, face: u64, mut out: [f32]) -> u64 {
         if Native.metrics(fonts, size, std.num.min(face, 255).to_u32(), mut out) { 4 } else { 0 }
     }
 }
+
+/// Returns 0, like upstream's own Linux host: `ui` then finds the caret stops of a line from the widths
+/// that [[measure_text]] gives.
+@export("blood_ui_field_offsets")
+pub fn field_offsets(_handle: u64, _text: [u8], _size: f32, _face: u64, _bytes: [u64], mut _out: [f32]) -> u64 { 0 }
