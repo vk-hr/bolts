@@ -58,6 +58,35 @@ Panels remain visible while returned by the render function. Remove a panel in y
 
 Run `bolts preview --open drawer --inspect` to show the drawer and outline input regions. Without `--open`, overlays stay closed. An unknown overlay ID exits with status 1. A missing ID or a repeated `--open` exits with status 2.
 
+## Passwords and pairing codes
+
+Give a field an `action` to send what is typed to NetworkManager or BlueZ. Bolts adds the text to the action itself, so your config never gets it. Enter submits the field, unless the arrow keys or Tab chose a button. A button with `submit` set to the field's ID does the same.
+
+```luau
+local net = state.network
+local prompt = if net then net.prompt else nil
+if prompt then
+    table.insert(rows, bolts.text(prompt.error or `Password for {prompt.ssid}`))
+    table.insert(rows, bolts.row({}, {
+        bolts.field("wifi-password", { password = true, action = bolts.action.connect_wifi(prompt.ssid) }),
+        bolts.button("Connect", { submit = "wifi-password" }),
+        bolts.button("Cancel", { action = bolts.action.cancel_wifi_prompt() }),
+    }))
+end
+```
+
+For a Bluetooth PIN or passkey, use `action = bolts.action.respond_bluetooth(true)` while `state.bluetooth.prompt.kind` is `"Pin"` or `"Passkey"`.
+
+- A field takes only these two actions. It can't have `on_change` or `on_submit` as well, because those would get the text.
+- The button and its field must be on the same surface. The button can't have `action` or `on_click`.
+- Fields with the same ID share their text, on all surfaces. If one of them has an action, the others need the same action. In a list of networks, give each field its own ID.
+- While such a field takes the typing, `on_key` doesn't hear of keys that type something. Shortcuts and named keys such as Escape and Left still arrive. If the field goes away or the config is loaded again while someone types, the keys after that can go to `on_key` and to another field.
+- The field is emptied when it is submitted, when it or its surface goes away, when the config is loaded again, and when its action changes, for example to another network. A pairing code is also emptied when another device asks. The field keeps the focus, so what is typed after that is for the new network or device.
+- An empty field isn't submitted. For an open or saved network, use a button with `connect_wifi(ssid)`.
+- Without `password = true` the text can be read on screen.
+
+`connect_wifi(ssid)` from a button sets `state.network.prompt` if the network needs a password. The prompt goes away when a password is submitted, and comes back with an `error` if NetworkManager refuses the connection at once. A wrong password often shows only later: the network doesn't connect, and no error comes. `state.bluetooth.prompt` goes away once it is answered. A code that isn't a number up to 999999 rejects a passkey request.
+
 ## Pictures and cards
 
 `bolts.picture(picture, size, opts?)` shows a host picture, such as a notification's

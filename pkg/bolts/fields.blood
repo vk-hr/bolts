@@ -170,6 +170,14 @@ priv fn next_char_boundary(text: str, cursor: u64) -> u64 {
     next
 }
 
+/// Whether a key press may tell what is being typed. Shortcuts and keys with a name of their own, such
+/// as Escape or Left, don't. Dead keys do, although they have no text yet.
+fn reveals_text(sym: u32, text: str, ctrl: bool, alt: bool) -> bool {
+    if ctrl || alt { return false }
+    let named = sym >= 0xfe00 && sym < 0xfe50 || sym >= 0xff00 && sym <= 0xffff || sym >= 0x10080000 && sym <= 0x1008ffff
+    !named || !strip_control(text).is_empty()
+}
+
 priv fn strip_control(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {

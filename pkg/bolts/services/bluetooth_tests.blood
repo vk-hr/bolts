@@ -293,6 +293,7 @@ test "Agent1 pairing prompts: confirm, pin, passkey, authorize, cancel, 30s time
     assert b.act(mut f.bus, .RespondBluetooth { accept: true, text: "0000" }, 4500)
     let _ = run(mut f, mut b, 4500)?
     assert f.replies.any({ r => r.reply_to == s2 && r.error == "" && r.body == [.Str("0000")] })
+    assert !std.json.encode(shown(b).0).contains("0000")
     f.replies.clear()
 
     // 4. RequestPasskey replies with u32, and rejects non-numeric text.

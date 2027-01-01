@@ -4,11 +4,11 @@ namespace bolts.luau
 /// Validates all surfaces and widget nodes, failing with a path-qualified [[Error]] on any schema violation.
 pub fn validate_surfaces(surfaces: Vec<LuauSurface>) fails { Error } {
     for i in 0..surfaces.len() {
-        validate_surface(surfaces[i], "surfaces[$i]")?
+        validate_surface(surfaces[i], "surfaces[$i]", surfaces)?
     }
 }
 
-priv fn validate_surface(s: LuauSurface, path: str) fails { Error } {
+priv fn validate_surface(s: LuauSurface, path: str, all: Vec<LuauSurface>) fails { Error } {
     if s.id.is_empty() {
         fail Error { kind: .Schema, message: "$path.id must not be empty" }
     }
@@ -36,10 +36,42 @@ priv fn validate_surface(s: LuauSurface, path: str) fails { Error } {
     if s.corner is .Some(c) { let _ = parse_corner(c, "$path.corner")? }
     if s.layer is .Some(l) { let _ = parse_layer(l, "$path.layer")? }
     if s.exclusive_zone is .Some(z) { let _ = parse_exclusive_zone(z, "$path.exclusive_zone")? }
-    validate_node(s.body, "$path.body")?
+    validate_node(s.body, "$path.body", s.body, all)?
 }
 
-priv fn validate_node(n: LuauNode, path: str) fails { Error } {
+/// Whether `n` or something in it is a field `id` with an action.
+priv fn has_action_field(n: LuauNode, id: str) -> bool {
+    n.kind == "field" && n.action.is_some() && n.id == .Some(id.clone()) || n.children.any { c => has_action_field(c, id) }
+}
+
+/// Whether `n` or something in it is a field with the ID of `field` and another action, or none.
+priv fn has_other_field(n: LuauNode, field: LuauNode) -> bool {
+    n.kind == "field" && n.id == field.id && n.action != field.action || n.children.any { c => has_other_field(c, field) }
+}
+
+/// Luau must not get the text of a field with an action, so such a field has no callbacks.
+priv fn validate_field_action(n: LuauNode, action: bolts.Action, path: str, all: Vec<LuauSurface>) fails { Error } {
+    match action {
+        .ConnectWifi { .. } | .RespondBluetooth { accept: true, .. } => ()
+        .RespondBluetooth { .. } => fail Error { kind: .Schema, message: "$path.action.accept must be true on a field" }
+        _ => fail Error { kind: .Schema, message: "$path.action: a field can only submit connect_wifi or respond_bluetooth" }
+    }
+    if n.on_change.is_some() { fail Error { kind: .Schema, message: "$path.on_change: a field with an action keeps its text from Luau" } }
+    if n.on_submit.is_some() { fail Error { kind: .Schema, message: "$path.on_submit: a field with an action keeps its text from Luau" } }
+    // Fields with one ID share their text, on all surfaces.
+    if all.any({ s => has_other_field(s.body, n) }) {
+        fail Error { kind: .Schema, message: "$path.id: another field '${n.id ?? ""}' doesn't have the same action" }
+    }
+}
+
+priv fn validate_submit(n: LuauNode, field: str, path: str, body: LuauNode) fails { Error } {
+    if field.is_empty() { fail Error { kind: .Schema, message: "$path.submit must be the id of a field" } }
+    if n.action.is_some() { fail Error { kind: .Schema, message: "$path.submit can't be used with action" } }
+    if n.events is .Some(ev) && ev.on_click.is_some() { fail Error { kind: .Schema, message: "$path.submit can't be used with on_click" } }
+    if !has_action_field(body, field) { fail Error { kind: .Schema, message: "$path.submit: no field '$field' with an action on this surface" } }
+}
+
+priv fn validate_node(n: LuauNode, path: str, body: LuauNode, all: Vec<LuauSurface>) fails { Error } {
     match n.kind {
         "box" | "row" | "col" | "stack" | "grid" | "scroll" | "spacer" | "text" | "button"
         | "separator" | "progress" | "ring" | "sparkline" | "bars" | "slider"
@@ -51,7 +83,11 @@ priv fn validate_node(n: LuauNode, path: str) fails { Error } {
     }
     if n.tone is .Some(t) { let _ = parse_tone(t, "$path.tone")? }
     if n.style is .Some(st) { let _ = convert_style(st, "$path.style")? }
-    if n.action is .Some(act) { let _ = act.to_bolts("$path.action")? }
+    if n.action is .Some(act) {
+        let action = act.to_bolts("$path.action")?
+        if n.kind == "field" { validate_field_action(n, action, path, all)? }
+    }
+    if n.kind == "button" && n.submit is .Some(field) { validate_submit(n, field, path, body)? }
     if n.ink is .Some(hex) { let _ = parse_color(hex, "$path.ink")? }
     for i in 0..n.cols.len() {
         let _ = parse_track(n.cols[i], "$path.cols[$i]")?
@@ -69,7 +105,7 @@ priv fn validate_node(n: LuauNode, path: str) fails { Error } {
         }
     }
     for i in 0..n.children.len() {
-        validate_node(n.children[i], "$path.children[$i]")?
+        validate_node(n.children[i], "$path.children[$i]", body, all)?
     }
 }
 
@@ -316,6 +352,8 @@ priv fn lower_bar_node_plain(mut b: bolts.Bar<u32>, n: LuauNode, state: bolts.St
             } else if n.action is .Some(act) {
                 let a = act.to_bolts("action") catch { Error { .. } => return }
                 b.button(lbl, move a)
+            } else if n.submit is .Some(field) {
+                b.submit(lbl, field)
             } else {
                 b.text(lbl)
             }
@@ -481,6 +519,8 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
             } else if n.action is .Some(act) {
                 let a = act.to_bolts("action") catch { Error { .. } => return }
                 p.button(lbl, move a)
+            } else if n.submit is .Some(field) {
+                p.submit(lbl, field)
             } else {
                 p.text(lbl)
             }
@@ -526,7 +566,14 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
                 _ => ()
             }
         }
-        "field" => p.text_field(n.id ?? nid, n.placeholder ?? "", n.password, n.on_change, n.on_submit)
+        "field" => {
+            if n.action is .Some(act) {
+                let a = act.to_bolts("action") catch { Error { .. } => return }
+                p.private_field(n.id ?? nid, n.placeholder ?? "", n.password, move a)
+            } else {
+                p.text_field(n.id ?? nid, n.placeholder ?? "", n.password, n.on_change, n.on_submit)
+            }
+        }
         "path" => p.fill_path(node_path(n), parse_color_unchecked(n.ink ?? "#ffffff"))
         "spacer" | "workspaces" | "title" | "tray" => {
             p.row { mut r => lower_bar_node(mut r, n, state, out, nid) }

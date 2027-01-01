@@ -22,6 +22,8 @@ struct Config<My, Msg> {
     nav_surface: Option<str> = .None
     /// Index among keyboard-navigable targets on `nav_surface`.
     nav_index: Option<u64> = .None
+    /// Whether the arrow keys or Tab chose it. Typing highlights the first button too.
+    nav_picked: bool = false
     /// Keep a drag bound to the original surface, target, action and range across redraws.
     dragging: Option<(str, u32, SliderAction, u32)> = .None
     /// Last value emitted during the current slider drag.
@@ -75,6 +77,12 @@ pub fn set_state<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(ha
     for d in c.drawn {
         if d.shape is .Overlay { overlay_id, .. } && !next.outputs.any({ o => o.name == d.output }) {
             c.close_overlay(overlay_id)
+        }
+    }
+    // A code typed for one device must not answer another that asks.
+    if next.bluetooth.prompt != c.state.bluetooth.prompt {
+        for d in c.drawn {
+            for t in d.targets { if t is .TextField { id, submit: .Some(.RespondBluetooth { .. }), private: true, .. } { let _ = c.fields.remove(id) } }
         }
     }
     c.state = move next
@@ -166,7 +174,7 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
         }
         .Key { sym, text, shift, ctrl, alt } => {
             c.hide_tooltip()
-            if c.keyboard_target(e.surface) is .Some(i) {
+            if c.keyboard_target(e.surface) is .Some(i) && !(c.types_privately(i) && reveals_text(sym, text, ctrl, alt)) {
                 sent = notify(.Key { surface: c.drawn[i].id.clone(), sym, text: text.clone(), shift, ctrl, alt }, mut cmds)
             }
             if sym == KEY_ESCAPE {
@@ -190,22 +198,15 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
                         }
                         c.nav_surface = .Some(target_surface.clone())
                         c.nav_index = .Some(next_idx)
+                        c.nav_picked = true
                         c.sync_highlights()
                     }
                 } else if sym == KEY_RETURN || sym == KEY_KP_ENTER {
-                    let submit_info: Option<(str, bolts.Action, Shape)> = .None
-                    if c.focused_field is .Some(fid) {
-                        for t in c.drawn[i].targets {
-                            if t is .TextField { id, submit: .Some(action), .. } && id == fid {
-                                submit_info = .Some((fid.clone(), action.clone(), c.drawn[i].shape.clone()))
-                                break
-                            }
-                        }
-                    }
+                    // Enter on a chosen "Cancel" must not send the password.
+                    let picked = c.nav_picked && c.nav_surface == .Some(target_surface.clone()) && c.nav_index.is_some() && c.types_privately(i)
                     if c.field_event(i, true) is .Some(event) {
                         sent = notify(move event, mut cmds) || sent
-                    } else if submit_info is .Some((fid, action, shape)) {
-                        c.submit_field(fid, action, shape, mut cmds)
+                    } else if !picked && c.focused_field.clone() is .Some(fid) && c.submit_on(i, fid, mut cmds) {
                         dirty = true
                     } else {
                         let navs = navigable_targets(c.drawn[i])
@@ -243,6 +244,7 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
                             if c.field_event(i, false) is .Some(event) { sent = notify(move event, mut cmds) || sent }
                             c.nav_surface = .Some(target_surface.clone())
                             c.nav_index = .Some(0)
+                            c.nav_picked = false
                         }
                         dirty = true
                     }
@@ -261,6 +263,7 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
                 c.focused_field = .Some(fid.clone())
                 c.nav_surface = .Some(target_surface)
                 c.nav_index = .Some(0)
+                c.nav_picked = false
                 dirty = true
             }
         }
@@ -297,6 +300,7 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
                                 }
                                 .TextField { id, .. } if button is .Left => {
                                     c.focused_field = .Some(id.clone())
+                                    c.nav_picked = false
                                     dirty = true
                                 }
                                 _ => ()
@@ -334,6 +338,7 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
                         update(mut c.my, msg.clone(), mut cmds)
                         sent = true
                     } else {
+                        if c.drawn[i].targets[click.target.to_u64()] is .Submit { .. } { dirty = true }
                         c.activate_non_send(i, click.target, click.right, mut cmds)
                     }
                 }
@@ -410,14 +415,24 @@ priv fn broken<T>() -> T {
 /// Runs the user's `shell`, and matches the result with what is open.
 priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) needs { Calls, ui.WindowHost } {
     let all = c.build_surfaces(draw)
+    let again = false
+    // What was typed for one network must not go to another, or to a field that callbacks can read.
+    // The focus stays, or the rest of it would go to the first field.
+    for fid in [id.clone() for id in c.fields.keys_view()] {
+        if private_action(c.drawn, fid) is .Some(before) && private_action(all, fid) != .Some(before.clone()) {
+            let _ = c.fields.remove(fid)
+            again = true
+        }
+    }
     // Auto-focus a text field in an open overlay/popup/panel if none is focused yet.
     if c.focused_field is .Some(fid) && !any_has_field(all, fid) { c.focused_field = .None }
     if c.focused_field is .None {
         if first_auto_focus_field(all) is .Some(fid) {
             c.focused_field = .Some(fid)
-            all = c.build_surfaces(draw)
+            again = true
         }
     }
+    if again { all = c.build_surfaces(draw) }
     c.find_fonts(all, host)
     if c.describe_tooltip(all) is .Some(d) { all.push(move d) } else if c.tooltip is .Some(tip) && tip.shows { c.tooltip = .None }
     let old = std.mem.take(mut c.canvases)
@@ -489,11 +504,13 @@ priv fn Config.activate_non_send<My, Msg>(
     let surface_id = c.drawn[surface_idx].id.clone()
     let run_act: Option<bolts.Action> = .None
     let toggle_popup: Option<(str, Option<bolts.Action>)> = .None
+    let submit: Option<str> = .None
     match c.drawn[surface_idx].targets[target.to_u64()] {
         .Popup { click: .Some(action), .. } if !right => run_act = .Some(action.clone())
         .Popup { id, opened, .. } => toggle_popup = .Some((id.clone(), opened.clone()))
         _ if right => ()
         .Run(action) => run_act = .Some(action.clone())
+        .Submit { field } => submit = .Some(field.clone())
         .Send(_) | .Slider { .. } | .TextField { .. } => ()
     }
     if run_act is .Some(action) {
@@ -501,7 +518,25 @@ priv fn Config.activate_non_send<My, Msg>(
     } else if toggle_popup is .Some((id, opened)) {
         let shown = c.drawn.any { d => d.id == id }
         if toggle(mut c.open, surface_id, id, shown) && opened is .Some(action) { cmds.run(action.clone()) }
+    } else if submit is .Some(fid) {
+        let _ = c.submit_on(surface_idx, fid, mut cmds)
     }
+}
+
+/// Submits the text field `fid` of the surface at `i`. Returns whether it has an action for that.
+priv fn Config.submit_on<My, Msg>(mut c: Config<My, Msg>, i: u64, fid: str, mut cmds: bolts.Cmds<Msg>) -> bool {
+    let found: Option<(bolts.Action, bool)> = .None
+    for t in c.drawn[i].targets {
+        if t is .TextField { id, submit: .Some(action), private, .. } && id == fid { found = .Some((action.clone(), private)); break }
+    }
+    let .Some((action, private)) = found else { return false }
+    // BlueZ would take no text for an answer, and the pairing would be over.
+    if private && c.field_mut(fid).text.is_empty() { return true }
+    let shape = c.drawn[i].shape.clone()
+    c.submit_field(fid, action, shape, mut cmds)
+    // Or what is typed next would go to the first field.
+    if private { c.focused_field = .Some(fid.clone()) }
+    true
 }
 
 priv fn Config.run_action<My, Msg>(mut c: Config<My, Msg>, surface_idx: u64, action: bolts.Action, mut cmds: bolts.Cmds<Msg>) {
@@ -627,6 +662,11 @@ priv fn Config.active_field_on<My, Msg>(c: Config<My, Msg>, surface_idx: u64) ->
     .None
 }
 
+priv fn Config.types_privately<My, Msg>(c: Config<My, Msg>, i: u64) -> bool {
+    let .Some(fid) = c.active_field_on(i) else { return false }
+    c.drawn[i].targets.any { t => t is .TextField { id, private: true, .. } && id == fid }
+}
+
 priv fn Config.field_event<My, Msg: std.Clone>(c: Config<My, Msg>, i: u64, submit: bool) -> Option<CallbackEvent<Msg>> {
     let .Some(fid) = c.active_field_on(i) else { return .None }
     for t in c.drawn[i].targets {
@@ -671,7 +711,7 @@ priv fn collect_navigable<Msg>(items: Vec<Item>, targets: Vec<Target<Msg>>, mut 
     for item in items {
         if item.target is .Some(t) && t.to_u64() < targets.len() {
             match targets[t.to_u64()] {
-                .Run(_) | .Send(_) | .Popup { .. } => out.push(t)
+                .Run(_) | .Send(_) | .Popup { .. } | .Submit { .. } => out.push(t)
                 .Slider { .. } | .TextField { .. } => ()
             }
         }
@@ -689,6 +729,14 @@ priv fn any_has_field<Msg>(surfaces: Vec<Drawn<Msg>>, fid: str) -> bool {
         for t in d.targets { if t is .TextField { id, .. } && id == fid { return true } }
     }
     false
+}
+
+/// What the private text field `fid` submits to. None if there is no such field.
+priv fn private_action<Msg>(surfaces: Vec<Drawn<Msg>>, fid: str) -> Option<bolts.Action> {
+    for d in surfaces {
+        for t in d.targets { if t is .TextField { id, submit, private: true, .. } && id == fid { return submit.clone() } }
+    }
+    .None
 }
 
 priv fn first_auto_focus_field<Msg>(surfaces: Vec<Drawn<Msg>>) -> Option<str> {

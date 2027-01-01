@@ -89,3 +89,55 @@ end)
         }
     }
 }
+
+test "wrong field actions and submit buttons name the widget" {
+    provide { Native } {
+        let wifi = "bolts.field('pw', { action = bolts.action.connect_wifi('Cafe') })"
+        for (first, second, message) in [
+            ("bolts.field('pw', { action = bolts.action.lock() })", "", "[0].action: a field can only submit connect_wifi or respond_bluetooth")
+            ("bolts.field('pw', { action = bolts.action.start_hotspot('Cafe') })", "", "[0].action: a field can only submit connect_wifi or respond_bluetooth")
+            ("bolts.field('pw', { action = bolts.action.connect_wifi(nil) })", "", "[0].action.ssid required")
+            ("bolts.field('pw', { action = bolts.action.connect_wifi('') })", "", "[0].action.ssid must be non-empty")
+            ("bolts.field('pw', { action = bolts.action.respond_bluetooth(nil) })", "", "[0].action.accept required")
+            ("bolts.field('pw', { action = bolts.action.respond_bluetooth(false) })", "", "[0].action.accept must be true on a field")
+            ("bolts.field('pw', { action = bolts.action.connect_wifi('Cafe'), on_change = print })", "", "[0].on_change: a field with an action keeps its text from Luau")
+            ("bolts.field('pw', { action = bolts.action.connect_wifi('Cafe'), on_submit = print })", "", "[0].on_submit: a field with an action keeps its text from Luau")
+            (wifi.clone(), ", bolts.field('pw', { on_change = print })", "[0].id: another field 'pw' doesn't have the same action")
+            ("bolts.field('pw')", ", $wifi", "[1].id: another field 'pw' doesn't have the same action")
+            (wifi.clone(), ", bolts.row(nil, { bolts.field('pw', { action = bolts.action.connect_wifi('Library') }) })", "[0].id: another field 'pw' doesn't have the same action")
+            (wifi.clone(), ", bolts.button('Go', { submit = '' })", "[1].submit must be the id of a field")
+            (wifi.clone(), ", bolts.button('Go', { submit = 7 })", "[1].submit must be the id of a field")
+            (wifi.clone(), ", bolts.button('Go', { submit = 'other' })", "[1].submit: no field 'other' with an action on this surface")
+            ("bolts.field('pw')", ", bolts.button('Go', { submit = 'pw' })", "[1].submit: no field 'pw' with an action on this surface")
+            (wifi.clone(), ", bolts.button('Go', { submit = 'pw', action = bolts.action.lock() })", "[1].submit can't be used with action")
+            (wifi.clone(), ", bolts.button('Go', { submit = 'pw', on_click = print })", "[1].submit can't be used with on_click")
+        ] {
+            let rt = LuauRuntime.new("")?
+            defer rt.close()
+            rt.eval("bad.luau", """
+bolts.run(function()
+    return { bolts.surface({ id="test", place="overlay", body=bolts.row(nil, { $first$second }) }) }
+end)
+""")?
+            let state = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+            let result = try rt.eval_surfaces(state)
+            assert result is .Err(e) && e.kind == .Schema && e.message == "surfaces[0].body.children$message"
+        }
+    }
+}
+
+priv fn two_fields(a: Option<str>, b: Option<str>) -> Vec<LuauSurface> {
+    [LuauSurface {
+        id: place.clone(), place: place.clone()
+        body: LuauNode { kind: "field", id: .Some("pw"), action: if ssid is .Some(s) { .Some(LuauAction { kind: "connect_wifi", ssid: .Some(s.clone()) }) } else { .None } }
+    } for (place, ssid) in [("panel", a.clone()), ("overlay", b.clone())]]
+}
+
+test "fields with one ID have one action on all surfaces" {
+    validate_surfaces(two_fields(.Some("Cafe"), .Some("Cafe")))?
+    validate_surfaces(two_fields(.None, .None))?
+    let plain = try validate_surfaces(two_fields(.None, .Some("Cafe")))
+    assert plain is .Err(e) && e.message == "surfaces[1].body.id: another field 'pw' doesn't have the same action"
+    let other = try validate_surfaces(two_fields(.Some("Library"), .Some("Cafe")))
+    assert other is .Err(e) && e.message == "surfaces[0].body.id: another field 'pw' doesn't have the same action"
+}

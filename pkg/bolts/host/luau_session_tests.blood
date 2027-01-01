@@ -794,3 +794,234 @@ end, {
         std.sys.Stdio.write_out("BENCH_JSON: {\"n\":${cycles},\"timer_med_us\":${t_med},\"timer_min_us\":${t_min},\"timer_max_us\":${t_max},\"exec_med_us\":${e_med},\"exec_min_us\":${e_min},\"exec_max_us\":${e_max},\"ipc_med_us\":${i_med},\"ipc_min_us\":${i_min},\"ipc_max_us\":${i_max},\"mem_kb\":[${mem_json}],\"errors\":0,\"counter\":\"${expected_counter}\"}\n")?
     }
 }
+
+// Records all that a config can get hold of, and shows it.
+priv const SECRET_CONFIG: str = """
+--!strict
+local b = require("./bolts")
+local seen: { string } = {}
+local ssid = "Cafe5G"
+b.run(function(s: b.State): { b.Surface }
+	local net: b.Network? = s.network
+	local pr = if net then net.prompt else nil
+	table.insert(seen, if pr then tostring(pr.error) else "-")
+	local pair = b.field("code", { placeholder = "PIN", action = b.action.respond_bluetooth(true) })
+	local surfaces = {
+		b.surface({ id = "log", place = "bar", body = b.text(table.concat(seen, " ")) }),
+		b.surface({ id = "wifi", place = "overlay", body = b.col({}, {
+			b.row({}, {
+				b.field("password", { password = true, action = b.action.connect_wifi(ssid) }),
+				b.button("Connect", { submit = "password", tooltip = "Join" }),
+			}),
+		}) }),
+		b.surface({ id = "pair", place = "overlay", body = b.col({}, { pair, b.button("Pair", { submit = "code" }) }) }),
+	}
+	if ssid == "plain" then
+		surfaces[2] = b.surface({ id = "wifi", place = "overlay", body = b.field("password", {
+			on_change = function(text: string): b.ActionResult return b.action.emit("change", text) end,
+		}) })
+	end
+	table.insert(surfaces, b.surface({ id = "both", place = "overlay", body = b.col({}, {
+		b.field("search", { on_change = function(text: string): b.ActionResult return b.action.emit("change", text) end }),
+		b.field("wifi-below", { password = true, action = b.action.connect_wifi(ssid) }),
+		b.button("Join below", { submit = "wifi-below" }),
+		b.field("code-below", { password = true, action = b.action.respond_bluetooth(true) }),
+		b.button("Pair below", { submit = "code-below" }),
+		b.button("Cancel", { action = b.action.cancel_wifi_prompt() }),
+	}) }))
+	return surfaces
+end, {
+	on_ipc = function(e: b.IpcEvent): b.ActionResult
+		if e.target == "ssid" then ssid = e.payload end
+		if e.target == "fail" then error(table.concat(seen, " ")) end
+		return nil
+	end,
+	on_key = function(e: b.KeyEvent): b.ActionResult
+		table.insert(seen, `<{e.sym} {e.key} {e.text}>`)
+		return b.action.emit("key", e.key)
+	end,
+	on_dismiss = function(e: b.DismissEvent): b.ActionResult
+		table.insert(seen, e.surface)
+		return nil
+	end,
+})
+"""
+
+priv fn empty(f: bolts.library.Frame) -> bool { !frame_text_strings(f).any({ t => t.contains("•") }) }
+
+priv struct SecretRun { runner: ConfigRunner, replies: Vec<str> = [], now: u64 = 0 }
+
+priv fn SecretRun.send(mut r: SecretRun, surface: str, input: bolts.boundary.Input) -> bolts.boundary.Reply needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
+    r.now += 1
+    let reply = r.runner.input_at(surface, input, r.now)?
+    // The one action that is meant to have it isn't a leak.
+    r.replies.push(std.json.encode(bolts.boundary.Reply { actions: [a.clone() for a in reply.actions if !(a is .ConnectWifi { .. } | .RespondBluetooth { .. })], ..reply.clone() }))
+    reply
+}
+
+priv fn SecretRun.type_text(mut r: SecretRun, surface: str, text: str) needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
+    for i in 0..text.len() {
+        assert r.send(surface, .Key { sym: text.byte(i).to_u32(), text: text[i..i + 1].clone() })?.actions.is_empty()
+    }
+}
+
+priv fn SecretRun.press_enter(mut r: SecretRun, surface: str) -> Vec<bolts.Action> needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
+    [a.clone() for a in r.send(surface, .Key { sym: bolts.boundary.KEY_RETURN, text: "\r" })?.actions if !(a is .Emit { .. })]
+}
+
+priv fn SecretRun.click(mut r: SecretRun, surface: str, word: str) -> Vec<bolts.Action> needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
+    let f = r.runner.draw(surface)?
+    let .Some(i) = frame_text_strings(f).find_index({ t => t == word }) else { assert false; return [] }
+    let at = f.buffers.runs[i].rect.to_array()
+    let _ = r.send(surface, .Enter { x: at[0] + at[2] / 2.0, y: at[1] + at[3] / 2.0 })?
+    let _ = r.send(surface, .Press { button: .Left })?
+    r.send(surface, .Release { button: .Left })?.actions
+}
+
+/// Puts the focus in the field above the button `word`.
+priv fn SecretRun.click_above(mut r: SecretRun, surface: str, word: str) needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
+    let f = r.runner.draw(surface)?
+    let .Some(i) = frame_text_strings(f).find_index({ t => t == word }) else { assert false; return }
+    let at = f.buffers.runs[i].rect.to_array()
+    let _ = r.send(surface, .Enter { x: at[0] + 10.0, y: at[1] - 24.0 })?
+    let _ = r.send(surface, .Press { button: .Left })?
+    let _ = r.send(surface, .Release { button: .Left })?
+}
+
+test "a Luau field submits a Wi-Fi password or a pairing code that Luau never gets" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-luau-secret-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "bolts.luau"), bolts.luau.BOLTS_LUAU_PRELUDE)?
+        let path = std.path.join(dir.path(), "shell.luau")
+        std.sys.write_text(path, SECRET_CONFIG)?
+        let analyzed = std.sys.Process.run(std.sys.Command { args: ["--mode=strict", path], ..std.sys.command("luau-analyze") })?
+        assert analyzed.stderr.is_empty()
+        let wrong = std.path.join(dir.path(), "wrong.luau")
+        for bad in ["b.field('a', { action = 'connect_wifi' })", "b.button('a', { submit = 7 })"] {
+            std.sys.write_text(wrong, "--!strict\nlocal b = require('./bolts')\nlocal _ = $bad\n")?
+            let accepted: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command { args: ["--mode=strict", wrong.clone()], ..std.sys.command("luau-analyze") })
+            assert accepted is .None
+        }
+
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let (session, initial) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
+        let r = SecretRun { runner: .Luau(move session) }
+        defer r.runner.close()
+        let bar = initial.surfaces[0].surface.id.clone()
+        let wifi = "eDP-1:overlay:wifi"
+        let pair = "eDP-1:overlay:pair"
+        let secret = "zqxv7"
+        let sent = [bolts.Action.ConnectWifi { ssid: "Cafe5G", password: .Some(secret.clone()) }]
+        let _ = r.send("", .ToggleOverlay { id: "wifi" })?
+
+        // Enter submits, once. An empty field has nothing to submit.
+        r.type_text(wifi, secret)?
+        assert frame_text_strings(r.runner.draw(wifi)?).contains("•••••|")
+        assert r.press_enter(wifi)? == sent
+        assert empty(r.runner.draw(wifi)?)
+        assert r.press_enter(wifi)?.is_empty()
+
+        // So does the button, and typing goes on after a click with nothing typed.
+        assert r.click(wifi, "Connect")?.is_empty()
+        r.type_text(wifi, secret)?
+        assert r.click(wifi, "Connect")? == sent
+        assert empty(r.runner.draw(wifi)?)
+
+        // Escape closes the overlay, and what was typed is gone.
+        r.type_text(wifi, secret)?
+        let _ = r.send(wifi, .Key { sym: bolts.boundary.KEY_ESCAPE, text: "\x1b" })?
+        let _ = r.send("", .ToggleOverlay { id: "wifi" })?
+        assert empty(r.runner.draw(wifi)?)
+        assert r.press_enter(wifi)?.is_empty()
+
+        // It is for this network only.
+        r.type_text(wifi, secret)?
+        let _ = r.send("", .Io { event: .Ipc { target: "ssid", payload: "Library" } })?
+        assert empty(r.runner.draw(wifi)?)
+        assert r.press_enter(wifi)?.is_empty()
+        r.type_text(wifi, secret)?
+        assert r.press_enter(wifi)? == [.ConnectWifi { ssid: "Library", password: .Some(secret.clone()) }]
+
+        // A field with callbacks doesn't inherit it, and still gets all of its own keys.
+        r.type_text(wifi, secret)?
+        let _ = r.send("", .Io { event: .Ipc { target: "ssid", payload: "plain" } })?
+        assert r.send(wifi, .Key { sym: 0x61, text: "a" })?.actions == [.Emit { target: "key", payload: "a" }, .Emit { target: "change", payload: "a" }]
+        let _ = r.send("", .Io { event: .Ipc { target: "ssid", payload: "Cafe5G" } })?
+
+        // A pairing code goes the same way. Keys that type nothing still reach on_key.
+        let _ = r.send("", .ToggleOverlay { id: "pair" })?
+        r.type_text(pair, "837462")?
+        assert r.send(pair, .Key { sym: bolts.boundary.KEY_LEFT, text: "" })?.actions == [.Emit { target: "key", payload: "Left" }]
+        assert r.press_enter(pair)? == [.RespondBluetooth { accept: true, text: "837462" }]
+        r.type_text(pair, "837462")?
+        assert r.click(pair, "Pair")? == [.RespondBluetooth { accept: true, text: "837462" }]
+
+        // A code is for the device that asked, however much of it is typed.
+        let state = luau_test_state()
+        for address in ["AA:01", "AA:02"] {
+            r.type_text(pair, "837")?
+            state.bluetooth.prompt = .Some(bolts.BtPrompt { address: address.clone(), name: "Keys", kind: .Pin })
+            let _ = r.runner.set_state(state)?
+            assert r.press_enter(pair)?.is_empty()
+        }
+        r.type_text(pair, "837")?
+        state.bluetooth.devices = [bolts.BtDevice { address: "AA:02", name: "Keys" }]
+        let _ = r.runner.set_state(state)?
+        assert r.press_enter(pair)? == [.RespondBluetooth { accept: true, text: "837" }]
+
+        // The rest of it doesn't go to the first field when the network or the device changes.
+        let both = "eDP-1:overlay:both"
+        let _ = r.send("", .ToggleOverlay { id: "both" })?
+        r.click_above(both, "Join below")?
+        r.type_text(both, "zq")?
+        let _ = r.send("", .Io { event: .Ipc { target: "ssid", payload: "Library" } })?
+        r.type_text(both, "xv7")?
+        assert r.press_enter(both)? == [.ConnectWifi { ssid: "Library", password: .Some("xv7") }]
+
+        // Nor does what is typed after Enter. Enter on a button that the keys chose is for that button.
+        r.type_text(both, secret)?
+        for sym in [bolts.boundary.KEY_DOWN, bolts.boundary.KEY_DOWN] { let _ = r.send(both, .Key { sym, text: "" })? }
+        assert r.press_enter(both)? == [.CancelWifiPrompt]
+        r.click_above(both, "Join below")?
+        r.type_text(both, secret)?
+        let _ = r.send(both, .Key { sym: bolts.boundary.KEY_DOWN, text: "" })?
+        r.click_above(both, "Join below")?
+        assert r.press_enter(both)? == [.ConnectWifi { ssid: "Library", password: .Some(secret.clone()) }]
+        r.type_text(both, secret)?
+        for sym in [bolts.boundary.KEY_DOWN, bolts.boundary.KEY_UP] { let _ = r.send(both, .Key { sym, text: "" })? }
+        assert r.press_enter(both)? == [.ConnectWifi { ssid: "Library", password: .Some(secret.clone()) }]
+        r.type_text(both, secret)?
+        assert r.press_enter(both)? == [.ConnectWifi { ssid: "Library", password: .Some(secret.clone()) }]
+        r.click_above(both, "Pair below")?
+        r.type_text(both, "837")?
+        state.bluetooth.prompt = .Some(bolts.BtPrompt { address: "AA:03", name: "Keys", kind: .Pin })
+        let _ = r.runner.set_state(state)?
+        r.type_text(both, "462")?
+        assert r.press_enter(both)? == [.RespondBluetooth { accept: true, text: "462" }]
+
+        // A reload starts with empty fields.
+        r.type_text(pair, "837462")?
+        let .Luau(old) = r.runner else { assert false; return }
+        let (next, _) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state(), old.sizes)?
+        let reloaded = SecretRun { runner: .Luau(move next) }
+        defer reloaded.runner.close()
+        let _ = reloaded.send("", .ToggleOverlay { id: "pair" })?
+        assert !frame_text_strings(reloaded.runner.draw(pair)?).any({ t => t.contains("837462") })
+        assert reloaded.press_enter(pair)?.is_empty()
+
+        // Nothing that the config saw, said or failed with has a character of it.
+        let failed = try r.send("", .Io { event: .Ipc { target: "fail", payload: "" } })
+        let .Err(e) = failed else { assert false; return }
+        r.replies.push(e.text())
+        r.replies.push(std.text.join(frame_text_strings(r.runner.draw(bar)?), ""))
+        assert e.text().contains("<65361 Left >")
+        for said in r.replies {
+            assert !said.contains(secret) && !said.contains("837462")
+            for i in 0..secret.len() { assert !said.contains(" ${secret[i..i + 1]} ") }
+        }
+    }
+    }
+}

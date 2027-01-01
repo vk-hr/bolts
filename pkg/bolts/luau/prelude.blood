@@ -677,6 +677,7 @@ export type Node = {
 	password: boolean?,
 	on_change: Callback?,
 	on_submit: Callback?,
+	submit: string?,
 	slider_kind: string?,
 	node_id: number?,
 	ink: string?,
@@ -845,6 +846,7 @@ local function _serialize_node(node: Node): { [string]: any }
 		password = node.password,
 		on_change = if node.on_change then _reg_cb(node.on_change) else nil,
 		on_submit = if node.on_submit then _reg_cb(node.on_submit) else nil,
+		submit = if node.submit == nil or type(node.submit) == "string" then node.submit else "",
 		slider_kind = node.slider_kind,
 		node_id = node.node_id,
 		ink = node.ink,
@@ -1518,6 +1520,8 @@ export type ButtonOpts = {
 	style: Style?,
 	events: Events?,
 	action: Action?,
+	-- The id of a field with an action on the same surface. A click does what Enter does there.
+	submit: string?,
 	pad: (number | Insets)?,
 	pad_x: number?,
 	pad_y: number?,
@@ -1591,7 +1595,9 @@ export type SeriesOpts = {
 }
 -- Both callbacks receive the full committed buffer. Enter with on_submit
 -- skips the default button activation. IME preedit does not trigger on_change.
-export type FieldOpts = { placeholder: string?, password: boolean?, on_change: Callback?, on_submit: Callback? }
+-- For a Wi-Fi password or a pairing code, set action to connect_wifi(ssid) or
+-- respond_bluetooth(true) instead. Bolts adds the text, and Luau never gets it.
+export type FieldOpts = { placeholder: string?, password: boolean?, on_change: Callback?, on_submit: Callback?, action: Action? }
 export type IdOpts = { id: string? }
 
 function bolts.text(text: string, opts: TextOpts?): Node
@@ -1616,6 +1622,7 @@ function bolts.button(text: string, opts: ButtonOpts?): Node
 		style = _merge_style(o),
 		events = _merge_events(o),
 		action = o.action,
+		submit = o.submit,
 	}
 end
 
@@ -1701,6 +1708,7 @@ function bolts.field(id: string, opts: FieldOpts?): Node
 		password = o.password,
 		on_change = o.on_change,
 		on_submit = o.on_submit,
+		action = o.action,
 	}
 end
 
