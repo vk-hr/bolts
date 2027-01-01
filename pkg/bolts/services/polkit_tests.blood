@@ -162,16 +162,18 @@ fn run(mut f: FakePolkit, mut p: bolts.services.Polkit, now: u64) -> bool fails 
             if f.bus.output().is_empty() { return changed }
             continue
         }
-        for e in events { if p.handle(mut f.bus, e, now) { changed = true } }
+        for e in events { if p.handle(mut f.bus, e, now, test_name) { changed = true } }
     }
 }
+
+fn test_name(uid: u32) -> Option<str> { if uid == 7 { .Some("ada") } else if uid == 8 { .Some("grace") } else { .None } }
 
 // --- Unit tests ---
 
 test "registers agent, handles BeginAuthentication, helper retry, and success" {
     let f = FakePolkit.new()?
     f.owner = ":1.10"
-    let p = bolts.services.Polkit.new(mut f.bus, "session-42")?
+    let p = bolts.services.Polkit.new(mut f.bus, "session-42", 7)?
     let _ = run(mut f, mut p, 1000)?
 
     // Verify RegisterAuthenticationAgent((s, a{sv}), s, s).
@@ -234,10 +236,71 @@ test "registers agent, handles BeginAuthentication, helper retry, and success" {
     assert f.replies.any({ r => r.reply_to == s1 && r.error == "" && r.body.is_empty() })
 }
 
+test "the prompt names the user of the session if Polkit takes that, and else the first one" {
+    let cases: Vec<(Vec<dbus.Value>, str)> = [
+        ([unix_group(10), unix_user_uid(8), unix_user_uid(0), unix_user_uid(7)], "ada")
+        ([unix_user_uid(8), unix_user_uid(0)], "grace")
+        ([unix_user_uid(0)], "0")
+        ([unix_user_name("bob", 7)], "bob")
+        ([unix_group(10)], "")
+    ]
+    for (ids, user) in cases {
+        let f = FakePolkit.new()?
+        f.owner = ":1.10"
+        let p = bolts.services.Polkit.new(mut f.bus, "s", 7)?
+        let _ = run(mut f, mut p, 0)?
+        let _ = f.call_agent(":1.10", "BeginAuthentication", begin_body("org.example.a", "Msg", "", "c", ids.clone()))?
+        assert run(mut f, mut p, 0)?
+        assert shown(p).0 is .Some(pr) && pr.user == user
+        assert p.act(mut f.bus, .RespondPolkit { cookie: "c", accept: true, password: "pw" }, 0) == .RunHelper { cookie: "c", user: user.clone(), password: "pw" }
+    }
+}
+
+test "a check is shown, and each answer gives the user another 60 seconds" {
+    let f = FakePolkit.new()?
+    f.owner = ":1.10"
+    let p = bolts.services.Polkit.new(mut f.bus, "s", 7)?
+    let _ = run(mut f, mut p, 0)?
+    let second: u64 = 1_000_000_000
+    let asked = f.call_agent(":1.10", "BeginAuthentication", begin_body("org.example.a", "Msg", "", "c", [unix_user_uid(7)]))?
+    assert run(mut f, mut p, 0)?
+    assert shown(p).0 is .Some(pr) && !pr.checking
+
+    let _ = p.act(mut f.bus, .RespondPolkit { cookie: "c", accept: true, password: "wrong" }, 59 * second)
+    assert shown(p).0 is .Some(pr) && pr.checking && pr.error is .None
+    assert !p.wake(mut f.bus, 61 * second) && p.unanswered(61 * second) is .None
+    assert p.finish_helper(mut f.bus, "c", false)
+    assert shown(p).0 is .Some(pr) && !pr.checking && pr.error.is_some()
+
+    // Cancelling works during a check too, and its result doesn't matter any more.
+    let _ = p.act(mut f.bus, .RespondPolkit { cookie: "c", accept: true, password: "right" }, 62 * second)
+    assert p.act(mut f.bus, .RespondPolkit { cookie: "c", accept: false, password: "" }, 63 * second) == .Changed
+    assert !p.finish_helper(mut f.bus, "c", true)
+    let _ = run(mut f, mut p, 63 * second)?
+    assert [r.error.clone() for r in f.replies if r.reply_to == asked] == [ERR_CANCELLED]
+}
+
+test "an answer for a request that another replaced does nothing to the new one" {
+    let f = FakePolkit.new()?
+    f.owner = ":1.10"
+    let p = bolts.services.Polkit.new(mut f.bus, "s", 7)?
+    let _ = run(mut f, mut p, 0)?
+    let old = f.call_agent(":1.10", "BeginAuthentication", begin_body("org.example.a", "Old", "", "old", [unix_user_uid(7)]))?
+    assert run(mut f, mut p, 0)?
+    let _ = p.act(mut f.bus, .RespondPolkit { cookie: "old", accept: true, password: "pw" }, 0)
+    let _ = f.call_agent(":1.10", "BeginAuthentication", begin_body("org.example.b", "New", "", "new", [unix_user_uid(7)]))?
+    assert run(mut f, mut p, 0)?
+    assert f.replies.any({ r => r.reply_to == old && r.error == ERR_CANCELLED })
+    for accept in [true, false] { assert p.act(mut f.bus, .RespondPolkit { cookie: "old", accept, password: "pw" }, 0) == .None }
+    assert !p.finish_helper(mut f.bus, "old", true)
+    assert shown(p).0 is .Some(pr) && pr.cookie == "new" && !pr.checking
+    assert p.unanswered(60_000_000_000) == .Some("org.example.b")
+}
+
 test "spoofed callers get AccessDenied and unknown methods get UnknownMethod" {
     let f = FakePolkit.new()?
     f.owner = ":1.10"
-    let p = bolts.services.Polkit.new(mut f.bus, "c1")?
+    let p = bolts.services.Polkit.new(mut f.bus, "c1", 7)?
     let _ = run(mut f, mut p, 0)?
     f.replies.clear()
 
@@ -277,7 +340,7 @@ test "spoofed callers get AccessDenied and unknown methods get UnknownMethod" {
 test "CancelAuthentication, 60s timeout, cookie sanitization, restart, and close" {
     let f = FakePolkit.new()?
     f.owner = ":1.10"
-    let p = bolts.services.Polkit.new(mut f.bus, "c2")?
+    let p = bolts.services.Polkit.new(mut f.bus, "c2", 7)?
     let _ = run(mut f, mut p, 0)?
     f.replies.clear()
 
@@ -394,7 +457,7 @@ priv fn pump_polkit(
             }
         }
         for e in shell.settle()? {
-            if svc.handle(mut shell.bus, e, now) { changed = true }
+            if svc.handle(mut shell.bus, e, now, { _uid => .None }) { changed = true }
         }
     }
     changed
@@ -412,8 +475,8 @@ test "real dbus-daemon: Polkit registration, spoof rejection, helper roundtrip, 
         }
         assert shell_name != ""
 
-        let svc = bolts.services.Polkit.new(mut shell.bus, "99")?
-        for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 0) }
+        let svc = bolts.services.Polkit.new(mut shell.bus, "99", 7)?
+        for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 0, { _uid => .None }) }
         assert shown(svc).0 is .None
 
         let polkitd = d.join()?
@@ -435,7 +498,7 @@ test "real dbus-daemon: Polkit registration, spoof rejection, helper roundtrip, 
         })?
         let spoof_err = ""
         for _ in 0..8 {
-            for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 1500) }
+            for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 1500, { _uid => .None }) }
             for e in spoofer.settle()? {
                 if e is .Reply { serial, result: .Err(f) } && serial == spoof_serial { spoof_err = f.name.clone() }
             }
@@ -450,7 +513,7 @@ test "real dbus-daemon: Polkit registration, spoof rejection, helper roundtrip, 
         })?
         let unk_err = ""
         for _ in 0..8 {
-            for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 1600) }
+            for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 1600, { _uid => .None }) }
             for e in polkitd.settle()? {
                 if e is .Reply { serial, result: .Err(f) } && serial == unk_serial { unk_err = f.name.clone() }
             }
@@ -496,7 +559,7 @@ test "real dbus-daemon: Polkit registration, spoof rejection, helper roundtrip, 
 
         polkitd.crash()?
         while shown(svc).0.is_some() {
-            for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 3100) }
+            for e in shell.settle()? { let _ = svc.handle(mut shell.bus, e, 3100, { _uid => .None }) }
         }
         assert shown(svc).0 is .None
 

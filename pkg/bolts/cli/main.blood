@@ -402,7 +402,7 @@ font_size = 14
 # notifications = true
 # Bolts shows the tray, in place of the one in a bar such as Waybar.
 # tray_watcher = true
-# Bolts handles Polkit authorization prompts on the system bus.
+# Bolts handles Polkit authorization prompts on the system bus. Your config has to show `state.polkit`, or each request is cancelled after a minute.
 # polkit_agent = true
 # Bolts tracks clipboard text history in memory via ext_data_control_v1.
 # clipboard_history = true

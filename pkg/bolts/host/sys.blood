@@ -18,6 +18,9 @@ pub extern service Native {
     priv fn write(fd: i32, from: [u8]) -> i64 = "write"
     priv fn statvfs(@ptr path: [u8], @ptr mut buf: [u64]) -> i32 = "statvfs"
     priv fn explicit_bzero(@ptr mut buf: [u8], len: u64) = "explicit_bzero"
+    fn getuid() -> u32 = "getuid"
+    priv fn getpwuid(uid: u32) -> u64 = "getpwuid"
+    priv fn strnlen(at: u64, most: u64) -> u64 = "strnlen"
     priv fn malloc(size: u64) -> u64 = "malloc"
     priv fn free(at: u64) = "free"
     priv fn read_bytes(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
@@ -32,6 +35,21 @@ fn wipe_bytes(mut buf: [u8]) needs { Native } {
     let len = buf.len()
     if len == 0 { return }
     Native.explicit_bzero(mut buf, len)
+}
+
+/// The login name of a user ID.
+fn user_name(uid: u32) -> Option<str> needs { Native } {
+    let entry = Native.getpwuid(uid)
+    if entry == 0 { return .None }
+    // `pw_name` is the first field of `struct passwd`.
+    let at: Vec<u8> = [0 for _ in 0..8]
+    let _ = Native.read_bytes(mut at, entry, 8)
+    let from: u64 = 0
+    for i in 0..8 { from |= at[i].to_u64() << (8 * i) }
+    let len = Native.strnlen(from, 256)
+    let name: Vec<u8> = [0 for _ in 0..len]
+    let _ = Native.read_bytes(mut name, from, len)
+    try { .Some(std.text.from_utf8_slice(name)?) } catch { std.Malformed { .. } => .None }
 }
 
 /// Reads filesystem block statistics for `path` via `statvfs(2)`. Returns `None` on error.
