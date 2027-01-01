@@ -66,7 +66,7 @@ One repository, one Blood workspace. Folders are `pkg/<name>`, with small exampl
 
 Not `watch`: the supervisor uses `inotify` directly, and also follows the links that Home Manager puts in a config.
 
-None of these list C sources in their manifests in Blood `0.0.29`. Check that again before adding another, since external packages with C sources don't build on NixOS.
+None of these list C sources in their manifests in Blood `0.0.30`. Check that again before adding another, since external packages with C sources don't build on NixOS.
 
 ## Protocols we need
 
