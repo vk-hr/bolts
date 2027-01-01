@@ -64,7 +64,9 @@ test "a lock that doesn't lock says why, and any lock leaves the inhibitor for t
         defer s.close()
 
         let now: u64 = 10_000_000_000
-        let refuses = make_script(t.path(), "refuses.sh", "printf 'no PAM\\nservice' >&3; exit 1")?
+        // In one write, as `bolts lock` says it. A shell's `printf` writes each line on its own.
+        std.sys.write_text("${t.path()}/why", "no PAM\nservice")?
+        let refuses = make_script(t.path(), "refuses.sh", "cat '${t.path()}/why' >&3; exit 1")?
         assert s.lock_with([refuses], now) is .None
         assert hear_within_5_s(mut s) == .Some("The screen could not be locked: no PAM service")
         assert s.wake_at() is .None
