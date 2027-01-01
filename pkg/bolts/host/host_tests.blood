@@ -1103,3 +1103,217 @@ test "idle settings and the locking-off line follow settings.toml through any or
         assert shown > 20 && kept > 20
     }
 }
+
+const RESTORED_LINE: str = "The last working idle settings are in use where settings.toml can't be read."
+const IDLE_TEXT: str = "[idle]\nlock_seconds = 20\ndim_seconds = 10\ndpms_seconds = 30\nsuspend_seconds = 40\nhibernate_seconds = 50\nlock_on_sleep = false\nlock_on_lid = true\nmpris_inhibit = true\n"
+
+priv fn start_idle(dir: str, file: str, mut fonts: bolts.gfx.Fonts, mut w: bolts.windows.Windows) -> Host needs {
+    Native, bolts.gfx.Native, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio
+} {
+    let h = idle_host(dir)
+    h.restore_idle(file)
+    h.read_settings(mut fonts, mut w)
+    h
+}
+
+priv fn with_idle_files(body: |str, str, str, mut bolts.gfx.Fonts, mut bolts.windows.Windows| -> () fails E) needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native
+} fails { std.sys.IoError, std.os.Errno, wayland.Error, bolts.windows.Missing, bolts.gfx.Error, E } {
+    let t = std.r#test.TempDir.with_prefix("bolts-idle-restart")?
+    defer t.close_quiet()
+    let dir = t.path()
+    let file = "$dir/bolts/idle.json"
+    let settings = "$dir/settings.toml"
+    let (ours, theirs) = std.os.unix_pair()?
+    defer std.os.close_quiet(move theirs)
+    let w = bolts.windows.idle_windows(move ours, theirs)?
+    defer w.close()
+    let fonts = bolts.gfx.Fonts.open()?
+    defer fonts.close()
+    body(dir, file, settings, mut fonts, mut w)?
+}
+
+test "idle restart restores all five timers when the file or table is broken" {
+    provide { std.sys.Host, std.sys.ProcSys, Native, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+        with_idle_files() { dir, file, settings, mut fonts, mut w =>
+            std.sys.write_text(settings, IDLE_TEXT)?
+            let good = start_idle(dir, file, mut fonts, mut w)
+            let expected = bolts.settings.IdleConfig {
+                lock_seconds: 20, dim_seconds: 10, dpms_seconds: 30, suspend_seconds: 40, hibernate_seconds: 50
+                lock_on_sleep: false, lock_on_lid: true, mpris_inhibit: true
+            }
+            assert good.idle == expected && std.sys.Fs.read_text(file)? == std.json.encode(expected)
+            std.sys.Fs.remove(settings)?
+            for bad in ["[idle", "idle = 1", "link", "folder"] {
+                if bad == "link" { std.sys.Fs.symlink("$dir/missing", settings)? }
+                else if bad == "folder" { std.sys.Fs.make_dir_all(settings)? }
+                else { std.sys.write_text(settings, bad)? }
+                let (client, server) = std.os.unix_pair()?
+                defer std.os.close_quiet(move server)
+                let fresh = bolts.windows.idle_windows(move client, server)?
+                defer fresh.close()
+                std.os.set_nonblocking(server)?
+                let _ = wire_calls(mut fresh, server)?
+                let h = start_idle(dir, file, mut fonts, mut fresh)
+                assert h.idle == expected && h.problems.settings[0] == RESTORED_LINE
+                let calls = wire_calls(mut fresh, server)?
+                let locks = calls.filter({ c => c.1 == 1 && c.3 == 20_000 })
+                assert locks.len() == 1
+                let notifier = locks[0].0
+                assert [c.1 for c in timer_created(calls, notifier)] == [10_000u32, 20_000, 30_000, 40_000, 50_000]
+                assert std.sys.Fs.read_text(file)? == std.json.encode(expected)
+                if bad != "folder" { std.sys.Fs.remove(settings)? }
+            }
+        }?
+    }
+}
+
+test "idle restart uses the saved value only for the wrong setting" {
+    provide { std.sys.Host, std.sys.ProcSys, Native, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+        with_idle_files() { dir, file, settings, mut fonts, mut w =>
+            std.sys.write_text(settings, IDLE_TEXT)?
+            let _ = start_idle(dir, file, mut fonts, mut w)
+            let saved = std.sys.Fs.read_text(file)?
+            let keys = ["lock_seconds", "dim_seconds", "dpms_seconds", "suspend_seconds", "hibernate_seconds", "lock_on_sleep", "lock_on_lid", "mpris_inhibit"]
+            let values = ["21", "11", "31", "41", "51", "true", "false", "false"]
+            for i in 0..keys.len() {
+                let text = "[idle]\n"
+                for j in 0..keys.len() { text.push("${keys[j]} = ${if i == j { "-1" } else { values[j] }}\n") }
+                std.sys.write_text(settings, text)?
+                let h = start_idle(dir, file, mut fonts, mut w)
+                assert h.idle == bolts.settings.IdleConfig {
+                    lock_seconds: if i == 0 { 20 } else { 21 }, dim_seconds: if i == 1 { 10 } else { 11 }
+                    dpms_seconds: if i == 2 { 30 } else { 31 }, suspend_seconds: if i == 3 { 40 } else { 41 }
+                    hibernate_seconds: if i == 4 { 50 } else { 51 }, lock_on_sleep: i != 5, lock_on_lid: i == 6, mpris_inhibit: i == 7
+                }
+                assert h.problems.settings.len() == 2 && h.problems.settings[0] == RESTORED_LINE
+                assert h.problems.settings[1].starts_with("settings.toml:${i + 2}: idle.${keys[i]}:")
+                assert std.sys.Fs.read_text(file)? == saved
+            }
+        }?
+    }
+}
+
+test "idle restart keeps the saved copy until a good read even after the problem limit" {
+    provide { std.sys.Host, std.sys.ProcSys, Native, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+        with_idle_files() { dir, file, settings, mut fonts, mut w =>
+            std.sys.write_text(settings, "[idle]\ndim_seconds = 5")?
+            let _ = start_idle(dir, file, mut fonts, mut w)
+            let saved = std.sys.Fs.read_text(file)?
+            let bad = "[idle]\nlock_seconds = -1\ndim_seconds = 7"
+            let problem = "settings.toml:2: idle.lock_seconds: must be a whole number from 0 to 86400"
+            std.sys.write_text(settings, bad)?
+            let h = start_idle(dir, file, mut fonts, mut w)
+            assert h.problems.settings == [IDLE_LOCK_OFF_LINE, RESTORED_LINE, problem.clone()]
+            assert std.sys.Fs.read_text(file)? == saved
+            let many = std.text.join(["bad$i = 1" for i in 0..21u64], "\n")
+            std.sys.write_text(settings, "$many\n[idle]\nlock_seconds = 9\ndim_seconds = -1")?
+            h.read_settings(mut fonts, mut w)
+            assert h.idle.lock_seconds == 9 && h.idle.dim_seconds == 7
+            assert h.problems.settings[0] == RESTORED_LINE && std.sys.Fs.read_text(file)? == saved
+            std.sys.write_text(settings, "[idle]\nlock_seconds = 10")?
+            h.read_settings(mut fonts, mut w)
+            assert h.problems.settings.is_empty() && h.idle.lock_seconds == 10
+            assert std.sys.Fs.read_text(file)? == std.json.encode(h.idle)
+            std.sys.write_text(settings, bad)?
+            h.read_settings(mut fonts, mut w)
+            assert h.problems.settings == [problem.clone()] && h.idle.lock_seconds == 10
+        }?
+    }
+}
+
+test "idle restart follows valid changes, removed keys, zero and deletion without rewriting unchanged values" {
+    provide { std.sys.Host, std.sys.ProcSys, Native, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+        with_idle_files() { dir, file, settings, mut fonts, mut w =>
+            std.sys.write_text(settings, IDLE_TEXT)?
+            let _ = start_idle(dir, file, mut fonts, mut w)
+            let folder = "$dir/bolts"
+            assert std.sys.Fs.stat(folder)?.mode & 0o777 == 0o700
+            let before = std.sys.Fs.stat(file)?
+            assert before.mode & 0o777 == 0o600
+            let h = start_idle(dir, file, mut fonts, mut w)
+            assert std.sys.Fs.stat(file)?.inode == before.inode
+            std.sys.write_text(settings, "[idle]\nlock_seconds = 86400")?
+            let fresh = start_idle(dir, file, mut fonts, mut w)
+            assert fresh.idle == bolts.settings.IdleConfig { lock_seconds: 86400 }
+            assert std.sys.Fs.stat(file)?.inode != before.inode
+            assert std.sys.Fs.read_text(file)? == std.json.encode(fresh.idle)
+            for (text, dim) in [("lock_seconds = 0\ndim_seconds = 1", 1u32), ("lock_secnds = 10\ndim_seconds = 2", 2u32)] {
+                std.sys.write_text(settings, "[idle]\n$text")?
+                h.read_settings(mut fonts, mut w)
+                assert h.idle.lock_seconds == 0 && h.idle.dim_seconds == dim
+                assert std.sys.Fs.read_text(file)? == std.json.encode(h.idle)
+            }
+            std.sys.Fs.remove(settings)?
+            h.read_settings(mut fonts, mut w)
+            assert h.idle == bolts.settings.IdleConfig {} && std.sys.Fs.read_text(file)? == std.json.encode(h.idle)
+            assert std.sys.Fs.list(folder)?.len() == 1
+        }?
+    }
+}
+
+test "idle restart ignores unusable copies and replaces them on a good read" {
+    provide { std.sys.Host, std.sys.ProcSys, Native, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+        with_idle_files() { dir, file, settings, mut fonts, mut w =>
+            std.sys.Fs.make_dir_all("$dir/bolts")?
+            let json = std.json.encode(bolts.settings.IdleConfig { lock_seconds: 20 })
+            let key = "\"lock_seconds\":20,"
+            assert json.contains(key)
+            let bad: Vec<str> = ["missing", "", "{", "bytes", "fifo", "$json${" ".repeat(4096)}", json.replace("20", "86401"),
+                json.replace("20", "-1"), json.replace("20", "true"), json.replace(key, ""),
+                json.replace(key, "${key}${key}"), json.replace(key, "${key}\"extra\":0,")]
+            for key in ["dim_seconds", "dpms_seconds", "suspend_seconds", "hibernate_seconds"] {
+                bad.push(json.replace("\"$key\":0", "\"$key\":86401"))
+            }
+            bad.push("folder")
+            for copy in bad {
+                if copy == "folder" { std.sys.Fs.make_dir_all(file)? }
+                else if copy == "bytes" { std.sys.Fs.write(file, [255])? }
+                else if copy == "fifo" { let _ = std.sys.Process.run(std.sys.Command { args: [file.clone()], ..std.sys.command("mkfifo") })? }
+                else if copy != "missing" { std.sys.write_text(file, copy)? }
+                std.sys.write_text(settings, "[idle]\nlock_seconds = -1")?
+                let h = start_idle(dir, file, mut fonts, mut w)
+                assert h.idle == bolts.settings.IdleConfig {}
+                assert h.problems.settings == [IDLE_LOCK_OFF_LINE, "settings.toml:2: idle.lock_seconds: must be a whole number from 0 to 86400"]
+                std.sys.write_text(settings, "[idle]\nlock_seconds = 20")?
+                h.read_settings(mut fonts, mut w)
+                assert h.idle.lock_seconds == 20 && h.problems.settings.is_empty()
+                assert std.sys.Fs.list("$dir/bolts")?.len() == 1
+                if copy != "folder" {
+                    assert std.sys.Fs.read_text(file)? == json
+                    std.sys.Fs.remove(file)?
+                }
+            }
+        }?
+    }
+}
+
+test "idle restart still applies settings if the state folder cannot be created" {
+    provide { std.sys.Host, std.sys.ProcSys, Native, std.os.Libc, wayland.libwayland.Native, bolts.gfx.Native, bolts.windows.Native } {
+        with_idle_files() { dir, file, settings, mut fonts, mut w =>
+            std.sys.write_text(settings, IDLE_TEXT)?
+            let _ = start_idle(dir, file, mut fonts, mut w)
+            std.sys.write_text(settings, "[idle")?
+            let h = start_idle(dir, file, mut fonts, mut w)
+            assert h.problems.settings[0] == RESTORED_LINE
+            std.sys.Fs.remove_tree("$dir/bolts")?
+            std.sys.write_text("$dir/bolts", "occupied")?
+            std.sys.write_text(settings, "[idle]\nlock_seconds = 25")?
+            h.read_settings(mut fonts, mut w)
+            assert h.idle.lock_seconds == 25 && h.problems.settings.is_empty()
+            assert std.sys.Fs.read_text("$dir/bolts")? == "occupied"
+            std.sys.write_text(settings, "[idle")?
+            h.read_settings(mut fonts, mut w)
+            assert h.idle.lock_seconds == 25 && !h.problems.settings.contains(RESTORED_LINE)
+        }?
+    }
+}
+
+test "idle restart uses a separate file per shell and ignores a relative state home" {
+    assert idle_path("", .Some("/state"), .Some("/me")) == "/state/bolts/idle.json"
+    assert idle_path("one", .Some("/state"), .None) == "/state/bolts/idle-one.json"
+    assert idle_path("two", .Some("/state"), .None) == "/state/bolts/idle-two.json"
+    assert idle_path("", .Some("here"), .Some("/me")) == "/me/.local/state/bolts/idle.json"
+    assert idle_path("", .None, .Some("/me")) == "/me/.local/state/bolts/idle.json"
+    assert idle_path("", .None, .None) == ""
+}

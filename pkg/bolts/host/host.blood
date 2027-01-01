@@ -61,6 +61,10 @@ struct Host {
     polkit_helper: PolkitHelper = PolkitHelper {}
     sleep: SleepInhibitor = SleepInhibitor {}
     idle: bolts.settings.IdleConfig = bolts.settings.IdleConfig {}
+    /// Where the last working idle settings are saved. Empty for nowhere.
+    idle_file: str = ""
+    /// `idle` started as the saved one, and the file has not been right since.
+    idle_restored: bool = false
     inhibit: IdleInhibit = IdleInhibit {}
     saved_brightness: Option<u32> = .None
     inbox: bolts.control.Reader
@@ -99,6 +103,7 @@ pub fn run(config: str, name: str = "") needs {
     }
     defer h.close(mut windows)
     h.state.outputs = outputs(windows)
+    h.restore_idle(idle_path(name, std.sys.Env.var("XDG_STATE_HOME"), std.sys.Env.var_non_empty("HOME")))
     h.read_settings(mut fonts, mut windows)
     let jobs = std.sync.Channel.new<FileJob>(1)
     defer std.sync.Channel.release(move jobs)
@@ -837,15 +842,47 @@ priv fn Host.load_luau(mut h: Host, build: u64, dir: str, fonts: bolts.gfx.Fonts
 /// If the supervisor is gone, the next wait says so.
 priv fn tell(m: bolts.control.FromShell) needs { Native } { let _ = send_all(SUPERVISOR, m.encode()) }
 
-/// Applies `settings.toml`. Idle settings that can't be read keep their value in use, and the first
-/// line says so if idle locking is off because of it.
-fn Host.read_settings(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } {
+/// `$XDG_STATE_HOME/bolts/idle.json`, or `idle-NAME.json` for a shell with a name.
+fn idle_path(name: str, state: Option<str>, home: Option<str>) -> str {
+    let base = if state is .Some(dir) && dir.starts_with("/") { dir.clone() }
+        else if home is .Some(dir) { std.path.join(dir, ".local/state") }
+        else { return "" }
+    std.path.join(base, if name == "" { "bolts/idle.json" } else { "bolts/idle-$name.json" })
+}
+
+priv fn saved_idle(path: str) -> Option<bolts.settings.IdleConfig> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 4096) ?? { return .None }
+    bolts.settings.read_saved_idle(bytes)
+}
+
+fn Host.restore_idle(mut h: Host, path: str) needs { std.sys.Fs } {
+    h.idle_file = path.clone()
+    if path != "" && saved_idle(path) is .Some(idle) {
+        h.idle = idle
+        h.idle_restored = true
+    }
+}
+
+priv fn save_idle(path: str, idle: bolts.settings.IdleConfig) needs { Native, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if path == "" || saved_idle(path) == .Some(idle) { return }
+    let folder = std.path.parent(path) ?? { return }
+    std.sys.Fs.make_dir_all(folder)?
+    ensure_private_folder(folder)
+    std.os.save_atomic(path, std.json.encode(idle)) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+}
+
+/// Applies `settings.toml`. Idle settings that can't be read keep their value in use, which is the
+/// saved one after a start. The first lines say so, and if idle locking is off because of it.
+fn Host.read_settings(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolts.windows.Windows) needs { Native, bolts.gfx.Native, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } {
     let old = h.state.theme.clone()
     let read = read_settings(h.config, old, h.services.enabled, h.idle)
     read.check_icons(h.config)
-    let Settings { theme, services, idle, lock_seconds_unread, problems } = move read
-    if lock_seconds_unread && idle.lock_seconds == 0 {
-        let first: Vec<str> = ["Idle locking is off because lock_seconds can't be read."]
+    let Settings { theme, services, idle, lock_seconds_unread, idle_unread, problems } = move read
+    if !idle_unread { h.idle_restored = false }
+    let first: Vec<str> = []
+    if lock_seconds_unread && idle.lock_seconds == 0 { first.push("Idle locking is off because lock_seconds can't be read.") }
+    if idle_unread && h.idle_restored { first.push("The last working idle settings are in use where settings.toml can't be read.") }
+    if !first.is_empty() {
         for p in problems { first.push(p.clone()) }
         problems = first
     }
@@ -865,6 +902,12 @@ fn Host.read_settings(mut h: Host, mut fonts: bolts.gfx.Fonts, mut windows: bolt
         dim_seconds: idle.dim_seconds, lock_seconds: idle.lock_seconds, dpms_seconds: idle.dpms_seconds
         suspend_seconds: idle.suspend_seconds, hibernate_seconds: idle.hibernate_seconds
     }) catch { e => std.sys.Stdio.eprintln("idle notifier setup failed: $e") }
+    // After the timers, because a disk can be slow.
+    if !idle_unread {
+        save_idle(h.idle_file, idle) catch {
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("can't save ${h.idle_file}: ${kind.message()}")
+        }
+    }
     h.sync_idle_inhibit(mut windows)
     windows.set_clipboard_enabled(services.clipboard_history) catch { e => std.sys.Stdio.eprintln("clipboard toggle failed: $e") }
     h.state.theme = theme
