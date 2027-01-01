@@ -15,6 +15,10 @@ pub enum Tone { Normal, Muted, Accent, Urgent }
 @derive(Eq, Show)
 pub struct Label {
     pub text: str = ""
+    /// Tells a button apart from the others on its surface, so that the keyboard highlight stays on it when
+    /// they come, go or move. It must say what the button is for, such as `"accept-AA:BB"` and not
+    /// `"accept"`. [[Bar.send]] needs one in a popup whose texts change.
+    pub id: str = ""
     pub tone: Tone = .Normal
     /// Before the text.
     pub picture: Picture = Picture {}
@@ -725,6 +729,8 @@ struct Sheet<Msg> {
     depth: u32 = 0
     /// How many widgets have such a key. Not the number of items, because workspaces come and go.
     places: u64 = 0
+    /// The next item has an ID that another one has.
+    shared: bool = false
     items: Vec<bolts.boundary.Item> = []
     targets: Vec<bolts.boundary.Target<Msg>>
     /// The number of its first target. A part adds its own to those of the surface.
@@ -763,8 +769,9 @@ priv fn Sheet.next_key<Msg>(mut s: Sheet<Msg>) -> str {
 }
 
 /// For a widget that the config names. A second one with the same name gets a number.
-priv fn Sheet.named_key<Msg>(s: Sheet<Msg>, id: str) -> str {
+priv fn Sheet.named_key<Msg>(mut s: Sheet<Msg>, id: str) -> str {
     let (out, n) = ("${s.prefix}=$id", 1u64)
+    if s.items.find_index({ i => i.key == out }) is .Some(first) { s.items[first].name = ""; s.shared = true }
     while s.items.any({ i => i.key == out }) {
         n += 1
         out = "${s.prefix}=$id:$n"
@@ -816,6 +823,10 @@ priv fn Sheet.push<Msg>(mut s: Sheet<Msg>, move item: bolts.boundary.Item) {
     s.known.widgets += 1
     if item.style is .Some(style) { item.style = .Some(style.cleaned()) }
     item.label.shape = item.label.shape.cleaned()
+    let named = "${s.prefix}="
+    if !std.mem.replace(mut s.shared, false) && item.key.starts_with(named) && !item.key[named.len()..].starts_with(bolts.boundary.PLACE) {
+        item.name = item.key[named.len()..].clone()
+    }
     if s.known.widgets <= MAX_WIDGETS && s.depth <= MAX_DEPTH { s.items.push(move item) } else { s.known.left_out = true }
 }
 
@@ -869,7 +880,7 @@ fn Sheet.add<Msg>(mut s: Sheet<Msg>, label: Label, kind: bolts.boundary.Kind) {
 
 priv fn Sheet.press<Msg>(mut s: Sheet<Msg>, label: Label, move target: bolts.boundary.Target<Msg>) {
     let shown = Label { text: one_line(label.text), ..label.clone() }
-    let key = s.next_key()
+    let key = if label.id == "" { s.next_key() } else { s.named_key(label.id) }
     s.put(key, shown, .Button, if label.enabled { .Some(move target) } else { .None })
 }
 

@@ -39,7 +39,9 @@ pub fn shell(s: bolts.State, mut v: bolts.Shell) {
         p.password_field("hotspot-pw", "Password...", .StartHotspot { ssid: "Mine", band: .Some(.Ghz5) })
     }
     v.overlay("bt", out, 360) { mut p =>
+        p.button("Scan", .ScanBluetooth { active: true })
         p.text_field_with("bt-pin", "PIN...", false, .RespondBluetooth { accept: true })
+        p.button("Reject", .RespondBluetooth { accept: false })
     }
     if s.polkit is .Some(pk) {
         v.panel("polkit", out, .TopRight, 360) { mut p =>
@@ -129,6 +131,24 @@ fn m3_widgets(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Fs, std.sys.Proces
     let _ = l.click("eDP-1:top", "Menu")?
     let pop_esc = l.input(menu, .Key { sym: bolts.boundary.KEY_ESCAPE, text: "" })?
     assert [x.id.clone() for x in pop_esc.surfaces] == ["eDP-1:top"]
+
+    // --- A code in a field that isn't private ---
+    // Typed for one device, it must not go to the next one that asks, whatever is highlighted.
+    let bt = "eDP-1:overlay:bt"
+    for tabs in 0..2 {
+        s.bluetooth.prompt = .Some(bolts.BtPrompt { address: "AA:01", name: "Keys", kind: .Pin, code: .None })
+        let _ = l.set_state(s)?
+        let _ = l.input("", .ToggleOverlay { id: "bt" })?
+        let _ = l.input(bt, .Key { sym: 56, text: "8" })?
+        for _ in 0..tabs { let _ = l.input(bt, .Key { sym: bolts.boundary.KEY_TAB, text: "" })? }
+        s.bluetooth.prompt = .Some(bolts.BtPrompt { address: "AA:02", name: "Pods", kind: .Pin, code: .None })
+        let _ = l.set_state(s)?
+        assert l.input(bt, .Key { sym: bolts.boundary.KEY_RETURN, text: "" })?.actions.is_empty()
+        let _ = l.input(bt, .Key { sym: 51, text: "3" })?
+        assert l.input(bt, .Key { sym: bolts.boundary.KEY_RETURN, text: "" })?.actions == [.RespondBluetooth { accept: true, text: "3" }]
+        let _ = l.input("", .ToggleOverlay { id: "bt" })?
+    }
+    s.bluetooth.prompt = .None
 
     // --- OSD ---
     s.osd = .Some(bolts.Osd { kind: .Volume, label: "Speakers", percent: 75, muted: false })

@@ -30,7 +30,7 @@ In `bolts` (and `bolts.boundary`):
 - `v.osd(output, corner)` shows `s.osd` when present, as a non-interactive floating panel.
 - `p.slider(id, value, max, on_change)` (or built-in `p.volume_slider(...)` / `p.brightness_slider(...)`) draws a horizontal bar that responds to click, drag and scroll.
 - `p.text_field(id, placeholder, value, password, on_change, on_submit)` draws an editable text field with cursor, Backspace/Delete/Left/Right/Home/End, password masking (`•`), and IME preedit/commit.
-- Keyboard navigation (`Up`/`Down`/`Enter`/`Tab`) moves selection and activates buttons in popups and overlays.
+- Keyboard navigation (`Up`/`Down`/`Enter`/`Tab`) moves selection and activates buttons in popups and overlays. The highlight belongs to a button and not to its place: see [Buttons and the keyboard](../config.md#buttons-and-the-keyboard).
 
 ## Desktop entries and launcher (`pkg/xdg`)
 

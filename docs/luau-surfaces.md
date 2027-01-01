@@ -58,6 +58,24 @@ Panels remain visible while returned by the render function. Remove a panel in y
 
 Run `bolts preview --open drawer --inspect` to show the drawer and outline input regions. Without `--open`, overlays stay closed. An unknown overlay ID exits with status 1. A missing ID or a repeated `--open` exits with status 2.
 
+## Button IDs
+
+Give every button and every container with `on_click` an ID that says what it is for, such as the device or the network:
+
+```luau
+local prompt = state.bluetooth.prompt
+if prompt then
+    table.insert(rows, bolts.button("Accept", {
+        id = `bt-accept-{prompt.address}`,
+        on_click = function() return bolts.action.respond_bluetooth(true) end,
+    }))
+end
+```
+
+When the popup changes, Bolts uses the ID to keep the keyboard highlight on the same button, or to drop it if that button is gone. Bolts can't tell what a callback does. With an ID such as `"bt-accept"`, the button for the next device looks like the same one. Without an ID, the highlight stays only while all texts and pictures on the surface stay the same, so a clock in the popup drops it every time it changes.
+
+A button with `action` or `submit` works without an ID. The rules are in [Buttons and the keyboard](config.md#buttons-and-the-keyboard).
+
 ## Passwords and pairing codes
 
 Give a field an `action` to send what is typed to NetworkManager or BlueZ. Bolts adds the text to the action itself, so your config never gets it. Enter submits the field, unless the arrow keys or Tab chose a button. A button with `submit` set to the field's ID does the same.

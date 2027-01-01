@@ -329,3 +329,43 @@ test "a slider draws its fill up to where a press gives its value, with and with
         }
     }
 }
+
+/// What `find_again` finds on the surface that `draw` describes the second time, by its text.
+priv fn found_after(chosen: str, paired: bool, draw: |bool, mut bolts.Panel<u32>| -> ()) -> Option<u32> {
+    let drawn: Vec<Drawn<u32>> = []
+    for again in [false, true] {
+        let v = bolts.Shell.new<u32>(test_state(), [])
+        v.panel("p", test_state().primary(), .TopLeft, 300) { mut p => draw(again, mut p) }
+        drawn.append_move(v.into_surfaces())
+    }
+    let .Some(at) = drawn[0].targets.find_index({ t => t is .Send(n) && "$n" == chosen }) else { assert false; return .None }
+    let found = find_again(drawn[0], at.to_u32(), drawn[1], paired)?
+    if drawn[1].targets[found.to_u64()] is .Send(n) { .Some(n) } else { .None }
+}
+
+test "a Blood config names buttons in their label and with the containers around them" {
+    assert found_after("1", false) { again, mut p =>
+        if again { p.send("New", 9); p.text("Later") }
+        p.send(bolts.Label { text: "Accept", id: "accept-1" }, 1)
+    } == .Some(1)
+    // Each card has the same button for its own notification.
+    assert found_after("1", false) { again, mut p =>
+        for id in (if again { 2u32 } else { 1 })..3 {
+            p.card("$id", .Normal, .None) { mut p => p.on("close", bolts.On { click: .Send(id) }) { mut p => p.text("x") } }
+        }
+    } is .None
+    assert found_after("2", false) { again, mut p =>
+        for id in (if again { 2u32 } else { 1 })..3 {
+            p.card("$id", .Normal, .None) { mut p => p.on("close", bolts.On { click: .Send(id) }) { mut p => p.text("x") } }
+        }
+    } == .Some(2)
+    // Two with one ID beside each other, and in rows without one.
+    assert found_after("2", false) { again, mut p =>
+        if !again { p.send(bolts.Label { text: "x", id: "x" }, 1) }
+        p.send(bolts.Label { text: "x", id: "x" }, 2)
+    } is .None
+    assert found_after("1", false) { again, mut p =>
+        for n in (if again { 2u32 } else { 1 })..3 { p.row { mut b => b.send(bolts.Label { text: "x", id: "x" }, n) } }
+    } is .None
+    assert found_after("1", true) { _again, mut p => p.send(bolts.Label { text: "Accept", id: "accept" }, 1) } is .None
+}

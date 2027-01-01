@@ -1,0 +1,153 @@
+/// Finds a button again after the config drew its surface anew. What the user chose must not turn into
+/// something else because another button took its place.
+namespace bolts.boundary
+
+/// A button of a surface. `at` is its place in [[Drawn]]'s targets.
+@derive(Eq, Show)
+priv struct Button {
+    at: u32
+    /// The IDs from the config: its own, after those of what it is in. Empty if its own is missing or
+    /// another widget beside it has it too. Each comes with its length, so that no two chains look the same.
+    name: str
+    /// The keys from the surface down to it.
+    path: str
+}
+
+/// What can be clicked, in the order of the arrow keys. With `all`, also what the other buttons do.
+priv fn buttons<Msg>(d: Drawn<Msg>, all: bool = false) -> Vec<Button> {
+    let out: Vec<Button> = []
+    collect_buttons(d.items, "", "", "", d.targets, all, mut out)
+    out
+}
+
+priv fn collect_buttons<Msg>(items: Vec<Item>, names: str, last: str, above: str, targets: Vec<Target<Msg>>, all: bool, mut out: Vec<Button>) {
+    for item in items {
+        let path = "$above/${item.key.len()}:${item.key}"
+        // A button with a tooltip is in a container with the same ID, which is no reason to be another one.
+        let name = if item.name == "" || item.name == last { "$names" } else { "$names/${item.name.len()}:${item.name}" }
+        if item.pressed(targets) is .Some(t) {
+            out.push(Button { at: t, name: if item.name == "" { "" } else { name.clone() }, path: path.clone() })
+        }
+        if all && item.on is .Some(on) {
+            for (what, target) in [("right", on.right), ("middle", on.middle)] {
+                if target is .Some(t) { out.push(Button { at: t, name: "", path: "$path#$what" }) }
+            }
+        }
+        collect_buttons(item.items, name, if item.name == "" { last } else { item.name }, path, targets, all, mut out)
+    }
+}
+
+/// What the left button or Enter does to it. Sliders and text fields have keys of their own.
+priv fn Item.pressed<Msg>(item: Item, targets: Vec<Target<Msg>>) -> Option<u32> {
+    let t = item.target?
+    if t.to_u64() < targets.len() && !(targets[t.to_u64()] is .Slider { .. } | .TextField { .. }) { .Some(t) } else { .None }
+}
+
+/// The places of [[buttons]] alone.
+priv fn navigable_targets<Msg>(d: Drawn<Msg>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    collect_targets(d.items, d.targets, mut out)
+    out
+}
+
+priv fn collect_targets<Msg>(items: Vec<Item>, targets: Vec<Target<Msg>>, mut out: Vec<u32>) {
+    for item in items {
+        if item.pressed(targets) is .Some(t) { out.push(t) }
+        collect_targets(item.items, targets, mut out)
+    }
+}
+
+/// Whether both do the same, as far as Bolts can tell. It knows nothing about a `.Send`.
+priv fn same_deed<Msg>(old: Drawn<Msg>, a: u32, new: Drawn<Msg>, b: u32) -> bool {
+    match (old.targets[a.to_u64()], new.targets[b.to_u64()]) {
+        (.Run(x), .Run(y)) => x == y
+        (.Popup { id, click, opened }, .Popup { id: other, click: other_click, opened: other_opened }) => id == other && click == other_click && opened == other_opened
+        (.Submit { field }, .Submit { field: other }) => field == other && submits(old, field) == submits(new, other)
+        (.Send(_), .Send(_)) => true
+        _ => false
+    }
+}
+
+/// What the text field `field` submits to.
+priv fn submits<Msg>(d: Drawn<Msg>, field: str) -> Option<bolts.Action> {
+    for t in d.targets { if t is .TextField { id, submit, .. } && id == field { return submit.clone() } }
+    .None
+}
+
+/// Whether it answers a pairing request for certain.
+fn answers_pairing<Msg>(d: Drawn<Msg>, at: u32) -> bool { d.targets[at.to_u64()] is .Run(.RespondBluetooth { .. }) }
+
+/// Whether it may answer a pairing request. That names no device, so the action alone doesn't tell which
+/// one it is for.
+priv fn may_pair<Msg>(d: Drawn<Msg>, at: u32) -> bool {
+    match d.targets[at.to_u64()] {
+        .Send(_) => true
+        .Submit { field } => submits(d, field) is .Some(.RespondBluetooth { .. })
+        _ => answers_pairing(d, at)
+    }
+}
+
+/// Whether it has a field for the code of a pairing request.
+fn asks_code<Msg>(d: Drawn<Msg>) -> bool { d.targets.any({ t => t is .TextField { submit: .Some(.RespondBluetooth { .. }), .. } }) }
+
+/// Whether Enter without a choice could answer a pairing request.
+fn first_may_pair<Msg>(d: Drawn<Msg>) -> bool {
+    let all = navigable_targets(d)
+    all.len() > 0 && may_pair(d, all[0])
+}
+
+/// Where the button `at` of `old` is in `new`, if it is certain that it still is the same one. `asked` says
+/// that a pairing request came since `old` was drawn.
+///
+/// A button with an ID is the one with that ID, if that does the same. Without one, what it does counts. If
+/// that is a `.Send`, nothing tells whether it changed, so all that the surface says has to be as it was.
+fn find_again<Msg>(old: Drawn<Msg>, at: u32, new: Drawn<Msg>, asked: bool) -> Option<u32> {
+    if asked && may_pair(old, at) { return .None }
+    let (before, after) = (buttons(old), buttons(new))
+    let was = before[before.find_index({ b => b.at == at })?].clone()
+    if was.name != "" && [b.at for b in before if b.name == was.name].len() == 1 {
+        let same = [b.at for b in after if b.name == was.name]
+        return if same.len() == 1 && same_deed(old, at, new, same[0]) { .Some(same[0]) } else { .None }
+    }
+    let there = after.find_index { b => b.path == was.path }
+    if old.targets[at.to_u64()] is .Send(_) {
+        return if there is .Some(i) && new.targets[after[i].at.to_u64()] is .Send(_) && reads_same(old.items, new.items) { .Some(after[i].at) } else { .None }
+    }
+    if there is .Some(i) && same_deed(old, at, new, after[i].at) { return .Some(after[i].at) }
+    .Some(after[after.find_index({ b => same_deed(old, at, new, b.at) })?].at)
+}
+
+/// Whether both have the same widgets with the same texts and pictures. How full a bar is doesn't count, nor
+/// do other drawings.
+priv fn reads_same(a: Vec<Item>, b: Vec<Item>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].key != b[i].key || a[i].label != b[i].label || !reads_same(a[i].items, b[i].items) { return false }
+    }
+    true
+}
+
+/// Whether Enter would still do the same on a surface where the user chose no button: submit the private
+/// field, or press the first button. With any other text field the first button is the best match for what
+/// is typed, whichever that is.
+fn same_default<Msg>(old: Drawn<Msg>, new: Drawn<Msg>, asked: bool) -> bool {
+    let has = has_private_field(new)
+    if has_private_field(old) && !has { return false }
+    let (before, after) = (buttons(old), buttons(new))
+    if asked && first_may_pair(new) { return false }
+    if before.is_empty() || has_text_field(new.targets) && !has { return true }
+    if after.is_empty() { return false }
+    let same = if before[0].name == "" { before[0].path == after[0].path } else { before[0].name == after[0].name }
+    same && same_deed(old, before[0].at, new, after[0].at)
+}
+
+priv fn has_private_field<Msg>(d: Drawn<Msg>) -> bool { d.targets.any({ t => t is .TextField { private: true, .. } }) }
+
+/// Which of the targets `at` are still where they were and do the same, by their new numbers.
+fn stay_put<Msg>(old: Drawn<Msg>, at: Vec<u32>, new: Drawn<Msg>, asked: bool) -> Vec<u32> {
+    let before = Map.new<str, u32>()
+    for b in buttons(old, true) { if at.contains(b.at) && !(asked && may_pair(old, b.at)) { before.insert(b.path.clone(), b.at) } }
+    let out: Vec<u32> = []
+    for b in buttons(new, true) { if before.lookup(b.path) is .Some(was) && same_deed(old, was, new, b.at) { out.push(b.at) } }
+    out
+}

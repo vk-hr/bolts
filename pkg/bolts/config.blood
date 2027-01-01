@@ -24,6 +24,11 @@ struct Config<My, Msg> {
     nav_index: Option<u64> = .None
     /// Whether the arrow keys or Tab chose it. Typing highlights the first button too.
     nav_picked: bool = false
+    /// The surfaces where Enter does nothing until the user chooses a button, because the one that it would
+    /// have pressed is gone or became another.
+    lost: Vec<str> = []
+    /// While a mouse button is down: its surface, and the targets there that are still what they were.
+    held: Option<(str, Vec<u32>)> = .None
     /// Keep a drag bound to the original surface, target and action across redraws, with the first range.
     dragging: Option<(str, u32, SliderAction, u32)> = .None
     /// Last value emitted during the current slider drag.
@@ -80,13 +85,15 @@ pub fn set_state<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(ha
         }
     }
     // A code typed for one device must not answer another that asks.
-    if next.bluetooth.prompt != c.state.bluetooth.prompt {
+    let changed = next.bluetooth.prompt != c.state.bluetooth.prompt
+    let asked = changed && next.bluetooth.prompt.is_some()
+    if changed {
         for d in c.drawn {
-            for t in d.targets { if t is .TextField { id, submit: .Some(.RespondBluetooth { .. }), private: true, .. } { let _ = c.fields.remove(id) } }
+            for t in d.targets { if t is .TextField { id, submit: .Some(.RespondBluetooth { .. }), .. } { let _ = c.fields.remove(id) } }
         }
     }
     c.state = move next
-    c.refresh(at.host, draw)
+    c.refresh(at.host, draw, asked)
     c.answer(host_of(at), ctx, [], [], [])
     std.hot.box_put<Config<My, Msg>>(at.config, move c)
 }
@@ -192,18 +199,24 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
                     let navs = navigable_targets(c.drawn[i])
                     if !navs.is_empty() {
                         let next_idx: u64 = if c.nav_surface == .Some(target_surface.clone()) && c.nav_index is .Some(idx) {
-                            if is_down { (idx + 1) % navs.len() } else if idx == 0 { navs.len() - 1 } else { idx - 1 }
+                            // From where the lost one was, so that the user keeps the place in a list.
+                            if c.lost.contains(target_surface) { std.num.min(idx, navs.len() - 1) }
+                            else if is_down { (idx + 1) % navs.len() } else if idx == 0 { navs.len() - 1 } else { idx - 1 }
                         } else {
                             if is_down { 0 } else { navs.len() - 1 }
                         }
                         c.nav_surface = .Some(target_surface.clone())
                         c.nav_index = .Some(next_idx)
                         c.nav_picked = true
+                        c.lost.retain { s => s != target_surface }
                         c.sync_highlights()
                     }
+                } else if (sym == KEY_RETURN || sym == KEY_KP_ENTER) && c.lost.contains(target_surface) {
+                    // What it was for is gone.
                 } else if sym == KEY_RETURN || sym == KEY_KP_ENTER {
                     // Enter on a chosen "Cancel" must not send the password.
-                    let picked = c.nav_picked && c.nav_surface == .Some(target_surface.clone()) && c.nav_index.is_some() && c.types_privately(i)
+                    let chosen = c.nav_picked && c.nav_surface == .Some(target_surface.clone()) && c.nav_index.is_some()
+                    let picked = chosen && c.types_privately(i)
                     if c.field_event(i, true) is .Some(event) {
                         sent = notify(move event, mut cmds) || sent
                     } else if !picked && c.focused_field.clone() is .Some(fid) && c.submit_on(i, fid, mut cmds) {
@@ -211,7 +224,8 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
                     } else {
                         let navs = navigable_targets(c.drawn[i])
                         let idx: u64 = if c.nav_surface == .Some(target_surface.clone()) { c.nav_index ?? 0 } else { 0 }
-                        if idx < navs.len() {
+                        // Nobody pairs by Enter alone, only with a button that they chose.
+                        if idx < navs.len() && (chosen || !answers_pairing(c.drawn[i], navs[idx])) {
                             let t = navs[idx]
                             if c.drawn[i].targets[t.to_u64()] is .Send(msg) {
                                 update(mut c.my, msg.clone(), mut cmds)
@@ -242,9 +256,7 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
                         c.focused_field = .Some(fid.clone())
                         if text_changed {
                             if c.field_event(i, false) is .Some(event) { sent = notify(move event, mut cmds) || sent }
-                            c.nav_surface = .Some(target_surface.clone())
-                            c.nav_index = .Some(0)
-                            c.nav_picked = false
+                            c.choose_first(target_surface)
                         }
                         dirty = true
                     }
@@ -261,9 +273,7 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
                 c.fields.insert(fid.clone(), move f)
                 if changed && c.field_event(i, false) is .Some(event) { sent = notify(move event, mut cmds) }
                 c.focused_field = .Some(fid.clone())
-                c.nav_surface = .Some(target_surface)
-                c.nav_index = .Some(0)
-                c.nav_picked = false
+                if changed { c.choose_first(target_surface) }
                 dirty = true
             }
         }
@@ -286,6 +296,7 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
                 }
                 match e.input {
                     .Press { button } => {
+                        c.held = .Some((e.surface.clone(), [b.at for b in buttons(c.drawn[i], true)]))
                         if c.drawn[i].dismiss is .Some(id) { c.close_overlay(id) }
                         let under: Option<str> = .None
                         if c.canvases[i].under_pointer() is .Some(t) {
@@ -300,7 +311,10 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
                                 }
                                 .TextField { id, .. } if button is .Left => {
                                     c.focused_field = .Some(id.clone())
+                                    // Enter is for the field now, so no button stays chosen.
+                                    c.nav_index = .None
                                     c.nav_picked = false
+                                    c.lost.retain { s => s != e.surface }
                                     dirty = true
                                 }
                                 _ => ()
@@ -336,6 +350,8 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
                     _ => ()
                 }
                 for click in clicks {
+                    // A double click comes with the press.
+                    if e.input is .Release { .. } && !(c.held is .Some((on, still)) && on == e.surface && still.contains(click.target)) { continue }
                     if !click.right && c.drawn[i].targets[click.target.to_u64()] is .Send(msg) {
                         update(mut c.my, msg.clone(), mut cmds)
                         sent = true
@@ -344,6 +360,7 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
                         c.activate_non_send(i, click.target, click.right, mut cmds)
                     }
                 }
+                if e.input is .Release { .. } { c.held = .None }
             }
         }
     }
@@ -415,7 +432,7 @@ priv fn broken<T>() -> T {
 }
 
 /// Runs the user's `shell`, and matches the result with what is open.
-priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> ()) needs { Calls, ui.WindowHost } {
+priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, draw: |move bolts.State, move My, mut bolts.Shell<Msg>| -> (), asked: bool = false) needs { Calls, ui.WindowHost } {
     let all = c.build_surfaces(draw)
     let again = false
     // What was typed for one network must not go to another, or to a field that callbacks can read. Nor
@@ -473,6 +490,7 @@ priv fn Config.refresh<My: std.Clone, Msg>(mut c: Config<My, Msg>, host: u64, dr
             }
         }
     }
+    c.follow(all, asked)
     c.drawn = move all
     let stale_fields: Vec<str> = []
     for fid in c.fields.keys_view() {
@@ -689,6 +707,42 @@ fn Config.field_event<My, Msg: std.Clone>(c: Config<My, Msg>, i: u64, submit: bo
     .Some(.Field { callback: callback.clone(), text: c.field_mut(id).text })
 }
 
+/// Typing highlights the first button, which Enter presses.
+priv fn Config.choose_first<My, Msg>(mut c: Config<My, Msg>, surface: str) {
+    c.nav_surface = .Some(surface.clone())
+    c.nav_index = .Some(0)
+    c.nav_picked = false
+    c.lost.retain { s => s != surface }
+}
+
+/// Keeps the highlight and a press on their buttons before `all` takes the place of what is drawn.
+priv fn Config.follow<My, Msg>(mut c: Config<My, Msg>, all: Vec<Drawn<Msg>>, asked: bool) {
+    for old in c.drawn {
+        let .Some(j) = all.find_index({ d => d.id == old.id }) else { continue }
+        if c.held is .Some((on, at)) && on == old.id { c.held = .Some((on.clone(), stay_put(old, at, all[j], asked))) }
+        if c.lost.contains(old.id) { continue }
+        if asked && (asks_code(old) || asks_code(all[j])) {
+            c.lost.push(old.id.clone())
+            continue
+        }
+        if c.nav_picked && c.nav_surface == .Some(old.id.clone()) && c.nav_index is .Some(idx) {
+            let before = navigable_targets(old)
+            let found: Option<u32> = if idx < before.len() { find_again(old, before[idx], all[j], asked) } else { .None }
+            if found is .Some(t) { c.nav_index = navigable_targets(all[j]).find_index({ n => n == t }) } else { c.lost.push(old.id.clone()) }
+        } else if (asked || !(old.shape is .Bar { .. })) && !same_default(old, all[j], asked) { c.lost.push(old.id.clone()) }
+    }
+    // Nobody chose anything yet where the first buttons only appear while a request waits.
+    if c.state.bluetooth.prompt.is_some() {
+        for new in all {
+            let old = c.drawn.find_index({ d => d.id == new.id })
+            // Without buttons before, such as while it loads. In a launcher that is a search without results.
+            let fresh = if old is .Some(i) { navigable_targets(c.drawn[i]).is_empty() && !has_text_field(new.targets) } else { true }
+            if fresh && !c.lost.contains(new.id) && (asks_code(new) || first_may_pair(new)) { c.lost.push(new.id.clone()) }
+        }
+    }
+    c.lost.retain { id => all.any({ d => d.id == id }) }
+}
+
 priv fn Config.sync_highlights<My, Msg>(mut c: Config<My, Msg>) {
     if c.nav_surface is .Some(sid) {
         if c.drawn.find_index({ d => d.id == sid }) is .Some(i) {
@@ -704,29 +758,11 @@ priv fn Config.sync_highlights<My, Msg>(mut c: Config<My, Msg>) {
         }
     }
     for i in 0..c.drawn.len() {
-        let hl: Option<u32> = if c.nav_surface == .Some(c.drawn[i].id.clone()) && c.nav_index is .Some(idx) {
+        let hl: Option<u32> = if c.nav_surface == .Some(c.drawn[i].id.clone()) && c.nav_index is .Some(idx) && !c.lost.contains(c.drawn[i].id) {
             let navs = navigable_targets(c.drawn[i])
-            if idx < navs.len() { .Some(navs[idx]) } else { .None }
+            if idx < navs.len() && (c.nav_picked || !answers_pairing(c.drawn[i], navs[idx])) { .Some(navs[idx]) } else { .None }
         } else { .None }
         c.canvases[i].set_highlighted(hl)
-    }
-}
-
-priv fn navigable_targets<Msg>(d: Drawn<Msg>) -> Vec<u32> {
-    let out: Vec<u32> = []
-    collect_navigable(d.items, d.targets, mut out)
-    out
-}
-
-priv fn collect_navigable<Msg>(items: Vec<Item>, targets: Vec<Target<Msg>>, mut out: Vec<u32>) {
-    for item in items {
-        if item.target is .Some(t) && t.to_u64() < targets.len() {
-            match targets[t.to_u64()] {
-                .Run(_) | .Send(_) | .Popup { .. } | .Submit { .. } => out.push(t)
-                .Slider { .. } | .TextField { .. } => ()
-            }
-        }
-        collect_navigable(item.items, targets, mut out)
     }
 }
 
