@@ -150,7 +150,8 @@ pub struct LuauNode {
     pub text: Option<str> = .None
     pub tone: Option<str> = .None
     pub value: Option<f32> = .None
-    pub max: Option<u32> = .None
+    pub max: Option<f64> = .None
+    pub step: Option<f64> = .None
     pub size: Option<u32> = .None
     pub cols: Vec<str> = []
     pub width: Option<u32> = .None

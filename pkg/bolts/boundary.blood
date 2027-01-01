@@ -371,7 +371,7 @@ pub enum Target<Msg> {
     Send(Msg)
     /// Opens or closes a popup. `opened` is done when it opens, and `click` is for the left button.
     Popup { id: str, click: Option<bolts.Action>, opened: Option<bolts.Action> }
-    /// A horizontal slider from 0 to `max` in steps of `step`.
+    /// A horizontal slider from 0 to `max` in steps of `step`. The `value` can be above `max`.
     Slider { value: u32, max: u32, step: u32, action: SliderAction }
     /// An editable text field identified by `id`. `private` is for [[bolts.Panel.private_field]].
     TextField { id: str, password: bool, submit: Option<bolts.Action>, changed: Option<Msg> = .None, submitted: Option<Msg> = .None, private: bool = false }

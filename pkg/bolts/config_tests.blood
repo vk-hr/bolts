@@ -290,3 +290,42 @@ test "callbacks don't hear a private field, whatever else has its ID" {
         assert c.types_privately(0) && c.field_event(0, false) is .None && c.field_event(0, true) is .None
     }
 }
+
+test "a slider draws its fill up to where a press gives its value, with and without room beside it" {
+    let s = test_state()
+    let look = bolts.Style { height: .Some(16.0), radius: .Some(5.0), bg: .Some(s.theme.colors[1]), fg: .Some(s.theme.colors[9]) }
+    let own = bolts.settings.Color { red: 1, green: 2, blue: 3 }
+    // The style, and the place and width of the track in a panel of 300.
+    for (style, left, width, height) in [
+        (bolts.Style {}, 14.0f32, 272.0f32, 6.0f32)
+        (look.clone(), 14.0, 272.0, 16.0)
+        (bolts.Style { pad_x: .Some(0.0), ..look.clone() }, 6.0, 288.0, 16.0)
+        (bolts.Style { pad: .Some(0.0), width: .Some(120.0), ..look.clone() }, 6.0, 120.0, 16.0)
+        (bolts.Style { pad_insets: .Some(bolts.Insets { left: .Some(20.0), right: .Some(0.0) }), margin_x: .Some(4.0), ..look.clone() }, 30.0, 260.0, 16.0)
+        (bolts.Style { fg: .Some(own), pad: .Some(0.0) }, 6.0, 288.0, 6.0)
+    ] {
+        for value in [0u32, 1, 30, 62, 99, 100, 120] {
+            let v = bolts.Shell.new<()>(s, [])
+            v.panel("p", s.primary(), .TopLeft, 300) { mut p => p.volume_slider(1, value, 100, 1, style) }
+            let c = Canvas.open(v.into_surfaces()[0].items, s.theme, .Sheet, 300, 60)
+            c.update_headless()
+            // After the panel come the track and the fill.
+            let bars = c.with_frame { frame => [std.simd.f32x4.to_array(q.rect) for q in frame.quads[1..]] }
+            assert bars.len() == (if value == 0 { 1 } else { 2 })
+            assert bars[0][0] == left && bars[0][2] == width && bars[0][3] == height
+            let share = std.num.min(value, 100).to_f32() / 100.0
+            if value > 0 { assert bars[1][0] == left && std.f32.abs(bars[1][2] - width * share) < 0.01 && bars[1][3] == height }
+            let inks = c.with_frame { frame => [rgba(q.fill) for q in frame.quads[1..]] }
+            assert inks[0] == ink_of(style.bg ?? s.theme.colors[2])
+            if value > 0 { assert inks[1] == ink_of(style.fg ?? s.theme.accent()) }
+            // Steps of 1/1.25 and 1/1.5 are where the pointer can be on a scaled output.
+            for (x, expected) in [
+                (left + width * share, std.num.min(value, 100)), (left - 3.0, 0), (left + width + 3.0, 100)
+                (left + 100.8, std.f32.round(100.8 / width * 100.0).to_u32()), (left + 66.0 + 2.0 / 3.0, std.f32.round((66.0 + 2.0 / 3.0) / width * 100.0).to_u32())
+            ] {
+                let _ = c.input_headless(.Motion { x, y: 15.0 })
+                assert c.slider_value(0, 100) == .Some(expected)
+            }
+        }
+    }
+}

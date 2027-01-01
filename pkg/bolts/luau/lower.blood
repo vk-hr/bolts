@@ -115,8 +115,35 @@ priv fn validate_node(n: LuauNode, path: str, body: LuauNode, all: Vec<LuauSurfa
             other => fail Error { kind: .Schema, message: "$path.slider_kind: unknown slider kind '$other'" }
         }
     }
+    if n.kind == "slider" { validate_slider(n, path)? }
     for i in 0..n.children.len() {
         validate_node(n.children[i], "$path.children[$i]", body, all)?
+    }
+}
+
+/// The most that the action of a slider takes, in percent.
+priv fn slider_limit(n: LuauNode) -> u32 { if n.slider_kind == .Some("brightness") { 100 } else { 150 } }
+
+/// The prelude turns what isn't a finite number into -1.
+priv fn validate_slider(n: LuauNode, path: str) fails { Error } {
+    let limit = slider_limit(n).to_f64()
+    for (name, value, most) in [("max", n.max, limit), ("step", n.step, n.max ?? limit)] {
+        if value is .Some(x) && !(x >= 1.0 && x <= most && std.f64.floor(x) == x) {
+            fail Error { kind: .Schema, message: "$path.$name must be a whole number from 1 to ${most.to_u32()}" }
+        }
+    }
+    let .Some(st) = n.style else { return }
+    if st.height is .Some(h) && h <= 0.0 { fail Error { kind: .Schema, message: "$path.style.height must be greater than zero" } }
+    let (pad, margin, radii) = (st.pad_insets ?? bolts.Insets {}, st.margin_insets ?? bolts.Insets {}, st.radii ?? bolts.CornerRadii {})
+    for (name, value) in [
+        ("width", st.width), ("radius", st.radius), ("opacity", st.opacity)
+        ("radii.tl", radii.tl), ("radii.tr", radii.tr), ("radii.br", radii.br), ("radii.bl", radii.bl)
+        ("pad", st.pad), ("pad_x", st.pad_x), ("pad_y", st.pad_y)
+        ("pad.top", pad.top), ("pad.right", pad.right), ("pad.bottom", pad.bottom), ("pad.left", pad.left)
+        ("margin", st.margin), ("margin_x", st.margin_x), ("margin_y", st.margin_y)
+        ("margin.top", margin.top), ("margin.right", margin.right), ("margin.bottom", margin.bottom), ("margin.left", margin.left)
+    ] {
+        if value is .Some(x) && x < 0.0 { fail Error { kind: .Schema, message: "$path.style.$name must not be negative" } }
     }
 }
 
@@ -571,10 +598,12 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
         }
         "slider" => {
             let val = (n.value ?? 0.0).to_u32()
+            let (max, step) = ((n.max ?? slider_limit(n).to_f64()).to_u32(), (n.step ?? 5.0).to_u32())
+            let style = convert_style_unchecked(n.style ?? LuauStyle {})
             match n.slider_kind ?? "volume" {
-                "volume" => p.volume_slider(n.node_id ?? 0, val)
-                "stream" => p.stream_slider(n.node_id ?? 0, val)
-                "brightness" => p.brightness_slider(val)
+                "volume" => p.volume_slider(n.node_id ?? 0, val, max, step, style)
+                "stream" => p.stream_slider(n.node_id ?? 0, val, max, step, style)
+                "brightness" => p.brightness_slider(val, max, step, style)
                 _ => ()
             }
         }

@@ -666,6 +666,7 @@ export type Node = {
 	tone: string?,
 	value: number?,
 	max: number?,
+	step: number?,
 	size: number?,
 	cols: { string }?,
 	width: number?,
@@ -823,18 +824,34 @@ local function _serialize_margins(m: Margins?): Margins?
 	return m
 end
 
+-- JSON leaves NaN and infinity out, as if nobody had set them. A slider reports -1 as wrong instead.
+local function _finite(v: any): any
+	if type(v) == "number" then
+		return if v ~= v or math.abs(v) == math.huge then -1 else v
+	end
+	if type(v) ~= "table" then
+		return v
+	end
+	local out = {}
+	for key, item in pairs(v) do
+		out[key] = _finite(item)
+	end
+	return out
+end
+
 local function _serialize_node(node: Node): { [string]: any }
 	-- Leave invalid inputs out so schema validation can report the full node path.
 	local note = node.notification
 	local out: { [string]: any } = {
 		kind = node.kind,
 		id = node.id,
-		style = _serialize_style(node.style),
+		style = if node.kind == "slider" then _finite(_serialize_style(node.style)) else _serialize_style(node.style),
 		events = _serialize_events(node.events),
 		text = node.text,
 		tone = node.tone,
 		value = node.value,
-		max = node.max,
+		max = _finite(node.max),
+		step = _finite(node.step),
 		size = node.size,
 		cols = node.cols,
 		width = node.width,
@@ -1568,6 +1585,32 @@ export type ProgressOpts = {
 	opacity: number?,
 	animate_ms: number?,
 }
+-- max defaults to 150 for volume and stream, and 100 for brightness. step is one turn of the wheel.
+-- fg is the fill and bg the track. pad_x = 0 takes away the room beside the track.
+export type SliderOpts = {
+	id: string?,
+	slider_kind: string?,
+	node_id: number?,
+	value: number?,
+	max: number?,
+	step: number?,
+	style: Style?,
+	pad: (number | Insets)?,
+	pad_x: number?,
+	pad_y: number?,
+	pad_insets: Insets?,
+	margin: (number | Insets)?,
+	margin_x: number?,
+	margin_y: number?,
+	margin_insets: Insets?,
+	width: number?,
+	height: number?,
+	radius: number?,
+	radii: CornerRadii?,
+	bg: string?,
+	fg: string?,
+	opacity: number?,
+}
 export type RingOpts = {
 	id: string?,
 	size: number?,
@@ -1688,7 +1731,7 @@ function bolts.bars(points: { number }, opts: SeriesOpts?): Node
 	}
 end
 
-function bolts.slider(opts: { id: string?, slider_kind: string?, node_id: number?, value: number?, max: number? }): Node
+function bolts.slider(opts: SliderOpts): Node
 	return {
 		kind = "slider",
 		id = opts.id,
@@ -1696,6 +1739,8 @@ function bolts.slider(opts: { id: string?, slider_kind: string?, node_id: number
 		node_id = opts.node_id,
 		value = opts.value,
 		max = opts.max,
+		step = opts.step,
+		style = _merge_style(opts),
 	}
 end
 

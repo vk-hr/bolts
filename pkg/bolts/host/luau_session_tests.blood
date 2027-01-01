@@ -1112,6 +1112,55 @@ return { b.surface({ id = "ov", place = "overlay", body = b.col({}, { b.field("f
     }
 }
 
+test "a slider with its own max and step scrolls, drags and leaves a louder volume alone" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-luau-slider-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        // `mode` is the options of the slider, as max, step and room beside it.
+        let session = open_luau(dir.path(), """
+local o = string.split(mode, " ")
+return { b.surface({ id = "p", place = "panel", width = 300, body = b.slider({
+    value = _state.audio.sink.volume, node_id = 1, max = tonumber(o[1]), step = tonumber(o[2]), pad_x = tonumber(o[3]), height = 16,
+}) }) }
+""", fonts)?
+        defer session.close()
+        let now: u64 = 1
+        let state = luau_test_state()
+        let (up, down) = (bolts.boundary.Input.Scroll { dx: 0.0, dy: -1.0 }, bolts.boundary.Input.Scroll { dx: 0.0, dy: 1.0 })
+        let p = "eDP-1:panel:p"
+        let _ = session.input_at(p, .Resize { width: 300, height: 60, fonts: fonts.handle(bolts.gfx.Scale {}) }, now)?
+        let _ = session.input_at(p, .Enter { x: 150.0, y: 14.0 }, now)?
+        for (options, volume, louder, quieter) in [
+            ("", 50u32, 55u32, 45u32), ("", 148, 150, 143), ("100 1", 50, 51, 49), ("100 1", 99, 100, 98)
+            // From its maximum on, scrolling up leaves the volume alone and scrolling down starts from what it is.
+            ("100 1", 120, 0, 119), ("100 1", 100, 0, 99), ("100", 103, 0, 98), ("", 150, 0, 145)
+        ] {
+            now += 1
+            state.audio.sink = .Some(bolts.AudioNode { id: 1, name: "sink", description: "Speakers", volume, muted: false, default: true })
+            assert session.input_at("", .Io { event: .Ipc { target: "mode", payload: options.clone() } }, now)?.actions.is_empty()
+            assert session.set_state(state)?.actions.is_empty()
+            let raised = session.input_at(p, up, now)?.actions
+            if louder == 0 { assert raised.is_empty() } else { assert raised == [.SetVolume { node: 1, percent: louder }] }
+            assert session.input_at(p, down, now)?.actions == [.SetVolume { node: 1, percent: quieter }]
+        }
+
+        // A drag keeps going with the options that the slider has now: first a track of 272 from 14, then one of 288 from 6.
+        state.audio.sink = .Some(bolts.AudioNode { id: 1, name: "sink", description: "Speakers", volume: 50, muted: false, default: true })
+        let _ = session.input_at("", .Io { event: .Ipc { target: "mode", payload: "" } }, now)?
+        let _ = session.set_state(state)?
+        assert session.input_at(p, .Press { button: .Left }, now)?.actions == [.SetVolume { node: 1, percent: 75 }]
+        assert session.input_at("", .Io { event: .Ipc { target: "mode", payload: "100 1 0" } }, now)?.actions.is_empty()
+        assert session.input_at(p, .Motion { x: 78.0, y: 14.0 }, now)?.actions == [.SetVolume { node: 1, percent: 25 }]
+        assert session.input_at(p, .Motion { x: 400.0, y: 14.0 }, now)?.actions == [.SetVolume { node: 1, percent: 100 }]
+        let _ = session.input_at(p, .Release { button: .Left }, now)?
+        assert session.input_at(p, .Motion { x: 78.0, y: 14.0 }, now)?.actions.is_empty()
+    }
+    }
+}
+
 /// A config in `dir` whose render function has this `body`. Its `mode` is what `on_ipc` got last.
 priv fn open_luau(dir: str, body: str, fonts: bolts.gfx.Fonts) -> LuauSession needs { std.sys.Fs, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.luau.Error } {
     let shell = """

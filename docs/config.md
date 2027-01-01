@@ -113,6 +113,8 @@ Blood closures can only be passed directly to a call. They can't be kept in a va
 
 Inside panels, popups, overlays, windows and backgrounds, you can also use `p.volume_slider`, `p.stream_slider`, `p.brightness_slider`, `p.text_field`, `p.text_field_with`, `p.password_field`, `p.submit(label, field)` for a button that submits the field with that ID, `p.scroll`, `p.preview`, `v.field_text(id)` / `p.field_text(id)`, and `bolts.filter_apps(s.apps, query)`.
 
+`p.volume_slider(node, percent)`, `p.stream_slider` and `p.brightness_slider` also take `max`, `step` and a `bolts.Style`. [Sliders](luau-surfaces.md#sliders) lists what of the style counts, and what happens above `max`.
+
 ## Richer widgets
 
 Three finished configs are in [`examples/widgets`](../examples/widgets): a system monitor, a media card and a calendar. Copy one to `~/.config/bolts/shell/`, or take the parts you like.
