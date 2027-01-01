@@ -111,6 +111,7 @@ test "every setting in the example is one" {
 test "bolts check validates examples/luau-shell and reports file:line on broken Luau configs" {
     provide { std.sys.Host, bolts.luau.Native } {
         assert check_luau_dir("examples/luau-shell") is .None
+        assert check_luau_dir("examples/luau-sliders") is .None
 
         let dir = std.r#test.TempDir.with_prefix("bolts-cli-luau-bad-")?
         defer std.r#test.TempDir.close_quiet(move dir)

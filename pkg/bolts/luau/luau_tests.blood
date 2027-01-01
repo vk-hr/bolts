@@ -1140,3 +1140,38 @@ end)
         for i in 0..10 { assert items[i].style == .Some(expected[i / 2].clone()) }
     }
 }
+
+priv fn slider_surface(id: str, opts: str) -> str {
+    "b.surface({ id = '$id', place = 'panel', body = b.col({}, { b.text('ok'), b.slider($opts) }) })"
+}
+
+test "Luau sliders take a max, a step and a style, and name the widget of a wrong one" {
+    provide { Native } {
+        for (opts, field) in [
+            ("{ max = 0 }", "max"), ("{ max = 151 }", "max"), ("{ max = 1e300 }", "max"), ("{ max = 99.5 }", "max"), ("{ max = 0/0 }", "max"), ("{ max = math.huge }", "max")
+            ("{ max = 101, slider_kind = 'brightness' }", "max"), ("{ step = 0 }", "step"), ("{ step = -1 }", "step"), ("{ step = 0/0 }", "step"), ("{ step = 11, max = 10 }", "step")
+            ("{ height = -1 }", "style.height"), ("{ height = 0 }", "style.height"), ("{ height = 0/0 }", "style.height"), ("{ style = { height = -1/0 } }", "style.height")
+            ("{ radius = -1 }", "style.radius"), ("{ radii = { tl = 0/0 } }", "style.radii.tl"), ("{ pad_x = -1 }", "style.pad_x"), ("{ pad = { left = 0/0 } }", "style.pad.left")
+            ("{ width = -5 }", "style.width"), ("{ opacity = 0/0 }", "style.opacity"), ("{ fg = 'red' }", "style.fg")
+        ] {
+            let rt = LuauRuntime.new("")?
+            defer rt.close()
+            rt.eval("wrong.luau", "local b = require('bolts')\nb.run(function() return { ${slider_surface("p", opts)} } end)")?
+            let res = try rt.eval_surfaces(sample_state())
+            assert res is .Err(e) && e.kind == .Schema && e.message.contains("surfaces[0].body.children[1].$field")
+        }
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+        let good = slider_surface("p", "{ max = 100, step = 1, value = 120, height = 16, radius = 5, pad_x = 0, fg = '#010203', style = { bg = '#040506' } }")
+        rt.eval("good.luau", "local b = require('bolts')\nb.run(function() return { $good, ${slider_surface("q", "{ value = 120 }")} } end)")?
+        let shell = bolts.Shell.new<u32>(sample_state(), [])
+        rt.render(sample_state(), mut shell)?
+        let drawn = shell.into_surfaces()
+        assert drawn[0].targets[0] is .Slider { value: 120, max: 100, step: 1, .. } && drawn[0].items[1].kind == .Slider { value: 100, max: 100 }
+        assert drawn[0].items[1].style == .Some(bolts.Style {
+            height: .Some(16.0), radius: .Some(5.0), pad_x: .Some(0.0)
+            fg: .Some(bolts.settings.Color { red: 1, green: 2, blue: 3 }), bg: .Some(bolts.settings.Color { red: 4, green: 5, blue: 6 })
+        })
+        assert drawn[1].targets[0] is .Slider { value: 120, max: 150, step: 5, .. } && drawn[1].items[1].style is .None
+    }
+}

@@ -473,7 +473,7 @@ priv fn Sheet.notification<Msg>(mut s: Sheet<Msg>, n: Notification) {
     }
     if n.can_reply {
         let hint = if n.reply_placeholder == "" { "Reply" } else { short(one_line(n.reply_placeholder), 60) }
-        card.text_field("reply ${n.id}", hint, false, .Some(.ReplyNotification { id: n.id, text: "" }))
+        card.text_field(bolts.boundary.reply_field(n.id), hint, false, .Some(.ReplyNotification { id: n.id, text: "" }))
     }
     s.join(key, .Card { tone }, place, move card)
 }
@@ -481,19 +481,25 @@ priv fn Sheet.notification<Msg>(mut s: Sheet<Msg>, n: Notification) {
 /// The entries of a tray item's menu, with submenus. `item` is its [[TrayItem.id]].
 pub fn Panel.entries<Msg>(mut p: Panel<Msg>, item: str, entries: Vec<MenuItem>) { p.sheet.entries(item, entries) }
 
-/// A horizontal slider controlling an audio node's volume (0..=150). Pass `node: 0` for the default sink.
-pub fn Panel.volume_slider<Msg>(mut p: Panel<Msg>, node: u32, percent: u32) {
-    p.sheet.slider("vol-$node", percent, 150, 5, .Volume { node })
+/// A horizontal slider for an audio node's volume, from 0 to `max` percent. Pass `node: 0` for the default
+/// sink. A turn of the wheel changes it by `step`. If the volume is `max` or more, the slider is full
+/// and scrolling only lowers it, one `step` at a time.
+///
+/// Of `style`, `height`, `radius` and `radii` are for the track and what fills it, `bg` is the track and
+/// `fg` the fill. `pad_x: .Some(0.0)` takes away the room beside the track. `width`, `margin` and `opacity`
+/// are as elsewhere, and the rest doesn't count.
+pub fn Panel.volume_slider<Msg>(mut p: Panel<Msg>, node: u32, percent: u32, max: u32 = 150, step: u32 = 5, style: Style = Style {}) {
+    p.sheet.slider("vol-$node", percent, max, step, .Volume { node }, style)
 }
 
-/// A horizontal slider controlling a playback stream's volume (0..=150).
-pub fn Panel.stream_slider<Msg>(mut p: Panel<Msg>, id: u32, percent: u32) {
-    p.sheet.slider("stream-$id", percent, 150, 5, .StreamVolume { id })
+/// Like [[Panel.volume_slider]], for a playback stream.
+pub fn Panel.stream_slider<Msg>(mut p: Panel<Msg>, id: u32, percent: u32, max: u32 = 150, step: u32 = 5, style: Style = Style {}) {
+    p.sheet.slider("stream-$id", percent, max, step, .StreamVolume { id }, style)
 }
 
-/// A horizontal slider controlling screen brightness (0..=100).
-pub fn Panel.brightness_slider<Msg>(mut p: Panel<Msg>, percent: u32) {
-    p.sheet.slider("brightness", percent, 100, 5, .Brightness)
+/// Like [[Panel.volume_slider]], for the brightness of the screen.
+pub fn Panel.brightness_slider<Msg>(mut p: Panel<Msg>, percent: u32, max: u32 = 100, step: u32 = 5, style: Style = Style {}) {
+    p.sheet.slider("brightness", percent, max, step, .Brightness, style)
 }
 
 /// Drag to seek in seconds, or scroll in five-second steps. Shows read-only
@@ -533,7 +539,8 @@ pub fn Panel.password_field<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, m
 }
 
 /// Like [[Panel.text_field_with]], for a text that callbacks must not get. They don't hear of the keys
-/// that type it. It is cleared if `on_submit` changes, and an empty one isn't submitted.
+/// that type it. It is cleared if `on_submit` changes or if it wasn't private before, and an empty one
+/// isn't submitted.
 pub fn Panel.private_field<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, password: bool, move on_submit: Action) {
     p.sheet.text_field(id, placeholder, password, .Some(move on_submit), .None, .None, true)
 }
@@ -872,10 +879,9 @@ priv fn Sheet.popup<Msg>(mut s: Sheet<Msg>, key: str, label: Label, move click: 
     s.join_popup(key, label, move click, move opened, move p.sheet)
 }
 
-priv fn Sheet.slider<Msg>(mut s: Sheet<Msg>, id: str, value: u32, max: u32, step: u32, move action: bolts.boundary.SliderAction) {
+priv fn Sheet.slider<Msg>(mut s: Sheet<Msg>, id: str, value: u32, max: u32, step: u32, move action: bolts.boundary.SliderAction, style: Style = Style {}) {
     let key = s.named_key(id)
-    let clamped = std.num.min(value, max)
-    s.put(key, Label {}, .Slider { value: clamped, max }, .Some(.Slider { value: clamped, max, step, action: move action }))
+    s.put(key, Label { style: style.clone() }, .Slider { value: std.num.min(value, max), max }, .Some(.Slider { value, max, step, action: move action }))
 }
 
 priv fn Sheet.text_field<Msg>(

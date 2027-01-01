@@ -275,10 +275,8 @@ fn Canvas.set_highlighted(mut c: Canvas, target: Option<u32>) {
 
 /// Computes the slider value at the current pointer x position for `target`.
 fn Canvas.slider_value(c: Canvas, target: u32, max: u32) -> Option<u32> {
-    let r = c.place_of(target)?
-    let track_x = r.x + INSIDE
-    let track_w = std.f32.max(r.w - INSIDE * 2.0, 1.0)
-    let frac = std.f32.min(std.f32.max((c.x - track_x) / track_w, 0.0), 1.0)
+    let track = c.scene.rect_of(find(c.look.items, ui.key(ROOT), false, target)?.child(TRACK))?
+    let frac = std.f32.min(std.f32.max((c.x - track.x) / std.f32.max(track.w, 1.0), 0.0), 1.0)
     .Some(std.num.min(std.f32.round(frac * max.to_f32()).to_u32(), max))
 }
 
@@ -801,10 +799,16 @@ priv fn lay_item(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
                 v.text_box(item.key, label.text, w, h, v.style(look))
             }
         }
-        .Slider { value, max } => put_bar(item.key, value, max, color(l.theme.accent()), color(l.theme.colors[2]), item.target, ui.StyleId.none(), mut v)
+        .Slider { value, max } => {
+            let own = apply_style(ui.Style { pad: ui.Insets.xy(INSIDE, 0.0), radius: BAR_RADIUS }, item.style)
+            let height: f32 = if item.style is .Some(s) { points(s.height) ?? BAR_HEIGHT } else { BAR_HEIGHT }
+            let shape = BarShape { width: item.width(.Fill), height, pad: own.pad, radius: own.radius, radii: own.radii, clip: item.style is .Some(_) }
+            let outer = if own.opacity < 1.0 { v.style(ui.Style { opacity: own.opacity }) } else { ui.StyleId.none() }
+            put_bar(item.key, value, max, own.color ?? color(l.theme.accent()), own.bg ?? color(l.theme.colors[2]), item.target, outer, shape, mut v)
+        }
         .Progress { value, max, muted } => {
             let (ink, track, own) = drawing_style(item, l.theme, mut v)
-            put_bar(item.key, value, max, if muted { color(l.theme.muted()) } else { ink }, track, .None, own, mut v)
+            put_bar(item.key, value, max, if muted { color(l.theme.muted()) } else { ink }, track, .None, own, BarShape {}, mut v)
         }
         .Ring { size } => {
             let side = side_of(size)
@@ -895,16 +899,35 @@ priv fn Item.least(item: Item, around: ui.Insets = ui.Insets.zero()) -> ui.Size 
     ui.Size { w: side_of(w) + pad.left + pad.right + around.left + around.right, h: side_of(h) + pad.top + pad.bottom + around.top + around.bottom }
 }
 
+/// The key of the track of a slider or progress bar.
+priv const TRACK: str = "track"
+priv const BAR_HEIGHT: f32 = 6.0
+priv const BAR_RADIUS: f32 = 3.0
+/// So that the pointer hits a thin one too.
+priv const BAR_ROOM: f32 = 18.0
+
+/// The track of a slider or progress bar, and what fills it. `pad` is around it. With `clip`, the fill
+/// follows the round corners of the track when it is narrower than they are.
+priv struct BarShape {
+    width: ui.Sizing = .Fill
+    height: f32 = BAR_HEIGHT
+    pad: ui.Insets = ui.Insets.xy(INSIDE, 0.0)
+    radius: f32 = BAR_RADIUS
+    radii: Option<ui.CornerRadii> = .None
+    clip: bool = false
+}
+
 /// The columns share the track, because only the layout knows how wide it is.
-priv fn put_bar(key: str, value: u32, max: u32, ink: ui.Color, track: ui.Color, target: Option<u32>, style: ui.StyleId, mut v: ui.View<u32>) {
+priv fn put_bar(key: str, value: u32, max: u32, ink: ui.Color, track: ui.Color, target: Option<u32>, style: ui.StyleId, shape: BarShape, mut v: ui.View<u32>) {
     let full = if max == 0 { 0.0 } else { share(value.to_f32() / max.to_f32()) }
-    let track_style = v.style(ui.Style { bg: .Some(track), radius: 3.0 })
-    let fill_style = v.style(ui.Style { bg: .Some(ink), radius: 3.0 })
-    v.row(key, ui.Box { style, w: .Fill, h: .Fixed { pt: 18.0 }, align: .Center, pad: ui.Insets.xy(INSIDE, 0.0) }) { mut v =>
+    let track_style = v.style(ui.Style { bg: .Some(track), radius: shape.radius, radii: shape.radii, clip_children: shape.clip })
+    let fill_style = v.style(ui.Style { bg: .Some(ink), radius: shape.radius, radii: shape.radii })
+    let (height, pad) = (shape.height, shape.pad)
+    v.row(key, ui.Box { style, w: shape.width, h: .Fixed { pt: std.f32.max(height, BAR_ROOM) + pad.top + pad.bottom }, align: .Center, pad }) { mut v =>
         if target is .Some(t) { v.on_click(t) }
         let parts: Vec<ui.GridTrack> = if full > 0.0 && full < 1.0 { [.Fr { n: full }, .Fr { n: 1.0 - full }] } else { [.Fr { n: 1.0 }] }
-        v.grid("track", ui.Box { style: track_style, w: .Fill, h: .Fixed { pt: 6.0 } }, parts) { mut v =>
-            if full > 0.0 { v.rect("fill", ui.Box { style: fill_style, w: .Fill, h: .Fixed { pt: 6.0 } }) }
+        v.grid(TRACK, ui.Box { style: track_style, w: .Fill, h: .Fixed { pt: height } }, parts) { mut v =>
+            if full > 0.0 { v.rect("fill", ui.Box { style: fill_style, w: .Fill, h: .Fixed { pt: height } }) }
         }
     }
 }

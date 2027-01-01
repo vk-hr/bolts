@@ -317,8 +317,8 @@ test "drawing colors override tone and fade with the widget in bars and panels" 
 }
 
 /// A color as the frame has it.
-priv fn ink_of(c: bolts.settings.Color) -> [f32; 4] { rgba(ui.engine.tri_solid(0.0, 0.0, 1.0, 0.0, 0.0, 1.0, color(c), 1.0, ui.engine.NO_CLIP, 0).ink_a) }
-priv fn rgba(ink: simd<f16, 4>) -> [f32; 4] { let c = std.simd.f16x4.to_array(ink); [c[0].to_f32(), c[1].to_f32(), c[2].to_f32(), c[3].to_f32()] }
+fn ink_of(c: bolts.settings.Color) -> [f32; 4] { rgba(ui.engine.tri_solid(0.0, 0.0, 1.0, 0.0, 0.0, 1.0, color(c), 1.0, ui.engine.NO_CLIP, 0).ink_a) }
+fn rgba(ink: simd<f16, 4>) -> [f32; 4] { let c = std.simd.f16x4.to_array(ink); [c[0].to_f32(), c[1].to_f32(), c[2].to_f32(), c[3].to_f32()] }
 
 test "drawing colors follow a theme change without inheriting the group foreground" {
     let s = bolts.State { theme: bolts.settings.Theme.default(), clock: bolts.Clock { unix: 0, offset: 0 } }

@@ -79,9 +79,10 @@ For a Bluetooth PIN or passkey, use `action = bolts.action.respond_bluetooth(tru
 
 - A field takes only these two actions. It can't have `on_change` or `on_submit` as well, because those would get the text.
 - The button and its field must be on the same surface. The button can't have `action` or `on_click`.
-- Fields with the same ID share their text, on all surfaces. If one of them has an action, the others need the same action. In a list of networks, give each field its own ID.
+- A field with an action needs an ID. In a list of networks, give each field its own.
+- Fields with the same ID share their text, on all surfaces and monitors. If one of them has an action, the others need the same action. This also counts for the ID that Bolts gives a field without one, such as `root.1`, and for the reply field of `bolts.notification(n)`, which is `reply` and the notification's ID.
 - While such a field takes the typing, `on_key` doesn't hear of keys that type something. Shortcuts and named keys such as Escape and Left still arrive. If the field goes away or the config is loaded again while someone types, the keys after that can go to `on_key` and to another field.
-- The field is emptied when it is submitted, when it or its surface goes away, when the config is loaded again, and when its action changes, for example to another network. A pairing code is also emptied when another device asks. The field keeps the focus, so what is typed after that is for the new network or device.
+- The field is emptied when it is submitted, when it or its surface goes away, when the config is loaded again, and when its action changes, for example to another network. That includes getting an action or losing it. A pairing code is also emptied when another device asks. The field keeps the focus, so what is typed after that is for the new network or device.
 - An empty field isn't submitted. For an open or saved network, use a button with `connect_wifi(ssid)`.
 - Without `password = true` the text can be read on screen.
 
@@ -113,6 +114,41 @@ bolts.card({ tone = "accent", radius = 12, pad = 8, tooltip = "Album" }, {
 
 A card accepts container options and a `tone` for its edge. Style applies to
 the frame. Children can go in `opts.children` or the second argument.
+
+## Sliders
+
+`bolts.slider` takes `max`, `step` and a style. Without them it looks and works as it always did.
+
+```luau
+local function hex(n: number): string
+    local c = state.theme.colors[n]
+    return string.format("#%02x%02x%02x", c.red, c.green, c.blue)
+end
+local sink = state.audio.sink
+if sink then
+    table.insert(rows, bolts.slider({
+        node_id = sink.id, value = sink.volume, max = 100, step = 1,
+        height = 16, radius = 5, pad_x = 0,
+        bg = hex(3), fg = if sink.muted then hex(4) else hex(15),
+    }))
+end
+```
+
+| Option | Without it | |
+| --- | --- | --- |
+| `max` | 150, or 100 for brightness | Where the slider is full. A whole number from 1 to the default |
+| `step` | 5 | What one turn of the wheel changes, up to `max`. A whole number from 1 to `max`. Presses and drags give whole percents |
+| `height` | 6 | Of the track. The pointer hits at least 18 pixels |
+| `radius`, `radii` | 3 | Of the track and of both ends of the fill |
+| `fg`, `bg` | The accent and `base02` | The fill and the track. A parent's `fg` has no effect |
+| `pad_x` | 8 | Room on each side of the track. With 0, the ends of the widget are 0 and `max` |
+| `width` | All the room there is | With the padding |
+
+`pad`, `margin` and `opacity` work as elsewhere. You can also put these options in `style`. What else a style has doesn't count. A wrong number is an error with the path of the widget.
+
+A volume can be above `max`, for example after another program set it. The slider is then full, and Bolts leaves the volume alone until someone uses the slider. Scrolling up does nothing. Scrolling down goes from the real volume, so 120 % becomes 119 % with a step of 1. Bolts sees no more than 150 %, so a volume above that goes down from 150 %. A press or a drag sets what is under the pointer, `max` at most.
+
+In a `row` with a style, a slider needs a `width`, because such a row is only as wide as what is in it. [`examples/luau-sliders`](../examples/luau-sliders/shell.luau) shows several looks.
 
 ## Notifications
 
