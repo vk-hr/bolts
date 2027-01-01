@@ -85,6 +85,7 @@ provide { wayland.libwayland.Native } {
 - **Requests are methods, and events are enums.** `surface.commit(mut conn)?` sends one. `surface.event(e)` returns the event if it is for that surface.
 - **Mistakes are errors, not crashes.** A request that the object's version lacks, or one on a destroyed object, fails and sends nothing.
 - **Descriptors in events** are closed at the next `next` call, unless you keep them with `take_fd`.
+- **Code that handles descriptors** needs `std.os.Libc`, also in `wayland.fake`. Packages that depend on `wayland` or `wayland.fake` need `allow_ffi: true`.
 
 ## Your own protocols
 
