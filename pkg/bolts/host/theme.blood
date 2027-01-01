@@ -8,6 +8,7 @@ struct Settings {
     services: bolts.settings.Services = bolts.settings.Services {}
     idle: bolts.settings.IdleConfig = bolts.settings.IdleConfig {}
     lock_seconds_unread: bool = false
+    idle_unread: bool = false
     problems: Vec<str> = []
 }
 
@@ -19,21 +20,25 @@ fn read_settings(config: str, theme: bolts.settings.Theme, services: bolts.setti
     let text = std.sys.Fs.read(path) catch {
         std.sys.IoError { kind, .. } => {
             if kind is .NotFound && !is_link(path) { return Settings { theme: bolts.settings.Theme.default() } }
-            return Settings { theme: theme.clone(), services, idle, lock_seconds_unread: true, problems: ["settings.toml: ${kind.message()}"] }
+            return Settings { theme: theme.clone(), services, idle, lock_seconds_unread: true, idle_unread: true, problems: ["settings.toml: ${kind.message()}"] }
         }
     }
     let r = bolts.settings.read(text, theme, services, idle)
-    let problems = listed("settings.toml", r.problems)
-    let .Some(name) = r.scheme else { return Settings { theme: r.theme.clone(), services: r.services, idle: r.idle, lock_seconds_unread: r.lock_seconds_unread, problems } }
+    let result = Settings {
+        theme: r.theme.clone(), services: r.services, idle: r.idle, lock_seconds_unread: r.lock_seconds_unread
+        idle_unread: r.idle_unread, problems: listed("settings.toml", r.problems)
+    }
+    let .Some(name) = r.scheme else { return result }
     let scheme = std.sys.Fs.read(std.path.join(config, name)) catch {
         std.sys.IoError { kind, .. } => {
-            problems.push("settings.toml:${bolts.settings.line_of(text, "theme", "scheme")}: can't read $name: ${kind.message()}")
-            return Settings { theme: r.theme.clone(), services: r.services, idle: r.idle, lock_seconds_unread: r.lock_seconds_unread, problems }
+            result.problems.push("settings.toml:${bolts.settings.line_of(text, "theme", "scheme")}: can't read $name: ${kind.message()}")
+            return result
         }
     }
     let colors = bolts.settings.read_scheme(scheme, r.theme)
-    for p in listed(name, colors.problems) { problems.push(p.clone()) }
-    Settings { theme: colors.theme.clone(), services: r.services, idle: r.idle, lock_seconds_unread: r.lock_seconds_unread, problems }
+    for p in listed(name, colors.problems) { result.problems.push(p.clone()) }
+    result.theme = colors.theme.clone()
+    result
 }
 
 priv fn is_link(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.read_link(path)? } is .Ok(_) }
