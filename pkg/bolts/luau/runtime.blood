@@ -183,7 +183,11 @@ priv fn decode_items(out_json: str) -> LuauItems fails { Error } {
     let io: Vec<bolts.IoCmd> = Vec.new()
     for i in 0..raw.len() {
         if is_io_kind(raw[i].kind) { io.push(raw[i].to_io_cmd("actions[$i]")?) }
-        else { actions.push(raw[i].to_bolts("actions[$i]")?) }
+        else {
+            let action = raw[i].to_bolts("actions[$i]")?
+            reject_empty_accept(action, "actions[$i]")?
+            actions.push(move action)
+        }
     }
     LuauItems { actions, io }
 }

@@ -1,0 +1,221 @@
+/// Tests for a Polkit prompt in a Luau config: what answers which request, and who gets the password.
+namespace bolts.host
+
+/// The prompt as in docs/luau-surfaces.md, plus what `mode` asks for. Everything that the config can get hold of ends up in `log`.
+priv const POLKIT_CONFIG: str = """
+--!strict
+local b = require("./bolts")
+local mode = ""
+local seen: { string } = {}
+local cookie: string? = nil
+local last: b.PolkitPrompt? = nil
+
+local function dump(v: any): string
+	if type(v) ~= "table" then return tostring(v) end
+	local out = {}
+	for k, x in v do table.insert(out, `{k}={dump(x)}`) end
+	return table.concat(out, " ")
+end
+
+local function cancel(): b.ActionResult
+	return if cookie then b.action.respond_polkit(cookie, false) else nil
+end
+
+local function prompt(p: b.PolkitPrompt): b.Surface
+	local rows = {
+		b.text(p.message),
+		b.text(if p.checking then "Checking" else p.error or `Password for {p.user}`),
+		b.field("pw", { password = true, action = b.action.respond_polkit(p.cookie, true) }),
+		b.button("OK", { submit = "pw" }),
+	}
+	if mode == "callback" or mode == "hasty" then
+		table.insert(rows, b.button("Cancel", { id = "cancel", on_click = cancel }))
+	else
+		table.insert(rows, b.button("Cancel", { action = b.action.respond_polkit(p.cookie, false) }))
+	end
+	if mode == "first" or mode == "hasty" then table.insert(rows, 1, table.remove(rows) :: b.Node) end
+	if mode == "search" or mode == "hasty" then
+		table.insert(rows, 1, b.field("search", { on_change = function(_text: string): b.ActionResult return nil end }))
+	end
+	return b.surface({ id = "polkit", place = "panel", width = 300, body = b.col({}, rows) })
+end
+
+b.run(function(s: b.State): { b.Surface }
+	table.insert(seen, dump(s.polkit))
+	local p = s.polkit
+	cookie = if p then p.cookie else nil
+	if p then last = p end
+	local surfaces = { b.surface({ id = "log", place = "bar", body = b.text(table.concat(seen, " ")) }) }
+	if p then table.insert(surfaces, prompt(p)) elseif mode == "stale" and last then table.insert(surfaces, prompt(last)) end
+	return surfaces
+end, {
+	on_ipc = function(e: b.IpcEvent): b.ActionResult
+		if e.target == "fail" then error(table.concat(seen, " ")) end
+		if e.target == "accept" then return b.action.respond_polkit("c1", true) end
+		mode = e.payload
+		return nil
+	end,
+	on_key = function(e: b.KeyEvent): b.ActionResult
+		table.insert(seen, `<{e.sym} {e.key} {e.text}>`)
+		return if e.key == "Escape" then cancel() else nil
+	end,
+	on_dismiss = function(_e: b.DismissEvent): b.ActionResult return cancel() end,
+})
+"""
+
+priv const ASK: str = "eDP-1:panel:polkit"
+
+priv fn accepts(cookie: str, password: str) -> Vec<bolts.Action> { [.RespondPolkit { cookie: cookie.clone(), accept: true, password: password.clone() }] }
+priv fn cancels(cookie: str) -> Vec<bolts.Action> { [.RespondPolkit { cookie: cookie.clone(), accept: false, password: "" }] }
+
+priv fn asks(cookie: str) -> Option<bolts.PolkitPrompt> {
+    .Some(bolts.PolkitPrompt { cookie: cookie.clone(), action_id: "org.example.run", message: "Run $cookie", user: "ada" })
+}
+
+priv fn SecretRun.polkit(mut r: SecretRun, prompt: Option<bolts.PolkitPrompt>) needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
+    let state = luau_test_state()
+    state.polkit = prompt.clone()
+    let reply = r.runner.set_state(state)?
+    assert reply.actions.is_empty()
+    r.replies.push(std.json.encode(reply))
+}
+
+/// Starts anew with this request and `mode`.
+priv fn SecretRun.ask(mut r: SecretRun, mode: str, cookie: str) needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
+    r.polkit(.None)?
+    let _ = r.send("", .Io { event: .Ipc { target: "mode", payload: mode.clone() } })?
+    r.polkit(asks(cookie))?
+}
+
+priv fn open_prompt(dir: str, fonts: bolts.gfx.Fonts) -> SecretRun needs { std.sys.Fs, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.luau.Error } {
+    for (name, text) in [("bolts.luau", bolts.luau.BOLTS_LUAU_PRELUDE), ("shell.luau", POLKIT_CONFIG)] {
+        std.sys.write_text(std.path.join(dir, name), text) catch { std.sys.IoError { .. } => assert false }
+    }
+    let (session, _) = LuauSession.open(dir, fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
+    SecretRun { runner: .Luau(move session) }
+}
+
+test "a Luau config shows, answers and cancels a Polkit request and never gets the password" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-polkit-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let r = open_prompt(dir.path(), fonts)?
+        defer r.runner.close()
+        let analyzed = std.sys.Process.run(std.sys.Command { args: ["--mode=strict", std.path.join(dir.path(), "shell.luau")], ..std.sys.command("luau-analyze") })?
+        assert analyzed.stderr.is_empty()
+        let secret = "zqxv7"
+
+        // Nothing typed is no answer, also where Cancel is the first button.
+        for mode in ["", "first", "callback"] {
+            r.ask(mode, "c1")?
+            for _ in 0..2 { assert r.press_enter(ASK)?.is_empty() }
+            assert r.click(ASK, "OK")?.is_empty()
+            r.type_text(ASK, secret)?
+            assert frame_text_strings(r.runner.draw(ASK)?).contains("•••••|")
+            assert r.press_enter(ASK)? == accepts("c1", secret)
+            assert r.press_enter(ASK)?.is_empty()
+            r.type_text(ASK, secret)?
+            assert r.click(ASK, "OK")? == accepts("c1", secret)
+
+            // A wrong password, and what is typed during the check is for the same request.
+            r.polkit(.Some(bolts.PolkitPrompt { checking: true, ..asks("c1") ?? { assert false; return } }))?
+            assert frame_text_strings(r.runner.draw(ASK)?).contains("Checking")
+            r.type_text(ASK, "zq")?
+            r.polkit(.Some(bolts.PolkitPrompt { error: .Some("Authentication failed"), ..asks("c1") ?? { assert false; return } }))?
+            assert frame_text_strings(r.runner.draw(ASK)?).contains("Authentication failed")
+            r.type_text(ASK, "xv7")?
+            assert r.press_enter(ASK)? == accepts("c1", secret)
+
+            // Cancel by mouse, by Tab and by Escape.
+            r.type_text(ASK, secret)?
+            assert r.click(ASK, "Cancel")? == cancels("c1")
+            r.ask(mode, "c1")?
+            let _ = r.send(ASK, .Key { sym: bolts.boundary.KEY_TAB, text: "" })?
+            if mode != "first" { let _ = r.send(ASK, .Key { sym: bolts.boundary.KEY_TAB, text: "" })? }
+            assert r.press_enter(ASK)? == cancels("c1")
+            r.type_text(ASK, secret)?
+            assert r.send(ASK, .Key { sym: bolts.boundary.KEY_ESCAPE, text: "" })?.actions == cancels("c1")
+            assert r.send(ASK, .Dismissed)?.actions == cancels("c1")
+        }
+
+        // A callback can't accept, since it has no password.
+        let refused = try r.send("", .Io { event: .Ipc { target: "accept", payload: "" } })
+        assert refused is .Err(e) && e.text().contains("actions[0].accept must be false except on a field")
+
+        // Nothing that the config saw, said or failed with has a character of it.
+        let failed = try r.send("", .Io { event: .Ipc { target: "fail", payload: "" } })
+        let .Err(e) = failed else { assert false; return }
+        assert e.text().contains("cookie=c1") && e.text().contains("<65307 Escape")
+        r.replies.push(e.text())
+        r.replies.push(std.text.join(frame_text_strings(r.runner.draw("eDP-1:bar:log") ?? r.runner.draw(ASK)?), ""))
+        for said in r.replies {
+            assert !said.contains(secret)
+            for i in 0..secret.len() { assert !said.contains(" ${secret[i..i + 1]} ") && !said.contains(" ${secret[i..i + 1]}>") }
+        }
+    }
+    }
+}
+
+test "what was typed or chosen for a Polkit request never answers the next one" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-polkit-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let r = open_prompt(dir.path(), fonts)?
+        defer r.runner.close()
+        for mode in ["", "first", "callback"] {
+            for gap in [false, true] {
+                // The text goes, and so does a button that Tab chose.
+                for tabs in [0u32, 1, 2] {
+                    r.ask(mode, "c1")?
+                    r.type_text(ASK, "zq")?
+                    for _ in 0..tabs { let _ = r.send(ASK, .Key { sym: bolts.boundary.KEY_TAB, text: "" })? }
+                    if gap { r.polkit(.None)? }
+                    r.polkit(asks("c2"))?
+                    assert empty(r.runner.draw(ASK)?)
+                    for _ in 0..3 { assert r.press_enter(ASK)?.is_empty() }
+                    r.type_text(ASK, "xv")?
+                    assert r.press_enter(ASK)? == accepts("c2", "xv")
+                }
+                // A click that began on the button for the old request.
+                for word in ["OK", "Cancel"] {
+                    r.ask(mode, "c1")?
+                    r.type_text(ASK, "zq")?
+                    r.press(ASK, word)?
+                    if gap { r.polkit(.None)? }
+                    r.polkit(asks("c2"))?
+                    assert r.send(ASK, .Release { button: .Left })?.actions.is_empty()
+                }
+            }
+        }
+
+        // A config that goes on showing a request that is over has nothing left to send.
+        r.ask("stale", "c1")?
+        r.type_text(ASK, "zq")?
+        r.polkit(.None)?
+        assert empty(r.runner.draw(ASK)?)
+        assert r.press_enter(ASK)?.is_empty()
+
+        // Enter in another field doesn't send the password.
+        r.ask("search", "c1")?
+        r.click_above(ASK, "OK")?
+        r.type_text(ASK, "zq")?
+        r.click_above(ASK, "Run c1")?
+        assert !empty(r.runner.draw(ASK)?)
+        assert r.press_enter(ASK)?.is_empty()
+        assert r.click(ASK, "OK")? == accepts("c1", "zq")
+
+        // Nor does it press a Cancel that only Luau knows to be one.
+        r.ask("hasty", "c1")?
+        r.click_above(ASK, "Cancel")?
+        assert r.press_enter(ASK)?.is_empty()
+        let _ = r.send(ASK, .Key { sym: bolts.boundary.KEY_TAB, text: "" })?
+        assert r.press_enter(ASK)? == cancels("c1")
+    }
+    }
+}

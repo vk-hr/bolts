@@ -100,3 +100,51 @@ test "PolkitHelper enforces 30s timeout, validates usernames, and caps password 
         assert h.poll_fd() == -1
     }
 }
+
+/// Takes one connection as the helper, says `verdict`, hangs up, and returns what it was told.
+priv fn answer_helper(listener: std.os.Fd, verdict: str) -> str needs { std.os.Libc, std.sys.Net } fails { std.os.Errno, std.sys.IoError } {
+    let peer = std.os.unix_accept(listener)?
+    defer { std.os.close(move peer) ?? () }
+    let got: Vec<u8> = [0 for _ in 0..64]
+    let n = std.os.read(peer, mut got)?
+    if verdict != "" { std.sys.Net.send(peer, std.bytes.of_str(verdict))? }
+    std.text.from_utf8_lossy(got[0..n])
+}
+
+test "the helper behind a socket gets the user, the cookie and the password, and cancelling hangs up" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Native } {
+        let t = std.r#test.TempDir.with_prefix("pk")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/helper"
+        let listener = std.os.unix_listen(path, 4)?
+        defer { std.os.close(move listener) ?? () }
+        let h = PolkitHelper.new()
+        defer h.cancel()
+        let now = std.sys.Clock.now()
+        let request = HelperRequest { cookie: "cookie-42", user: "alice", password: "s3cr3t" }
+
+        for (verdict, ok) in [("PAM_PROMPT_ECHO_OFF Password: \nSUCCESS\n", true), ("FAILURE\n", false), ("", false)] {
+            assert h.start_on(connect_socket(path)?, request, now) is .None
+            assert answer_helper(listener, verdict)? == "alice\ncookie-42\ns3cr3t\n"
+            assert wait_outcome(mut h) == .Some(HelperOutcome { cookie: "cookie-42", ok })
+        }
+
+        assert h.start_on(connect_socket(path)?, request, now) is .None
+        let peer = std.os.unix_accept(listener)?
+        defer { std.os.close(move peer) ?? () }
+        h.cancel()
+        let got: Vec<u8> = [0 for _ in 0..64]
+        assert std.os.read(peer, mut got)? == 23 && std.os.read(peer, mut got)? == 0
+
+        // A second line in the password would be the answer to another question.
+        assert h.start_on(connect_socket(path)?, HelperRequest { password: "a\nb", ..request.clone() }, now) == .Some(HelperOutcome { cookie: "cookie-42", ok: false })
+        assert h.poll_fd() == -1
+    }
+}
+
+test "a user ID has a name, unless there is no such user" {
+    provide { Native } {
+        assert user_name(0) == .Some("root")
+        assert user_name(4_000_000_000) is .None
+    }
+}

@@ -84,12 +84,17 @@ pub fn set_state<My: std.Clone + std.Storable, Msg: std.Clone + std.Storable>(ha
             c.close_overlay(overlay_id)
         }
     }
-    // A code typed for one device must not answer another that asks.
-    let changed = next.bluetooth.prompt != c.state.bluetooth.prompt
-    let asked = changed && next.bluetooth.prompt.is_some()
-    if changed {
-        for d in c.drawn {
-            for t in d.targets { if t is .TextField { id, submit: .Some(.RespondBluetooth { .. }), .. } { let _ = c.fields.remove(id) } }
+    // A code typed for one device must not answer another that asks, nor a password another Polkit request.
+    // That one stays the same after a wrong password.
+    let pairs = next.bluetooth.prompt != c.state.bluetooth.prompt
+    let cookie = if next.polkit is .Some(p) { p.cookie.clone() } else { "" }
+    let authorizes = cookie != if c.state.polkit is .Some(p) { p.cookie.clone() } else { "" }
+    let asked = pairs && next.bluetooth.prompt.is_some() || authorizes && cookie != ""
+    for d in c.drawn {
+        for t in d.targets {
+            if t is .TextField { id, submit: .Some(action), .. } && (pairs && action is .RespondBluetooth { .. } || authorizes && action is .RespondPolkit { .. }) {
+                let _ = c.fields.remove(id)
+            }
         }
     }
     c.state = move next
@@ -224,8 +229,7 @@ pub fn input_with_events<My: std.Clone + std.Storable, Msg: std.Clone + std.Stor
                     } else {
                         let navs = navigable_targets(c.drawn[i])
                         let idx: u64 = if c.nav_surface == .Some(target_surface.clone()) { c.nav_index ?? 0 } else { 0 }
-                        // Nobody pairs by Enter alone, only with a button that they chose.
-                        if idx < navs.len() && (chosen || !answers_pairing(c.drawn[i], navs[idx])) {
+                        if idx < navs.len() && (chosen || c.needs_no_choice(i, navs[idx])) {
                             let t = navs[idx]
                             if c.drawn[i].targets[t.to_u64()] is .Send(msg) {
                                 update(mut c.my, msg.clone(), mut cmds)
@@ -721,7 +725,7 @@ priv fn Config.follow<My, Msg>(mut c: Config<My, Msg>, all: Vec<Drawn<Msg>>, ask
         let .Some(j) = all.find_index({ d => d.id == old.id }) else { continue }
         if c.held is .Some((on, at)) && on == old.id { c.held = .Some((on.clone(), stay_put(old, at, all[j], asked))) }
         if c.lost.contains(old.id) { continue }
-        if asked && (asks_code(old) || asks_code(all[j])) {
+        if asked && (asks_secret(old) || asks_secret(all[j])) {
             c.lost.push(old.id.clone())
             continue
         }
@@ -732,15 +736,23 @@ priv fn Config.follow<My, Msg>(mut c: Config<My, Msg>, all: Vec<Drawn<Msg>>, ask
         } else if (asked || !(old.shape is .Bar { .. })) && !same_default(old, all[j], asked) { c.lost.push(old.id.clone()) }
     }
     // Nobody chose anything yet where the first buttons only appear while a request waits.
-    if c.state.bluetooth.prompt.is_some() {
+    if c.state.bluetooth.prompt.is_some() || c.state.polkit.is_some() {
         for new in all {
             let old = c.drawn.find_index({ d => d.id == new.id })
             // Without buttons before, such as while it loads. In a launcher that is a search without results.
             let fresh = if old is .Some(i) { navigable_targets(c.drawn[i]).is_empty() && !has_text_field(new.targets) } else { true }
-            if fresh && !c.lost.contains(new.id) && (asks_code(new) || first_may_pair(new)) { c.lost.push(new.id.clone()) }
+            if fresh && !c.lost.contains(new.id) && (asks_secret(new) || first_may_answer(new)) { c.lost.push(new.id.clone()) }
         }
     }
     c.lost.retain { id => all.any({ d => d.id == id }) }
+}
+
+/// Whether Enter may press it although nobody chose it. A request is only answered by a button that the
+/// user chose, or from the field for it. A `.Send` next to such a field may be an answer as well.
+priv fn Config.needs_no_choice<My, Msg>(c: Config<My, Msg>, i: u64, t: u32) -> bool {
+    if !answers_request(c.drawn[i], t) && !(asks_secret(c.drawn[i]) && may_answer(c.drawn[i], t)) { return true }
+    let .Submit { field } = c.drawn[i].targets[t.to_u64()] else { return false }
+    c.active_field_on(i) == .Some(field.clone())
 }
 
 priv fn Config.sync_highlights<My, Msg>(mut c: Config<My, Msg>) {
@@ -760,7 +772,7 @@ priv fn Config.sync_highlights<My, Msg>(mut c: Config<My, Msg>) {
     for i in 0..c.drawn.len() {
         let hl: Option<u32> = if c.nav_surface == .Some(c.drawn[i].id.clone()) && c.nav_index is .Some(idx) && !c.lost.contains(c.drawn[i].id) {
             let navs = navigable_targets(c.drawn[i])
-            if idx < navs.len() && (c.nav_picked || !answers_pairing(c.drawn[i], navs[idx])) { .Some(navs[idx]) } else { .None }
+            if idx < navs.len() && (c.nav_picked || c.needs_no_choice(i, navs[idx])) { .Some(navs[idx]) } else { .None }
         } else { .None }
         c.canvases[i].set_highlighted(hl)
     }

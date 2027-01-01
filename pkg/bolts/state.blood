@@ -579,8 +579,12 @@ pub struct PolkitPrompt {
     pub action_id: str
     pub message: str
     pub icon: Picture = Picture {}
+    /// Who must authenticate.
     pub user: str
+    /// Why the last password didn't work. The request still waits for another one.
     pub error: Option<str> = .None
+    /// A password is being checked. Another one doesn't count until that is done.
+    pub checking: bool = false
 }
 
 /// The time on the wall, to the second.

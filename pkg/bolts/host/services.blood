@@ -149,6 +149,9 @@ fn Services.wake(mut s: Services, now: u64) needs { Native, std.os.Libc, std.sys
         s.bluetooth = .Some(bt)
     }
     if s.polkit.take() is .Some(pk) {
+        if pk.unanswered(now) is .Some(action) {
+            std.sys.Stdio.eprintln("nobody answered the Polkit request for $action, so it was cancelled")
+        }
         if pk.wake_at() is .Some(at) && at <= now && pk.wake(mut s.system.connection, now) { s.stale = true }
         s.polkit = .Some(pk)
     }
@@ -180,7 +183,7 @@ fn Services.wake_at(s: Services) -> Option<u64> {
 }
 
 /// Switches services on and off.
-fn Services.use(mut s: Services, enabled: bolts.settings.Services) needs { std.sys.Stdio } {
+fn Services.use(mut s: Services, enabled: bolts.settings.Services) needs { Native, std.sys.Stdio } {
     s.enabled = enabled
     s.audio.use_peaks(enabled.audio_peaks)
     s.audio.use_spectrum(enabled.audio_spectrum)
@@ -199,9 +202,9 @@ priv fn Services.start(mut s: Services) needs { std.sys.Stdio } {
 }
 
 /// Starts system-bus optional services that should run and don't.
-priv fn Services.start_system(mut s: Services) needs { std.sys.Stdio } {
+priv fn Services.start_system(mut s: Services) needs { Native, std.sys.Stdio } {
     if s.enabled.polkit_agent && s.polkit is .None {
-        s.polkit = started("polkit", try { bolts.services.Polkit.new(mut s.system.connection, s.session_id)? })
+        s.polkit = started("polkit", try { bolts.services.Polkit.new(mut s.system.connection, s.session_id, Native.getuid())? })
     }
 }
 
@@ -233,7 +236,7 @@ fn Services.hear_system(mut s: Services, now: u64, mut sleep: SleepInhibitor) ne
         s.power_profiles = .Some(pp)
     }
     if s.polkit.take() is .Some(pk) {
-        for e in heard.events { if pk.handle(mut s.system.connection, e, now) { s.stale = true } }
+        for e in heard.events { if pk.handle(mut s.system.connection, e, now, |uid| user_name(uid)) { s.stale = true } }
         s.polkit = .Some(pk)
     }
     if s.logind.take() is .Some(sess) {

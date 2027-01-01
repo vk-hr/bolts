@@ -74,35 +74,37 @@ priv fn submits<Msg>(d: Drawn<Msg>, field: str) -> Option<bolts.Action> {
     .None
 }
 
-/// Whether it answers a pairing request for certain.
-fn answers_pairing<Msg>(d: Drawn<Msg>, at: u32) -> bool { d.targets[at.to_u64()] is .Run(.RespondBluetooth { .. }) }
-
-/// Whether it may answer a pairing request. That names no device, so the action alone doesn't tell which
-/// one it is for.
-priv fn may_pair<Msg>(d: Drawn<Msg>, at: u32) -> bool {
+/// Whether it answers a Bluetooth pairing or Polkit request for certain.
+fn answers_request<Msg>(d: Drawn<Msg>, at: u32) -> bool {
     match d.targets[at.to_u64()] {
-        .Send(_) => true
-        .Submit { field } => submits(d, field) is .Some(.RespondBluetooth { .. })
-        _ => answers_pairing(d, at)
+        .Run(action) | .Popup { click: .Some(action), .. } => action.is_answer()
+        .Submit { field } => submits(d, field) is .Some(action) && action.is_answer()
+        _ => false
     }
 }
 
-/// Whether it has a field for the code of a pairing request.
-fn asks_code<Msg>(d: Drawn<Msg>) -> bool { d.targets.any({ t => t is .TextField { submit: .Some(.RespondBluetooth { .. }), .. } }) }
+priv fn bolts.Action.is_answer(a: bolts.Action) -> bool { a is .RespondBluetooth { .. } | .RespondPolkit { .. } }
 
-/// Whether Enter without a choice could answer a pairing request.
-fn first_may_pair<Msg>(d: Drawn<Msg>) -> bool {
+/// Whether it may answer a request. The answer to a pairing request names no device, so the action alone
+/// doesn't tell which one it is for.
+fn may_answer<Msg>(d: Drawn<Msg>, at: u32) -> bool { d.targets[at.to_u64()] is .Send(_) || answers_request(d, at) }
+
+/// Whether it has a field for the code or password that a request asks for.
+fn asks_secret<Msg>(d: Drawn<Msg>) -> bool { d.targets.any({ t => t is .TextField { submit: .Some(action), .. } && action.is_answer() }) }
+
+/// Whether Enter without a choice could answer a request.
+fn first_may_answer<Msg>(d: Drawn<Msg>) -> bool {
     let all = navigable_targets(d)
-    all.len() > 0 && may_pair(d, all[0])
+    all.len() > 0 && may_answer(d, all[0])
 }
 
 /// Where the button `at` of `old` is in `new`, if it is certain that it still is the same one. `asked` says
-/// that a pairing request came since `old` was drawn.
+/// that a request came since `old` was drawn.
 ///
 /// A button with an ID is the one with that ID, if that does the same. Without one, what it does counts. If
 /// that is a `.Send`, nothing tells whether it changed, so all that the surface says has to be as it was.
 fn find_again<Msg>(old: Drawn<Msg>, at: u32, new: Drawn<Msg>, asked: bool) -> Option<u32> {
-    if asked && may_pair(old, at) { return .None }
+    if asked && may_answer(old, at) { return .None }
     let (before, after) = (buttons(old), buttons(new))
     let was = before[before.find_index({ b => b.at == at })?].clone()
     if was.name != "" && [b.at for b in before if b.name == was.name].len() == 1 {
@@ -134,7 +136,7 @@ fn same_default<Msg>(old: Drawn<Msg>, new: Drawn<Msg>, asked: bool) -> bool {
     let has = has_private_field(new)
     if has_private_field(old) && !has { return false }
     let (before, after) = (buttons(old), buttons(new))
-    if asked && first_may_pair(new) { return false }
+    if asked && first_may_answer(new) { return false }
     if before.is_empty() || has_text_field(new.targets) && !has { return true }
     if after.is_empty() { return false }
     let same = if before[0].name == "" { before[0].path == after[0].path } else { before[0].name == after[0].name }
@@ -146,7 +148,7 @@ priv fn has_private_field<Msg>(d: Drawn<Msg>) -> bool { d.targets.any({ t => t i
 /// Which of the targets `at` are still where they were and do the same, by their new numbers.
 fn stay_put<Msg>(old: Drawn<Msg>, at: Vec<u32>, new: Drawn<Msg>, asked: bool) -> Vec<u32> {
     let before = Map.new<str, u32>()
-    for b in buttons(old, true) { if at.contains(b.at) && !(asked && may_pair(old, b.at)) { before.insert(b.path.clone(), b.at) } }
+    for b in buttons(old, true) { if at.contains(b.at) && !(asked && may_answer(old, b.at)) { before.insert(b.path.clone(), b.at) } }
     let out: Vec<u32> = []
     for b in buttons(new, true) { if before.lookup(b.path) is .Some(was) && same_deed(old, was, new, b.at) { out.push(b.at) } }
     out

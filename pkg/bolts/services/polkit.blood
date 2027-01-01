@@ -32,6 +32,7 @@ pub enum PolkitEffect {
 /// when `services.polkit_agent` is enabled.
 pub struct Polkit {
     priv session_id: str
+    priv me: u32
     priv owner: str = ""
     priv finding_owner: u32 = 0
     priv prompt: Option<PendingPolkitPrompt> = .None
@@ -44,7 +45,6 @@ priv struct PendingPolkitPrompt {
     prompt: bolts.PolkitPrompt
     icon: Option<Source> = .None
     deadline: u64
-    in_flight: bool = false
 }
 
 @derive(Copy)
@@ -60,8 +60,9 @@ priv struct ShownPolkit {
 }
 
 /// Follows `org.freedesktop.PolicyKit1` on the system bus and exports `/org/bolts/PolkitAgent`
-/// (`org.freedesktop.PolicyKit1.AuthenticationAgent`).
-pub fn Polkit.new(mut bus: dbus.Connection, session_id: str) -> Polkit fails { dbus.Invalid } {
+/// (`org.freedesktop.PolicyKit1.AuthenticationAgent`). If Polkit takes several users, the one with the ID
+/// `me` is asked.
+pub fn Polkit.new(mut bus: dbus.Connection, session_id: str, me: u32) -> Polkit fails { dbus.Invalid } {
     bus.export(POLKIT_AGENT_PATH, dbus.Interface {
         name: POLKIT_AGENT_IFACE.clone()
         methods: [
@@ -87,7 +88,7 @@ pub fn Polkit.new(mut bus: dbus.Connection, session_id: str) -> Polkit fails { d
         to: DBUS_NAME.clone(), path: DBUS_PATH.clone(), interface: DBUS_NAME.clone()
         member: "GetNameOwner", body: [.Str(POLKIT.clone())]
     })?
-    Polkit { session_id: session_id.clone(), finding_owner }
+    Polkit { session_id: session_id.clone(), me, finding_owner }
 }
 
 /// Unregisters the agent, cancels any pending prompt, and removes match rules.
@@ -110,7 +111,8 @@ pub fn Polkit.close(move p: Polkit, mut bus: dbus.Connection) {
 }
 
 /// Takes in an event of the connection. Returns whether [[Polkit.fill]] gives something else now.
-pub fn Polkit.handle(mut p: Polkit, mut bus: dbus.Connection, event: dbus.Event, now: u64) -> bool {
+/// `name_of` gives the name of a user ID: Polkit sends the ID, but its helper takes the name.
+pub fn Polkit.handle(mut p: Polkit, mut bus: dbus.Connection, event: dbus.Event, now: u64, name_of: |u32| -> Option<str>) -> bool {
     let dirty = false
     match event {
         .Reply { serial, result } if serial == p.finding_owner => {
@@ -129,7 +131,7 @@ pub fn Polkit.handle(mut p: Polkit, mut bus: dbus.Connection, event: dbus.Event,
         }
         .Call { message } if message.path == POLKIT_AGENT_PATH && (message.interface == POLKIT_AGENT_IFACE || message.interface == "") => {
             if p.owner != "" && message.sender == p.owner {
-                dirty = p.serve_agent(mut bus, message, now)
+                dirty = p.serve_agent(mut bus, message, now, name_of)
             } else {
                 bus.reply_error(message, "org.freedesktop.DBus.Error.AccessDenied", "Unexpected caller") ?? ()
             }
@@ -152,7 +154,7 @@ pub fn Polkit.fill(p: Polkit, mut pictures: Pictures, mut state: bolts.State) {
 }
 
 /// Handles [[bolts.Action.RespondPolkit]]. Passwords are never stored in `Polkit` or `State`.
-pub fn Polkit.act(mut p: Polkit, mut bus: dbus.Connection, action: bolts.Action, _now: u64) -> PolkitEffect {
+pub fn Polkit.act(mut p: Polkit, mut bus: dbus.Connection, action: bolts.Action, now: u64) -> PolkitEffect {
     match action {
         .RespondPolkit { cookie, accept: false, .. } => {
             let matches = p.prompt is .Some(pending) && pending.prompt.cookie == cookie
@@ -165,7 +167,7 @@ pub fn Polkit.act(mut p: Polkit, mut bus: dbus.Connection, action: bolts.Action,
         }
         .RespondPolkit { cookie, accept: true, password } => {
             if p.prompt is .Some(pending) {
-                if pending.prompt.cookie != cookie || pending.in_flight { return .None }
+                if pending.prompt.cookie != cookie || pending.prompt.checking { return .None }
             } else {
                 return .None
             }
@@ -173,8 +175,10 @@ pub fn Polkit.act(mut p: Polkit, mut bus: dbus.Connection, action: bolts.Action,
             let .Some(pending) = taken else { return .None }
             let user = pending.prompt.user.clone()
             let out_cookie = pending.prompt.cookie.clone()
-            pending.in_flight = true
             pending.prompt.error = .None
+            pending.prompt.checking = true
+            // Or the time could run out during the check, or right after a wrong password.
+            pending.deadline = now + POLKIT_PROMPT_TIMEOUT
             p.prompt = .Some(move pending)
             let _ = p.update_shown()
             .RunHelper { cookie: out_cookie, user, password: password.clone() }
@@ -186,7 +190,7 @@ pub fn Polkit.act(mut p: Polkit, mut bus: dbus.Connection, action: bolts.Action,
 /// Reports the outcome of `polkit-agent-helper-1` for `cookie`.
 /// Returns whether [[Polkit.fill]] gives something else now.
 pub fn Polkit.finish_helper(mut p: Polkit, mut bus: dbus.Connection, cookie: str, ok: bool) -> bool {
-    let matches = p.prompt is .Some(pending) && pending.prompt.cookie == cookie && pending.in_flight
+    let matches = p.prompt is .Some(pending) && pending.prompt.cookie == cookie && pending.prompt.checking
     if !matches { return false }
     if ok {
         if std.mem.replace(mut p.prompt, .None) is .Some(pending) {
@@ -196,7 +200,7 @@ pub fn Polkit.finish_helper(mut p: Polkit, mut bus: dbus.Connection, cookie: str
     }
     let taken = std.mem.replace(mut p.prompt, .None)
     if taken is .Some(pending) {
-        pending.in_flight = false
+        pending.prompt.checking = false
         pending.prompt.error = .Some("Authentication failed")
         p.prompt = .Some(move pending)
     }
@@ -210,6 +214,11 @@ pub fn Polkit.wake_at(p: Polkit) -> Option<u64> {
         at = .Some(std.num.min(at ?? call.deadline, call.deadline))
     }
     at
+}
+
+/// The action of the request that [[Polkit.wake]] gives up at `now` because nobody answered.
+pub fn Polkit.unanswered(p: Polkit, now: u64) -> Option<str> {
+    if p.prompt is .Some(pending) && pending.deadline <= now { .Some(pending.prompt.action_id.clone()) } else { .None }
 }
 
 /// Expires timed-out prompts (60s) and forgets hung D-Bus calls (5s).
@@ -258,9 +267,9 @@ priv fn Polkit.set_owner(mut p: Polkit, mut bus: dbus.Connection, owner: str, no
     had_prompt
 }
 
-priv fn Polkit.serve_agent(mut p: Polkit, mut bus: dbus.Connection, m: dbus.Message, now: u64) -> bool {
+priv fn Polkit.serve_agent(mut p: Polkit, mut bus: dbus.Connection, m: dbus.Message, now: u64, name_of: |u32| -> Option<str>) -> bool {
     match m.member.clone() {
-        "BeginAuthentication" => p.begin_authentication(mut bus, m, now)
+        "BeginAuthentication" => p.begin_authentication(mut bus, m, now, name_of)
         "CancelAuthentication" => p.cancel_authentication(mut bus, m)
         _ => {
             bus.reply_error(m, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown method") ?? ()
@@ -269,7 +278,7 @@ priv fn Polkit.serve_agent(mut p: Polkit, mut bus: dbus.Connection, m: dbus.Mess
     }
 }
 
-priv fn Polkit.begin_authentication(mut p: Polkit, mut bus: dbus.Connection, m: dbus.Message, now: u64) -> bool {
+priv fn Polkit.begin_authentication(mut p: Polkit, mut bus: dbus.Connection, m: dbus.Message, now: u64, name_of: |u32| -> Option<str>) -> bool {
     let raw_action = if m.arg(0) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
     let raw_message = if m.arg(1) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
     let raw_icon = if m.arg(2) is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
@@ -278,7 +287,7 @@ priv fn Polkit.begin_authentication(mut p: Polkit, mut bus: dbus.Connection, m: 
         bus.reply_error(m, "org.freedesktop.PolicyKit1.Error.Failed", "Invalid cookie") ?? ()
         return false
     }
-    let user = if m.arg(5) is .Some(ids) { extract_unix_user(ids) } else { "" }
+    let user = if m.arg(5) is .Some(ids) { extract_unix_user(ids, p.me, name_of) } else { "" }
     let prompt = bolts.PolkitPrompt {
         cookie: raw_cookie
         action_id: plain_line(raw_action)
@@ -334,26 +343,25 @@ priv fn polkit_subject(session_id: str) -> dbus.Value {
     .Struct { fields: [.Str("unix-session"), dbus.dict([("session-id", .Str(session_id.clone()))])] }
 }
 
-priv fn extract_unix_user(identities: dbus.Value) -> str {
+/// Whom to ask: `me` if Polkit takes that, or else the first user.
+priv fn extract_unix_user(identities: dbus.Value, me: u32, name_of: |u32| -> Option<str>) -> str {
     let items = identities.items() ?? []
     let limit = std.num.min(items.len(), MAX_POLKIT_IDENTITIES)
+    let first = ""
     for i in 0..limit {
         let kind = if items[i].at(0) is .Some(k) { (k.str() ?? "").to_owned() } else { "" }
         if kind != "unix-user" { continue }
         let .Some(details) = items[i].at(1) else { continue }
-        if details.get("name") is .Some(v) && v.str() is .Some(name) {
-            let clean = plain_line(name.to_owned())
-            if !clean.is_empty() { return clean }
+        let name = ""
+        for key in ["name", "username"] {
+            if name == "" && details.get(key) is .Some(v) && v.str() is .Some(given) { name = plain_line(given.to_owned()) }
         }
-        if details.get("username") is .Some(v) && v.str() is .Some(name) {
-            let clean = plain_line(name.to_owned())
-            if !clean.is_empty() { return clean }
-        }
-        if details.get("uid") is .Some(v) && v.u32() is .Some(uid) {
-            return "$uid"
-        }
+        let uid: Option<u32> = if details.get("uid") is .Some(v) { v.u32() } else { .None }
+        if name == "" && uid is .Some(id) { name = name_of(id) ?? "$id" }
+        if uid == .Some(me) { return name }
+        if first == "" { first = name }
     }
-    ""
+    first
 }
 
 priv fn is_safe_cookie(cookie: str) -> bool {

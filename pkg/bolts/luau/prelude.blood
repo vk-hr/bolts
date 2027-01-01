@@ -385,11 +385,17 @@ export type Osd = {
 }
 
 export type PolkitPrompt = {
+	-- Says which request this is. Pass it to respond_polkit, and use it in button IDs.
+	cookie: string,
 	action_id: string,
 	message: string,
 	icon: Picture,
+	-- Who must authenticate.
 	user: string,
+	-- Why the last password didn't work. The request still waits for another one.
 	error: string?,
+	-- A password is being checked.
+	checking: boolean,
 }
 
 export type Clock = {
@@ -524,6 +530,7 @@ export type ActionKind =
 	| "pair_bluetooth"
 	| "remove_bluetooth"
 	| "respond_bluetooth"
+	| "respond_polkit"
 	| "set_brightness"
 	| "step_brightness"
 	| "launch_app"
@@ -581,6 +588,7 @@ export type Action = {
 	active: boolean?,
 	address: string?,
 	accept: boolean?,
+	cookie: string?,
 	profile: PowerProfile?,
 	device: string?,
 	minimized: boolean?,
@@ -1070,6 +1078,10 @@ bolts.action = {
 	end,
 	respond_bluetooth = function(accept: boolean): Action
 		return { kind = "respond_bluetooth", accept = accept }
+	end,
+	-- With accept = true only for a field, which adds the password. false cancels the request.
+	respond_polkit = function(cookie: string, accept: boolean): Action
+		return { kind = "respond_polkit", cookie = cookie, accept = accept }
 	end,
 	set_brightness = function(percent: number): Action
 		return { kind = "set_brightness", percent = percent }
@@ -1638,8 +1650,9 @@ export type SeriesOpts = {
 }
 -- Both callbacks receive the full committed buffer. Enter with on_submit
 -- skips the default button activation. IME preedit does not trigger on_change.
--- For a Wi-Fi password or a pairing code, set action to connect_wifi(ssid) or
--- respond_bluetooth(true) instead. Bolts adds the text, and Luau never gets it.
+-- For a Wi-Fi password, a pairing code or a Polkit password, set action to
+-- connect_wifi(ssid), respond_bluetooth(true) or respond_polkit(cookie, true)
+-- instead. Bolts adds the text, and Luau never gets it.
 export type FieldOpts = { placeholder: string?, password: boolean?, on_change: Callback?, on_submit: Callback?, action: Action? }
 export type IdOpts = { id: string? }
 

@@ -122,6 +122,7 @@ pub struct LuauAction {
     pub active: Option<bool> = .None
     pub address: Option<str> = .None
     pub accept: Option<bool> = .None
+    pub cookie: Option<str> = .None
     pub profile: Option<bolts.PowerProfile> = .None
     pub device: Option<str> = .None
     pub minimized: Option<bool> = .None
@@ -313,6 +314,11 @@ pub fn LuauAction.to_io_cmd(a: LuauAction, path: str) -> bolts.IoCmd fails { Err
         "unwatch_file" => .UnwatchFile { id }
         other => fail Error { kind: .Schema, message: "$path.kind: unknown io command '$other'" }
     }
+}
+
+/// Only a field has a password, so that nothing else can accept a Polkit request.
+fn reject_empty_accept(action: bolts.Action, path: str) fails { Error } {
+    if action is .RespondPolkit { accept: true, .. } { fail Error { kind: .Schema, message: "$path.accept must be false except on a field" } }
 }
 
 // Luau numbers cannot distinguish adjacent integers above this limit.
@@ -522,6 +528,11 @@ pub fn LuauAction.to_bolts(a: LuauAction, path: str) -> bolts.Action fails { Err
         "respond_bluetooth" => {
             let accept = required(a.accept, "$path.accept")?
             .RespondBluetooth { accept }
+        }
+        "respond_polkit" => {
+            let cookie = nonempty(a.cookie, "$path.cookie")?
+            let accept = required(a.accept, "$path.accept")?
+            .RespondPolkit { cookie, accept }
         }
         "set_brightness" => {
             let percent = required(a.percent, "$path.percent")?

@@ -170,9 +170,9 @@ Bolts recognizes a button by its ID and by what it does:
 
 **An ID must say what the button is for**, and not only what it is called. Put the device, network or notification in it. If the ID is `"accept"` for every device, Bolts takes the button for the same one when another device asks. An ID also counts with those of the containers around it, so a button that moves to a container with another ID is another button. Two buttons with the same ID on one surface count as having none.
 
-When a Bluetooth pairing request arrives or replaces another, Bolts drops the highlight from every `send`, whatever its ID, and from every `.RespondBluetooth`. On a surface with a field for the code it drops any highlight and empties the field. That also covers the same device asking again with another code.
+When a Bluetooth pairing request arrives or replaces another, Bolts drops the highlight from every `send`, whatever its ID, and from every `.RespondBluetooth`. On a surface with a field for the code it drops any highlight and empties the field. That also covers the same device asking again with another code. A new Polkit request, which is one with another `cookie`, does the same to `.RespondPolkit` and the password. A wrong password doesn't, because the request stays the same.
 
-As long as nobody chose a button, Enter presses the first one. It no longer does after another button became the first, after the private field that Enter would have submitted went away, or after a pairing request arrived that the first button may answer. Neither does it in a popup that opens while such a request waits. It never presses a `.RespondBluetooth` that nobody chose. Where there is a text field that isn't private, as in a launcher, the first button is the best match for what is typed, and Enter presses it whichever it is.
+As long as nobody chose a button, Enter presses the first one. It no longer does after another button became the first, after the private field that Enter would have submitted went away, or after a pairing or Polkit request arrived that the first button may answer. Neither does it in a popup that opens while such a request waits. It never presses a `.RespondBluetooth` or `.RespondPolkit` that nobody chose, and sends a code or password only from its own field. On a surface with such a field it never presses an unchosen `.Send` either. Where there is a text field that isn't private, as in a launcher, the first button is the best match for what is typed, and Enter presses it whichever it is.
 
 A click only counts if the button is still the same when the mouse button goes up. A button with a `.Send` and no ID counts as the same if it is at the same place, so give those an ID too.
 
@@ -509,7 +509,7 @@ What Bolts can do when a button is clicked, or when `update` calls `cmds.run`:
 | `.CopyClipboard { id }`, `.ClearClipboard` | Copies a clipboard history entry or clears history |
 | `.ToggleOverlay { id }` | Opens or closes a `v.overlay` by id |
 | `.Lock` | Launches `bolts lock` to lock the session |
-| `.RespondPolkit { cookie, accept, password }` | Submits or cancels an active Polkit authorization prompt |
+| `.RespondPolkit { cookie, accept, password }` | Submits a password for the Polkit request with that cookie, or cancels it |
 | `.SetIdleInhibit { active }`, `.ToggleIdleInhibit` | Sets or toggles manual idle inhibition. The combined result holds all five idle stages and is shown in `s.idle_inhibited` |
 | `.SetPowerProfile { profile }` | Switches `power-profiles-daemon` profile (`power-saver`, `balanced`, `performance`) |
 | `.Suspend`, `.Hibernate`, `.Reboot`, `.PowerOff` | Triggers `logind` session power actions |
