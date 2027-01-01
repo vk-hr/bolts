@@ -111,7 +111,7 @@ Blood closures can only be passed directly to a call. They can't be kept in a va
 | `v.background(id, output)` | A full-output layer behind normal windows (wallpaper / desktop widgets) |
 | `v.window(id, title, width, height)` | A floating `xdg_toplevel` desktop window |
 
-Inside panels, popups, overlays, windows and backgrounds, you can also use `p.volume_slider`, `p.stream_slider`, `p.brightness_slider`, `p.text_field`, `p.text_field_with`, `p.password_field`, `p.scroll`, `p.preview`, `v.field_text(id)` / `p.field_text(id)`, and `bolts.filter_apps(s.apps, query)`.
+Inside panels, popups, overlays, windows and backgrounds, you can also use `p.volume_slider`, `p.stream_slider`, `p.brightness_slider`, `p.text_field`, `p.text_field_with`, `p.password_field`, `p.submit(label, field)` for a button that submits the field with that ID, `p.scroll`, `p.preview`, `v.field_text(id)` / `p.field_text(id)`, and `bolts.filter_apps(s.apps, query)`.
 
 ## Richer widgets
 

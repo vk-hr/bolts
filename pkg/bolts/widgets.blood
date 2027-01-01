@@ -116,6 +116,9 @@ pub fn Bar.button<Msg, L: Labelled>(mut b: Bar<Msg>, label: L, move action: Acti
 /// changed.
 pub fn Bar.send<Msg, L: Labelled>(mut b: Bar<Msg>, label: L, move msg: Msg) { b.sheet.press(label.label(), .Send(move msg)) }
 
+/// A button that does what Enter does in the text field `field` of the same surface.
+pub fn Bar.submit<Msg, L: Labelled>(mut b: Bar<Msg>, label: L, field: str) { b.sheet.press(label.label(), .Submit { field: field.clone() }) }
+
 /// A button that opens what `body` describes, and closes it again. Bolts remembers which popup is
 /// open, by `id`, so that it stays open when other widgets come and go. While it has nothing in it,
 /// it doesn't show.
@@ -290,6 +293,9 @@ pub fn Panel.button<Msg, L: Labelled>(mut p: Panel<Msg>, label: L, move action: 
 
 /// Like [[Bar.send]], as wide as the panel.
 pub fn Panel.send<Msg, L: Labelled>(mut p: Panel<Msg>, label: L, move msg: Msg) { p.sheet.press(label.label(), .Send(move msg)) }
+
+/// Like [[Bar.submit]], as wide as the panel.
+pub fn Panel.submit<Msg, L: Labelled>(mut p: Panel<Msg>, label: L, field: str) { p.sheet.press(label.label(), .Submit { field: field.clone() }) }
 
 /// A submenu, which opens beside its entry. `id` is as for [[Bar.popup]].
 pub fn Panel.popup<Msg, L: Labelled>(mut p: Panel<Msg>, id: str, label: L, body: |mut Panel<Msg>| -> ()) {
@@ -524,6 +530,12 @@ pub fn Panel.text_field_with<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, 
 /// `.ConnectWifi` or `.RespondBluetooth` and clearing the buffer).
 pub fn Panel.password_field<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, move on_submit: Action) {
     p.sheet.text_field(id, placeholder, true, .Some(move on_submit))
+}
+
+/// Like [[Panel.text_field_with]], for a text that callbacks must not get. They don't hear of the keys
+/// that type it. It is cleared if `on_submit` changes, and an empty one isn't submitted.
+pub fn Panel.private_field<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, password: bool, move on_submit: Action) {
+    p.sheet.text_field(id, placeholder, password, .Some(move on_submit), .None, .None, true)
 }
 
 /// The current text in the text field with `id`, or `""` if it has none yet.
@@ -868,13 +880,13 @@ priv fn Sheet.slider<Msg>(mut s: Sheet<Msg>, id: str, value: u32, max: u32, step
 
 priv fn Sheet.text_field<Msg>(
     mut s: Sheet<Msg>, id: str, placeholder: str, password: bool, move submit: Option<Action>
-    move changed: Option<Msg> = .None, move submitted: Option<Msg> = .None
+    move changed: Option<Msg> = .None, move submitted: Option<Msg> = .None, private: bool = false
 ) {
     let key = s.named_key("field-$id")
     let focused = s.known.focused_field == .Some(id.clone())
     let field = s.known.fields.lookup(id) ?? bolts.boundary.FieldState {}
     let shown_text = field.display(bolts.boundary.FieldView { password, focused })
-    let place = s.target(.TextField { id: id.clone(), password, submit: move submit, changed: move changed, submitted: move submitted })
+    let place = s.target(.TextField { id: id.clone(), password, submit: move submit, changed: move changed, submitted: move submitted, private })
     s.push(bolts.boundary.Item {
         key: key.clone()
         label: Label { text: shown_text }

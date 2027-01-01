@@ -103,3 +103,13 @@ test "filter_apps ranks exact, prefix, word, substring, keyword, comment, and su
     // No match returns empty.
     assert filter_apps(apps, "zzzzz").is_empty()
 }
+
+test "reveals_text tells typed keys from shortcuts and named keys" {
+    for (sym, text) in [(0x61u32, "a"), (0x20u32, " "), (0xffb1u32, "1"), (0xfe51u32, ""), (0x6fu32, ""), (0x010020acu32, "€")] {
+        assert bolts.boundary.reveals_text(sym, text, false, false)
+        assert !bolts.boundary.reveals_text(sym, text, true, false) && !bolts.boundary.reveals_text(sym, text, false, true)
+    }
+    for (sym, text) in [(bolts.boundary.KEY_ESCAPE, "\x1b"), (bolts.boundary.KEY_RETURN, "\r"), (bolts.boundary.KEY_TAB, "\t"), (bolts.boundary.KEY_BACKSPACE, "\x08"), (bolts.boundary.KEY_LEFT, ""), (bolts.boundary.KEY_ISO_LEFT_TAB, ""), (0xffbeu32, ""), (0x1008ff13u32, "")] {
+        assert !bolts.boundary.reveals_text(sym, text, false, false)
+    }
+}

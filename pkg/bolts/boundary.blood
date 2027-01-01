@@ -370,8 +370,10 @@ pub enum Target<Msg> {
     Popup { id: str, click: Option<bolts.Action>, opened: Option<bolts.Action> }
     /// A horizontal slider from 0 to `max` in steps of `step`.
     Slider { value: u32, max: u32, step: u32, action: SliderAction }
-    /// An editable text field identified by `id`.
-    TextField { id: str, password: bool, submit: Option<bolts.Action>, changed: Option<Msg> = .None, submitted: Option<Msg> = .None }
+    /// An editable text field identified by `id`. `private` is for [[bolts.Panel.private_field]].
+    TextField { id: str, password: bool, submit: Option<bolts.Action>, changed: Option<Msg> = .None, submitted: Option<Msg> = .None, private: bool = false }
+    /// Does what Enter does in the text field `field` of the same surface.
+    Submit { field: str }
 }
 
 @derive(Eq, Show, Copy)

@@ -33,6 +33,7 @@ pub fn shell(s: bolts.State, mut v: bolts.Shell) {
     }
     v.overlay("wifi", out, 360) { mut p =>
         p.password_field("wifi-pw", "Password...", .ConnectWifi { ssid: "HomeNet" })
+        p.submit("Join", "wifi-pw")
     }
     v.overlay("hotspot", out, 360) { mut p =>
         p.password_field("hotspot-pw", "Password...", .StartHotspot { ssid: "Mine", band: .Some(.Ghz5) })
@@ -215,6 +216,9 @@ fn m3_widgets(fonts: bolts.gfx.Fonts) needs { Native, std.sys.Fs, std.sys.Proces
     assert pw_words.contains("•••|") && !pw_words.any({ w => w.contains("sec") })
     let wifi_sub = l.input(wifi, .Key { sym: bolts.boundary.KEY_RETURN, text: "" })?
     assert wifi_sub.actions == [.ConnectWifi { ssid: "HomeNet", password: .Some("sec") }]
+    let _ = l.input(wifi, .Key { sym: 0x0073, text: "s" })?
+    assert l.click(wifi, "Join")?.actions == [.ConnectWifi { ssid: "HomeNet", password: .Some("s") }]
+    assert !l.draw(wifi)?.words().any({ w => w.contains("•") })
 
     let hotspot = "eDP-1:overlay:hotspot"
     let _ = l.input("", .ToggleOverlay { id: "hotspot" })?

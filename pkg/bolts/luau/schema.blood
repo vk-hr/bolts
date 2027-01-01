@@ -162,6 +162,7 @@ pub struct LuauNode {
     pub password: bool = false
     pub on_change: Option<u32> = .None
     pub on_submit: Option<u32> = .None
+    pub submit: Option<str> = .None
     pub slider_kind: Option<str> = .None
     pub node_id: Option<u32> = .None
     pub ink: Option<str> = .None
