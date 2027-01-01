@@ -319,11 +319,14 @@ priv fn has_any_event(ev: LuauEvents, skip_click: bool) -> bool {
         || (ev.tooltip is .Some(t) && !t.is_empty())
 }
 
+/// `nid` for what lays out `n`, which has to know if it only comes from a place.
+priv fn named(n: LuauNode, nid: str) -> str { if n.id is .Some(_) { nid.clone() } else { bolts.boundary.by_place(nid) } }
+
 priv fn node_label(n: LuauNode, text: str) -> bolts.Label {
     let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Normal }
     let style = if n.style is .Some(st) { convert_style_unchecked(st) } else { bolts.Style {} }
     let tooltip = if n.events is .Some(ev) { ev.tooltip.clone() ?? "" } else { "" }
-    bolts.Label { text: text.clone(), tone, style, tooltip }
+    bolts.Label { text: text.clone(), id: n.id.clone() ?? "", tone, style, tooltip }
 }
 
 priv fn drawing_options(n: LuauNode) -> (bolts.Tone, bolts.Style) {
@@ -335,7 +338,7 @@ priv fn drawing_options(n: LuauNode) -> (bolts.Tone, bolts.Style) {
 priv fn lower_bar_node(mut b: bolts.Bar<u32>, n: LuauNode, state: bolts.State, out: bolts.Output, fallback_id: str) {
     let nid = n.id ?? fallback_id
     if n.kind == "stack" {
-        b.stacked(nid, convert_style_unchecked(n.style ?? LuauStyle {}), build_on(n.events ?? LuauEvents {}, false)) { mut layers =>
+        b.stacked(named(n, nid), convert_style_unchecked(n.style ?? LuauStyle {}), build_on(n.events ?? LuauEvents {}, false)) { mut layers =>
             lower_layers(mut layers, n, state, out, nid)
         }
         return
@@ -350,7 +353,7 @@ priv fn lower_bar_node(mut b: bolts.Bar<u32>, n: LuauNode, state: bolts.State, o
             .None
         }
         let inner = LuauNode { events: inner_events, ..n.clone() }
-        b.on(nid, move on) { mut inner_b =>
+        b.on(named(n, nid), move on) { mut inner_b =>
             lower_bar_node_plain(mut inner_b, inner, state, out, inner_id(n, nid))
         }
         return
@@ -364,7 +367,7 @@ priv fn lower_bar_node_plain(mut b: bolts.Bar<u32>, n: LuauNode, state: bolts.St
         "row" | "box" => {
             if n.style is .Some(st) {
                 let style = convert_style_unchecked(st)
-                b.styled(nid, style) { mut inner =>
+                b.styled(named(n, nid), style) { mut inner =>
                     for i in 0..n.children.len() {
                         lower_bar_node(mut inner, n.children[i], state, out, "$nid.$i")
                     }
@@ -415,10 +418,10 @@ priv fn lower_bar_node_plain(mut b: bolts.Bar<u32>, n: LuauNode, state: bolts.St
         "path" => b.fill_path(node_path(n), parse_color_unchecked(n.ink ?? "#ffffff"))
         "picture" => {
             let pic = n.picture ?? bolts.Picture {}
-            if n.style is .Some(st) { b.styled(nid, convert_style_unchecked(st)) { mut i => i.picture(pic, n.size ?? 24) } }
+            if n.style is .Some(st) { b.styled(named(n, nid), convert_style_unchecked(st)) { mut i => i.picture(pic, n.size ?? 24) } }
             else { b.picture(pic, n.size ?? 24) }
         }
-        "picture_file" => b.styled(nid, file_slot(n)) { mut i =>
+        "picture_file" => b.styled(named(n, nid), file_slot(n)) { mut i =>
             if file_path(n) is .Some(path) { i.picture_file(path, n.size ?? 24) }
         }
         "separator" | "progress" | "slider" | "field" | "card" | "notification" => {
@@ -476,7 +479,7 @@ priv fn lower_layers(mut layers: bolts.Panel<u32>, n: LuauNode, state: bolts.Sta
 priv fn lower_panel_node(mut p: bolts.Panel<u32>, n: LuauNode, state: bolts.State, out: bolts.Output, fallback_id: str) {
     let nid = n.id ?? fallback_id
     if n.kind == "stack" {
-        p.stacked(nid, convert_style_unchecked(n.style ?? LuauStyle {}), build_on(n.events ?? LuauEvents {}, false)) { mut layers =>
+        p.stacked(named(n, nid), convert_style_unchecked(n.style ?? LuauStyle {}), build_on(n.events ?? LuauEvents {}, false)) { mut layers =>
             lower_layers(mut layers, n, state, out, nid)
         }
         return
@@ -491,7 +494,7 @@ priv fn lower_panel_node(mut p: bolts.Panel<u32>, n: LuauNode, state: bolts.Stat
             .None
         }
         let inner = LuauNode { events: inner_events, ..n.clone() }
-        p.on(nid, move on) { mut inner_p =>
+        p.on(named(n, nid), move on) { mut inner_p =>
             lower_panel_node_plain(mut inner_p, inner, state, out, inner_id(n, nid))
         }
         return
@@ -504,7 +507,7 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
         "col" | "box" => {
             if n.style is .Some(st) {
                 let style = convert_style_unchecked(st)
-                p.styled(nid, style) { mut inner =>
+                p.styled(named(n, nid), style) { mut inner =>
                     for i in 0..n.children.len() {
                         lower_panel_node(mut inner, n.children[i], state, out, "$nid.$i")
                     }
@@ -519,7 +522,7 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
             p.row { mut r =>
                 if n.style is .Some(st) {
                     let style = convert_style_unchecked(st)
-                    r.styled(nid, style) { mut inner =>
+                    r.styled(named(n, nid), style) { mut inner =>
                         for i in 0..n.children.len() {
                             lower_bar_node(mut inner, n.children[i], state, out, "$nid.$i")
                         }
@@ -540,7 +543,7 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
             }
         }
         "scroll" => {
-            p.scroll(nid, n.max_height ?? 320.0) { mut sc =>
+            p.scroll(named(n, nid), n.max_height ?? 320.0) { mut sc =>
                 for i in 0..n.children.len() {
                     lower_panel_node(mut sc, n.children[i], state, out, "$nid.$i")
                 }
@@ -566,16 +569,16 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
         }
         "picture" => {
             let pic = n.picture ?? bolts.Picture {}
-            if n.style is .Some(st) { p.styled(nid, convert_style_unchecked(st)) { mut i => i.picture(pic, n.size ?? 24) } }
+            if n.style is .Some(st) { p.styled(named(n, nid), convert_style_unchecked(st)) { mut i => i.picture(pic, n.size ?? 24) } }
             else { p.picture(pic, n.size ?? 24) }
         }
-        "picture_file" => p.styled(nid, file_slot(n)) { mut i =>
+        "picture_file" => p.styled(named(n, nid), file_slot(n)) { mut i =>
             if file_path(n) is .Some(path) { i.picture_file(path, n.size ?? 24) }
         }
         "notification" => if n.notification is .Some(note) { p.notification(note) }
         "card" => {
             let tone = if n.tone is .Some(t) { parse_tone_unchecked(t) } else { bolts.Tone.Normal }
-            p.card_styled(nid, tone, convert_style_unchecked(n.style ?? LuauStyle {})) { mut c =>
+            p.card_styled(named(n, nid), tone, convert_style_unchecked(n.style ?? LuauStyle {})) { mut c =>
                 for i in 0..n.children.len() { lower_panel_node(mut c, n.children[i], state, out, "$nid.$i") }
             }
         }

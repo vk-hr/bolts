@@ -851,7 +851,7 @@ priv fn empty(f: bolts.library.Frame) -> bool { !frame_text_strings(f).any({ t =
 
 priv struct SecretRun { runner: ConfigRunner, replies: Vec<str> = [], now: u64 = 0 }
 
-priv fn SecretRun.send(mut r: SecretRun, surface: str, input: bolts.boundary.Input) -> bolts.boundary.Reply needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
+fn SecretRun.send(mut r: SecretRun, surface: str, input: bolts.boundary.Input) -> bolts.boundary.Reply needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
     r.now += 1
     let reply = r.runner.input_at(surface, input, r.now)?
     // The one action that is meant to have it isn't a leak.
@@ -859,7 +859,7 @@ priv fn SecretRun.send(mut r: SecretRun, surface: str, input: bolts.boundary.Inp
     reply
 }
 
-priv fn SecretRun.type_text(mut r: SecretRun, surface: str, text: str) needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
+fn SecretRun.type_text(mut r: SecretRun, surface: str, text: str) needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
     for i in 0..text.len() {
         assert r.send(surface, .Key { sym: text.byte(i).to_u32(), text: text[i..i + 1].clone() })?.actions.is_empty()
     }

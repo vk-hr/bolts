@@ -158,6 +158,24 @@ b.on("player", bolts.On { middle: .Run(.PlayPause { player: t.id.clone() }), too
 
 Rather than hang, a config shows at most 10 000 widgets, 24 deep. If there are more, the rest is left out and the screen says so. A function that calls itself inside of `{ mut p => ... }` can't be built yet, because of a mistake in the compiler.
 
+## Buttons and the keyboard
+
+In a popup, panel or overlay, Tab and the arrow keys choose a button and Enter presses it. The choice belongs to that button. If the button moves, the highlight moves with it. If it goes away or becomes another one, the highlight goes away too, and Enter does nothing until the user chooses again. The next Tab or arrow key goes on from the same place. A click into a text field also ends the choice.
+
+Bolts recognizes a button by its ID and by what it does:
+
+- `p.button(label, action)` needs no ID, because the action tells what it does.
+- `p.send(label, msg)` needs one if anything on the surface can change. Bolts can't look into your message, so without an ID it only keeps the highlight while every text and picture on the surface stays as it is.
+- The ID is in the label: `p.send(bolts.Label { text: "Accept", id: "accept-${prompt.address}" }, .Accept)`. `p.on`, `p.card` and `p.popup` have one already.
+
+**An ID must say what the button is for**, and not only what it is called. Put the device, network or notification in it. If the ID is `"accept"` for every device, Bolts takes the button for the same one when another device asks. An ID also counts with those of the containers around it, so a button that moves to a container with another ID is another button. Two buttons with the same ID on one surface count as having none.
+
+When a Bluetooth pairing request arrives or replaces another, Bolts drops the highlight from every `send`, whatever its ID, and from every `.RespondBluetooth`. On a surface with a field for the code it drops any highlight and empties the field. That also covers the same device asking again with another code.
+
+As long as nobody chose a button, Enter presses the first one. It no longer does after another button became the first, after the private field that Enter would have submitted went away, or after a pairing request arrived that the first button may answer. Neither does it in a popup that opens while such a request waits. It never presses a `.RespondBluetooth` that nobody chose. Where there is a text field that isn't private, as in a launcher, the first button is the best match for what is typed, and Enter presses it whichever it is.
+
+A click only counts if the button is still the same when the mouse button goes up. A button with a `.Send` and no ID counts as the same if it is at the same place, so give those an ID too.
+
 ## What a surface asks of the compositor
 
 Call these on a bar, panel, popup or overlay. Each also works in `p.options(bolts.SurfaceOptions { ... })`, which sets all of them at once.
@@ -393,7 +411,7 @@ b.popup("news", "✉ ${s.notifications.len()}") { mut p =>
 | `p.notification(n)` | One notification: a card with its picture, text and buttons |
 | `p.card(id, tone, click)` | A frame with an edge in the color of `tone`, and what you put in it |
 | `s.toasts()` | The notifications whose time isn't up |
-| `bolts.Label { text, tone, picture, size, enabled, checked }` | More than plain text on a button |
+| `bolts.Label { text, id, tone, picture, size, enabled, checked }` | More than plain text on a button |
 | `bolts.short(text, most)` | The start of a text that may be long |
 
 A tray menu needs `b.menu` with `.OpenMenu`: programs only send a menu when it opens. When it closes, Bolts tells the program.

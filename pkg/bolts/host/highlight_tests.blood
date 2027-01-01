@@ -1,0 +1,388 @@
+/// Tests for what Enter and a click do after the config drew its buttons anew.
+namespace bolts.host
+
+/// Shows what `mode` lists: `send` and `run` are buttons with an `on_click` and with an `action`, as
+/// `kind:ID:what it does`. `in` puts the next one in a box with this ID, and `deep` in one without.
+priv const LISTED: str = """
+local rows, into = {}, nil
+for entry in string.gmatch(mode, "[^,]+") do
+	local kind, id, deed = string.match(entry, "^(%a+):([^:]*):(.*)$")
+	local tip = if kind == "tip" then "More" else nil
+	if tip then kind = "run" end
+	local own = if id ~= "" then id else nil
+	local node
+	if kind == "send" then
+		node = b.button("Go", { id = own, on_click = function() return b.action.emit("did", deed) end })
+	elseif kind == "run" then
+		node = b.button("Go", { id = own, tooltip = tip, action = b.action.emit("did", deed) })
+	elseif kind == "box" then
+		node = b.col({ id = own, on_click = function() return b.action.emit("did", deed) end }, { b.text("Go") })
+	elseif kind == "text" then
+		node = b.text(deed)
+	elseif kind == "ring" then
+		node = b.ring(tonumber(deed), {})
+	elseif kind == "field" then
+		node = b.field("query", { on_change = function() return nil end })
+	elseif kind == "secret" then
+		node = b.field("secret", { action = b.action.connect_wifi(deed) })
+	end
+	if node == nil then
+		into = b.col({ id = own, pad = 1 }, {})
+		table.insert(rows, into)
+	else
+		table.insert(if into then into.children else rows, node)
+		into = nil
+	end
+end
+return { b.surface({ id = "list", place = "overlay", body = b.col({}, rows) }) }
+"""
+
+priv const LIST: str = "eDP-1:overlay:list"
+
+priv fn SecretRun.key(mut r: SecretRun, surface: str, sym: u32) -> Vec<bolts.Action> needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
+    r.send(surface, .Key { sym, text: if sym == bolts.boundary.KEY_RETURN { "\r" } else { "" } })?.actions
+}
+
+/// Draws the list with this content.
+priv fn SecretRun.show(mut r: SecretRun, mode: str) needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
+    let _ = r.send("", .Io { event: .Ipc { target: "", payload: mode.clone() } })?
+}
+
+/// Opens the list anew with this content, so that nothing is left from before.
+priv fn SecretRun.start(mut r: SecretRun, mode: str) needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
+    r.show(mode)?
+    if r.now > 1 { let _ = r.send("", .ToggleOverlay { id: "list" })? }
+    let _ = r.send("", .ToggleOverlay { id: "list" })?
+}
+
+/// Moves the pointer onto the widget with this text.
+priv fn SecretRun.point(mut r: SecretRun, surface: str, word: str) needs { bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } fails { bolts.library.Error } {
+    let f = r.runner.draw(surface)?
+    let .Some(i) = frame_text_strings(f).find_index({ t => t == word }) else { assert false; return }
+    let at = f.buffers.runs[i].rect.to_array()
+    let _ = r.send(surface, .Enter { x: at[0] + at[2] / 2.0, y: at[1] + at[3] / 2.0 })?
+}
+
+/// Says which cases went wrong, if any did.
+priv fn none(wrong: Vec<str>) needs { std.sys.Stdio } {
+    for w in wrong { std.sys.Stdio.eprintln(w) }
+    assert wrong.is_empty()
+}
+
+priv fn did(what: str) -> Vec<bolts.Action> { if what == "" { [] } else { [.Emit { target: "did", payload: what.clone() }] } }
+
+test "Enter presses the button that the keys chose, or none if that is gone or became another" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-highlight-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let r = SecretRun { runner: .Luau(open_luau(dir.path(), LISTED, fonts)?) }
+        defer r.runner.close()
+        let wrong: Vec<str> = []
+        // What shows first, how often Tab is pressed, what shows then, and what Enter does.
+        for (before, tabs, after, expected) in [
+            // It moves, in the same box or with one that has no ID.
+            ("send:a:A,send:b:B", 2u32, "send:b:B,send:a:A", "B")
+            ("send:a:A,send:b:B", 1, "text::New,send:c:C,send:a:A", "A")
+            ("deep::,send:a:A", 1, "text::New,send:c:C,deep::,send:a:A", "A")
+            ("in:x:,send:a:A", 1, "send:c:C,in:x:,send:a:A", "A")
+            ("box:a:A,box:b:B", 1, "box:b:B,box:a:A", "A")
+            // It is gone.
+            ("send:a:A,send:b:B", 1, "send:b:B", "")
+            ("send:a:A,send:b:B", 2, "send:a:A", "")
+            ("box:a:A", 1, "box:b:B", "")
+            // Its ID means another one: another action, another box, or a second one with the same ID.
+            ("run:a:A", 1, "run:a:B", "")
+            ("run:a:A", 1, "send:a:A", "")
+            ("in:x:,send:a:A", 1, "in:y:,send:a:B", "")
+            ("send:a:A,text::1,send:a:B", 2, "send:a:B,text::2", "")
+            ("send:a:A,text::1", 1, "send:a:B,send:a:A,text::2", "")
+            ("in:a:,send:b/c:A", 1, "in:a/b:,send:c:B", "")
+            // A tooltip doesn't make it another one.
+            ("run:a:A", 1, "tip:a:A", "A")
+            ("tip:a:A", 1, "run:a:A", "A")
+            // Without an ID, what it does says which one it is.
+            ("run::A,run::B", 2, "run::B,run::A", "B")
+            ("run::A,run::B", 2, "run::A,run::C", "")
+            // For a callback nothing says it, so nothing may have changed. Drawings don't count.
+            ("send::A,text::1", 1, "send::A,text::1", "A")
+            ("send::A,ring::0.1", 1, "send::A,ring::0.9", "A")
+            ("send::A,text::For A", 1, "send::B,text::For B", "")
+            ("send::A,send::B", 2, "send::C,send::A,send::B", "")
+            ("box::A,text::1", 1, "box::B,text::2", "")
+            ("send::A,text::1", 1, "send:root.0:B,text::1", "")
+            ("box:root.0:A,text::1", 1, "box::B,text::1", "")
+            // A popup that is drawn again and again with the same buttons.
+            ("run::A,send:b:B,text::12:01", 2, "run::A,send:b:B,text::12:02", "B")
+            ("run::A,send:b:B,text::12:01", 1, "run::A,send:b:B,text::12:02", "A")
+        ] {
+            r.start(before)?
+            for _ in 0..tabs { assert r.key(LIST, bolts.boundary.KEY_TAB)?.is_empty() }
+            for _ in 0..3 { r.show(after)? }
+            let got = r.key(LIST, bolts.boundary.KEY_RETURN)?
+            if got != did(expected) { wrong.push("$before -> $after: ${std.text.show(got)}") }
+        }
+
+        none(wrong)
+
+        // It stays lost when the button comes back, until the next Tab, which goes on from that place.
+        r.start("send:a:A,send:b:B,send:c:C")?
+        for _ in 0..2 { let _ = r.key(LIST, bolts.boundary.KEY_TAB)? }
+        r.show("send:a:A,send:c:C")?
+        r.show("send:a:A,send:b:B,send:c:C")?
+        assert r.key(LIST, bolts.boundary.KEY_RETURN)?.is_empty()
+        r.show("send:a:A,send:c:C")?
+        let _ = r.key(LIST, bolts.boundary.KEY_DOWN)?
+        assert r.key(LIST, bolts.boundary.KEY_RETURN)? == did("C")
+        let _ = r.key(LIST, bolts.boundary.KEY_UP)?
+        assert r.key(LIST, bolts.boundary.KEY_RETURN)? == did("A")
+    }
+    }
+}
+
+test "without a choice Enter presses the first button, unless another one became the first" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-first-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let r = SecretRun { runner: .Luau(open_luau(dir.path(), LISTED, fonts)?) }
+        defer r.runner.close()
+        let wrong: Vec<str> = []
+        for (before, after, expected) in [
+            ("send:a:A,text::1", "send:a:A,send:b:B,text::2", "A")
+            ("send::A,text::1", "send::A,text::2", "A")
+            ("text::Loading", "send:a:A", "A")
+            ("send:a:A", "send:b:B", "")
+            ("run::A", "run::B", "")
+            ("run:a:A", "send:b:B,run:a:A", "")
+            // Enter was for the password.
+            ("secret::Cafe,send:a:A", "send:a:A", "")
+            // In a launcher the first one is the best match, whatever it is.
+            ("field::,send:a:A", "field::,send:b:B,send:a:A", "B")
+            ("field::,secret::Cafe,send:a:A", "field::,send:a:A", "")
+        ] {
+            r.start(before)?
+            r.show(after)?
+            let got = r.key(LIST, bolts.boundary.KEY_RETURN)?
+            if got != did(expected) { wrong.push("$before -> $after: ${std.text.show(got)}") }
+        }
+
+        none(wrong)
+
+        // Typing in a launcher goes back to the best match, also after the chosen result is gone.
+        r.start("field::,send:a:A,send:b:B")?
+        let _ = r.key(LIST, bolts.boundary.KEY_DOWN)?
+        r.show("field::,send:b:B,send:c:C")?
+        assert r.key(LIST, bolts.boundary.KEY_RETURN)?.is_empty()
+        // An input method that commits nothing chooses nothing.
+        let _ = r.send(LIST, .TextCommit { text: "" })?
+        assert r.key(LIST, bolts.boundary.KEY_RETURN)?.is_empty()
+        r.type_text(LIST, "b")?
+        r.show("field::,send:c:C,send:b:B")?
+        assert r.key(LIST, bolts.boundary.KEY_RETURN)? == did("C")
+    }
+    }
+}
+
+test "a click counts only if the button is the same as when the mouse button went down" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-held-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let r = SecretRun { runner: .Luau(open_luau(dir.path(), LISTED, fonts)?) }
+        defer r.runner.close()
+        let wrong: Vec<str> = []
+        for (before, after, expected) in [
+            ("send:a:A,text::1", "send:a:A,text::2", "A")
+            ("run::A,text::1", "run::A,text::2", "A")
+            ("send::A,text::1", "send::A,text::2", "A")
+            ("box::A,text::1", "box::A,text::2", "A")
+            ("send:a:A", "send:b:B", "")
+            ("run::A", "run::B", "")
+            ("run:a:A", "run:a:B", "")
+            ("run::A,run::B", "run::B,run::A", "")
+        ] {
+            r.start(before)?
+            r.point(LIST, "Go")?
+            let _ = r.send(LIST, .Press { button: .Left })?
+            r.show(after)?
+            let got = r.send(LIST, .Release { button: .Left })?.actions
+            if got != did(expected) { wrong.push("$before -> $after: ${std.text.show(got)}") }
+            // The next click is a new one.
+            assert r.send(LIST, .Press { button: .Left })?.actions.is_empty()
+            assert r.send(LIST, .Release { button: .Left })?.actions.len() == 1
+        }
+        none(wrong)
+    }
+    }
+}
+
+/// A prompt as configs draw it: with the address in the IDs, with IDs that forget it, without IDs, and
+/// below a field to filter the list. With `always` the answers are there without a request too, below a
+/// field and a button that have nothing to do with it.
+priv const PAIRING: str = """
+local p = _state.bluetooth.prompt
+local function id(name: string): string?
+	if mode == "named" then return name .. "-" .. p.address elseif mode == "same" then return name end
+	return nil
+end
+local function answer(name: string, accept: boolean): b.Node
+	if mode == "action" or mode == "always" then return b.button(name, { action = b.action.respond_bluetooth(accept) }) end
+	return b.button(name, { id = id(name), on_click = function() return b.action.respond_bluetooth(accept) end })
+end
+if mode == "gone" then return {} end
+if mode == "loading" then return { b.surface({ id = "pair", place = "overlay", body = b.col({}, { b.text("Loading") }) }) } end
+if mode == "accept" then
+	local function button(name: string): b.Node return b.button(name, { action = b.action.respond_bluetooth(name == "Accept") }) end
+	return { b.surface({ id = "pair", place = "overlay", body = b.col({}, { b.field("query", { on_change = function() return nil end }), button("Accept"), button("Reject") }) }),
+		b.surface({ id = "other", place = "panel", width = 100, body = b.button("Other", { action = b.action.emit("did", "other") }) }) }
+end
+local rows = { b.text("Devices") }
+if p and p.kind == "Pin" then
+	rows = { b.text(p.name), b.field("code", { action = b.action.respond_bluetooth(true) }), b.button("Pair", { id = id("Pair"), submit = "code" }), answer("Cancel", false) }
+elseif p then
+	rows = { b.text(p.name), answer("Reject", false), answer("Accept", true) }
+elseif mode == "always" then
+	rows = { b.text("Nobody asks"), answer("Reject", false), answer("Accept", true) }
+end
+if mode == "always" then
+	table.insert(rows, 1, b.button("Settings", { action = b.action.emit("did", "Settings") }))
+	table.insert(rows, 1, b.field("search", { on_change = function() return nil end }))
+end
+if mode == "filter" then table.insert(rows, 1, b.field("query", { on_change = function() return nil end })) end
+return { b.surface({ id = "pair", place = "overlay", body = b.col({}, rows) }) }
+"""
+
+test "a pairing request that replaces another isn't answered by the Enter for that one" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-pairing-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let r = SecretRun { runner: .Luau(open_luau(dir.path(), PAIRING, fonts)?) }
+        defer r.runner.close()
+        let pair = "eDP-1:overlay:pair"
+        let accept = bolts.Action.RespondBluetooth { accept: true, text: "" }
+        for mode in ["named", "same", "action", "filter", ""] {
+            for first in [bolts.BtPromptKind.Pin, .Confirm] {
+                for tabs in [0u32, 1, 2] {
+                    // The same device may ask anew with another code.
+                    for address in ["AA:02", "AA:01"] {
+                        let state = luau_test_state()
+                        let _ = r.runner.set_state(state)?
+                        r.show(mode)?
+                        if r.now > 1 { let _ = r.send("", .ToggleOverlay { id: "pair" })? }
+                        let _ = r.send("", .ToggleOverlay { id: "pair" })?
+                        state.bluetooth.prompt = .Some(bolts.BtPrompt { address: "AA:01", name: "Keys", kind: first, code: .Some("111111") })
+                        let _ = r.runner.set_state(state)?
+                        if first is .Pin { r.type_text(pair, "83")? }
+                        for _ in 0..tabs { let _ = r.key(pair, bolts.boundary.KEY_TAB)? }
+                        state.bluetooth.prompt = .Some(bolts.BtPrompt { address: address.clone(), name: "Keys", kind: .Confirm, code: .Some("222222") })
+                        let _ = r.runner.set_state(state)?
+                        // Held down, Enter comes again and again.
+                        for _ in 0..3 { assert r.key(pair, bolts.boundary.KEY_RETURN)?.is_empty() }
+
+                        // Then the user looks, and accepts.
+                        let _ = r.key(pair, bolts.boundary.KEY_TAB)?
+                        let answers: Vec<bolts.Action> = []
+                        for _ in 0..2 {
+                            for a in r.key(pair, bolts.boundary.KEY_RETURN)? { answers.push(a.clone()) }
+                            let _ = r.key(pair, bolts.boundary.KEY_TAB)?
+                        }
+                        assert answers.len() == 2 && answers.contains(accept)
+                    }
+                }
+            }
+        }
+
+        // The popup opens, or comes back, while a request waits. Nobody chose anything there yet.
+        for back in [false, true] {
+            let state = luau_test_state()
+            r.show("gone")?
+            state.bluetooth.prompt = .Some(bolts.BtPrompt { address: "AA:01", name: "Keys", kind: .Confirm, code: .Some("111111") })
+            let _ = r.runner.set_state(state)?
+            r.show("named")?
+            if back {
+                let _ = r.key(pair, bolts.boundary.KEY_TAB)?
+                state.bluetooth.prompt = .Some(bolts.BtPrompt { address: "AA:02", name: "Pods", kind: .Confirm, code: .Some("222222") })
+                let _ = r.runner.set_state(state)?
+                r.show("gone")?
+                r.show("named")?
+            }
+            assert r.key(pair, bolts.boundary.KEY_RETURN)?.is_empty()
+            for _ in 0..2 { let _ = r.key(pair, bolts.boundary.KEY_TAB)? }
+            assert r.key(pair, bolts.boundary.KEY_RETURN)? == [accept.clone()]
+        }
+
+        // The buttons come after the request, and may be callbacks.
+        for mode in ["action", "named"] {
+            let state = luau_test_state()
+            let _ = r.runner.set_state(state)?
+            r.show("loading")?
+            for _ in 0..2 { let _ = r.send("", .ToggleOverlay { id: "pair" })? }
+            state.bluetooth.prompt = .Some(bolts.BtPrompt { address: "AA:01", name: "Keys", kind: .Confirm, code: .Some("111111") })
+            let _ = r.runner.set_state(state)?
+            r.show(mode)?
+            assert r.key(pair, bolts.boundary.KEY_RETURN)?.is_empty()
+        }
+
+        // Neither a click into another field nor typing there chooses "Accept".
+        r.show("accept")?
+        r.point(pair, "|")?
+        let _ = r.send(pair, .Press { button: .Left })?
+        let _ = r.send(pair, .Release { button: .Left })?
+        assert r.key(pair, bolts.boundary.KEY_RETURN)?.is_empty()
+        r.type_text(pair, "k")?
+        assert r.key(pair, bolts.boundary.KEY_RETURN)?.is_empty()
+        let _ = r.key(pair, bolts.boundary.KEY_UP)?
+        let _ = r.key(pair, bolts.boundary.KEY_DOWN)?
+        assert r.key(pair, bolts.boundary.KEY_RETURN)? == [accept.clone()]
+
+        // A choice on another surface isn't one here.
+        r.type_text(pair, "k")?
+        let other = "eDP-1:panel:other"
+        let _ = r.key(other, bolts.boundary.KEY_TAB)?
+        assert r.key(other, bolts.boundary.KEY_RETURN)? == did("other")
+        assert r.key(pair, bolts.boundary.KEY_RETURN)?.is_empty()
+
+        // The next request comes after the first one went away, or there was none before. What was chosen or
+        // pressed for the first is not for the next.
+        for how in ["tab", "tab, then field", "mouse"] {
+            for gap in [false, true] {
+                let state = luau_test_state()
+                let _ = r.runner.set_state(state)?
+                r.show("always")?
+                let _ = r.send("", .ToggleOverlay { id: "pair" })?
+                let _ = r.send("", .ToggleOverlay { id: "pair" })?
+                if !gap {
+                    state.bluetooth.prompt = .Some(bolts.BtPrompt { address: "AA:01", name: "Keys", kind: .Confirm, code: .Some("111111") })
+                    let _ = r.runner.set_state(state)?
+                }
+                if how == "mouse" {
+                    r.point(pair, "Accept")?
+                    let _ = r.send(pair, .Press { button: .Left })?
+                } else {
+                    for _ in 0..3 { let _ = r.key(pair, bolts.boundary.KEY_TAB)? }
+                }
+                if how == "tab, then field" {
+                    r.point(pair, "|")?
+                    let _ = r.send(pair, .Press { button: .Left })?
+                    let _ = r.send(pair, .Release { button: .Left })?
+                }
+                state.bluetooth.prompt = .Some(bolts.BtPrompt { address: "AA:09", name: "Keys", kind: .Confirm, code: .Some("222222") })
+                let _ = r.runner.set_state(state)?
+                let got = if how == "mouse" { r.send(pair, .Release { button: .Left })?.actions } else { r.key(pair, bolts.boundary.KEY_RETURN)? }
+                // After the click into the field no button was chosen, so Enter is for the first one.
+                assert got == (if how == "tab, then field" { did("Settings") } else { [] })
+            }
+        }
+    }
+    }
+}

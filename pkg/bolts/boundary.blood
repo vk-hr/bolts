@@ -420,10 +420,19 @@ pub struct Reacts {
     pub tooltip: str = ""
 }
 
+/// Before an ID that only comes from a place. See [[by_place]].
+const PLACE: str = "\x01"
+
+/// An ID for a widget that the config gave none. It keeps its state, but it may be another one after the
+/// next redraw.
+pub fn by_place(id: str) -> str { "$PLACE$id" }
+
 /// One widget. `target` is its place in [[Drawn]]'s targets. Rows, columns and cards have `items`.
 @derive(Eq, Show)
 pub struct Item {
     pub key: str
+    /// Its ID from the config, if nothing beside it has the same. Empty if only its place tells it apart.
+    pub name: str = ""
     pub label: bolts.Label
     pub kind: Kind
     pub target: Option<u32>

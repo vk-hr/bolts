@@ -58,8 +58,8 @@ pub fn prepare(config: Vec<File>) -> Vec<File> fails { Error } {
 }
 
 /// The files of the `bolts` package, without its tests.
-priv const SOURCES: [str; 16] = [
-    "package", "state", "io_types", "style", "clock", "shell", "widgets", "boundary", "fields", "canvas", "shapes", "lettering", "pointer", "popups", "tooltips", "config"
+priv const SOURCES: [str; 17] = [
+    "package", "state", "io_types", "style", "clock", "shell", "widgets", "boundary", "buttons", "fields", "canvas", "shapes", "lettering", "pointer", "popups", "tooltips", "config"
 ]
 
 /// Returns whether the config has a state of its own.

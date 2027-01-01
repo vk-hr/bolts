@@ -33,13 +33,13 @@ fn calendar(s: bolts.State, my: State, mut p: bolts.Panel<Msg>) {
     let (year, month) = (shown / 12, shown % 12)
     p.width(280)
     p.row { mut b =>
-        b.send("◀", .Go(-1))
+        b.send(bolts.Label { text: "◀", id: "earlier" }, .Go(-1))
         b.spacer()
         b.on("month", bolts.On { double: .Send(.Today), tooltip: "Double click for today" }) { mut b =>
             b.text(bolts.Label { text: "${MONTHS[month.to_u64()]} $year", style: bolts.Style { font_weight: .Some(.Bold) } })
         }
         b.spacer()
-        b.send("▶", .Go(1))
+        b.send(bolts.Label { text: "▶", id: "later" }, .Go(1))
     }
     let middle = bolts.Style { align: .Some(.Center) }
     let marked = bolts.Style { bg: .Some(s.theme.accent()), fg: .Some(s.theme.bg()), radius: .Some(14.0), font_weight: .Some(.Bold), ..middle.clone() }
