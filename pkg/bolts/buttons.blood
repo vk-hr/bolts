@@ -77,7 +77,7 @@ priv fn submits<Msg>(d: Drawn<Msg>, field: str) -> Option<bolts.Action> {
 /// Whether it answers a Bluetooth pairing or Polkit request for certain.
 fn answers_request<Msg>(d: Drawn<Msg>, at: u32) -> bool {
     match d.targets[at.to_u64()] {
-        .Run(action) => action.is_answer()
+        .Run(action) | .Popup { click: .Some(action), .. } => action.is_answer()
         .Submit { field } => submits(d, field) is .Some(action) && action.is_answer()
         _ => false
     }
@@ -87,7 +87,7 @@ priv fn bolts.Action.is_answer(a: bolts.Action) -> bool { a is .RespondBluetooth
 
 /// Whether it may answer a request. The answer to a pairing request names no device, so the action alone
 /// doesn't tell which one it is for.
-priv fn may_answer<Msg>(d: Drawn<Msg>, at: u32) -> bool { d.targets[at.to_u64()] is .Send(_) || answers_request(d, at) }
+fn may_answer<Msg>(d: Drawn<Msg>, at: u32) -> bool { d.targets[at.to_u64()] is .Send(_) || answers_request(d, at) }
 
 /// Whether it has a field for the code or password that a request asks for.
 fn asks_secret<Msg>(d: Drawn<Msg>) -> bool { d.targets.any({ t => t is .TextField { submit: .Some(action), .. } && action.is_answer() }) }

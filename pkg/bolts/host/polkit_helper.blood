@@ -1,8 +1,8 @@
 /// Non-blocking runner for `polkit-agent-helper-1`, which checks a password as root.
 ///
-/// Feeds `cookie\npassword\n` to the helper's stdin, closes stdin immediately, wipes the password
-/// bytes with `explicit_bzero`, and polls stdout non-blockingly on the host event loop with a
-/// 30-second timeout.
+/// Feeds `cookie\npassword\n` to the helper, after `user\n` if it is behind a socket, and wipes the
+/// password bytes with `explicit_bzero`. Then it polls the answer non-blockingly on the host event loop
+/// with a 30-second timeout.
 namespace bolts.host
 
 priv const POLKIT_HELPER_TIMEOUT: u64 = 30_000_000_000

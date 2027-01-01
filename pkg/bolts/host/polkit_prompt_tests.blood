@@ -28,13 +28,13 @@ local function prompt(p: b.PolkitPrompt): b.Surface
 		b.field("pw", { password = true, action = b.action.respond_polkit(p.cookie, true) }),
 		b.button("OK", { submit = "pw" }),
 	}
-	if mode == "callback" then
+	if mode == "callback" or mode == "hasty" then
 		table.insert(rows, b.button("Cancel", { id = "cancel", on_click = cancel }))
 	else
 		table.insert(rows, b.button("Cancel", { action = b.action.respond_polkit(p.cookie, false) }))
 	end
-	if mode == "first" then table.insert(rows, 1, table.remove(rows) :: b.Node) end
-	if mode == "search" then
+	if mode == "first" or mode == "hasty" then table.insert(rows, 1, table.remove(rows) :: b.Node) end
+	if mode == "search" or mode == "hasty" then
 		table.insert(rows, 1, b.field("search", { on_change = function(_text: string): b.ActionResult return nil end }))
 	end
 	return b.surface({ id = "polkit", place = "panel", width = 300, body = b.col({}, rows) })
@@ -209,6 +209,13 @@ test "what was typed or chosen for a Polkit request never answers the next one" 
         assert !empty(r.runner.draw(ASK)?)
         assert r.press_enter(ASK)?.is_empty()
         assert r.click(ASK, "OK")? == accepts("c1", "zq")
+
+        // Nor does it press a Cancel that only Luau knows to be one.
+        r.ask("hasty", "c1")?
+        r.click_above(ASK, "Cancel")?
+        assert r.press_enter(ASK)?.is_empty()
+        let _ = r.send(ASK, .Key { sym: bolts.boundary.KEY_TAB, text: "" })?
+        assert r.press_enter(ASK)? == cancels("c1")
     }
     }
 }

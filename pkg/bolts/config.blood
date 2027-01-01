@@ -748,9 +748,9 @@ priv fn Config.follow<My, Msg>(mut c: Config<My, Msg>, all: Vec<Drawn<Msg>>, ask
 }
 
 /// Whether Enter may press it although nobody chose it. A request is only answered by a button that the
-/// user chose, or from the field for it.
+/// user chose, or from the field for it. A `.Send` next to such a field may be an answer as well.
 priv fn Config.needs_no_choice<My, Msg>(c: Config<My, Msg>, i: u64, t: u32) -> bool {
-    if !answers_request(c.drawn[i], t) { return true }
+    if !answers_request(c.drawn[i], t) && !(asks_secret(c.drawn[i]) && may_answer(c.drawn[i], t)) { return true }
     let .Submit { field } = c.drawn[i].targets[t.to_u64()] else { return false }
     c.active_field_on(i) == .Some(field.clone())
 }
