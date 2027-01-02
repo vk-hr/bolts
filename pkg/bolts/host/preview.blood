@@ -12,7 +12,10 @@ pub fn preview_surfaces(opened: bolts.library.Switched, state: bolts.State) -> V
 }
 
 const PREVIEW_FILE_LIMIT: u64 = 64
+/// What the renderer holds beside the pictures of [[preview_files]].
+pub const PREVIEW_PICTURE_LIMIT: u64 = 192
 
+/// Equal pictures share an ID.
 pub fn preview_picture(path: str, field: str, scale: bolts.gfx.Scale, mut images: Vec<(u32, bolts.gfx.Size, Vec<u8>)>) -> Option<bolts.Picture> needs { std.sys.Fs } {
     let size = if field.starts_with("apps[") { APP_ICON_SIZE }
         else if field.starts_with("players[") { bolts.services.COVER_SIZE }
@@ -24,9 +27,11 @@ pub fn preview_picture(path: str, field: str, scale: bolts.gfx.Scale, mut images
         else { bolts.pictures.MAX_SIDE }
     let side = std.num.clamp(scale.pixels(size), 1, bolts.pictures.MAX_SIDE)
     let .Some(p) = file(path, side, true) else { return .None }
-    let id = (PREVIEW_FILE_LIMIT + images.len() + 1).to_u32()
     let edge = std.num.max(p.width, p.height)
-    images.push((id, bolts.gfx.Size { width: edge, height: edge }, squared(p, edge.to_u64())))
+    let rgba = squared(p, edge.to_u64())
+    for (id, _, known) in images { if known == rgba { return .Some(bolts.Picture { id }) } }
+    let id = (PREVIEW_FILE_LIMIT + images.len() + 1).to_u32()
+    images.push((id, bolts.gfx.Size { width: edge, height: edge }, rgba))
     .Some(bolts.Picture { id })
 }
 

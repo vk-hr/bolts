@@ -101,6 +101,9 @@ priv fn state_picture(value: std.json.Value, field: str, dir: str, scale: bolts.
         let .Some(pic) = bolts.host.preview_picture(name, field, scale, mut images) else {
             fail StateError { message: "$field.file: cannot load '$name' as PNG, JPEG or SVG" }
         }
+        if images.len() > bolts.host.PREVIEW_PICTURE_LIMIT {
+            fail StateError { message: "$field.file: a state can have at most ${bolts.host.PREVIEW_PICTURE_LIMIT} different pictures" }
+        }
         return pic
     }
     fail StateError { message: "$field: expected {\"file\": \"path\"}, null or {\"id\": 0}. Other IDs belong to a running shell" }

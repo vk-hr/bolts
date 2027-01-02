@@ -71,3 +71,29 @@ test "state pictures use the state folder, scale and separate IDs" {
         assert id > 64 && state.apps[0].icon.id == id && size.width == 48 && rgba[3] == 255
     }
 }
+
+test "equal state pictures share an ID and too many different ones are refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-many-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let same: Vec<str> = []
+        let different: Vec<str> = []
+        for i in 0..193u64 {
+            let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [i.to_u8(), 0, 0, 255] })?
+            std.sys.Fs.write(std.path.join(dir.path(), "$i.png"), png)?
+            same.push("{\"id\":\"$i\",\"name\":\"A\",\"icon\":{\"file\":\"0.png\"}}")
+            different.push("{\"id\":\"$i\",\"name\":\"A\",\"icon\":{\"file\":\"$i.png\"}}")
+        }
+        let path = std.path.join(dir.path(), "state.json")
+        let images: Vec<(u32, bolts.gfx.Size, Vec<u8>)> = []
+        let state = preview_state("{\"apps\":[${std.text.join(same, ",")}]}", path, bolts.gfx.Scale {}, mut images)?
+        assert images.len() == 1 && state.apps[192].icon == state.apps[0].icon
+        images = []
+        let most = preview_state("{\"apps\":[${std.text.join(different[0..192].to_vec(), ",")}]}", path, bolts.gfx.Scale {}, mut images)?
+        assert most.apps[191].icon.id == 256
+        images = []
+        let problem = ""
+        let _ = preview_state("{\"apps\":[${std.text.join(different, ",")}]}", path, bolts.gfx.Scale {}, mut images) catch { e => { problem = e.message.clone(); dry_run_state() } }
+        assert problem.contains("apps[192].icon.file") && problem.contains("192")
+    }
+}

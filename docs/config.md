@@ -66,7 +66,7 @@ bolts preview --config examples/luau-shell --state state.json --output shell.png
 
 Objects override the sample field by field. Lists replace whole lists. Each list item starts with the defaults for its type. Use `null` to clear an optional field. Leave out `outputs`, `theme` and `file_pictures`. The output size comes from `--width` and `--height`, the theme from `settings.toml`, and file pictures from requests in the config.
 
-For an `icon`, `cover` or `picture`, use a PNG, JPEG or SVG file. Paths can be absolute or relative to the state file. A file that cannot be read stops the preview. Use `null` or `{ "id": 0 }` for no picture. Other picture IDs belong to a running shell.
+For an `icon`, `cover` or `picture`, use a PNG, JPEG or SVG file. Paths can be absolute or relative to the state file. A file that cannot be read stops the preview. A state can have up to 192 different pictures. Use `null` or `{ "id": 0 }` for no picture. Other picture IDs belong to a running shell.
 
 Use `--emit panel volume` to send one IPC event to the config's `on_ipc` handler before drawing. The target is `panel` and the optional payload is `volume`. The preview applies overlay toggles from the handler, then `--open ID` if given. It ignores other actions and commands. It sends no data to `on_io`, so content fetched by commands stays in its loading state.
 
