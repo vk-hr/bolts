@@ -314,7 +314,7 @@ pub fn Panel.picture<Msg>(mut p: Panel<Msg>, picture: Picture, size: u32) { p.sh
 pub fn Panel.picture_file<Msg>(mut p: Panel<Msg>, path: str, size: u32) { p.sheet.picture_file(path, size) }
 
 /// A line across.
-pub fn Panel.separator<Msg>(mut p: Panel<Msg>) { p.sheet.add(Label {}, .Separator) }
+pub fn Panel.separator<Msg>(mut p: Panel<Msg>, style: Style = Style {}) { p.sheet.add(Label { style: style.clone() }, .Separator) }
 
 /// Widgets beside each other, as in a bar.
 pub fn Panel.row<Msg>(mut p: Panel<Msg>, body: |mut Bar<Msg>| -> ()) {
@@ -352,18 +352,36 @@ pub fn Panel.scroll<Msg>(mut p: Panel<Msg>, id: str, max_height: f32, body: |mut
 
 /// Widgets below each other that look as `style` says. `id` identifies them when others come and go.
 pub fn Panel.styled<Msg>(mut p: Panel<Msg>, id: str, style: Style, body: |mut Panel<Msg>| -> ()) {
+    p.styled_part(id, .Column, style, body)
+}
+
+priv fn Panel.styled_part<Msg>(mut p: Panel<Msg>, id: str, kind: bolts.boundary.Kind, style: Style, body: |mut Panel<Msg>| -> ()) {
     let key = p.sheet.named_key(id)
     let inner = Panel<Msg> { sheet: p.sheet.part(key) }
     body(mut inner)
-    p.sheet.join_styled(key, .Column, .None, .Some(style.clone()), move inner.sheet)
+    p.sheet.join_styled(key, kind, .None, .Some(style.clone()), move inner.sheet)
 }
 
 /// Widgets in rows with these columns, from left to right. `[.Auto, .Fill]` puts names beside values.
 pub fn Panel.grid<Msg>(mut p: Panel<Msg>, columns: Vec<Track>, body: |mut Panel<Msg>| -> ()) {
+    p.part(grid_kind(columns), body)
+}
+
+priv fn grid_kind(columns: Vec<Track>) -> bolts.boundary.Kind {
     let n = std.num.min(columns.len(), bolts.boundary.MAX_COLUMNS)
     let auto: u32 = 0
     for i in 0..n { if columns[i] is .Auto { auto = auto | 1u32 << i.to_u32() } }
-    p.part(.Grid { columns: n.to_u32(), auto }, body)
+    .Grid { columns: n.to_u32(), auto }
+}
+
+/// A grid with its own layout and frame.
+pub fn Panel.grid_styled<Msg>(mut p: Panel<Msg>, id: str, columns: Vec<Track>, style: Style, body: |mut Panel<Msg>| -> ()) {
+    p.styled_part(id, grid_kind(columns), style, body)
+}
+
+/// A scrollable column with its own layout and frame.
+pub fn Panel.scroll_styled<Msg>(mut p: Panel<Msg>, id: str, max_height: f32, style: Style, body: |mut Panel<Msg>| -> ()) {
+    p.styled_part(id, .Scroll { max_height }, style, body)
 }
 
 /// Widgets on top of each other, the last one in front. Each is in the middle.
@@ -415,7 +433,7 @@ pub fn Panel.ring<Msg>(mut p: Panel<Msg>, share: f32, size: u32, tone: Tone, wav
 
 /// A bar as wide as the panel that is full when `share` is 1.
 pub fn Panel.progress<Msg>(mut p: Panel<Msg>, share: f32, tone: Tone, style: Style = Style {}) {
-    p.sheet.add(Label { tone, style: style.for_drawing() }, .Progress { value: (bolts.boundary.share(share) * 10_000.0).to_u32(), max: 10_000, muted: false })
+    p.sheet.add(Label { tone, style: style.clone() }, .Progress { value: (bolts.boundary.share(share) * 10_000.0).to_u32(), max: 10_000, muted: false })
 }
 
 /// A line through `samples`, which are from 0 to 1. Of more than 64 it shows the last ones.
@@ -524,9 +542,9 @@ pub fn Panel.seek_slider<Msg>(mut p: Panel<Msg>, player: Player) {
 /// The optional callback messages carry the current text via [[bolts.boundary.input_with_events]].
 pub fn Panel.text_field<Msg>(
     mut p: Panel<Msg>, id: str, placeholder: str, password: bool
-    move changed: Option<Msg> = .None, move submitted: Option<Msg> = .None
+    move changed: Option<Msg> = .None, move submitted: Option<Msg> = .None, style: Style = Style {}
 ) {
-    p.sheet.text_field(id, placeholder, password, .None, move changed, move submitted)
+    p.sheet.text_field(id, placeholder, password, .None, move changed, move submitted, false, style)
 }
 
 /// An editable text field that runs `on_submit` when Enter is pressed. For `.ConnectWifi`, the
@@ -545,8 +563,8 @@ pub fn Panel.password_field<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, m
 /// Like [[Panel.text_field_with]], for a text that callbacks must not get. They don't hear of the keys
 /// that type it. It is cleared if `on_submit` changes or if it wasn't private before, and an empty one
 /// isn't submitted.
-pub fn Panel.private_field<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, password: bool, move on_submit: Action) {
-    p.sheet.text_field(id, placeholder, password, .Some(move on_submit), .None, .None, true)
+pub fn Panel.private_field<Msg>(mut p: Panel<Msg>, id: str, placeholder: str, password: bool, move on_submit: Action, style: Style = Style {}) {
+    p.sheet.text_field(id, placeholder, password, .Some(move on_submit), .None, .None, true, style)
 }
 
 /// The current text in the text field with `id`, or `""` if it has none yet.
@@ -897,7 +915,7 @@ priv fn Sheet.slider<Msg>(mut s: Sheet<Msg>, id: str, value: u32, max: u32, step
 
 priv fn Sheet.text_field<Msg>(
     mut s: Sheet<Msg>, id: str, placeholder: str, password: bool, move submit: Option<Action>
-    move changed: Option<Msg> = .None, move submitted: Option<Msg> = .None, private: bool = false
+    move changed: Option<Msg> = .None, move submitted: Option<Msg> = .None, private: bool = false, style: Style = Style {}
 ) {
     let key = s.named_key("field-$id")
     let focused = s.known.focused_field == .Some(id.clone())
@@ -907,6 +925,7 @@ priv fn Sheet.text_field<Msg>(
     s.push(bolts.boundary.Item {
         key: key.clone()
         label: Label { text: shown_text }
+        style: if style == (Style {}) { .None } else { .Some(style.clone()) }
         kind: .TextField { password, focused }
         target: place
         placeholder: placeholder.clone()

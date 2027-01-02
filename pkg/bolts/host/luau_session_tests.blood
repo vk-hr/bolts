@@ -151,6 +151,14 @@ end)
         assert failed_reload.contains("shell.luau:4")
         assert h.problems.lines().any({ l => l.contains("shell.luau:4") })
 
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+bolts.run(function()
+    return {{id="bar", place="bar", body=bolts.text("Broken", {style={raduis=3}})}}
+end)
+""")?
+        let invalid = try LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), state)
+        assert invalid is .Err(e) && e.kind == .Schema && e.message.contains("surfaces[0].body.style.raduis: unknown style name")
+
         // Previous working LuauSession is still alive and renders "Good V1".
         assert h.alive
         let reply = h.runner.set_state(state)?

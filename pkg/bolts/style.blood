@@ -46,6 +46,7 @@ pub struct Style {
     pub hover_bg: Option<bolts.settings.Color> = .None
     pub fg: Option<bolts.settings.Color> = .None
     pub border: Option<bolts.settings.Color> = .None
+    pub border_width: Option<f32> = .None
     /// From 0 to 1, with everything that is in it.
     pub opacity: Option<f32> = .None
     /// Cuts off what goes over its edge, also at round corners.
@@ -68,7 +69,7 @@ fn Style.cleaned(s: Style) -> Style {
         pad: number(s.pad), pad_x: number(s.pad_x), pad_y: number(s.pad_y), pad_insets: clean_insets(s.pad_insets)
         margin: number(s.margin), margin_x: number(s.margin_x), margin_y: number(s.margin_y), margin_insets: clean_insets(s.margin_insets)
         width: number(s.width), height: number(s.height), gap: number(s.gap)
-        radius: number(s.radius), opacity: number(s.opacity), font_size: number(s.font_size), ..s.clone()
+        border_width: number(s.border_width), radius: number(s.radius), opacity: number(s.opacity), font_size: number(s.font_size), ..s.clone()
     }
 }
 

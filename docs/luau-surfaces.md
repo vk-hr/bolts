@@ -24,6 +24,37 @@ Keep the surface ID, bar order on the same output edge, and node IDs stable. Ano
 
 Keep the bar tall enough for the entire animation. Surface size, widget layout and colors change immediately. Separate bars advance on their own frame events.
 
+## Styles and options
+
+`bolts check` and `bolts preview` report the full path to an unknown key or an option the widget cannot use. Paths count surfaces and children from zero. A typo close to a valid name gets a suggestion.
+
+```text
+surfaces[0].body.children[1].style.raduis: unknown style name, did you mean 'radius'?
+```
+
+Put style values directly on the options table or in `style`. A direct value overrides the same key in `style`. Grids and scroll containers accept layout and frame styles such as `gap`, `align`, `pad`, and `bg`.
+
+```luau
+local controls = bolts.scroll({ max_height = 240, pad = 8 }, {
+	bolts.grid({ cols = { "auto", "fill" }, gap = 6, align = "center" }, {
+		bolts.text("Filter"),
+		bolts.field("filter", { height = 32, radius = 6, border_width = 0 }),
+	}),
+	bolts.separator({ height = 2, pad = 4, bg = "#586070" }),
+	bolts.progress(0.6, { height = 8, radius = 4, fg = "#80c0ff" }),
+})
+```
+
+A field uses the default frame unless you set `border` for its color or `border_width` for its thickness. Set `border_width = 0` to remove the frame. Only fields accept this widget style.
+
+On a separator, `height` sets the line thickness and `pad` adds space around it. On a progress bar, `height` sets the track thickness and must be positive. Use `radius` for all corners or `radii` for individual corners. The track uses `bg` and the fill uses `fg`.
+
+## Surface size and placement
+
+A bar takes `height` on the top or bottom edge and `width` on the left or right edge. The default edge is top. Only bars accept `transition`. Bars reject the sheet frame options `radius` and `border_width`.
+
+Sheets accept `width` except on a background. No sheet accepts `height`. Only panels accept `corner`, and only bars and attached sheets accept `edge`. OSDs reject `input_regions` because pointer input always passes through.
+
 ## Anchors and margins
 
 Set `anchor` to `"top"`, `"bottom"`, `"left"`, or `"right"` to center a sheet along an edge. For a corner, use `"top_left"`, `"top_right"`, `"bottom_left"`, or `"bottom_right"`. The anchor overrides the default position. Bars and backgrounds reject `anchor`.

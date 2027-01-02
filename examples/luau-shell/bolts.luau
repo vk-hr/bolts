@@ -90,6 +90,11 @@ export type Picture = {
 	id: number,
 }
 
+export type FilePicture = {
+	path: string,
+	picture: Picture,
+}
+
 export type Charge = "Charging" | "Discharging" | "Full" | "Waiting"
 
 export type Battery = {
@@ -330,6 +335,7 @@ export type System = {
 	cpu: CpuUsage?,
 	memory: MemoryUsage?,
 	disk: DiskUsage?,
+	cpu_temp_c: number?,
 }
 
 export type CpuUsage = {
@@ -374,11 +380,17 @@ export type Osd = {
 }
 
 export type PolkitPrompt = {
+	-- Says which request this is. Pass it to respond_polkit, and use it in button IDs.
+	cookie: string,
 	action_id: string,
 	message: string,
 	icon: Picture,
+	-- Who must authenticate.
 	user: string,
+	-- Why the last password didn't work. The request still waits for another one.
 	error: string?,
+	-- A password is being checked.
+	checking: boolean,
 }
 
 export type Clock = {
@@ -397,8 +409,10 @@ export type State = {
 	players: { Player },
 	-- Newest first. Filter by toast for visible popups.
 	notifications: { Notification },
+	notification_seq: number,
 	tray: { TrayItem },
 	audio: Audio,
+	audio_spectrum: { number },
 	network: Network,
 	bluetooth: Bluetooth,
 	brightness: Brightness?,
@@ -409,6 +423,7 @@ export type State = {
 	polkit: PolkitPrompt?,
 	idle_inhibited: boolean,
 	previews: { Preview },
+	file_pictures: { FilePicture },
 	keyboard_layout: string?,
 	dnd: boolean,
 	clock: Clock,
@@ -431,26 +446,39 @@ export type Rect = {
 
 export type CornerRadii = { tl: number?, tr: number?, br: number?, bl: number? }
 
-export type Style = {
-	pad: number?,
-	margin: number?,
-	width: number?,
-	height: number?,
-	gap: number?,
-	align: string?,
+export type Insets = { top: number?, right: number?, bottom: number?, left: number? }
+
+export type BoxStyle = {
+	pad: (number | Insets)?,
+	pad_x: number?,
+	pad_y: number?,
+	pad_insets: Insets?,
+	margin: (number | Insets)?,
+	margin_x: number?,
+	margin_y: number?,
+	margin_insets: Insets?,
 	radius: number?,
 	radii: CornerRadii?,
 	bg: string?,
-	hover_bg: string?,
-	fg: string?,
-	border: string?,
 	opacity: number?,
-	clip: boolean?,
+}
+
+export type SeparatorStyle = BoxStyle & { width: number?, height: number?, animate_ms: number? }
+export type SliderStyle = BoxStyle & { width: number?, height: number?, fg: string? }
+export type ProgressStyle = SliderStyle & { animate_ms: number? }
+export type DrawingStyle = BoxStyle & { fg: string?, border: string?, animate_ms: number? }
+export type PictureStyle = SeparatorStyle & { hover_bg: string?, border: string?, clip: boolean? }
+export type TextStyle = ProgressStyle & {
+	align: string?,
+	hover_bg: string?,
+	border: string?,
 	font: string?,
 	font_size: number?,
 	font_weight: string?,
-	animate_ms: number?,
 }
+export type FieldStyle = TextStyle & { border_width: number? }
+export type StackStyle = TextStyle & { clip: boolean? }
+export type Style = StackStyle & { gap: number? }
 
 export type ActionKind =
 	| "focus_workspace"
@@ -502,6 +530,7 @@ export type ActionKind =
 	| "pair_bluetooth"
 	| "remove_bluetooth"
 	| "respond_bluetooth"
+	| "respond_polkit"
 	| "set_brightness"
 	| "step_brightness"
 	| "launch_app"
@@ -559,6 +588,7 @@ export type Action = {
 	active: boolean?,
 	address: string?,
 	accept: boolean?,
+	cookie: string?,
 	profile: PowerProfile?,
 	device: string?,
 	minimized: boolean?,
@@ -573,13 +603,34 @@ export type Action = {
 	payload: string?,
 }
 
-export type ActionResult = Action | { Action } | nil
+export type IoCmdKind = "exec" | "after" | "every" | "cancel_timer" | "read_file" | "write_file" | "watch_file" | "unwatch_file"
+export type IoCmd = {
+	kind: IoCmdKind,
+	id: string,
+	command: { string }?,
+	ms: number?,
+	path: string?,
+	content: string?,
+}
+
+export type ActionOrIo = Action | IoCmd
+export type ActionResult = Action | IoCmd | { Action } | { IoCmd } | { ActionOrIo } | nil
 export type Callback = (arg: string) -> ActionResult
 
 export type IpcEvent = { target: string, payload: string }
 export type IpcReply = { ok: boolean, data: string }
 export type KeyEvent = { surface: string, sym: number, key: string, text: string, shift: boolean, ctrl: boolean, alt: boolean }
 export type DismissEvent = { surface: string }
+export type IoEvent = {
+	kind: ("started" | "exec" | "timer" | "file_read" | "file_written" | "file_changed"),
+	id: string?,
+	ok: boolean?,
+	code: number?,
+	stdout: string?,
+	stderr: string?,
+	content: string?,
+	path: string?,
+}
 -- Pass these as the second argument to run. Surface names are the native IDs
 -- (for example eDP-1:overlay:launcher). Key events precede native editing and
 -- navigation. Use field.on_submit for Enter to avoid handling it twice.
@@ -588,6 +639,7 @@ export type Handlers = {
 	on_ipc_call: ((event: IpcEvent) -> IpcReply)?,
 	on_key: ((event: KeyEvent) -> ActionResult)?,
 	on_dismiss: ((event: DismissEvent) -> ActionResult)?,
+	on_io: ((event: IoEvent) -> ActionResult)?,
 }
 
 export type Events = {
@@ -615,13 +667,14 @@ export type PathCmd = {
 export type Node = {
 	kind: string,
 	id: string?,
-	style: Style?,
+	style: (Style | FieldStyle)?,
 	events: Events?,
 	children: { Node }?,
 	text: string?,
 	tone: string?,
 	value: number?,
 	max: number?,
+	step: number?,
 	size: number?,
 	cols: { string }?,
 	width: number?,
@@ -633,37 +686,57 @@ export type Node = {
 	password: boolean?,
 	on_change: Callback?,
 	on_submit: Callback?,
+	submit: string?,
 	slider_kind: string?,
 	node_id: number?,
 	ink: string?,
 	cmds: { PathCmd }?,
 	action: Action?,
+	wave: boolean?,
+	wave_amp: number?,
+	stroke_width: number?,
+	centered: boolean?,
+	picture: Picture?,
+	path: string?,
+	notification: Notification?,
 }
 
-export type Surface = {
+type SurfaceBase = {
 	id: string,
 	output: string?,
-	place: string,
-	edge: string?,
-	anchor: ("top" | "bottom" | "left" | "right")?,
-	transition: { duration_ms: number }?,
-	corner: string?,
-	layer: string?,
-	width: number?,
-	height: number?,
+	layer: ("background" | "bottom" | "top" | "overlay")?,
 	margins: Margins?,
 	exclusive_zone: (string | number)?,
-	focus_grab: boolean?,
 	inhibit_shortcuts: boolean?,
 	blur: boolean?,
 	opacity: number?,
 	bg_alpha: number?,
-	radius: number?,
-	border_width: number?,
 	pass_through: boolean?,
-	input_regions: { Rect }?,
 	body: Node,
 }
+type Edge = "top" | "bottom" | "left" | "right"
+type Corner = "top_left" | "top_right" | "bottom_left" | "bottom_right"
+type Focus = { focus_grab: boolean?, input_regions: { Rect }? }
+type Bar = SurfaceBase & Focus & {
+	place: "bar",
+	-- Use height on the top or bottom edge and width on the left or right edge.
+	edge: Edge?, height: number?, width: number?,
+	transition: { duration_ms: number }?,
+	anchor: nil, corner: nil, radius: nil, border_width: nil,
+}
+type Sheet = SurfaceBase & {
+	radius: number?, border_width: number?, height: nil, transition: nil,
+}
+type Anchored = Sheet & { width: number?, anchor: (Edge | Corner)? }
+type Passive = Anchored & { edge: nil, corner: nil, focus_grab: false? }
+export type Surface =
+	Bar
+	| (Sheet & Focus & { place: "background", anchor: nil, width: nil, corner: nil, edge: nil })
+	| (Anchored & Focus & { place: "panel", corner: Corner?, edge: nil })
+	| (Anchored & Focus & { place: "attached", edge: Edge?, corner: nil })
+	| (Anchored & Focus & { place: "overlay", edge: nil, corner: nil })
+	| (Passive & { place: "toasts", input_regions: { Rect }? })
+	| (Passive & { place: "osd", input_regions: nil })
 
 export type RenderFn = (state: State) -> { Surface }
 
@@ -682,10 +755,119 @@ local function _is_empty_table(t: { [any]: any }): boolean
 	return next(t) == nil
 end
 
-local function _serialize_events(ev: Events?): { [string]: any }?
+type Keys = { [any]: boolean }
+type Unknown = { { path: string, key: string, kind: string } }
+
+local function _keys(names: string): Keys
+	local keys: Keys = {}
+	for name in string.gmatch(names, "%S+") do keys[name] = true end
+	return keys
+end
+
+local _style_keys = _keys("pad pad_x pad_y pad_insets margin margin_x margin_y margin_insets width height gap align radius radii bg hover_bg fg border border_width opacity clip font font_size font_weight animate_ms")
+local _event_keys = _keys("on_click on_right on_middle on_scroll on_scroll_up on_scroll_down on_enter on_leave tooltip")
+local _surface_keys = _keys("id output place edge anchor transition corner layer width height margins exclusive_zone focus_grab inhibit_shortcuts blur opacity bg_alpha radius border_width pass_through input_regions body")
+local _side_keys = _keys("top right bottom left")
+local _radii_keys = _keys("tl tr br bl")
+local _rect_keys = _keys("x y width height")
+local _cmd_keys = _keys("op x y ax ay bx by")
+local _transition_keys = _keys("duration_ms")
+local _interactive_keys = _keys("box row col stack grid scroll card text clock button picture picture_file")
+
+local _options: { [string]: Keys } = {
+	box = _keys("id children"),
+	row = _keys("id children"),
+	col = _keys("id children"),
+	stack = _keys("id children"),
+	grid = _keys("id children cols"),
+	scroll = _keys("id children max_height"),
+	card = _keys("id children tone"),
+	text = _keys("id tone"),
+	clock = _keys("id tone"),
+	button = _keys("id tone action submit"),
+	separator = _keys(""),
+	progress = _keys("id tone"),
+	ring = _keys("id size tone wave wave_amp stroke_width"),
+	bars = _keys("id width height tone centered"),
+	sparkline = _keys("id width height tone"),
+	slider = _keys("id slider_kind node_id value max step"),
+	field = _keys("placeholder password on_change on_submit action"),
+	picture = _keys("id"),
+	picture_file = _keys("id"),
+	workspaces = _keys("id"),
+	tray = _keys("id"),
+	title = _keys("id"),
+	path = _keys("id"),
+	spacer = _keys(""),
+	notification = _keys(""),
+}
+local _positional: { [string]: Keys } = {
+	text = _keys("text"),
+	clock = _keys("format"),
+	button = _keys("text"),
+	ring = _keys("value"),
+	progress = _keys("value"),
+	bars = _keys("points"),
+	sparkline = _keys("points"),
+	field = _keys("id"),
+	picture = _keys("picture size"),
+	picture_file = _keys("path size"),
+	path = _keys("ink cmds"),
+	notification = _keys("notification"),
+}
+
+local function _record(unknown: Unknown, path: string, key: any, kind: string)
+	table.insert(unknown, { path = path, key = tostring(key), kind = kind })
+end
+
+-- Keep diagnostics separate from user keys, even if a config supplies a key named "unknown".
+local _diagnostics = {}
+local function _widget(node: any, opts: any): Node
+	if opts == nil then return node end
+	local options = _options[node.kind]
+	local interactive = _interactive_keys[node.kind]
+	local style: any = if opts.style ~= nil then table.clone(opts.style) else {}
+	local events: any = if interactive and opts.events ~= nil then table.clone(opts.events) else {}
+	for key, value in pairs(opts) do
+		if options[key] then
+			if node[key] == nil then node[key] = value end
+		elseif _style_keys[key] then
+			style[key] = value
+		elseif interactive and _event_keys[key] then
+			events[key] = value
+		elseif key ~= "style" and not (interactive and key == "events") then
+			if node[_diagnostics] == nil then node[_diagnostics] = {} end
+			_record(node[_diagnostics], "", key, "option")
+		end
+	end
+	if next(style) ~= nil then node.style = style end
+	if next(events) ~= nil then node.events = events end
+	return node
+end
+
+local function _fields(t: any, keys: Keys, unknown: Unknown, path: string, kind: string): any
+	if type(t) ~= "table" then return t end
+	local out: { [any]: any } = {}
+	for k, value in pairs(t) do
+		if keys[k] then out[k] = value else _record(unknown, path, k, kind) end
+	end
+	return out
+end
+
+local function _records(items: any, keys: Keys, unknown: Unknown, path: string, kind: string): any
+	if items == nil then return nil end
+	local out = {}
+	for i, item in ipairs(items) do
+		out[i] = _fields(item, keys, unknown, path .. "[" .. tostring(i - 1) .. "]", kind)
+	end
+	return out
+end
+
+local function _serialize_events(ev: Events?, unknown: Unknown): { [string]: any }?
 	if ev == nil then
 		return nil
 	end
+	_fields(ev, _event_keys, unknown, ".events", "event")
 	local out: { [string]: any } = {}
 	if ev.on_click ~= nil then
 		out.on_click = _reg_cb(ev.on_click)
@@ -731,88 +913,109 @@ local function _serialize_events(ev: Events?): { [string]: any }?
 	return out
 end
 
-local function _serialize_style(st: Style?): Style?
-	if st == nil or _is_empty_table(st :: any) then
-		return nil
+local function _merge_insets(base: Insets, extra: Insets?): Insets
+	if extra == nil then
+		return base
 	end
-	return st
-end
-
-local function _serialize_margins(m: Margins?): Margins?
-	if m == nil or _is_empty_table(m :: any) then
-		return nil
-	end
-	return m
-end
-
-local function _serialize_node(node: Node): { [string]: any }
-	local out: { [string]: any } = {
-		kind = node.kind,
-		id = node.id,
-		style = _serialize_style(node.style),
-		events = _serialize_events(node.events),
-		text = node.text,
-		tone = node.tone,
-		value = node.value,
-		max = node.max,
-		size = node.size,
-		cols = node.cols,
-		width = node.width,
-		height = node.height,
-		max_height = node.max_height,
-		points = node.points,
-		format = node.format,
-		placeholder = node.placeholder,
-		password = node.password,
-		on_change = if node.on_change then _reg_cb(node.on_change) else nil,
-		on_submit = if node.on_submit then _reg_cb(node.on_submit) else nil,
-		slider_kind = node.slider_kind,
-		node_id = node.node_id,
-		ink = node.ink,
-		cmds = node.cmds,
-		action = node.action,
+	return {
+		top = if extra.top ~= nil then extra.top else base.top,
+		right = if extra.right ~= nil then extra.right else base.right,
+		bottom = if extra.bottom ~= nil then extra.bottom else base.bottom,
+		left = if extra.left ~= nil then extra.left else base.left,
 	}
+end
+
+local function _serialize_style(st: any, unknown: Unknown): any
+	if st == nil then return nil end
+	local out = _fields(st, _style_keys, unknown, ".style", "style")
+	out.radii = _fields(out.radii, _radii_keys, unknown, ".style.radii", "radii")
+	for _, key in ipairs({ "pad", "margin" }) do
+		local sides = key .. "_insets"
+		out[sides] = _fields(out[sides], _side_keys, unknown, ".style." .. sides, "inset")
+		if type(out[key]) == "table" then
+			local base = _fields(out[key], _side_keys, unknown, ".style." .. key, "inset")
+			out[sides] = _merge_insets(base, out[sides])
+			out[key] = nil
+		end
+	end
+	if next(out) == nil then return nil end
+	return out
+end
+
+-- Preserve invalid numbers as negative values so validation can report their paths.
+local function _finite(v: any): any
+	if type(v) == "number" then
+		return if v ~= v or math.abs(v) == math.huge then -1 else v
+	end
+	if type(v) ~= "table" then
+		return v
+	end
+	local out = {}
+	for key, item in pairs(v) do
+		out[key] = _finite(item)
+	end
+	return out
+end
+
+local function _serialize_node(raw: any): { [string]: any }
+	local unknown: Unknown = if raw[_diagnostics] then table.clone(raw[_diagnostics]) else {}
+	local options = _options[raw.kind] or {}
+	local positional = _positional[raw.kind] or {}
+	local node: any = {}
+	for k, value in pairs(raw) do
+		if k == "kind" or k == "style" or options[k] or positional[k] or (k == "events" and _interactive_keys[raw.kind]) then
+			node[k] = value
+		elseif k ~= _diagnostics then
+			_record(unknown, "", k, "option")
+		end
+	end
+	node.style = _serialize_style(node.style, unknown)
+	node.events = _serialize_events(node.events, unknown)
+	node.cmds = _records(node.cmds, _cmd_keys, unknown, ".cmds", "path_cmd")
+	-- Empty filtered tables encode as arrays. Send just the diagnostic on invalid nodes.
+	if #unknown > 0 then return { kind = node.kind, unknown = unknown } end
+	if node.style then
+		node.style.border_width = _finite(node.style.border_width)
+		if node.kind == "slider" or node.kind == "progress" then node.style = _finite(node.style) end
+	end
+	node.max = _finite(node.max)
+	node.step = _finite(node.step)
+	if node.on_change then node.on_change = _reg_cb(node.on_change) end
+	if node.on_submit then node.on_submit = _reg_cb(node.on_submit) end
+	if node.submit ~= nil and type(node.submit) ~= "string" then node.submit = "" end
+	-- Leave invalid inputs out so schema validation can report the full node path.
+	if type(node.picture) ~= "table" or type(node.picture.id) ~= "number" then node.picture = nil end
+	if type(node.path) ~= "string" then node.path = nil end
+	local note = node.notification
+	if type(note) ~= "table" or type(note.id) ~= "number" or type(note.app) ~= "string"
+		or type(note.title) ~= "string" or type(note.unix) ~= "number" then node.notification = nil end
 	if node.children ~= nil then
 		local kids: { { [string]: any } } = {}
 		for i, child in ipairs(node.children) do
 			kids[i] = _serialize_node(child)
 		end
-		out.children = kids
+		node.children = kids
 	end
-	return out
+	return node
 end
 
-local function _serialize_surface(s: Surface): { [string]: any }
-	local ez: string? = nil
-	if type(s.exclusive_zone) == "number" then
-		ez = "size:" .. tostring(math.floor(s.exclusive_zone :: number))
-	elseif type(s.exclusive_zone) == "string" then
-		ez = s.exclusive_zone :: string
+local function _serialize_surface(raw: Surface): { [string]: any }
+	local unknown: Unknown = {}
+	local s = _fields(raw, _surface_keys, unknown, "", "surface")
+	local margins = _fields(s.margins, _side_keys, unknown, ".margins", "margin")
+	s.margins = if margins and next(margins) then margins else nil
+	s.transition = _fields(s.transition, _transition_keys, unknown, ".transition", "transition")
+	s.has_input_regions = s.input_regions ~= nil
+	s.input_regions = _records(s.input_regions, _rect_keys, unknown, ".input_regions", "rect")
+	s.body = _serialize_node(s.body)
+	if #unknown > 0 then
+		return { id = s.id, place = s.place, edge = s.edge, body = s.body, unknown = unknown }
 	end
-	return {
-		id = s.id,
-		output = s.output,
-		place = s.place,
-		edge = s.edge,
-		anchor = s.anchor,
-		transition = s.transition,
-		corner = s.corner,
-		layer = s.layer,
-		width = s.width,
-		height = s.height,
-		margins = _serialize_margins(s.margins),
-		exclusive_zone = ez,
-		focus_grab = s.focus_grab,
-		inhibit_shortcuts = s.inhibit_shortcuts,
-		blur = s.blur,
-		opacity = s.opacity,
-		bg_alpha = s.bg_alpha,
-		radius = s.radius,
-		border_width = s.border_width,
-		pass_through = s.pass_through,
-		input_regions = s.input_regions,
-		body = _serialize_node(s.body),
-	}
+	if type(s.exclusive_zone) == "number" then
+		s.exclusive_zone = "size:" .. tostring(math.floor(s.exclusive_zone))
+	end
+	if s.anchor ~= nil and type(s.anchor) ~= "string" then s.anchor = type(s.anchor) end
+	return s
 end
 
 local bolts = {}
@@ -965,6 +1168,10 @@ bolts.action = {
 	respond_bluetooth = function(accept: boolean): Action
 		return { kind = "respond_bluetooth", accept = accept }
 	end,
+	-- With accept = true only for a field, which adds the password. false cancels the request.
+	respond_polkit = function(cookie: string, accept: boolean): Action
+		return { kind = "respond_polkit", cookie = cookie, accept = accept }
+	end,
 	set_brightness = function(percent: number): Action
 		return { kind = "set_brightness", percent = percent }
 	end,
@@ -1045,181 +1252,73 @@ bolts.action = {
 	end,
 }
 
-export type ContainerOpts = {
-	id: string?,
-	style: Style?,
-	events: Events?,
-	children: { Node }?,
-	pad: number?,
-	margin: number?,
-	width: number?,
-	height: number?,
-	gap: number?,
-	align: string?,
-	radius: number?,
-	radii: CornerRadii?,
-	bg: string?,
-	hover_bg: string?,
-	fg: string?,
-	border: string?,
-	opacity: number?,
-	clip: boolean?,
-	font: string?,
-	font_size: number?,
-	font_weight: string?,
-	animate_ms: number?,
-	on_click: Callback?,
-	on_right: Callback?,
-	on_middle: Callback?,
-	on_scroll: Callback?,
-	on_scroll_up: Callback?,
-	on_scroll_down: Callback?,
-	on_enter: Callback?,
-	on_leave: Callback?,
-	tooltip: string?,
+bolts.cmd = {
+	exec = function(id: string, argv: { string }): IoCmd
+		return { kind = "exec", id = id, command = argv }
+	end,
+	after = function(id: string, ms: number): IoCmd
+		return { kind = "after", id = id, ms = ms }
+	end,
+	every = function(id: string, ms: number): IoCmd
+		return { kind = "every", id = id, ms = ms }
+	end,
+	cancel_timer = function(id: string): IoCmd
+		return { kind = "cancel_timer", id = id }
+	end,
+	read_file = function(id: string, path: string): IoCmd
+		return { kind = "read_file", id = id, path = path }
+	end,
+	write_file = function(id: string, path: string, content: string): IoCmd
+		return { kind = "write_file", id = id, path = path, content = content }
+	end,
+	watch_file = function(id: string, path: string): IoCmd
+		return { kind = "watch_file", id = id, path = path }
+	end,
+	unwatch_file = function(id: string): IoCmd
+		return { kind = "unwatch_file", id = id }
+	end,
 }
 
-export type GridOpts = {
-	id: string?,
-	cols: { string },
-	style: Style?,
-	events: Events?,
-	children: { Node }?,
-	pad: number?,
-	margin: number?,
-	width: number?,
-	height: number?,
-	gap: number?,
-	align: string?,
-	radius: number?,
-	radii: CornerRadii?,
-	bg: string?,
-	hover_bg: string?,
-	fg: string?,
-	border: string?,
-	opacity: number?,
-	clip: boolean?,
-	font: string?,
-	font_size: number?,
-	font_weight: string?,
-	animate_ms: number?,
-	on_click: Callback?,
-	on_right: Callback?,
-	on_middle: Callback?,
-	on_scroll: Callback?,
-	on_scroll_up: Callback?,
-	on_scroll_down: Callback?,
-	on_enter: Callback?,
-	on_leave: Callback?,
-	tooltip: string?,
+export type IdOpts = { id: string? }
+type Interactive = IdOpts & Events & { events: Events? }
+export type ContainerOpts = Interactive & Style & { style: Style?, children: { Node }? }
+export type StackOpts = Interactive & StackStyle & { style: StackStyle?, children: { Node }? }
+export type GridOpts = ContainerOpts & { cols: { string } }
+export type ScrollOpts = ContainerOpts & { max_height: number? }
+export type CardOpts = ContainerOpts & { tone: string? }
+export type PictureOpts = Interactive & PictureStyle & { style: PictureStyle? }
+export type TextOpts = Interactive & TextStyle & { style: TextStyle?, tone: string? }
+export type ButtonOpts = TextOpts & { action: Action?, submit: string? }
+export type SeparatorOpts = SeparatorStyle & { style: SeparatorStyle? }
+export type ProgressOpts = IdOpts & ProgressStyle & { style: ProgressStyle?, tone: string? }
+-- max defaults to 150 for volume and stream, and 100 for brightness.
+export type SliderOpts = IdOpts & SliderStyle & {
+	style: SliderStyle?,
+	slider_kind: string?,
+	node_id: number?,
+	value: number?,
+	max: number?,
+	step: number?,
 }
-
-export type ScrollOpts = {
-	id: string?,
-	max_height: number?,
-	style: Style?,
-	events: Events?,
-	children: { Node }?,
-	pad: number?,
-	margin: number?,
-	width: number?,
-	height: number?,
-	gap: number?,
-	align: string?,
-	radius: number?,
-	radii: CornerRadii?,
-	bg: string?,
-	hover_bg: string?,
-	fg: string?,
-	border: string?,
-	opacity: number?,
-	clip: boolean?,
-	font: string?,
-	font_size: number?,
-	font_weight: string?,
-	animate_ms: number?,
-	on_click: Callback?,
-	on_right: Callback?,
-	on_middle: Callback?,
-	on_scroll: Callback?,
-	on_scroll_up: Callback?,
-	on_scroll_down: Callback?,
-	on_enter: Callback?,
-	on_leave: Callback?,
-	tooltip: string?,
+export type RingOpts = IdOpts & DrawingStyle & {
+	style: DrawingStyle?,
+	size: number?,
+	tone: string?,
+	wave: boolean?,
+	wave_amp: number?,
+	stroke_width: number?,
 }
-
-local function _merge_style(o: any): Style?
-	local base: Style? = o.style
-	local has_flat = o.pad ~= nil
-		or o.margin ~= nil
-		or o.width ~= nil
-		or o.height ~= nil
-		or o.gap ~= nil
-		or o.align ~= nil
-		or o.radius ~= nil
-		or o.radii ~= nil
-		or o.bg ~= nil
-		or o.hover_bg ~= nil
-		or o.fg ~= nil
-		or o.border ~= nil
-		or o.opacity ~= nil
-		or o.clip ~= nil
-		or o.font ~= nil
-		or o.font_size ~= nil
-		or o.font_weight ~= nil
-		or o.animate_ms ~= nil
-	if not has_flat then
-		return base
-	end
-	local s: Style = if base ~= nil then table.clone(base) else {}
-	if o.pad ~= nil then s.pad = o.pad end
-	if o.margin ~= nil then s.margin = o.margin end
-	if o.width ~= nil then s.width = o.width end
-	if o.height ~= nil then s.height = o.height end
-	if o.gap ~= nil then s.gap = o.gap end
-	if o.align ~= nil then s.align = o.align end
-	if o.radius ~= nil then s.radius = o.radius end
-	if o.radii ~= nil then s.radii = o.radii end
-	if o.bg ~= nil then s.bg = o.bg end
-	if o.hover_bg ~= nil then s.hover_bg = o.hover_bg end
-	if o.fg ~= nil then s.fg = o.fg end
-	if o.border ~= nil then s.border = o.border end
-	if o.opacity ~= nil then s.opacity = o.opacity end
-	if o.clip ~= nil then s.clip = o.clip end
-	if o.font ~= nil then s.font = o.font end
-	if o.font_size ~= nil then s.font_size = o.font_size end
-	if o.font_weight ~= nil then s.font_weight = o.font_weight end
-	if o.animate_ms ~= nil then s.animate_ms = o.animate_ms end
-	return s
-end
-
-local function _merge_events(o: any): Events?
-	local base: Events? = o.events
-	local has_flat = o.on_click ~= nil
-		or o.on_right ~= nil
-		or o.on_middle ~= nil
-		or o.on_scroll ~= nil
-		or o.on_scroll_up ~= nil
-		or o.on_scroll_down ~= nil
-		or o.on_enter ~= nil
-		or o.on_leave ~= nil
-		or o.tooltip ~= nil
-	if not has_flat then
-		return base
-	end
-	local e: Events = if base ~= nil then table.clone(base) else {}
-	if o.on_click ~= nil then e.on_click = o.on_click end
-	if o.on_right ~= nil then e.on_right = o.on_right end
-	if o.on_middle ~= nil then e.on_middle = o.on_middle end
-	if o.on_scroll ~= nil then e.on_scroll = o.on_scroll end
-	if o.on_scroll_up ~= nil then e.on_scroll_up = o.on_scroll_up end
-	if o.on_scroll_down ~= nil then e.on_scroll_down = o.on_scroll_down end
-	if o.on_enter ~= nil then e.on_enter = o.on_enter end
-	if o.on_leave ~= nil then e.on_leave = o.on_leave end
-	if o.tooltip ~= nil then e.tooltip = o.tooltip end
-	return e
-end
+export type SparklineOpts = IdOpts & DrawingStyle & { style: DrawingStyle?, width: number?, height: number?, tone: string? }
+export type SeriesOpts = SparklineOpts & { centered: boolean? }
+-- Both callbacks receive the full committed buffer. An action keeps the text private.
+export type FieldOpts = FieldStyle & {
+	style: FieldStyle?,
+	placeholder: string?,
+	password: boolean?,
+	on_change: Callback?,
+	on_submit: Callback?,
+	action: Action?,
+}
 
 function bolts.style(base: Style?, overrides: Style?): Style
 	local out: Style = if base ~= nil then table.clone(base) else {}
@@ -1257,302 +1356,105 @@ function bolts.surface(s: Surface): Surface
 end
 
 function bolts.box(opts: ContainerOpts?, children: { Node }?): Node
-	local o: ContainerOpts = opts or {}
-	return {
-		kind = "box",
-		id = o.id,
-		style = _merge_style(o),
-		events = _merge_events(o),
-		children = children or o.children,
-	}
+	return _widget({ kind = "box", children = children }, opts)
 end
 
 function bolts.row(opts: ContainerOpts?, children: { Node }?): Node
-	local o: ContainerOpts = opts or {}
-	return {
-		kind = "row",
-		id = o.id,
-		style = _merge_style(o),
-		events = _merge_events(o),
-		children = children or o.children,
-	}
+	return _widget({ kind = "row", children = children }, opts)
 end
 
 function bolts.col(opts: ContainerOpts?, children: { Node }?): Node
-	local o: ContainerOpts = opts or {}
-	return {
-		kind = "col",
-		id = o.id,
-		style = _merge_style(o),
-		events = _merge_events(o),
-		children = children or o.children,
-	}
+	return _widget({ kind = "col", children = children }, opts)
 end
 
-function bolts.stack(opts: ContainerOpts?, children: { Node }?): Node
-	local o: ContainerOpts = opts or {}
-	return {
-		kind = "stack",
-		id = o.id,
-		style = _merge_style(o),
-		events = _merge_events(o),
-		children = children or o.children,
-	}
+function bolts.stack(opts: StackOpts?, children: { Node }?): Node
+	return _widget({ kind = "stack", children = children }, opts)
 end
 
 bolts.overlay = bolts.stack
 
 function bolts.grid(opts: GridOpts, children: { Node }?): Node
-	return {
-		kind = "grid",
-		id = opts.id,
-		cols = opts.cols,
-		style = _merge_style(opts),
-		events = _merge_events(opts),
-		children = children or opts.children,
-	}
+	return _widget({ kind = "grid", children = children }, opts)
 end
 
 function bolts.scroll(opts: ScrollOpts?, children: { Node }?): Node
-	local o: ScrollOpts = opts or {}
-	return {
-		kind = "scroll",
-		id = o.id,
-		max_height = o.max_height,
-		style = _merge_style(o),
-		events = _merge_events(o),
-		children = children or o.children,
-	}
+	return _widget({ kind = "scroll", children = children }, opts)
 end
 
-function bolts.spacer(): Node
-	return { kind = "spacer" }
+function bolts.spacer(opts: {}?): Node
+	return _widget({ kind = "spacer" }, opts)
 end
-
-export type TextOpts = {
-	id: string?,
-	tone: string?,
-	style: Style?,
-	events: Events?,
-	pad: number?,
-	margin: number?,
-	width: number?,
-	height: number?,
-	gap: number?,
-	align: string?,
-	radius: number?,
-	radii: CornerRadii?,
-	bg: string?,
-	hover_bg: string?,
-	fg: string?,
-	border: string?,
-	opacity: number?,
-	clip: boolean?,
-	font: string?,
-	font_size: number?,
-	font_weight: string?,
-	animate_ms: number?,
-	on_click: Callback?,
-	on_right: Callback?,
-	on_middle: Callback?,
-	on_scroll: Callback?,
-	on_scroll_up: Callback?,
-	on_scroll_down: Callback?,
-	on_enter: Callback?,
-	on_leave: Callback?,
-	tooltip: string?,
-}
-export type ButtonOpts = {
-	id: string?,
-	tone: string?,
-	style: Style?,
-	events: Events?,
-	action: Action?,
-	pad: number?,
-	margin: number?,
-	width: number?,
-	height: number?,
-	gap: number?,
-	align: string?,
-	radius: number?,
-	radii: CornerRadii?,
-	bg: string?,
-	hover_bg: string?,
-	fg: string?,
-	border: string?,
-	opacity: number?,
-	clip: boolean?,
-	font: string?,
-	font_size: number?,
-	font_weight: string?,
-	animate_ms: number?,
-	on_click: Callback?,
-	on_right: Callback?,
-	on_middle: Callback?,
-	on_scroll: Callback?,
-	on_scroll_up: Callback?,
-	on_scroll_down: Callback?,
-	on_enter: Callback?,
-	on_leave: Callback?,
-	tooltip: string?,
-}
-export type ProgressOpts = {
-	id: string?,
-	tone: string?,
-	style: Style?,
-	width: number?,
-	height: number?,
-	radius: number?,
-	bg: string?,
-	fg: string?,
-	opacity: number?,
-	animate_ms: number?,
-}
-export type RingOpts = {
-	id: string?,
-	size: number?,
-	tone: string?,
-	style: Style?,
-	bg: string?,
-	fg: string?,
-	opacity: number?,
-	animate_ms: number?,
-}
-export type SeriesOpts = { id: string?, width: number?, height: number?, tone: string? }
--- Both callbacks receive the full committed buffer. Enter with on_submit
--- skips the default button activation. IME preedit does not trigger on_change.
-export type FieldOpts = { placeholder: string?, password: boolean?, on_change: Callback?, on_submit: Callback? }
-export type IdOpts = { id: string? }
 
 function bolts.text(text: string, opts: TextOpts?): Node
-	local o: TextOpts = opts or {}
-	return {
-		kind = "text",
-		id = o.id,
-		text = text,
-		tone = o.tone,
-		style = _merge_style(o),
-		events = _merge_events(o),
-	}
+	return _widget({ kind = "text", text = text }, opts)
 end
 
 function bolts.button(text: string, opts: ButtonOpts?): Node
-	local o: ButtonOpts = opts or {}
-	return {
-		kind = "button",
-		id = o.id,
-		text = text,
-		tone = o.tone,
-		style = _merge_style(o),
-		events = _merge_events(o),
-		action = o.action,
-	}
+	return _widget({ kind = "button", text = text }, opts)
 end
 
-function bolts.separator(): Node
-	return { kind = "separator" }
+function bolts.separator(opts: SeparatorOpts?): Node
+	return _widget({ kind = "separator" }, opts)
 end
 
 function bolts.progress(value: number, opts: ProgressOpts?): Node
-	local o: ProgressOpts = opts or {}
-	return {
-		kind = "progress",
-		id = o.id,
-		value = value,
-		tone = o.tone,
-		style = _merge_style(o),
-	}
+	return _widget({ kind = "progress", value = value }, opts)
 end
 
 function bolts.ring(value: number, opts: RingOpts?): Node
-	local o: RingOpts = opts or {}
-	return {
-		kind = "ring",
-		id = o.id,
-		value = value,
-		size = o.size,
-		tone = o.tone,
-		style = _merge_style(o),
-	}
+	return _widget({ kind = "ring", value = value }, opts)
 end
 
-function bolts.sparkline(points: { number }, opts: SeriesOpts?): Node
-	local o: SeriesOpts = opts or {}
-	return {
-		kind = "sparkline",
-		id = o.id,
-		points = points,
-		width = o.width,
-		height = o.height,
-		tone = o.tone,
-	}
+function bolts.sparkline(points: { number }, opts: SparklineOpts?): Node
+	return _widget({ kind = "sparkline", points = points }, opts)
 end
 
 function bolts.bars(points: { number }, opts: SeriesOpts?): Node
-	local o: SeriesOpts = opts or {}
-	return {
-		kind = "bars",
-		id = o.id,
-		points = points,
-		width = o.width,
-		height = o.height,
-		tone = o.tone,
-	}
+	return _widget({ kind = "bars", points = points }, opts)
 end
 
-function bolts.slider(opts: { id: string?, slider_kind: string?, node_id: number?, value: number?, max: number? }): Node
-	return {
-		kind = "slider",
-		id = opts.id,
-		slider_kind = opts.slider_kind,
-		node_id = opts.node_id,
-		value = opts.value,
-		max = opts.max,
-	}
+function bolts.slider(opts: SliderOpts): Node
+	return _widget({ kind = "slider" }, opts)
 end
 
 function bolts.field(id: string, opts: FieldOpts?): Node
-	local o: FieldOpts = opts or {}
-	return {
-		kind = "field",
-		id = id,
-		placeholder = o.placeholder,
-		password = o.password,
-		on_change = o.on_change,
-		on_submit = o.on_submit,
-	}
+	return _widget({ kind = "field", id = id }, opts)
 end
 
 function bolts.workspaces(opts: IdOpts?): Node
-	local o: IdOpts = opts or {}
-	return { kind = "workspaces", id = o.id }
+	return _widget({ kind = "workspaces" }, opts)
 end
 
 function bolts.title(opts: IdOpts?): Node
-	local o: IdOpts = opts or {}
-	return { kind = "title", id = o.id }
+	return _widget({ kind = "title" }, opts)
 end
 
 function bolts.clock(format: string?, opts: TextOpts?): Node
-	local o: TextOpts = opts or {}
-	return {
-		kind = "clock",
-		id = o.id,
-		format = format,
-		tone = o.tone,
-		style = _merge_style(o),
-		events = _merge_events(o),
-	}
+	return _widget({ kind = "clock", format = format }, opts)
 end
 
 function bolts.tray(opts: IdOpts?): Node
-	local o: IdOpts = opts or {}
-	return { kind = "tray", id = o.id }
+	return _widget({ kind = "tray" }, opts)
 end
 
 function bolts.path(ink: string, cmds: { PathCmd }, opts: IdOpts?): Node
-	local o: IdOpts = opts or {}
-	return { kind = "path", id = o.id, ink = ink, cmds = cmds }
+	return _widget({ kind = "path", ink = ink, cmds = cmds }, opts)
+end
+
+function bolts.picture(picture: Picture, size: number, opts: PictureOpts?): Node
+	return _widget({ kind = "picture", picture = picture, size = size }, opts)
+end
+
+function bolts.picture_file(path: string, size: number, opts: PictureOpts?): Node
+	return _widget({ kind = "picture_file", path = path, size = size }, opts)
+end
+
+function bolts.notification(notification: Notification, opts: {}?): Node
+	return _widget({ kind = "notification", notification = notification }, opts)
+end
+
+function bolts.card(opts: CardOpts?, children: { Node }?): Node
+	return _widget({ kind = "card", children = children }, opts)
 end
 
 function bolts.run(fn: RenderFn, handlers: Handlers?)
@@ -1581,9 +1483,10 @@ type Request = {
 	call: IpcEvent?,
 	key: KeyEvent?,
 	dismiss: DismissEvent?,
+	io: IoEvent?,
 }
 
-function bolts.__dispatch(req: Request): { Action } | IpcReply | nil
+function bolts.__dispatch(req: Request): { ActionOrIo } | IpcReply | nil
 	local res: ActionResult = nil
 	if req.call then
 		local fn = _handlers.on_ipc_call
@@ -1600,6 +1503,9 @@ function bolts.__dispatch(req: Request): { Action } | IpcReply | nil
 		local fn = _handlers.on_dismiss
 		if not fn then return nil end
 		res = fn(req.dismiss)
+	elseif req.io then
+		local fn = _handlers.on_io
+		if fn then res = fn(req.io) end
 	else
 		local cb = _callbacks[req.id]
 		if cb then res = cb(req.arg) end
@@ -1608,9 +1514,9 @@ function bolts.__dispatch(req: Request): { Action } | IpcReply | nil
 		return {}
 	end
 	if type((res :: any).kind) == "string" then
-		return { res :: Action }
+		return { res :: ActionOrIo }
 	end
-	return res :: { Action }
+	return res :: { ActionOrIo }
 end
 
 return bolts
