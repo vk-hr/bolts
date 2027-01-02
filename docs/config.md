@@ -98,7 +98,7 @@ end, {
 })
 ```
 
-After `started`, `--emit` and `--open`, the preview answers what the shell asked for. It takes the first unused entry whose `kind` and `id` match an open request. An answer can lead to more requests, which the next entries can answer. Entries with the same `id` answer one request each, in the order of the file. A request without an entry gets no answer, so its content stays in its loading state.
+The preview sends `started`, then `--emit`, then `--open`. After each one, and before the next, it answers what the shell asked for. It takes the first unused entry whose `kind` and `id` match an open request. An answer can lead to more requests, which the next entries can answer. Entries with the same `id` answer one request each, in the order of the file. A request without an entry gets no answer, so its content stays in its loading state.
 
 One file can serve several popups. An entry that is not used doesn't stop the preview. It is named on stderr, together with the requests that are still open. An entry with a wrong field does stop it.
 
