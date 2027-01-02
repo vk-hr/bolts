@@ -9,7 +9,7 @@ const USAGE: str = "usage: bolts COMMAND [--config DIR] [--name NAME]
 
   run     shows the desktop that the config describes, and follows its changes
   check   validates the config once and prints what is wrong with it
-  preview renders a Luau shell to PNG, optionally with --open ID (see bolts preview --help)
+  preview renders a Luau shell to PNG, optionally with --state FILE (see bolts preview --help)
   init    writes an example config, unless there is one (pass --luau for a Luau starter)
   types   writes Luau type definitions for editor autocomplete (--output FILE, or stdout)
   lock    locks the session with the standalone ext_session_lock_v1 screen
@@ -219,6 +219,10 @@ priv fn start() -> u8 needs {
     if args == ["preview", "--help"] || args == ["preview", "-h"] { std.sys.Stdio.eprintln(PREVIEW_USAGE); return 0 }
     let .Some(asked) = parse(args) else { std.sys.Stdio.eprintln(if !args.is_empty() && args[0] == "preview" { PREVIEW_USAGE } else { USAGE }); return 2 }
     try {
+        if asked.preview.print_state {
+            std.sys.Stdio.write_out("${preview_sample()}\n")?
+            return 0
+        }
         // greetd's user for the greeter usually has no home.
         let config = folder(asked.config ?? if asked.command == "greeter" { "/etc/bolts" } else { std.path.join(home("XDG_CONFIG_HOME", ".config")?, "bolts") })?
         match asked.command {

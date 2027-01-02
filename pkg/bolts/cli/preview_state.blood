@@ -1,0 +1,163 @@
+/// JSON overrides for the offscreen shell.
+namespace bolts.cli
+
+struct StateError { message: str }
+
+priv fn supplied_by(key: str) -> str {
+    match key {
+        "outputs" => "--width, --height and the fixed name eDP-1"
+        "theme" => "settings.toml"
+        "file_pictures" => "the files requested by the config"
+        _ => ""
+    }
+}
+
+fn preview_sample() -> str {
+    let sample = std.json.Value.parse(std.json.encode(dry_run_state())) ?? .Null
+    let out = std.json.object()
+    if sample is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if supplied_by(keys.get(i)).is_empty() { out.push(keys.get(i), values.get(i)) }
+        }
+    }
+    let text = out.finish().encode()
+    std.json.format_pretty(text) ?? text
+}
+
+fn preview_state(text: str, path: str, scale: bolts.gfx.Scale, mut images: Vec<(u32, bolts.gfx.Size, Vec<u8>)>) -> bolts.State needs { std.sys.Fs } fails { StateError } {
+    let patch = std.json.Value.parse(text) catch { e => fail StateError { message: e.format_in(text) } }
+    if !patch.is_object() { fail StateError { message: "expected a JSON object" } }
+    let base = std.json.Value.parse(std.json.encode(dry_run_state())) ?? .Null
+    let merged = merge_state(base, patch, "", std.path.parent(path) ?? ".", scale, mut images)?
+    let json = merged.encode()
+    let state: bolts.State = std.json.decode(json) catch { e => {
+        let reader = std.json.Pull.new(json)
+        let field = ""
+        error_path(mut reader, e.at, mut field) ?? ()
+        let expected = expected_type(e.expected)
+        if e.found is .Missing {
+            field = child_path(field, e.field ?? "")
+            fail StateError { message: "$field: missing required field, expected $expected" }
+        }
+        let found = reader.decode<std.json.Value>() ?? .Null
+        fail StateError { message: "$field: expected $expected, found $found" }
+    } }
+    check_fields(merged, std.json.Value.parse(std.json.encode(state)) ?? .Null, "")?
+    state
+}
+
+priv fn child_path(parent: str, key: str) -> str {
+    if parent.is_empty() { key.clone() } else { "$parent.$key" }
+}
+
+priv fn merge_state(base: std.json.Value, patch: std.json.Value, path: str, dir: str, scale: bolts.gfx.Scale, mut images: Vec<(u32, bolts.gfx.Size, Vec<u8>)>) -> std.json.Value needs { std.sys.Fs } fails { StateError } {
+    if patch is .List { items } {
+        let result: buf<std.json.Value> = std.buf.new()
+        for i in 0..items.len() {
+            result.push(merge_state(.Null, items.get(i), "$path[$i]", dir, scale, mut images)?)
+        }
+        return .List { items: result }
+    }
+    let .Object { keys, values } = patch else { return patch.clone() }
+    let out = std.json.object()
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let field = child_path(path, key)
+        if seen.contains(key) { fail StateError { message: "$field: duplicate field" } }
+        seen.push(key.clone())
+        if path.is_empty() && !supplied_by(key).is_empty() {
+            fail StateError { message: "$key comes from ${supplied_by(key)}" }
+        }
+        let value = values.get(i)
+        if key == "icon" || key == "cover" || key == "picture" {
+            let picture = state_picture(value, field, dir, scale, mut images)?
+            out.push(key, std.json.Value.parse(std.json.encode(picture)) ?? .Null)
+        } else {
+            out.push(key, merge_state(base.get(key) ?? .Null, value, field, dir, scale, mut images)?)
+        }
+    }
+    if base is .Object { keys: names, values: defaults } {
+        for i in 0..names.len() {
+            if !seen.contains(names.get(i)) { out.push(names.get(i), defaults.get(i)) }
+        }
+    }
+    out.finish()
+}
+
+priv fn state_picture(value: std.json.Value, field: str, dir: str, scale: bolts.gfx.Scale, mut images: Vec<(u32, bolts.gfx.Size, Vec<u8>)>) -> bolts.Picture needs { std.sys.Fs } fails { StateError } {
+    if value.is_null() { return bolts.Picture {} }
+    if value is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            if name != "file" && name != "id" {
+                fail StateError { message: "$field.$name: unknown field. Known fields: file, id" }
+            }
+        }
+    }
+    if value.len() == 1 && (value.get("id") ?? .Null).as_u64() == .Some(0) { return bolts.Picture {} }
+    if value.len() == 1 && (value.get("file") ?? .Null).as_str() is .Some(file) {
+        let name = if file.starts_with("/") { file.clone() } else { std.path.join(dir, file) }
+        let .Some(pic) = bolts.host.preview_picture(name, field, scale, mut images) else {
+            fail StateError { message: "$field.file: cannot load '$name' as PNG, JPEG or SVG" }
+        }
+        if images.len() > bolts.host.PREVIEW_PICTURE_LIMIT {
+            fail StateError { message: "$field.file: a state can have at most ${bolts.host.PREVIEW_PICTURE_LIMIT} different pictures" }
+        }
+        return pic
+    }
+    fail StateError { message: "$field: expected {\"file\": \"path\"}, null or {\"id\": 0}. Other IDs belong to a running shell" }
+}
+
+// Derived decoders skip unknown keys. Encoding the result gives all fields, including nulls.
+priv fn check_fields(input: std.json.Value, decoded: std.json.Value, path: str) fails { StateError } {
+    if input is .Object { keys, values } && decoded is .Object { keys: known, .. } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let field = child_path(path, key)
+            let value = decoded.get(key) catch { NotFound {} => {
+                let names = std.text.join(known.view_of().to_vec(), ", ")
+                fail StateError { message: "$field: unknown field. Known fields: $names" }
+            } }
+            check_fields(values.get(i), value, field)?
+        }
+    }
+    if input is .List { items } && decoded is .List { items: actual } {
+        for i in 0..items.len() { check_fields(items.get(i), actual.get(i), "$path[$i]")? }
+    }
+}
+
+priv fn error_path(mut reader: std.json.Pull, at: u64, mut path: str) fails { std.json.Bad } {
+    if reader.offset() >= at { return }
+    let parent = path.clone()
+    match reader.peek_kind()? {
+        .Object => {
+            reader.enter_object()?
+            while reader.next_field_key()? is .Some(raw) {
+                path = child_path(parent, std.json.key_str(raw)?)
+                error_path(mut reader, at, mut path)?
+                if reader.offset() >= at { return }
+            }
+        }
+        .Array => {
+            reader.enter_array()?
+            let i: u64 = 0
+            while reader.next_elem_kind()? is .Some(_) {
+                path = "$parent[$i]"
+                error_path(mut reader, at, mut path)?
+                if reader.offset() >= at { return }
+                i += 1
+            }
+        }
+        _ => reader.skip_value()?
+    }
+}
+
+priv fn expected_type(name: str) -> str {
+    if name == "PreviewTarget" { return "Output or Toplevel" }
+    let prefix = "export type $name = \""
+    for line in bolts.luau.BOLTS_LUAU_PRELUDE.lines() {
+        if line.starts_with(prefix) { return line[prefix.len() - 1..line.len()].clone() }
+    }
+    name.clone()
+}

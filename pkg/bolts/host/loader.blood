@@ -55,9 +55,9 @@ fn Loader.load(mut l: Loader, load: bolts.services.Load, theme: bolts.settings.T
 }
 
 /// A file that a program named. It can be anything, such as a pipe that never ends.
-fn file(path: str, side: u32) -> Option<bolts.pictures.Pixels> needs { std.sys.Fs } {
+fn file(path: str, side: u32, svg: bool = false) -> Option<bolts.pictures.Pixels> needs { std.sys.Fs } {
     if !path.starts_with("/") || path.contains("\0") { return .None }
-    decoded(path, bolts.pictures.MAX_BYTES, side, false)
+    decoded(path, bolts.pictures.MAX_BYTES, side, svg)
 }
 
 priv fn decoded(path: str, most: u64, side: u32, svg: bool) -> Option<bolts.pictures.Pixels> needs { std.sys.Fs } {

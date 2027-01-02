@@ -8,8 +8,8 @@ priv const MAX_TRAY_ITEMS: u64 = 64
 /// Entries of a menu that get their icon.
 priv const MAX_MENU_ICONS: u64 = 64
 /// The size of icons, in logical pixels.
-priv const TRAY_ICON: u32 = 20
-priv const MENU_ICON: u32 = 16
+pub const TRAY_ICON: u32 = 20
+pub const MENU_ICON: u32 = 16
 /// How much larger pixels are kept, for monitors with a scale.
 priv const KEEP: u32 = 2
 

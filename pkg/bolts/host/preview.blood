@@ -11,6 +11,30 @@ pub fn preview_surfaces(opened: bolts.library.Switched, state: bolts.State) -> V
     wanted([d.surface.clone() for d in opened.surfaces], 0, state)
 }
 
+const PREVIEW_FILE_LIMIT: u64 = 64
+/// What the renderer holds beside the pictures of [[preview_files]].
+pub const PREVIEW_PICTURE_LIMIT: u64 = 192
+
+/// Equal pictures share an ID.
+pub fn preview_picture(path: str, field: str, scale: bolts.gfx.Scale, mut images: Vec<(u32, bolts.gfx.Size, Vec<u8>)>) -> Option<bolts.Picture> needs { std.sys.Fs } {
+    let size = if field.starts_with("apps[") { APP_ICON_SIZE }
+        else if field.starts_with("players[") { bolts.services.COVER_SIZE }
+        else if field.starts_with("notifications[") { bolts.services.NOTE_PICTURE }
+        else if field.starts_with("polkit.") { bolts.services.POLKIT_ICON_SIZE }
+        else if field.starts_with("bluetooth.") { bolts.services.BT_ICON_SIZE }
+        else if field.starts_with("tray[") && field.contains(".menu[") { bolts.services.MENU_ICON }
+        else if field.starts_with("tray[") { bolts.services.TRAY_ICON }
+        else { bolts.pictures.MAX_SIDE }
+    let side = std.num.clamp(scale.pixels(size), 1, bolts.pictures.MAX_SIDE)
+    let .Some(p) = file(path, side, true) else { return .None }
+    let edge = std.num.max(p.width, p.height)
+    let rgba = squared(p, edge.to_u64())
+    for (id, _, known) in images { if known == rgba { return .Some(bolts.Picture { id }) } }
+    let id = (PREVIEW_FILE_LIMIT + images.len() + 1).to_u32()
+    images.push((id, bolts.gfx.Size { width: edge, height: edge }, rgba))
+    .Some(bolts.Picture { id })
+}
+
 /// Decode once before the second render, then upload only the images each surface draws.
 pub fn preview_files(requests: Vec<bolts.FilePictureRequest>, scale: bolts.gfx.Scale, mut state: bolts.State) -> Vec<(u32, bolts.gfx.Size, Vec<u8>)> needs { std.sys.Fs } {
     let files: Vec<bolts.FilePictureRequest> = []
@@ -18,7 +42,7 @@ pub fn preview_files(requests: Vec<bolts.FilePictureRequest>, scale: bolts.gfx.S
         if !req.path.starts_with("/") || req.path.contains("\0") || req.path.len() > 4096 { continue }
         if files.find_index({ f => f.path == req.path }) is .Some(i) {
             files[i].size = std.num.max(files[i].size, req.size)
-        } else if files.len() < 64 {
+        } else if files.len() < PREVIEW_FILE_LIMIT {
             files.push(req.clone())
         }
     }

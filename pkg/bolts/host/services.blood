@@ -1,6 +1,8 @@
 /// The services that talk to other programs over D-Bus, PipeWire, sysfs and XDG, and their pictures.
 namespace bolts.host
 
+const APP_ICON_SIZE: u32 = 24
+
 /// The least time between two states because of other programs, in nanoseconds. They can change as often
 /// as they like.
 const PACE: u64 = 40_000_000
@@ -494,7 +496,7 @@ priv fn Services.round(mut s: Services, now: u64, mut state: bolts.State, mut wi
     let apps: Vec<bolts.App> = []
     for a in s.apps {
         let icon = if !a.icon.is_empty() {
-            s.pictures.number(.Icon { name: a.icon.clone(), app: true }, 24)
+            s.pictures.number(.Icon { name: a.icon.clone(), app: true }, APP_ICON_SIZE)
         } else { bolts.Picture {} }
         apps.push(bolts.App {
             id: a.id.clone(), name: a.name.clone(), comment: a.comment.clone()

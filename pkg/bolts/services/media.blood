@@ -11,7 +11,7 @@ const MAX_MEDIA_TEXT: u64 = 1024
 /// The longest path that Linux opens, in bytes.
 const MAX_COVER_PATH: u64 = 4096
 /// In logical pixels.
-const COVER_SIZE: u32 = 128
+pub const COVER_SIZE: u32 = 128
 /// The loudest that a player can say it is, in percent. Some go past their full volume.
 priv const MAX_PLAYER_VOLUME: f64 = 1000.0
 /// A year. No track is longer.
