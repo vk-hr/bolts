@@ -1,0 +1,196 @@
+/// Answers from the state file for what the shell asks for. Nothing here runs a request.
+namespace bolts.cli
+
+struct PreviewIo {
+    entries: Vec<Option<bolts.IoEvent>> = []
+    waiting: Vec<bolts.IoCmd> = []
+    due: Map<str, u64> = Map.new()
+    now: u64 = 0
+}
+
+fn preview_io(value: std.json.Value, dir: str) -> PreviewIo needs { std.sys.Fs } fails { StateError } {
+    let .List { items } = value else { fail StateError { message: "io: expected a list" } }
+    let io = PreviewIo {}
+    for i in 0..items.len() {
+        io.entries.push(.Some(io_entry(items.get(i), "io[$i]", dir)?))
+    }
+    io
+}
+
+priv fn io_fields(value: std.json.Value, field: str, known: Vec<str>) fails { StateError } {
+    let .Object { keys, .. } = value else { fail StateError { message: "$field: expected an object" } }
+    let seen: Vec<str> = []
+    for key in keys.view_of() {
+        if seen.contains(key) { fail StateError { message: "$field.$key: duplicate field" } }
+        if !known.contains(key) {
+            fail StateError { message: "$field.$key: unknown field. Known fields: ${std.text.join(known, ", ")}" }
+        }
+        seen.push(key.clone())
+    }
+}
+
+priv fn io_string(value: std.json.Value, key: str, field: str) -> str fails { StateError } {
+    let v = value.get(key) catch { NotFound {} => fail StateError { message: "$field.$key: missing required field, expected a string" } }
+    let .Some(text) = v.as_str() else { fail StateError { message: "$field.$key: expected a string" } }
+    text
+}
+
+priv fn io_text(value: std.json.Value, key: str, field: str, dir: str, limit: u64) -> str needs { std.sys.Fs } fails { StateError } {
+    let v = value.get(key) catch { NotFound {} => return "" }
+    if v.as_str() is .Some(text) {
+        if text.len() > limit { fail StateError { message: "$field.$key: expected at most $limit bytes" } }
+        return text
+    }
+    if !v.is_object() { fail StateError { message: "$field.$key: expected a string or {\"file\": \"path\"}" } }
+    io_fields(v, "$field.$key", ["file"])?
+    let file = io_string(v, "file", "$field.$key")?
+    let name = if file.starts_with("/") { file.clone() } else { std.path.join(dir, file) }
+    let bytes = std.sys.Fs.read_regular_bounded(name, limit) catch { e => {
+        let reason = if e.kind is .Invalid { "expected a regular file of at most $limit bytes" } else { e.kind.message() }
+        fail StateError { message: "$field.$key.file: cannot read '$name': $reason" }
+    } }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn io_entry(v: std.json.Value, field: str, dir: str) -> bolts.IoEvent needs { std.sys.Fs } fails { StateError } {
+    if !v.is_object() { fail StateError { message: "$field: expected an object" } }
+    let kind = io_string(v, "kind", field)?
+    let known: Vec<str> = match kind {
+        "exec" => ["kind", "id", "code", "stdout", "stderr"]
+        "file_read" => ["kind", "id", "ok", "content"]
+        "file_written" => ["kind", "id", "ok"]
+        "file_changed" | "timer" => ["kind", "id"]
+        _ => fail StateError { message: "$field.kind: unknown kind '$kind'. Known kinds: exec, file_read, file_written, file_changed, timer" }
+    }
+    io_fields(v, field, known)?
+    let id = io_string(v, "id", field)?
+    let ok = true
+    if (try v.get("ok")) is .Ok(flag) {
+        let .Some(b) = flag.as_bool() else { fail StateError { message: "$field.ok: expected a boolean" } }
+        ok = b
+    }
+    match kind {
+        "exec" => {
+            let code: i32 = 0
+            if (try v.get("code")) is .Ok(n) {
+                code = std.json.decode<i32>(n.encode()) catch { _ => fail StateError { message: "$field.code: expected i32" } }
+            }
+            .ExecDone {
+                id, code
+                stdout: io_text(v, "stdout", field, dir, bolts.host.IO_MAX_EXEC_OUTPUT)?
+                stderr: io_text(v, "stderr", field, dir, bolts.host.IO_MAX_EXEC_OUTPUT)?
+            }
+        }
+        "file_read" => .FileRead { id, ok, content: io_text(v, "content", field, dir, bolts.host.IO_MAX_FILE_BYTES)? }
+        "file_written" => .FileWritten { id, ok }
+        "file_changed" => .FileChanged { id, path: "" }
+        _ => .Timer { id }
+    }
+}
+
+priv fn request_key(cmd: bolts.IoCmd) -> (str, str) {
+    match cmd {
+        .Exec { id, .. } => ("exec", id.clone())
+        .ReadFile { id, .. } => ("file_read", id.clone())
+        .WriteFile { id, .. } => ("file_written", id.clone())
+        .WatchFile { id, .. } | .UnwatchFile { id } => ("file_changed", id.clone())
+        .After { id, .. } | .Every { id, .. } | .CancelTimer { id } => ("timer", id.clone())
+        _ => ("", "")
+    }
+}
+
+priv fn answer_key(event: bolts.IoEvent) -> (str, str) {
+    match event {
+        .ExecDone { id, .. } => ("exec", id.clone())
+        .FileRead { id, .. } => ("file_read", id.clone())
+        .FileWritten { id, .. } => ("file_written", id.clone())
+        .FileChanged { id, .. } => ("file_changed", id.clone())
+        .Timer { id } => ("timer", id.clone())
+        _ => ("", "")
+    }
+}
+
+fn PreviewIo.collect(mut io: PreviewIo, commands: Vec<bolts.IoCmd>) {
+    for cmd in commands {
+        let (kind, id) = request_key(cmd)
+        if kind.is_empty() { continue }
+        if kind != "file_read" && kind != "file_written" {
+            if io.waiting.find_index({ c => request_key(c) == (kind.clone(), id.clone()) }) is .Some(i) {
+                let _ = io.waiting.try_remove(i)
+            }
+        }
+        match cmd {
+            .CancelTimer { .. } => { let _ = io.due.remove(id); continue }
+            .UnwatchFile { .. } => continue
+            .After { ms, .. } => io.due.insert(id.clone(), io.now.saturating_add(ms))
+            .Every { ms, .. } => io.due.insert(id.clone(), io.now.saturating_add(std.num.max(1, ms)))
+            _ => ()
+        }
+        io.waiting.push(cmd.clone())
+    }
+}
+
+fn PreviewIo.next(mut io: PreviewIo) -> Option<bolts.IoEvent> {
+    for i in 0..io.entries.len() {
+        let .Some(event) = io.entries[i] else { continue }
+        let key = answer_key(event)
+        let .Some(j) = io.waiting.find_index({ c => request_key(c) == key }) else { continue }
+        let answer = io.entries[i].take()
+        match io.waiting[j] {
+            .WatchFile { id, path } => return .Some(.FileChanged { id: id.clone(), path: path.clone() })
+            .Every { id, ms } => {
+                io.now = std.num.max(io.now, io.due.get(id) ?? 0)
+                io.due.insert(id.clone(), io.now.saturating_add(std.num.max(1, ms)))
+                return answer
+            }
+            .After { id, .. } => io.now = std.num.max(io.now, io.due.remove(id) ?? 0)
+            _ => ()
+        }
+        let _ = io.waiting.try_remove(j)
+        return answer
+    }
+    .None
+}
+
+fn PreviewIo.warn_unused(io: PreviewIo, path: str) needs { std.sys.Stdio } {
+    let unused = false
+    for i in 0..io.entries.len() {
+        let .Some(event) = io.entries[i] else { continue }
+        let (kind, id) = answer_key(event)
+        std.sys.Stdio.eprintln("$path: io[$i] was not used. The shell has no open request for $kind '$id'")
+        unused = true
+    }
+    if !unused { return }
+    let open: Vec<str> = []
+    for cmd in io.waiting {
+        let (kind, id) = request_key(cmd)
+        open.push("$kind '$id'")
+    }
+    std.sys.Stdio.eprintln("$path: open requests: ${if open.is_empty() { "none" } else { std.text.join(open, ", ") }}")
+}
+
+fn PreviewIo.feed(mut io: PreviewIo, mut session: bolts.host.LuauSession, input: bolts.boundary.Input) -> bolts.boundary.Reply needs {
+    bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
+} fails { bolts.luau.Error } {
+    let reply = session.input_at("", input, 0)?
+    if input is .ToggleOverlay { id } && !reply.surfaces.any({ s => s.id == "${s.output}:overlay:$id" }) {
+        reply.problems.push("unknown overlay '$id'")
+    }
+    // Overlay toggles are followed one level deep.
+    let actions = if input is .ToggleOverlay { .. } { [] } else { reply.actions.clone() }
+    loop {
+        if !reply.problems.is_empty() { return reply }
+        io.collect(reply.io)
+        for action in actions {
+            if action is .ToggleOverlay { id } {
+                reply = session.input_at("", .ToggleOverlay { id: id.clone() }, 0)?
+                if !reply.problems.is_empty() { return reply }
+                io.collect(reply.io)
+            }
+        }
+        let .Some(event) = io.next() else { return reply }
+        if event is .Timer { .. } { session.preview_elapsed(io.now)? }
+        reply = session.input_at("", .Io { event }, 0)?
+        actions = reply.actions.clone()
+    }
+}

@@ -1175,3 +1175,21 @@ test "Luau sliders take a max, a step and a style, and name the widget of a wron
         assert drawn[1].targets[0] is .Slider { value: 120, max: 150, step: 5, .. } && drawn[1].items[1].style is .None
     }
 }
+
+test "preview fixes the wall clock before evaluation and retains explicit times" {
+    provide { Native } {
+        let rt = LuauRuntime.new("")?
+        defer rt.close()
+        rt.preview_clock(1_700_000_000)?
+        rt.eval("clock.luau", """
+local clock = os.clock
+assert(table.isfrozen(os) and clock() == 0)
+assert(os.time() == 1700000000)
+assert(os.date("!%Y") == "2023" and os.date("!%Y", 0) == "1970")
+assert(os.time({year = 1970, month = 1, day = 1, hour = 0}) == 0)
+function check_elapsed() assert(clock() == 1.5 and os.time() == 1700000000) end
+""")?
+        rt.preview_elapsed(1500)?
+        rt.eval("tick.luau", "check_elapsed()")?
+    }
+}

@@ -40,7 +40,7 @@ The preview draws the initial surfaces onto a transparent 1920 × 1080 output na
 
 The renderer needs fonts and a Vulkan driver. Software Vulkan works without a display server. The sample state has workspace 1 focused, a window titled "Bolts", and a fixed clock at 22:13 UTC. The preview starts no desktop services. It simulates layer placement and reserved bar space. Compositor blur, live captures and interactive changes are absent. Fonts and driver versions can affect the pixels.
 
-Use `bolts preview --print-state > state.json` to save the sample. It needs no config. Run `bolts types` to see the Luau `State` type and the fields of each item.
+Use `bolts preview --print-state > state.json` to save the sample. This needs no config and leaves out `io`. Run `bolts types` to see the Luau `State` type and the fields of each item.
 
 You can also start with a few fields. Save this as `state.json` and put a cover named `cover.png` beside it.
 
@@ -68,7 +68,55 @@ Objects override the sample field by field. Lists replace whole lists. Each list
 
 For an `icon`, `cover` or `picture`, use a PNG, JPEG or SVG file. Paths can be absolute or relative to the state file. A file that cannot be read stops the preview. A state can have up to 192 different pictures. Use `null` or `{ "id": 0 }` for no picture. Other picture IDs belong to a running shell.
 
-Use `--emit panel volume` to send one IPC event to the config's `on_ipc` handler before drawing. The target is `panel` and the optional payload is `volume`. The preview applies overlay toggles from the handler, then `--open ID` if given. It ignores other actions and commands. It sends no data to `on_io`, so content fetched by commands stays in its loading state.
+Use `--emit panel volume` to send one IPC event to the config's `on_ipc` handler before drawing. The target is `panel` and the optional payload is `volume`. The preview applies overlay toggles from handlers, then `--open ID` if given. It ignores other actions.
+
+### Supply answers to `on_io`
+
+A shell often shows what a command or a file told it. Add a list named `io` to the state file to supply that content. The shell then gets `started`, and its `on_io` handler gets your answers. For example, save this as `state.json` and the shell below as `shell.luau`. Run `bolts preview --config . --state state.json` to see "Sunny".
+
+```json
+{
+  "io": [
+    { "kind": "exec", "id": "weather", "stdout": "Sunny" }
+  ]
+}
+```
+
+```luau
+local b = require("bolts")
+local forecast = "Loading"
+b.run(function()
+    return { b.surface({ id = "bar", place = "bar", body = b.text(forecast) }) }
+end, {
+    on_io = function(e)
+        if e.kind == "started" then
+            return b.cmd.exec("weather", { "forecast" })
+        elseif e.kind == "exec" and e.id == "weather" then
+            forecast = e.stdout
+        end
+    end,
+})
+```
+
+After `started`, `--emit` and `--open`, the preview answers what the shell asked for. It takes the first unused entry whose `kind` and `id` match an open request. An answer can lead to more requests, which the next entries can answer. Entries with the same `id` answer one request each, in the order of the file. A request without an entry gets no answer, so its content stays in its loading state.
+
+One file can serve several popups. An entry that is not used doesn't stop the preview. It is named on stderr, together with the requests that are still open. An entry with a wrong field does stop it.
+
+| `kind` | Other fields, besides `id` |
+|---|---|
+| `exec` | `code` (0), `stdout`, `stderr` |
+| `file_read` | `ok` (true), `content` |
+| `file_written` | `ok` (true) |
+| `file_changed` | none, the path is the one that the shell watches |
+| `timer` | none |
+
+For `stdout`, `stderr` and `content`, use a string or `{ "file": "forecast.json" }`, with a path that is absolute or relative to the state file. As in a running shell, each output can have 65,536 bytes and a file's content 1,048,576 bytes.
+
+A timer fires only if it has an entry. A network speed, for example, takes three: `file_read`, `timer` and `file_read` again.
+
+With `io`, even an empty list, the clock is simulated so that the same file always gives the same picture. `os.time()` and `os.date(format)` give the state's `clock.unix`. `os.clock()` starts at 0, and each timer moves it to the time when that timer is due. Without `io`, the preview sends no `started` and keeps the real clock.
+
+The preview never runs the shell's commands, and never reads or writes the files that they name. It still loads the pictures that the shell shows with `picture_file`.
 
 Run `bolts preview --help` for the flags. Invalid arguments exit with status 2. A config, rendering, or file error exits with status 1. To run the smoke test from the development shell, build with `blood build bolts.cli.main -o out/bolts` and run `nu tests/preview.nu`.
 

@@ -26,6 +26,29 @@ pub fn LuauRuntime.new(root_dir: str) -> LuauRuntime needs { Native } fails { Er
     rt
 }
 
+/// Install before the config can save a local copy of os.clock.
+pub fn LuauRuntime.preview_clock(mut r: LuauRuntime, unix: i64) needs { Native } fails { Error } {
+    r.eval("preview.luau", """
+local unix = $unix
+local real = os
+local simulated = table.clone(real)
+__bolts_preview_ms = 0
+simulated.clock = function() return __bolts_preview_ms / 1000 end
+simulated.time = function(t)
+    if t == nil then return unix end
+    return real.time(t)
+end
+simulated.date = function(format, t)
+    return real.date(format, if t == nil then unix else t)
+end
+os = table.freeze(simulated)
+""")?
+}
+
+pub fn LuauRuntime.preview_elapsed(mut r: LuauRuntime, ms: u64) needs { Native } fails { Error } {
+    r.eval("preview.luau", "__bolts_preview_ms = $ms")?
+}
+
 /// Evaluates Luau source `src` under chunk name `chunkname` inside the sandboxed VM.
 pub fn LuauRuntime.eval(mut r: LuauRuntime, chunkname: str, src: str) needs { Native } fails { Error } {
     if r.host == 0 {

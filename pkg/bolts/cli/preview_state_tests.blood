@@ -18,8 +18,9 @@ test "printed sample round trips and overrides merge objects but replace lists" 
         let scale = bolts.gfx.Scale {}
         let sample = preview_sample()
         assert sample.contains("\n") && !sample.contains("\"outputs\"") && !sample.contains("\"theme\"") && !sample.contains("\"file_pictures\"")
-        assert preview_state(sample, "sample.json", scale, mut images)? == dry_run_state()
-        let s = preview_state("""
+        let (original, io) = preview_state(sample, "sample.json", scale, mut images)?
+        assert original == dry_run_state() && io.is_none()
+        let (s, _) = preview_state("""
 {"window":null,"clock":{"offset":3600},"workspaces":[{"id":7,"index":3}]}
 """, "state.json", scale, mut images)?
         assert s.window.is_none() && s.clock == bolts.Clock { unix: 1_700_000_000, offset: 3600 }
@@ -63,7 +64,7 @@ test "state pictures use the state folder, scale and separate IDs" {
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="red"/></svg>
 """)?
         let images: Vec<(u32, bolts.gfx.Size, Vec<u8>)> = []
-        let state = preview_state("""
+        let (state, _) = preview_state("""
 {"apps":[{"id":"a","name":"A","icon":{"file":"icon.svg"}},{"id":"b","name":"B","icon":null},{"id":"c","name":"C","icon":{"id":0}}]}
 """, std.path.join(dir.path(), "demo.json"), bolts.gfx.Scale { in_120ths: 240 }, mut images)?
         assert images.len() == 1 && state.apps[1].icon.id == 0 && state.apps[2].icon.id == 0
@@ -86,14 +87,14 @@ test "equal state pictures share an ID and too many different ones are refused" 
         }
         let path = std.path.join(dir.path(), "state.json")
         let images: Vec<(u32, bolts.gfx.Size, Vec<u8>)> = []
-        let state = preview_state("{\"apps\":[${std.text.join(same, ",")}]}", path, bolts.gfx.Scale {}, mut images)?
+        let (state, _) = preview_state("{\"apps\":[${std.text.join(same, ",")}]}", path, bolts.gfx.Scale {}, mut images)?
         assert images.len() == 1 && state.apps[192].icon == state.apps[0].icon
         images = []
-        let most = preview_state("{\"apps\":[${std.text.join(different[0..192].to_vec(), ",")}]}", path, bolts.gfx.Scale {}, mut images)?
+        let (most, _) = preview_state("{\"apps\":[${std.text.join(different[0..192].to_vec(), ",")}]}", path, bolts.gfx.Scale {}, mut images)?
         assert most.apps[191].icon.id == 256
         images = []
         let problem = ""
-        let _ = preview_state("{\"apps\":[${std.text.join(different, ",")}]}", path, bolts.gfx.Scale {}, mut images) catch { e => { problem = e.message.clone(); dry_run_state() } }
+        let _ = preview_state("{\"apps\":[${std.text.join(different, ",")}]}", path, bolts.gfx.Scale {}, mut images) catch { e => { problem = e.message.clone(); (dry_run_state(), Option<PreviewIo>.None) } }
         assert problem.contains("apps[192].icon.file") && problem.contains("192")
     }
 }

@@ -1,0 +1,113 @@
+namespace bolts.cli
+
+test "preview io reports the full path and the accepted fields" {
+    provide { std.sys.Host } {
+        let unknown = state_problem("{\"extra\":0}")
+        assert unknown.contains("io") && !unknown.contains("outputs") && !unknown.contains("theme") && !unknown.contains("file_pictures")
+        assert state_problem("{\"io\":{}}").contains("io: expected a list")
+        assert state_problem("{\"io\":[],\"io\":[]}").contains("io: duplicate")
+        let cases = [
+            ("1", "io[1]: expected an object")
+            ("{}", "io[1].kind: missing")
+            ("{\"kind\":1}", "io[1].kind: expected a string")
+            ("{\"kind\":\"other\"}", "io[1].kind: unknown kind 'other'. Known kinds: exec, file_read, file_written, file_changed, timer")
+            ("{\"kind\":\"timer\"}", "io[1].id: missing")
+            ("{\"kind\":\"timer\",\"id\":0}", "io[1].id: expected a string")
+            ("{\"kind\":\"timer\",\"id\":\"a\",\"id\":\"b\"}", "io[1].id: duplicate")
+            ("{\"kind\":\"timer\",\"ms\":10}", "io[1].ms: unknown field. Known fields: kind, id")
+            ("{\"kind\":\"file_changed\",\"path\":\"x\"}", "io[1].path: unknown field")
+            ("{\"kind\":\"file_written\",\"id\":\"a\",\"ok\":1}", "io[1].ok: expected a boolean")
+            ("{\"kind\":\"exec\",\"id\":\"a\",\"code\":2147483648}", "io[1].code: expected i32")
+            ("{\"kind\":\"exec\",\"id\":\"a\",\"stdout\":null}", "io[1].stdout: expected a string")
+            ("{\"kind\":\"exec\",\"id\":\"a\",\"stderr\":{\"file\":1}}", "io[1].stderr.file: expected a string")
+            ("{\"kind\":\"exec\",\"id\":\"a\",\"stdout\":{\"file\":\"a\",\"file\":\"b\"}}", "io[1].stdout.file: duplicate")
+            ("{\"kind\":\"file_read\",\"id\":\"a\",\"content\":{\"file\":\"missing.txt\"}}", "io[1].content.file: cannot read")
+        ]
+        for (item, message) in cases {
+            assert state_problem("{\"io\":[{\"kind\":\"timer\",\"id\":\"a\"},$item]}").contains(message)
+        }
+    }
+}
+
+test "preview answers use the state folder, preserve NUL and replace invalid UTF-8" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-io-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "data")
+        std.sys.Fs.write(path, [65, 255, 66])?
+        let images: Vec<(u32, bolts.gfx.Size, Vec<u8>)> = []
+        let (_, answers) = preview_state("""
+{"io":[
+    {"kind":"exec","id":"a","stdout":"x\\u0000y","stderr":{"file":"data"}},
+    {"kind":"file_read","id":"b","content":{"file":"$path"}},
+    {"kind":"file_written","id":"c"},
+    {"kind":"exec","id":"d"},
+    {"kind":"file_read","id":"e"}
+]}
+""", std.path.join(dir.path(), "state.json"), bolts.gfx.Scale {}, mut images)?
+        let .Some(io) = answers else { assert false; return }
+        assert io.entries == [
+            .Some(.ExecDone { id: "a", code: 0, stdout: "x\0y", stderr: "A�B" })
+            .Some(.FileRead { id: "b", ok: true, content: "A�B" })
+            .Some(.FileWritten { id: "c", ok: true })
+            .Some(.ExecDone { id: "d", code: 0, stdout: "", stderr: "" })
+            .Some(.FileRead { id: "e", ok: true, content: "" })
+        ]
+    }
+}
+
+test "preview io accepts exactly the host limits and rejects larger text and files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-limit-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "data")
+        for (kind, key, limit) in [("exec", "stdout", bolts.host.IO_MAX_EXEC_OUTPUT), ("exec", "stderr", bolts.host.IO_MAX_EXEC_OUTPUT), ("file_read", "content", bolts.host.IO_MAX_FILE_BYTES)] {
+            let text = std.text.repeat("x", limit)
+            let prefix = "{\"io\":[{\"kind\":\"$kind\",\"id\":\"a\",\"$key\":"
+            assert state_problem("$prefix\"$text\"}]}").is_empty()
+            assert state_problem("$prefix\"${text}x\"}]}").contains("io[0].$key: expected at most $limit bytes")
+            std.sys.write_text(path, "${text}x")?
+            let problem = state_problem("$prefix{\"file\":\"$path\"}}]}")
+            assert problem.contains("io[0].$key.file") && problem.contains("$limit bytes")
+        }
+    }
+}
+
+test "preview consumes only matching requests and keeps reads and writes separate" {
+    provide { std.sys.Host } {
+        let io = preview_io(std.json.Value.parse("""
+[{"kind":"file_read","id":"x","content":"first"},{"kind":"exec","id":"x","code":-1},
+ {"kind":"exec","id":"x"},{"kind":"file_written","id":"x","ok":false},{"kind":"file_read","id":"x","ok":false}]
+""")?, ".")?
+        io.collect([.Exec { id: "x", command: ["a"] }, .Exec { id: "x", command: ["b"] }, .WriteFile { id: "x", path: "p", content: "" }])
+        assert io.next() == .Some(.ExecDone { id: "x", code: -1, stdout: "", stderr: "" })
+        io.collect([.ReadFile { id: "x", path: "a" }, .ReadFile { id: "x", path: "b" }])
+        assert io.next() == .Some(.FileRead { id: "x", ok: true, content: "first" })
+        assert io.next() == .Some(.FileWritten { id: "x", ok: false })
+        assert io.next() == .Some(.FileRead { id: "x", ok: false, content: "" })
+        assert io.next().is_none()
+        io.collect([.Exec { id: "x", command: ["c"] }])
+        assert io.next() == .Some(.ExecDone { id: "x", code: 0, stdout: "", stderr: "" })
+        assert io.next().is_none()
+    }
+}
+
+test "preview watches repeat and timer deadlines never move elapsed time backwards" {
+    provide { std.sys.Host } {
+        let io = preview_io(std.json.Value.parse("""
+[{"kind":"timer","id":"x"},{"kind":"timer","id":"y"},{"kind":"timer","id":"x"},{"kind":"timer","id":"x"},
+ {"kind":"file_changed","id":"x"},{"kind":"file_changed","id":"x"},{"kind":"file_changed","id":"x"}]
+""")?, ".")?
+        io.collect([.After { id: "x", ms: 5 }, .Every { id: "x", ms: 250 }, .After { id: "y", ms: 100 }])
+        assert io.next() == .Some(.Timer { id: "x" }) && io.now == 250
+        assert io.next() == .Some(.Timer { id: "y" }) && io.now == 250
+        assert io.next() == .Some(.Timer { id: "x" }) && io.now == 500
+        io.collect([.CancelTimer { id: "x" }, .WatchFile { id: "x", path: "a" }, .WatchFile { id: "x", path: "b" }])
+        assert io.next() == .Some(.FileChanged { id: "x", path: "b" })
+        assert io.next() == .Some(.FileChanged { id: "x", path: "b" })
+        io.collect([.UnwatchFile { id: "x" }])
+        assert io.next().is_none()
+        io.collect([.After { id: "x", ms: 10 }])
+        assert io.next() == .Some(.Timer { id: "x" }) && io.now == 510
+    }
+}

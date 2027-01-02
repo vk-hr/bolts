@@ -5,7 +5,8 @@ const PREVIEW_USAGE: str = "usage: bolts preview [--config DIR] [--output FILE] 
        bolts preview --print-state
   Render a Luau shell to preview.png (1920 by 1080 logical pixels by default).
   Scale is 0.5 to 4 (default 1). Each axis is at most 8192 pixels, 16 Mi pixels total.
-  --state FILE overlays JSON on the sample. --print-state prints the sample and exits.
+  --state FILE overlays JSON on the sample. Its optional io list answers requests without running commands.
+  --print-state prints the sample without io and exits.
   --emit TARGET [PAYLOAD] sends one IPC event before --open and applies overlay toggles.
   --open ID shows the named overlay.
   --inspect outlines layout in cyan and input regions in green (red for pass-through)."
@@ -77,6 +78,7 @@ fn preview(config: str, options: PreviewOptions) -> u8 needs {
     let dir = if bolts.host.find_luau_entry(config) is .Some(_) { config.clone() } else { std.path.join(config, "shell") }
     if bolts.host.find_luau_entry(dir) is .None { return failed("preview requires a Luau config with shell.luau or init.luau in $dir") }
     let state = dry_run_state()
+    let answers: Option<PreviewIo> = .None
     let pictures: Vec<(u32, bolts.gfx.Size, Vec<u8>)> = []
     if options.state is .Some(path) {
         let text = std.sys.Fs.read_text(path) catch {
@@ -84,7 +86,9 @@ fn preview(config: str, options: PreviewOptions) -> u8 needs {
             std.sys.IoError { kind, .. } => return failed("$path: ${kind.message()}")
         }
         let absolute = folder(path)?
-        state = preview_state(text, absolute, options.scale, mut pictures) catch { e => return failed("$path: ${e.message}") }
+        let (loaded, io) = preview_state(text, absolute, options.scale, mut pictures) catch { e => return failed("$path: ${e.message}") }
+        state = move loaded
+        answers = move io
     }
     state.outputs[0].width = options.size.width
     state.outputs[0].height = options.size.height
@@ -95,30 +99,23 @@ fn preview(config: str, options: PreviewOptions) -> u8 needs {
         return failed("cannot load font $name")
     }
     let handle = fonts.handle(options.scale)
-    let (session, opened) = bolts.host.LuauSession.open(dir, handle, state)?
+    let (session, opened) = bolts.host.LuauSession.open(dir, handle, state, [], answers.is_some())?
     defer session.close()
-    let last: Option<bolts.boundary.Reply> = .None
+    let inputs: Vec<bolts.boundary.Input> = []
+    if answers.is_some() { inputs.push(.Io { event: .Started }) }
     if options.emit is .Some(event) {
         let (target, payload) = event
-        let reply = session.input_at("", .Io { event: .Ipc { target: target.clone(), payload: payload.clone() } }, 0)?
+        inputs.push(.Io { event: .Ipc { target: target.clone(), payload: payload.clone() } })
+    }
+    if options.overlay is .Some(id) { inputs.push(.ToggleOverlay { id: id.clone() }) }
+    let io = answers ?? PreviewIo {}
+    let last: Option<bolts.boundary.Reply> = .None
+    for input in inputs {
+        let reply = io.feed(mut session, input)?
         if !reply.problems.is_empty() { return failed(reply.problems[0]) }
-        let actions = reply.actions.clone()
-        for action in actions {
-            if action is .ToggleOverlay { id } {
-                reply = session.input_at("", .ToggleOverlay { id: id.clone() }, 0)?
-                if !reply.problems.is_empty() { return failed(reply.problems[0]) }
-            }
-        }
         last = .Some(reply)
     }
-    if options.overlay is .Some(id) {
-        let reply = session.input_at("", .ToggleOverlay { id: id.clone() }, 0)?
-        if !reply.problems.is_empty() { return failed(reply.problems[0]) }
-        if !reply.surfaces.any({ s => s.id == "${s.output}:overlay:$id" }) {
-            return failed("unknown overlay '$id'")
-        }
-        last = .Some(reply)
-    }
+    if options.state is .Some(path) { io.warn_unused(path) }
     if last is .Some(reply) {
         opened.file_pictures = reply.file_pictures.clone()
         opened.surfaces = [bolts.library.Drawn { surface: s.clone(), frame: session.draw(s.id)? } for s in reply.surfaces]

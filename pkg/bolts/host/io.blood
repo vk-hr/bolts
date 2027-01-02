@@ -10,12 +10,12 @@
 namespace bolts.host
 
 const IO_MAX_CHILDREN: u64 = 16
-const IO_MAX_EXEC_OUTPUT: u64 = 65_536
+pub const IO_MAX_EXEC_OUTPUT: u64 = 65_536
 const IO_MAX_LINE: u64 = 16_384
 const IO_MAX_WATCHERS: u64 = 32
 const IO_MAX_TIMERS: u64 = 32
 const IO_MAX_SOCKETS: u64 = 16
-const IO_MAX_FILE_BYTES: u64 = 1_048_576
+pub const IO_MAX_FILE_BYTES: u64 = 1_048_576
 const IO_WATCH_INTERVAL_NS: u64 = 250_000_000
 
 @derive(Copy)
