@@ -38,7 +38,37 @@ The preview draws the initial surfaces onto a transparent 1920 × 1080 output na
 
 `--inspect` outlines painted rectangles and text runs in cyan. Green outlines mark the surface's input regions, including the whole surface when it accepts input everywhere. A red outline means input passes through.
 
-The renderer needs fonts and a Vulkan driver. Software Vulkan works without a display server. The sample state has workspace 1 focused, a window titled "Bolts", and a fixed clock at 22:13 UTC. The preview starts no desktop services and runs no actions. It simulates layer placement and reserved bar space. Compositor blur, live captures and interactive changes are absent. Fonts and driver versions can affect the pixels.
+The renderer needs fonts and a Vulkan driver. Software Vulkan works without a display server. The sample state has workspace 1 focused, a window titled "Bolts", and a fixed clock at 22:13 UTC. The preview starts no desktop services. It simulates layer placement and reserved bar space. Compositor blur, live captures and interactive changes are absent. Fonts and driver versions can affect the pixels.
+
+Use `bolts preview --print-state > state.json` to save the sample. It needs no config. Run `bolts types` to see the Luau `State` type and the fields of each item.
+
+You can also start with a few fields. Save this as `state.json` and put a cover named `cover.png` beside it.
+
+```json
+{
+  "audio": {
+    "sink": { "id": 1, "name": "main", "description": "Speakers", "volume": 42 }
+  },
+  "players": [
+    { "id": "radio", "name": "Radio", "playback": "Playing",
+      "title": "Night Train", "cover": { "file": "cover.png" } }
+  ],
+  "notifications": [
+    { "id": 1, "app": "Timer", "title": "Tea is ready", "unix": 1700003590, "toast": true }
+  ],
+  "clock": { "unix": 1700003600 }
+}
+```
+
+```sh
+bolts preview --config examples/luau-shell --state state.json --output shell.png
+```
+
+Objects override the sample field by field. Lists replace whole lists. Each list item starts with the defaults for its type. Use `null` to clear an optional field. Leave out `outputs`, `theme` and `file_pictures`. The output size comes from `--width` and `--height`, the theme from `settings.toml`, and file pictures from requests in the config.
+
+For an `icon`, `cover` or `picture`, use a PNG, JPEG or SVG file. Paths can be absolute or relative to the state file. A file that cannot be read stops the preview. Use `null` or `{ "id": 0 }` for no picture. Other picture IDs belong to a running shell.
+
+Use `--emit panel volume` to send one IPC event to the config's `on_ipc` handler before drawing. The target is `panel` and the optional payload is `volume`. The preview applies overlay toggles from the handler, then `--open ID` if given. It ignores other actions and commands. It sends no data to `on_io`, so content fetched by commands stays in its loading state.
 
 Run `bolts preview --help` for the flags. Invalid arguments exit with status 2. A config, rendering, or file error exits with status 1. To run the smoke test from the development shell, build with `blood build bolts.cli.main -o out/bolts` and run `nu tests/preview.nu`.
 

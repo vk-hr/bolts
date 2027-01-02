@@ -14,7 +14,7 @@ const OBJ_MANAGER: str = "org.freedesktop.DBus.ObjectManager"
 const DBUS_NAME: str = "org.freedesktop.DBus"
 const DBUS_PATH: str = "/org/freedesktop/DBus"
 
-const BT_ICON_SIZE: u32 = 20
+pub const BT_ICON_SIZE: u32 = 20
 const MAX_BT_ADAPTERS: u64 = 8
 const MAX_BT_DEVICES: u64 = 128
 

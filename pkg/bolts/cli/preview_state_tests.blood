@@ -1,0 +1,73 @@
+namespace bolts.cli
+
+test "preview parses one IPC event with an optional payload and a state file" {
+    let .Some(a) = parse(["preview", "--emit", "panel", "volume", "--state", "state.json"]) else { assert false; return }
+    assert a.preview.emit == .Some(("panel", "volume")) && a.preview.state == .Some("state.json")
+    let .Some(b) = parse(["preview", "--emit", "panel", "--open", "menu"]) else { assert false; return }
+    assert b.preview.emit == .Some(("panel", "")) && b.preview.overlay == .Some("menu")
+    assert parse(["preview", "--emit", "a", "--emit", "b"]) == .None
+    assert parse(["preview", "--emit"]) == .None
+    assert parse(["preview", "--state", "--open", "menu"]) == .None
+    assert parse(["preview", "--state", "state.json", "--print-state"]) == .None
+    assert parse(["run", "--state", "state.json"]) == .None
+}
+
+test "printed sample round trips and overrides merge objects but replace lists" {
+    provide { std.sys.Host } {
+        let images: Vec<(u32, bolts.gfx.Size, Vec<u8>)> = []
+        let scale = bolts.gfx.Scale {}
+        let sample = preview_sample()
+        assert sample.contains("\n") && !sample.contains("\"outputs\"") && !sample.contains("\"theme\"") && !sample.contains("\"file_pictures\"")
+        assert preview_state(sample, "sample.json", scale, mut images)? == dry_run_state()
+        let s = preview_state("""
+{"window":null,"clock":{"offset":3600},"workspaces":[{"id":7,"index":3}]}
+""", "state.json", scale, mut images)?
+        assert s.window.is_none() && s.clock == bolts.Clock { unix: 1_700_000_000, offset: 3600 }
+        assert s.workspaces == [bolts.Workspace { id: 7, index: 3 }]
+    }
+}
+
+priv fn state_problem(text: str) -> str needs { std.sys.Fs } {
+    let images: Vec<(u32, bolts.gfx.Size, Vec<u8>)> = []
+    let _ = preview_state(text, "state.json", bolts.gfx.Scale {}, mut images) catch { e => return e.message.clone() }
+    ""
+}
+
+test "state errors identify the bad field including list indices" {
+    provide { std.sys.Host } {
+        for value in ["-1", "1.5", "\"loud\""] {
+            let problem = state_problem("{\"audio\":{\"sinks\":[{\"id\":1,\"name\":\"a\",\"description\":\"A\"},{\"id\":2,\"name\":\"b\",\"description\":\"B\",\"volume\":$value}]}}")
+            assert problem.contains("audio.sinks[1].volume") && problem.contains("u32")
+        }
+        assert state_problem("{\"workspaces\":[{\"id\":5}]}").contains("workspaces[0].index")
+        let unknown = state_problem("{\"audio\":{\"sinkz\":[]}}")
+        assert unknown.contains("audio.sinkz") && unknown.contains("sinks") && unknown.contains("streams")
+        let kind = state_problem("{\"battery\":{\"percent\":30,\"charge\":\"Empty\"}}")
+        assert kind.contains("battery.charge") && kind.contains("Charging") && kind.contains("Discharging") && kind.contains("Waiting")
+        assert state_problem("{\"clock\":{\"unix\":1,\"unix\":2}}").contains("clock.unix: duplicate")
+        assert state_problem("{\n  !}").contains("2:3")
+        assert state_problem("{\"outputs\":[]}").contains("eDP-1")
+        assert state_problem("{\"theme\":{}}").contains("settings.toml")
+        assert state_problem("{\"file_pictures\":[]}").contains("config")
+        assert state_problem("{\"apps\":[{\"icon\":{\"id\":4}}]}").contains("apps[0].icon")
+        let missing = state_problem("{\"players\":[{\"cover\":{\"file\":\"missing.png\"}}]}")
+        assert missing.contains("players[0].cover.file") && missing.contains("missing.png")
+    }
+}
+
+test "state pictures use the state folder, scale and separate IDs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-state-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "icon.svg"), """
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="red"/></svg>
+""")?
+        let images: Vec<(u32, bolts.gfx.Size, Vec<u8>)> = []
+        let state = preview_state("""
+{"apps":[{"id":"a","name":"A","icon":{"file":"icon.svg"}},{"id":"b","name":"B","icon":null},{"id":"c","name":"C","icon":{"id":0}}]}
+""", std.path.join(dir.path(), "demo.json"), bolts.gfx.Scale { in_120ths: 240 }, mut images)?
+        assert images.len() == 1 && state.apps[1].icon.id == 0 && state.apps[2].icon.id == 0
+        let (id, size, rgba) = images[0]
+        assert id > 64 && state.apps[0].icon.id == id && size.width == 48 && rgba[3] == 255
+    }
+}

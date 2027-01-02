@@ -31,6 +31,59 @@ def main [binary: path = "out/bolts"] {
     assert ((do $run [preview --scale 0 --output $plain]).exit_code == 2)
     assert ((do $run [...$base --output $tmp]).exit_code == 1)
 
+    let state = ($tmp | path join state.json)
+    let sample = (do $run [preview --print-state])
+    assert ($sample.exit_code == 0)
+    $sample.stdout | save $state
+    let render = {|args|
+        let result = (do $run [preview ...$args --state $state --output $repeat])
+        if $result.exit_code != 0 { error make {msg: $result.stderr} }
+        open --raw $repeat
+    }
+    let args = ($base | skip 1)
+    assert ((do $render $args) == $png)
+    let example = (open --raw docs/config.md | split row '## Preview a Luau shell' | last | split row '```json' | get 1 | split row '```' | first)
+    $example | save -f $state
+    let cover = ($tmp | path join cover.png)
+    cp $plain $cover
+    let changed = (do $render $args)
+    assert ($changed != $png)
+    assert ((do $render $args) == $changed)
+
+    let panel = ($tmp | path join panel)
+    mkdir $panel
+    'local b = require("bolts")
+local showing = false
+b.run(function(s: b.State): { b.Surface }
+    local surfaces = { b.surface({ id = "bar", place = "bar", body = b.text("Radio") }) }
+    if showing then
+        table.insert(surfaces, b.surface({
+            id = "player", place = "overlay", width = 160, height = 160,
+            body = b.picture(s.players[1].cover, 128),
+        }))
+    end
+    return surfaces
+end, {
+    on_ipc = function(e: b.IpcEvent): b.ActionResult
+        if e.target == "panel" and e.payload == "player" then
+            showing = true
+            return b.action.toggle_overlay("player")
+        end
+        return nil
+    end,
+})' | save ($panel | path join shell.luau)
+    let closed = [--config $panel --width 400 --height 240]
+    let opened = [...$closed --emit panel player]
+    let visible = (do $render $opened)
+    assert ($visible != (do $render $closed))
+    cp -f $inspected $cover
+    assert ($visible != (do $render $opened))
+
+    '{"audio":{"sinkz":[]}}' | save -f $state
+    let invalid = (do $run [...$base --state $state --output $repeat])
+    assert ($invalid.exit_code == 1 and ($invalid.stderr | str contains "audio.sinkz"))
+    assert ($invalid.stderr | str contains "state.json")
+
     let config = ($tmp | path join config)
     assert ((do $run [init --config $config]).exit_code == 0)
     let blood = (do $run [check --config $config])

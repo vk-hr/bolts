@@ -7,7 +7,7 @@ const MAX_NOTES: u64 = 100
 /// Buttons of one notification.
 const MAX_CHOICES: u64 = 8
 /// The size of a notification's picture, in logical pixels.
-const NOTE_PICTURE: u32 = 48
+pub const NOTE_PICTURE: u32 = 48
 /// On each side of raw pixels that we keep: enough for scale 2.
 const NOTE_PIXELS: u32 = 96
 const MS: u64 = 1_000_000

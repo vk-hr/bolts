@@ -1,9 +1,12 @@
 /// Offscreen rendering for Luau shells, with a single simulated output.
 namespace bolts.cli
 
-const PREVIEW_USAGE: str = "usage: bolts preview [--config DIR] [--output FILE] [--width N] [--height N] [--scale N] [--inspect] [--open ID]
+const PREVIEW_USAGE: str = "usage: bolts preview [--config DIR] [--output FILE] [--width N] [--height N] [--scale N] [--inspect] [--state FILE] [--emit TARGET [PAYLOAD]] [--open ID]
+       bolts preview --print-state
   Render a Luau shell to preview.png (1920 by 1080 logical pixels by default).
   Scale is 0.5 to 4 (default 1). Each axis is at most 8192 pixels, 16 Mi pixels total.
+  --state FILE overlays JSON on the sample. --print-state prints the sample and exits.
+  --emit TARGET [PAYLOAD] sends one IPC event before --open and applies overlay toggles.
   --open ID shows the named overlay.
   --inspect outlines layout in cyan and input regions in green (red for pass-through)."
 
@@ -13,6 +16,9 @@ struct PreviewOptions {
     size: bolts.gfx.Size = bolts.gfx.Size { width: 1920, height: 1080 }
     scale: bolts.gfx.Scale = bolts.gfx.Scale {}
     inspect: bool = false
+    state: Option<str> = .None
+    print_state: bool = false
+    emit: Option<(str, str)> = .None
     overlay: Option<str> = .None
 }
 
@@ -25,12 +31,19 @@ fn parse_preview(args: [str]) -> Option<Args> {
         if seen.contains(key) { return .None }
         seen.push(key.clone())
         i += 1
+        if key == "--print-state" { out.preview.print_state = true; continue }
         if key == "--inspect" { out.preview.inspect = true; continue }
         if i == args.len() || args[i].is_empty() || args[i].starts_with("--") { return .None }
         let v = args[i].clone()
         i += 1
         match key {
             "--config" => out.config = .Some(v.clone())
+            "--state" => out.preview.state = .Some(v.clone())
+            "--emit" => {
+                let payload = ""
+                if i < args.len() && !args[i].starts_with("--") { payload = args[i].clone(); i += 1 }
+                out.preview.emit = .Some((v.clone(), payload))
+            }
             "--open" => out.preview.overlay = .Some(v.clone())
             "--output" => out.preview.output = v.clone()
             "--width" | "--height" => {
@@ -47,6 +60,7 @@ fn parse_preview(args: [str]) -> Option<Args> {
             _ => return .None
         }
     }
+    if out.preview.print_state && out.preview.state.is_some() { return .None }
     if !fits_preview(out.preview.size, out.preview.scale) { return .None }
     .Some(out)
 }
@@ -63,6 +77,15 @@ fn preview(config: str, options: PreviewOptions) -> u8 needs {
     let dir = if bolts.host.find_luau_entry(config) is .Some(_) { config.clone() } else { std.path.join(config, "shell") }
     if bolts.host.find_luau_entry(dir) is .None { return failed("preview requires a Luau config with shell.luau or init.luau in $dir") }
     let state = dry_run_state()
+    let pictures: Vec<(u32, bolts.gfx.Size, Vec<u8>)> = []
+    if options.state is .Some(path) {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.Malformed { .. } => return failed("$path: expected UTF-8 JSON")
+            std.sys.IoError { kind, .. } => return failed("$path: ${kind.message()}")
+        }
+        let absolute = folder(path)?
+        state = preview_state(text, absolute, options.scale, mut pictures) catch { e => return failed("$path: ${e.message}") }
+    }
     state.outputs[0].width = options.size.width
     state.outputs[0].height = options.size.height
     state.theme = bolts.host.preview_theme(config)?
@@ -74,16 +97,34 @@ fn preview(config: str, options: PreviewOptions) -> u8 needs {
     let handle = fonts.handle(options.scale)
     let (session, opened) = bolts.host.LuauSession.open(dir, handle, state)?
     defer session.close()
+    let last: Option<bolts.boundary.Reply> = .None
+    if options.emit is .Some(event) {
+        let (target, payload) = event
+        let reply = session.input_at("", .Io { event: .Ipc { target: target.clone(), payload: payload.clone() } }, 0)?
+        if !reply.problems.is_empty() { return failed(reply.problems[0]) }
+        let actions = reply.actions.clone()
+        for action in actions {
+            if action is .ToggleOverlay { id } {
+                reply = session.input_at("", .ToggleOverlay { id: id.clone() }, 0)?
+                if !reply.problems.is_empty() { return failed(reply.problems[0]) }
+            }
+        }
+        last = .Some(reply)
+    }
     if options.overlay is .Some(id) {
         let reply = session.input_at("", .ToggleOverlay { id: id.clone() }, 0)?
         if !reply.problems.is_empty() { return failed(reply.problems[0]) }
         if !reply.surfaces.any({ s => s.id == "${s.output}:overlay:$id" }) {
             return failed("unknown overlay '$id'")
         }
+        last = .Some(reply)
+    }
+    if last is .Some(reply) {
         opened.file_pictures = reply.file_pictures.clone()
         opened.surfaces = [bolts.library.Drawn { surface: s.clone(), frame: session.draw(s.id)? } for s in reply.surfaces]
     }
     let images = bolts.host.preview_files(opened.file_pictures, options.scale, mut state)
+    images.append_move(move pictures)
     if !state.file_pictures.is_empty() {
         let reply = session.set_state(state)?
         if !reply.problems.is_empty() { return failed(reply.problems[0]) }
