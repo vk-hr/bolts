@@ -61,8 +61,7 @@ pub fn LuauRuntime.eval(mut r: LuauRuntime, chunkname: str, src: str) needs { Na
     fail Error { kind, message: msg }
 }
 
-/// Calls `__bolts_render(state)` in Luau and returns the validated universal surface descriptors.
-pub fn LuauRuntime.eval_surfaces(mut r: LuauRuntime, state: bolts.State) -> Vec<LuauSurface> needs { Native } fails { Error } {
+priv fn LuauRuntime.render_json(mut r: LuauRuntime, state: bolts.State) -> str needs { Native } fails { Error } {
     if r.host == 0 {
         fail Error { kind: .Runtime, message: "LuauRuntime is closed" }
     }
@@ -73,7 +72,12 @@ pub fn LuauRuntime.eval_surfaces(mut r: LuauRuntime, state: bolts.State) -> Vec<
         let kind = if rc == 3 { ErrorKind.Schema } else { ErrorKind.Runtime }
         fail Error { kind, message: msg }
     }
-    let out_json = read_last_out(r.host)?
+    read_last_out(r.host)?
+}
+
+/// Calls `__bolts_render(state)` in Luau and returns the validated universal surface descriptors.
+pub fn LuauRuntime.eval_surfaces(mut r: LuauRuntime, state: bolts.State) -> Vec<LuauSurface> needs { Native } fails { Error } {
+    let out_json = r.render_json(state)?
     let surfaces = std.json.decode<Vec<LuauSurface>>(out_json) catch {
         b => fail Error { kind: .Schema, message: "invalid surface tree: ${std.text.show(b)}" }
     }
@@ -86,6 +90,32 @@ pub fn LuauRuntime.eval_surfaces(mut r: LuauRuntime, state: bolts.State) -> Vec<
 pub fn LuauRuntime.render(mut r: LuauRuntime, state: bolts.State, mut shell: bolts.Shell<u32>) needs { Native } fails { Error } {
     let surfaces = r.eval_surfaces(state)?
     lower_surfaces(surfaces, state, mut shell)
+}
+
+priv fn live_surfaces(json: str) -> (Vec<LuauSurface>, Vec<str>) {
+    if (try std.json.decode<Vec<LuauSurface>>(json)) is .Ok(surfaces) {
+        return partition_surfaces(surfaces)
+    }
+    let values = std.json.decode<Vec<std.json.Value>>(json) catch {
+        b => return ([], ["invalid surface tree: ${std.text.show(b)}"])
+    }
+    let valid: Vec<LuauSurface> = []
+    let problems: Vec<str> = []
+    for i in 0..values.len() {
+        match try std.json.decode<LuauSurface>(std.json.encode(values[i])) {
+            .Ok(surface) => accept_surface(surface, i, mut valid, mut problems)
+            .Err(b) => problems.push("surfaces[$i]: invalid surface: ${std.text.show(b)}")
+        }
+    }
+    (move valid, move problems)
+}
+
+/// Omit invalid surfaces on live draws while propagating Luau execution errors.
+pub fn LuauRuntime.render_live(mut r: LuauRuntime, state: bolts.State, mut shell: bolts.Shell<u32>) -> Vec<str> needs { Native } fails { Error } {
+    let (valid, problems) = live_surfaces(r.render_json(state)?)
+    lower_surfaces(valid, state, mut shell)
+    Native.bolts_luau_gc_step(r.host, 64)
+    problems
 }
 
 /// Dispatches a registered Luau closure `cb_id` with `arg` and decodes returned `bolts.Action`s, dropping any `IoCmd`s. Use [[LuauRuntime.dispatch_into]] to queue both.

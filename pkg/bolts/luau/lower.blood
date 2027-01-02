@@ -8,30 +8,258 @@ pub fn validate_surfaces(surfaces: Vec<LuauSurface>) fails { Error } {
     }
 }
 
+/// Keep earlier valid surfaces when a later surface conflicts with them.
+pub fn partition_surfaces(surfaces: Vec<LuauSurface>) -> (Vec<LuauSurface>, Vec<str>) {
+    let valid: Vec<LuauSurface> = []
+    let problems: Vec<str> = []
+    for i in 0..surfaces.len() {
+        accept_surface(surfaces[i], i, mut valid, mut problems)
+    }
+    (move valid, move problems)
+}
+
+fn accept_surface(surface: LuauSurface, index: u64, mut valid: Vec<LuauSurface>, mut problems: Vec<str>) {
+    for earlier in valid {
+        if private_field_conflict(earlier.body, surface.body) is .Some(id) {
+            problems.push("surfaces[$index].body: another field '$id' doesn't have the same action")
+            return
+        }
+    }
+    valid.push(surface.clone())
+    validate_surface(surface, "surfaces[$index]", valid) catch {
+        e => {
+            valid.truncate(valid.len() - 1)
+            problems.push(e.message)
+        }
+    }
+}
+
+/// An ordinary field on the new surface can also conflict with an earlier private field.
+priv fn private_field_conflict(earlier: LuauNode, candidate: LuauNode) -> Option<str> {
+    if earlier.kind == "field" && earlier.action.is_some() && earlier.id is .Some(id)
+        && has_other_field(candidate, "root", id, earlier.action) {
+        return .Some(id.clone())
+    }
+    for child in earlier.children {
+        if private_field_conflict(child, candidate) is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+priv fn surface_options(s: LuauSurface) -> Vec<str> {
+    let common = "id output place body layer margins exclusive_zone inhibit_shortcuts blur opacity bg_alpha pass_through"
+    let sheet = "radius border_width"
+    let focus = "focus_grab input_regions"
+    let more = match s.place {
+        "bar" => {
+            let size = if s.edge == .Some("left") || s.edge == .Some("right") { "width" } else { "height" }
+            "edge transition $size $focus"
+        }
+        "panel" => "width anchor corner $sheet $focus"
+        "attached" => "width anchor edge $sheet $focus"
+        "overlay" => "width anchor $sheet $focus"
+        "toasts" => "width anchor $sheet input_regions"
+        "osd" => "width anchor $sheet"
+        _ => "$sheet $focus"
+    }
+    "$common $more".split(" ")
+}
+
+priv fn style_names(kind: str) -> Vec<str> {
+    let base = "pad pad_x pad_y pad_insets margin margin_x margin_y margin_insets radius radii bg opacity"
+    let text = "width height align hover_bg fg border font font_size font_weight animate_ms"
+    let more = match kind {
+        "box" | "row" | "col" | "grid" | "scroll" | "card" => "$text clip gap"
+        "stack" => "$text clip"
+        "text" | "clock" | "button" => text
+        "field" => "$text border_width"
+        "separator" => "width height animate_ms"
+        "progress" => "width height fg animate_ms"
+        "slider" => "width height fg"
+        "ring" | "sparkline" | "bars" => "fg border animate_ms"
+        "picture" | "picture_file" => "width height hover_bg border clip animate_ms"
+        _ => return []
+    }
+    "$base $more".split(" ")
+}
+
+priv const EVENTS: str = "on_click on_right on_middle on_scroll on_scroll_up on_scroll_down on_enter on_leave tooltip"
+
+priv fn widget_options(kind: str) -> Vec<str> {
+    let names = match kind {
+        "box" | "row" | "col" | "stack" => "id children events $EVENTS"
+        "grid" => "id children cols events $EVENTS"
+        "scroll" => "id children max_height events $EVENTS"
+        "card" => "id children tone events $EVENTS"
+        "text" | "clock" => "id tone events $EVENTS"
+        "button" => "id tone action submit events $EVENTS"
+        "picture" | "picture_file" => "id events $EVENTS"
+        "progress" => "id tone"
+        "ring" => "id size tone wave wave_amp stroke_width"
+        "sparkline" => "id width height tone"
+        "bars" => "id width height tone centered"
+        "slider" => "id slider_kind node_id value max step"
+        "field" => "placeholder password on_change on_submit action"
+        "separator" => "style"
+        "notification" | "spacer" => return []
+        _ => "id"
+    }
+    let options = names.split(" ")
+    let styles = style_names(kind)
+    if !styles.is_empty() && kind != "separator" { options.push("style") }
+    options.append_move(move styles)
+    options
+}
+
+// Damerau-Levenshtein distance. The last matching row and column allow a
+// transposition to overlap another edit. Call only for similar-length names.
+priv fn edit_distance(a: str, b: str) -> u64 {
+    let (m, n) = (a.len(), b.len())
+    let stride = n + 2
+    let d = Vec.filled((m + 2) * stride, m + n)
+    for i in 0..=m { d[(i + 1) * stride + 1] = i }
+    for j in 0..=n { d[stride + j + 1] = j }
+    let last = Vec.filled(256, 0u64)
+    for i in 1..=m {
+        let column: u64 = 0
+        for j in 1..=n {
+            let row = last[b.byte(j - 1).to_u64()]
+            let swap = d[row * stride + column] + (i - row - 1) + (j - column - 1) + 1
+            let same = a.byte(i - 1) == b.byte(j - 1)
+            if same { column = j }
+            let at = (i + 1) * stride + j + 1
+            let replace = d[at - stride - 1] + if same { 0 } else { 1 }
+            let insert_delete = std.num.min(d[at - 1], d[at - stride]) + 1
+            d[at] = std.num.min(std.num.min(replace, insert_delete), swap)
+        }
+        last[a.byte(i - 1).to_u64()] = i
+    }
+    d[(m + 1) * stride + n + 1]
+}
+
+priv fn node_options(kind: str) -> Vec<str> {
+    let names = match kind {
+        "box" | "row" | "col" | "stack" => "kind id children events"
+        "grid" => "kind id children cols events"
+        "scroll" => "kind id children max_height events"
+        "card" => "kind id children tone events"
+        "text" => "kind id text tone events"
+        "clock" => "kind id format tone events"
+        "button" => "kind id text tone action submit events"
+        "picture" => "kind id picture size events"
+        "picture_file" => "kind id path size events"
+        "progress" => "kind id value tone"
+        "ring" => "kind id value size tone wave wave_amp stroke_width"
+        "sparkline" => "kind id points width height tone"
+        "bars" => "kind id points width height tone centered"
+        "slider" => "kind id slider_kind node_id value max step"
+        "field" => "kind id placeholder password on_change on_submit action"
+        "separator" => "kind style"
+        "path" => "kind id ink cmds"
+        "notification" => "kind notification"
+        "spacer" => "kind"
+        _ => "kind id"
+    }
+    let options = names.split(" ")
+    if !style_names(kind).is_empty() && kind != "separator" { options.push("style") }
+    options
+}
+
+priv fn suggestion(key: str, names: Vec<str>) -> str {
+    let best = ""
+    let distance: u64 = 3
+    for name in names {
+        if name == key { continue }
+        let limit: u64 = if name.len() <= 3 || key.len() <= 3 { 1 } else { 2 }
+        if key.len() > name.len() + limit || name.len() > key.len() + limit { continue }
+        let edits = edit_distance(key, name)
+        if edits <= limit && edits < distance {
+            best = name.clone()
+            distance = edits
+        }
+    }
+    if best.is_empty() { "" } else { ", did you mean '$best'?" }
+}
+
+priv fn reject_unknown(field: UnknownField, path: str, kind: str, surface: Vec<str>) fails { Error } {
+    if field.kind == "node" && style_names(kind).contains(field.key) {
+        fail Error { kind: .Schema, message: "$path${field.path}.${field.key}: unknown option, put style options in style" }
+    }
+    let names: Vec<str> = match field.kind {
+        "style" => style_names(kind)
+        "option" => widget_options(kind)
+        "node" => node_options(kind)
+        "surface" => surface.clone()
+        "event" => EVENTS.split(" ")
+        "margin" | "inset" => ["top", "right", "bottom", "left"]
+        "radii" => ["tl", "tr", "br", "bl"]
+        "transition" => ["duration_ms"]
+        "rect" => ["x", "y", "width", "height"]
+        "path_cmd" => ["op", "x", "y", "ax", "ay", "bx", "by"]
+        _ => []
+    }
+    let what = match field.kind {
+        "style" => "style name"
+        "option" | "node" => "option"
+        "path_cmd" => "path command option"
+        _ => "${field.kind} option"
+    }
+    fail Error { kind: .Schema, message: "$path${field.path}.${field.key}: unknown $what${suggestion(field.key, names)}" }
+}
+
+priv fn validate_style(st: LuauStyle, kind: str, path: str) fails { Error } {
+    let allowed = style_names(kind)
+    for (name, supplied) in [
+        ("pad", st.pad.is_some()), ("pad_x", st.pad_x.is_some()), ("pad_y", st.pad_y.is_some())
+        ("pad_insets", st.pad_insets.is_some()), ("margin", st.margin.is_some()), ("margin_x", st.margin_x.is_some())
+        ("margin_y", st.margin_y.is_some()), ("margin_insets", st.margin_insets.is_some()), ("width", st.width.is_some())
+        ("height", st.height.is_some()), ("gap", st.gap.is_some()), ("align", st.align.is_some())
+        ("radius", st.radius.is_some()), ("radii", st.radii.is_some()), ("bg", st.bg.is_some())
+        ("hover_bg", st.hover_bg.is_some()), ("fg", st.fg.is_some()), ("border", st.border.is_some())
+        ("border_width", st.border_width.is_some()), ("opacity", st.opacity.is_some()), ("clip", st.clip.is_some())
+        ("font", st.font.is_some()), ("font_size", st.font_size.is_some()), ("font_weight", st.font_weight.is_some())
+        ("animate_ms", st.animate_ms.is_some())
+    ] {
+        if supplied && !allowed.contains(name) {
+            fail Error { kind: .Schema, message: "$path.$name: not supported on $kind" }
+        }
+    }
+    if st.border_width is .Some(w) && (!std.f32.is_finite(w) || w < 0.0) {
+        fail Error { kind: .Schema, message: "$path.border_width must not be negative" }
+    }
+    let _ = convert_style(st, path)?
+}
+
 priv fn validate_surface(s: LuauSurface, path: str, all: Vec<LuauSurface>) fails { Error } {
+    let allowed = surface_options(s)
+    for field in s.unknown { reject_unknown(field, path, "", allowed)? }
     if s.id.is_empty() {
         fail Error { kind: .Schema, message: "$path.id must not be empty" }
     }
     match s.place {
-        "bar" | "panel" | "overlay" | "attached" | "background" => ()
-        "toasts" | "osd" => {
-            if s.edge.is_some() { fail Error { kind: .Schema, message: "$path.edge: use anchor on ${s.place}" } }
-            if s.corner.is_some() { fail Error { kind: .Schema, message: "$path.corner: use anchor on ${s.place}" } }
-            if s.focus_grab { fail Error { kind: .Schema, message: "$path.focus_grab: use an overlay to grab focus" } }
-        }
+        "bar" | "panel" | "overlay" | "attached" | "background" | "toasts" | "osd" => ()
         other => fail Error { kind: .Schema, message: "$path.place: unknown place '$other'" }
+    }
+    for (name, supplied) in [
+        ("edge", s.edge.is_some()), ("corner", s.corner.is_some()), ("anchor", s.anchor.is_some())
+        ("height", s.height.is_some()), ("width", s.width.is_some()), ("transition", s.transition.is_some())
+        ("radius", s.radius.is_some()), ("border_width", s.border_width.is_some())
+        ("focus_grab", s.focus_grab), ("input_regions", s.has_input_regions || !s.input_regions.is_empty())
+    ] {
+        if supplied && !allowed.contains(name) {
+            let hint = match name {
+                "focus_grab" => ", use an overlay to grab focus"
+                "edge" | "corner" if allowed.contains("anchor") => ", use anchor"
+                _ => ""
+            }
+            fail Error { kind: .Schema, message: "$path.$name: not supported on ${s.place}$hint" }
+        }
     }
     if s.edge is .Some(e) { let _ = parse_edge(e, "$path.edge")? }
     if s.anchor is .Some(a) {
         if parse_anchor(a).is_none() {
             fail Error { kind: .Schema, message: "$path.anchor: unknown edge or corner '$a'" }
         }
-        if s.place == "bar" || s.place == "background" {
-            fail Error { kind: .Schema, message: "$path.anchor is unsupported on ${s.place}" }
-        }
-    }
-    if s.transition.is_some() && s.place != "bar" {
-        fail Error { kind: .Schema, message: "$path.transition requires a bar" }
     }
     if s.corner is .Some(c) { let _ = parse_corner(c, "$path.corner")? }
     if s.layer is .Some(l) { let _ = parse_layer(l, "$path.layer")? }
@@ -83,6 +311,7 @@ priv fn validate_submit(n: LuauNode, field: str, path: str, body: LuauNode) fail
 }
 
 priv fn validate_node(n: LuauNode, path: str, body: LuauNode, all: Vec<LuauSurface>) fails { Error } {
+    for field in n.unknown { reject_unknown(field, path, n.kind, [])? }
     match n.kind {
         "box" | "row" | "col" | "stack" | "grid" | "scroll" | "spacer" | "text" | "button"
         | "separator" | "progress" | "ring" | "sparkline" | "bars" | "slider"
@@ -93,7 +322,7 @@ priv fn validate_node(n: LuauNode, path: str, body: LuauNode, all: Vec<LuauSurfa
         other => fail Error { kind: .Schema, message: "$path.kind: unknown node kind '$other'" }
     }
     if n.tone is .Some(t) { let _ = parse_tone(t, "$path.tone")? }
-    if n.style is .Some(st) { let _ = convert_style(st, "$path.style")? }
+    if n.style is .Some(st) { validate_style(st, n.kind, "$path.style")? }
     if n.action is .Some(act) {
         let action = act.to_bolts("$path.action")?
         if n.kind == "field" { validate_field_action(n, action, path, all)? } else { reject_empty_accept(action, "$path.action")? }
@@ -116,6 +345,7 @@ priv fn validate_node(n: LuauNode, path: str, body: LuauNode, all: Vec<LuauSurfa
         }
     }
     if n.kind == "slider" { validate_slider(n, path)? }
+    if n.kind == "slider" || n.kind == "progress" { validate_bar_style(n, path)? }
     for i in 0..n.children.len() {
         validate_node(n.children[i], "$path.children[$i]", body, all)?
     }
@@ -132,8 +362,11 @@ priv fn validate_slider(n: LuauNode, path: str) fails { Error } {
             fail Error { kind: .Schema, message: "$path.$name must be a whole number from 1 to ${most.to_u32()}" }
         }
     }
+}
+
+priv fn validate_bar_style(n: LuauNode, path: str) fails { Error } {
     let .Some(st) = n.style else { return }
-    if st.height is .Some(h) && h <= 0.0 { fail Error { kind: .Schema, message: "$path.style.height must be greater than zero" } }
+    if st.height is .Some(h) && (!std.f32.is_finite(h) || h <= 0.0) { fail Error { kind: .Schema, message: "$path.style.height must be greater than zero" } }
     let (pad, margin, radii) = (st.pad_insets ?? bolts.Insets {}, st.margin_insets ?? bolts.Insets {}, st.radii ?? bolts.CornerRadii {})
     for (name, value) in [
         ("width", st.width), ("radius", st.radius), ("opacity", st.opacity)
@@ -143,7 +376,7 @@ priv fn validate_slider(n: LuauNode, path: str) fails { Error } {
         ("margin", st.margin), ("margin_x", st.margin_x), ("margin_y", st.margin_y)
         ("margin.top", margin.top), ("margin.right", margin.right), ("margin.bottom", margin.bottom), ("margin.left", margin.left)
     ] {
-        if value is .Some(x) && x < 0.0 { fail Error { kind: .Schema, message: "$path.style.$name must not be negative" } }
+        if value is .Some(x) && (!std.f32.is_finite(x) || x < 0.0) { fail Error { kind: .Schema, message: "$path.style.$name must not be negative" } }
     }
 }
 
@@ -502,6 +735,10 @@ priv fn lower_panel_node(mut p: bolts.Panel<u32>, n: LuauNode, state: bolts.Stat
     lower_panel_node_plain(mut p, n, state, out, nid)
 }
 
+priv fn lower_children(mut p: bolts.Panel<u32>, n: LuauNode, state: bolts.State, out: bolts.Output, nid: str) {
+    for i in 0..n.children.len() { lower_panel_node(mut p, n.children[i], state, out, "$nid.$i") }
+}
+
 priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolts.State, out: bolts.Output, nid: str) {
     match n.kind {
         "col" | "box" => {
@@ -536,17 +773,17 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
         }
         "grid" => {
             let tracks: Vec<bolts.Track> = [parse_track_unchecked(c) for c in n.cols]
-            p.grid(tracks) { mut g =>
-                for i in 0..n.children.len() {
-                    lower_panel_node(mut g, n.children[i], state, out, "$nid.$i")
-                }
+            if n.style is .Some(st) {
+                p.grid_styled(named(n, nid), tracks, convert_style_unchecked(st)) { mut inner => lower_children(mut inner, n, state, out, nid) }
+            } else {
+                p.grid(tracks) { mut inner => lower_children(mut inner, n, state, out, nid) }
             }
         }
         "scroll" => {
-            p.scroll(named(n, nid), n.max_height ?? 320.0) { mut sc =>
-                for i in 0..n.children.len() {
-                    lower_panel_node(mut sc, n.children[i], state, out, "$nid.$i")
-                }
+            if n.style is .Some(st) {
+                p.scroll_styled(named(n, nid), n.max_height ?? 320.0, convert_style_unchecked(st)) { mut inner => lower_children(mut inner, n, state, out, nid) }
+            } else {
+                p.scroll(named(n, nid), n.max_height ?? 320.0) { mut inner => lower_children(mut inner, n, state, out, nid) }
             }
         }
         "text" => p.text(node_label(n, n.text ?? ""))
@@ -582,7 +819,7 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
                 for i in 0..n.children.len() { lower_panel_node(mut c, n.children[i], state, out, "$nid.$i") }
             }
         }
-        "separator" => p.separator()
+        "separator" => if n.style is .Some(st) { p.separator(convert_style_unchecked(st)) } else { p.separator() }
         "progress" => {
             let (tone, style) = drawing_options(n)
             p.progress(n.value ?? 0.0, tone, style)
@@ -613,9 +850,9 @@ priv fn lower_panel_node_plain(mut p: bolts.Panel<u32>, n: LuauNode, state: bolt
         "field" => {
             if n.action is .Some(act) {
                 let a = act.to_bolts("action") catch { Error { .. } => return }
-                p.private_field(n.id ?? nid, n.placeholder ?? "", n.password, move a)
+                p.private_field(n.id ?? nid, n.placeholder ?? "", n.password, move a, convert_style_unchecked(n.style ?? LuauStyle {}))
             } else {
-                p.text_field(n.id ?? nid, n.placeholder ?? "", n.password, n.on_change, n.on_submit)
+                p.text_field(n.id ?? nid, n.placeholder ?? "", n.password, n.on_change, n.on_submit, convert_style_unchecked(n.style ?? LuauStyle {}))
             }
         }
         "path" => p.fill_path(node_path(n), parse_color_unchecked(n.ink ?? "#ffffff"))
@@ -784,11 +1021,12 @@ priv fn convert_style(st: LuauStyle, path: str) -> bolts.Style fails { Error } {
         fg
         border
         opacity: st.opacity
-        clip: st.clip
+        border_width: st.border_width
+        clip: st.clip ?? false
         font: st.font.clone()
         font_size: st.font_size
         font_weight
-        animate_ms: st.animate_ms
+        animate_ms: st.animate_ms ?? 0
     }
 }
 

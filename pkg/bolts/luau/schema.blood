@@ -35,6 +35,14 @@ pub struct LuauRect {
     pub height: u32 = 0
 }
 
+/// A key outside the schema, relative to the enclosing node or surface.
+@derive(Eq, Show, std.Json)
+pub struct UnknownField {
+    pub path: str
+    pub key: str
+    pub kind: str
+}
+
 /// Per-widget style overrides decoded from Luau.
 @derive(Eq, Show, std.Json)
 pub struct LuauStyle {
@@ -57,11 +65,12 @@ pub struct LuauStyle {
     pub fg: Option<str> = .None
     pub border: Option<str> = .None
     pub opacity: Option<f32> = .None
-    pub clip: bool = false
+    pub border_width: Option<f32> = .None
+    pub clip: Option<bool> = .None
     pub font: Option<str> = .None
     pub font_size: Option<f32> = .None
     pub font_weight: Option<str> = .None
-    pub animate_ms: u32 = 0
+    pub animate_ms: Option<u32> = .None
 }
 
 /// Pointer/tooltip event callback IDs registered by the Luau prelude.
@@ -143,6 +152,7 @@ pub struct LuauAction {
 /// Universal primitive widget node decoded from Luau.
 @derive(Eq, Show, std.Json)
 pub struct LuauNode {
+    pub unknown: Vec<UnknownField> = []
     pub kind: str
     pub id: Option<str> = .None
     pub style: Option<LuauStyle> = .None
@@ -188,6 +198,7 @@ pub struct SurfaceTransition {
 /// Top-level surface descriptor decoded from Luau.
 @derive(Eq, Show, std.Json)
 pub struct LuauSurface {
+    pub unknown: Vec<UnknownField> = []
     pub id: str
     pub output: Option<str> = .None
     pub place: str
@@ -209,6 +220,7 @@ pub struct LuauSurface {
     pub border_width: Option<u32> = .None
     pub pass_through: bool = false
     pub input_regions: Vec<LuauRect> = []
+    pub has_input_regions: bool = false
     pub body: LuauNode
 }
 

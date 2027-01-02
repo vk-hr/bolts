@@ -650,7 +650,9 @@ priv fn apply_style(base: ui.Style, over: Option<bolts.Style>) -> ui.Style {
     // A background of its own stays under the pointer, unless the style has one for that too.
     let hover_bg: Option<ui.Color> = if st.hover_bg is .Some(c) { .Some(color(c)) } else if st.bg is .Some(_) { .None } else { base.hover_bg }
     let fg: Option<ui.Color> = if st.fg is .Some(c) { .Some(color(c)) } else { base.color }
-    let (border, border_w): (Option<ui.Color>, f32) = if st.border is .Some(c) { (.Some(color(c)), 1.0) } else { (base.border, base.border_w) }
+    let (border, border_w): (Option<ui.Color>, f32) = if points(st.border_width) is .Some(w) {
+        if w == 0.0 { (.None, 0.0) } else { (if st.border is .Some(c) { .Some(color(c)) } else { base.border }, w) }
+    } else if st.border is .Some(c) { (.Some(color(c)), 1.0) } else { (base.border, base.border_w) }
     let (animate, transition) = if st.animate_ms > 0 {
         let ms = std.num.min(st.animate_ms, MAX_ANIMATE_MS)
         (true, ui.Transition.Curve(motion.Spring { duration: ms.to_f32() / 1000.0, bounce: 0.0 }))
@@ -719,8 +721,11 @@ priv fn lay_item(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
         .Spacer if l.way is .Upright => v.spacer(item.key, .Hug, .Fill)
         .Spacer => v.spacer(item.key, .Fill, .Hug)
         .Separator => {
-            let line = v.style(apply_style(ui.Style { bg: .Some(color(l.theme.colors[2])) }, item.style))
-            v.col(item.key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(INSIDE, 4.0) }) { mut v => v.rect("line", ui.Box { style: line, w: .Fill, h: .Fixed { pt: 1.0 } }) }
+            let own = apply_style(ui.Style { bg: .Some(color(l.theme.colors[2])), pad: ui.Insets.xy(INSIDE, 4.0) }, item.style)
+            let line = v.style(ui.Style { pad: ui.Insets.all(0.0), ..own })
+            v.col(item.key, ui.Box { w: item.width(.Fill), h: .Hug, pad: own.pad }) { mut v =>
+                v.rect("line", ui.Box { style: line, w: .Fill, h: item.height(.Fixed { pt: 1.0 }) })
+            }
         }
         .Picture => if shows(label.picture) {
             if item.style is .Some(_) {
@@ -751,7 +756,9 @@ priv fn lay_item(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
             let own = container(item, mut v)
             let inside = Look { beside: CELL, ..l.inside(item, .Sheet) }
             let tracks: Vec<ui.GridTrack> = [if auto >> i & 1 == 1 { ui.GridTrack.Auto } else { ui.GridTrack.Fr { n: 1.0 } } for i in 0..std.num.max(columns, 1)]
-            v.grid(item.key, ui.Box { align: .Center, ..item.box(own, 2.0, .Fill) }, tracks) { mut v => put(item.items, inside, false, mut v) }
+            let b = item.box(own, 2.0, .Fill)
+            let align = if item.align().is_some() { b.align } else { ui.Align.Center }
+            v.grid(item.key, ui.Box { align, ..b }, tracks) { mut v => put(item.items, inside, false, mut v) }
         }
         .Stack => {
             let (own, inside) = (container(item, mut v), l.inside(item, .Sheet))
@@ -807,8 +814,21 @@ priv fn lay_item(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
             put_bar(item.key, value, max, own.color ?? color(l.theme.accent()), own.bg ?? color(l.theme.colors[2]), item.target, outer, shape, mut v)
         }
         .Progress { value, max, muted } => {
-            let (ink, track, own) = drawing_style(item, l.theme, mut v)
-            put_bar(item.key, value, max, if muted { color(l.theme.muted()) } else { ink }, track, .None, own, BarShape {}, mut v)
+            let .Some(s) = item.style else {
+                let (ink, track, own) = drawing_style(item, l.theme, mut v)
+                return put_bar(item.key, value, max, if muted { color(l.theme.muted()) } else { ink }, track, .None, own, BarShape {}, mut v)
+            }
+            let own = apply_style(ui.Style { pad: ui.Insets.xy(INSIDE, 0.0), radius: BAR_RADIUS }, item.style)
+            let shape = BarShape {
+                width: item.width(.Fill), height: points(s.height) ?? BAR_HEIGHT, pad: own.pad, radius: own.radius, radii: own.radii
+                clip: s.radius.is_some() || s.radii.is_some() || s.height.is_some()
+            }
+            let tone = if label.tone == .Normal { bolts.Tone.Accent } else { label.tone }
+            let ink = if muted { color(l.theme.muted()) } else { own.color ?? tone_color(tone, l.theme) }
+            let outer = if own.opacity < 1.0 || own.animate {
+                v.style(ui.Style { opacity: own.opacity, animate: own.animate, transition: own.transition })
+            } else { ui.StyleId.none() }
+            put_bar(item.key, value, max, ink, own.bg ?? color(l.theme.colors[2]), .None, outer, shape, mut v)
         }
         .Ring { size } => {
             let side = side_of(size)
@@ -849,7 +869,7 @@ priv fn lay_item(item: Item, l: Look, marks: bool, mut v: ui.View<u32>) {
                 else if l.fg_override is .Some(c) { color(c) }
                 else { color(l.theme.fg()) }
             let words = v.style(ui.Style { font: letters, color: .Some(text_col) })
-            v.row(item.key, ui.Box { style: frame, w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.row(item.key, ui.Box { style: frame, w: item.width(.Fill), h: item.height(.Hug), align: .Center }) { mut v =>
                 if item.target is .Some(t) { v.on_click(t) }
                 v.text_box("input", shown_text, .Fill, .Hug, words)
             }

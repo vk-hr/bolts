@@ -58,7 +58,7 @@ b.run(function(s: b.State): { b.Surface }
     local surfaces = { b.surface({ id = "bar", place = "bar", body = b.text("Radio") }) }
     if showing then
         table.insert(surfaces, b.surface({
-            id = "player", place = "overlay", width = 160, height = 160,
+            id = "player", place = "overlay", width = 160,
             body = b.picture(s.players[1].cover, 128),
         }))
     end
@@ -80,6 +80,12 @@ end, {
     assert ($visible != (do $render $opened))
 
     let shell = ($panel | path join shell.luau)
+    let invalid = (open --raw $shell | str replace 'place = "overlay"' 'place = "osd", height = 58')
+    $invalid | save -f $shell
+    let bad = (do $run [preview ...$opened --state $state --output $repeat])
+    assert ($bad.exit_code == 1)
+    assert ($bad.stderr | str contains "surfaces[1].height: not supported on osd")
+
     let docs = (open --raw docs/config.md | split row '### Supply answers to' | last)
     $docs | split row '```json' | get 1 | split row '```' | first | save -f $state
     $docs | split row '```luau' | get 1 | split row '```' | first | save -f $shell
@@ -187,6 +193,19 @@ end)' | str replace LABEL $label | save -f $shell
     let starter = [preview --config $luau --width 800 --height 200 --scale 1.25 --output $repeat]
     assert ((do $run $starter).exit_code == 0)
     assert ($png != (open --raw $repeat))
+    for case in [
+        {opts: "style={raduis=2}", error: "style.raduis: unknown style name"}
+        {opts: "widht=120", error: "widht: unknown option"}
+    ] {
+        'local b = require("bolts")
+b.run(function()
+    return {{ id="test", place="panel", body=b.text("test", {OPTS}) }}
+end)' | str replace OPTS $case.opts | save -f ($luau | path join shell shell.luau)
+        for command in [check preview] {
+            let result = (do $run [$command --config $luau])
+            assert ($result.exit_code == 1 and ($result.stderr | str contains $"surfaces[0].body.($case.error)"))
+        }
+    }
     "local =" | save -f ($luau | path join shell shell.luau)
     let broken = (do $run [preview --config $luau --output $plain])
     assert ($broken.exit_code == 1 and ($broken.stderr | str contains "shell.luau"))

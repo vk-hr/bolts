@@ -35,10 +35,11 @@ pub fn test_reply(ctx: u64, bytes: [u8]) {
 
 @export("bolts_luau_test_frame")
 pub fn test_frame(
-    ctx: u64, _quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], _runs: [ui.engine.TextRun], _text: [u8]
+    ctx: u64, quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], _runs: [ui.engine.TextRun], _text: [u8]
     _strokes: [ui.engine.StrokeInst], _icons: [ui.engine.IconRun], _images: [ui.engine.ImageInst], clips: [ui.engine.ClipRect]
 ) {
     std.hot.with_box_mut<ui.engine.FrameBuffers, ()>(ctx) { mut frame =>
+        frame.quads = quads.to_vec()
         frame.tris = tris.to_vec()
         frame.clips = clips.to_vec()
     }
@@ -173,8 +174,6 @@ bolts.run(function(state: State): { Surface }
 		blur = true,
 		opacity = 0.92,
 		bg_alpha = 0.7,
-		radius = 14,
-		border_width = 1,
 		focus_grab = true,
 		body = bolts.row({
 			id = "island-root",
@@ -188,14 +187,18 @@ bolts.run(function(state: State): { Surface }
 		}),
 	})
 
-	return { convex, island }
+	local sheet = bolts.surface({
+		id = "sheet", place = "panel", radius = 14, border_width = 1,
+		body = bolts.text("Sheet"),
+	})
+	return { convex, island, sheet }
 end)
 """
         rt.eval("bars.luau", src)?
 
         let state = sample_state()
         let surfaces = rt.eval_surfaces(state)?
-        assert surfaces.len() == 2
+        assert surfaces.len() == 3
         assert surfaces[0].id == "convex-bar"
         assert surfaces[0].exclusive_zone == .Some("size:36")
         assert surfaces[0].body.children.len() == 6
@@ -206,12 +209,12 @@ end)
         assert surfaces[1].blur
         assert surfaces[1].focus_grab
         assert surfaces[1].margins == .Some(LuauMargins { top: 8, right: 16, bottom: 0, left: 16 })
-        assert surfaces[1].radius == .Some(14)
-        assert surfaces[1].border_width == .Some(1)
+        assert surfaces[2].radius == .Some(14)
+        assert surfaces[2].border_width == .Some(1)
 
         // Lower into real bolts.Shell<u32> through bolts.boundary.open and verify Reply.
         let reply = render_via_boundary(mut rt, state)?
-        assert reply.surfaces.len() == 2
+        assert reply.surfaces.len() == 3
         assert reply.surfaces[0].place == .Bar { edge: .Top, size: 36 }
         assert reply.surfaces[0].options.bg_alpha == .Some(0.0)
         assert reply.surfaces[0].options.exclusive_zone == .Size { pixels: 36 }
@@ -222,8 +225,8 @@ end)
         assert reply.surfaces[1].options.focus_grab
         assert reply.surfaces[1].options.exclusive_zone == .None
         assert reply.surfaces[1].options.margins == .Some(bolts.Margins { top: 8, right: 16, bottom: 0, left: 16 })
-        assert reply.surfaces[1].options.sheet_radius == .Some(14)
-        assert reply.surfaces[1].options.sheet_border_width == .Some(1)
+        assert reply.surfaces[2].options.sheet_radius == .Some(14)
+        assert reply.surfaces[2].options.sheet_border_width == .Some(1)
     }
     }
 }
@@ -475,6 +478,13 @@ bolts.run(function(state: bolts.State): { bolts.Surface }
 						children = { bolts.overlay({ children = { bolts.text(title_text, { pad = { top = 2, right = 12, bottom = 2, left = 4 }, style = { fg = "#cdd6f4" } }) } }) },
 					}),
 					bolts.text(cpu_text .. " " .. mem_text .. " " .. disk_text),
+					bolts.scroll({ max_height = 100, bg = "#445566" }, {
+						bolts.grid({ cols = { "fill" }, align = "end" }, {
+							bolts.field("query", { border_width = 0, style = { height = 32, border = "#ffffff" } }),
+							bolts.separator({ height = 2, pad = 4, bg = "#445566" }),
+							bolts.progress(0.5, { radii = { tl = 2 }, height = 6, margin_x = 2 }),
+						}),
+					}),
 					bolts.ring(0.45, { size = 28, tone = "accent", wave = true, wave_amp = 0.9, stroke_width = 2 }),
 					bolts.bars(state.audio_spectrum, series),
 					bolts.card({ tone = "accent", radius = 8 }, {

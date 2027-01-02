@@ -294,7 +294,7 @@ test "drawing colors override tone and fade with the widget in bars and panels" 
         p.bars([0.5], 30, 20, .Urgent, true, style)
         p.sparkline([0.2, 0.8], 40, 20, .Urgent, style)
         p.ring(0.5, 28, .Urgent, true, .None, .None, style)
-        p.progress(0.5, .Urgent, style)
+        p.progress(0.5, .Urgent, bolts.Style { width: .Some(120.0), ..style.clone() })
     }
     let surfaces = v.into_surfaces()
     for i in 0..2 {

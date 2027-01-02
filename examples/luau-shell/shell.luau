@@ -16,7 +16,6 @@ bolts.run(function(state: bolts.State): { bolts.Surface }
 			height = 34,
 			exclusive_zone = 34,
 			margins = { top = 4, right = 8, bottom = 0, left = 8 },
-			radius = 12,
 			blur = true,
 			bg_alpha = 0.85,
 			body = bolts.row({

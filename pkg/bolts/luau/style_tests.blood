@@ -1,0 +1,142 @@
+/// Checks Luau diagnostics and the geometry produced by the renderer.
+namespace bolts.luau
+
+priv fn schema_message(body: str, options: str = "", place: str = "panel") -> str needs { Native } fails { Error } {
+    let rt = LuauRuntime.new("")?
+    defer rt.close()
+    rt.eval("styles.luau", """
+bolts.run(function()
+    return {{ id = "sample", place = "$place", body = $body, $options }}
+end)
+""")?
+    let state = bolts.State { clock: bolts.Clock { unix: 0, offset: 0 }, theme: bolts.settings.Theme.default() }
+    let result = try rt.eval_surfaces(state)
+    let .Err(e) = result else { return "" }
+    assert e.kind == .Schema
+    e.message.clone()
+}
+
+test "unknown keys keep their scope and suggest only nearby valid names" {
+    provide { Native } {
+        for (expr, diagnostic) in [
+            ("bolts.text('x', {style={raduis=2}})", "style.raduis: unknown style name, did you mean 'radius'?")
+            ("{kind='text', style={colour='red'}}", "style.colour: unknown style name")
+            ("bolts.text('x', {style={abc=true}})", "style.abc: unknown style name")
+            ("bolts.text('x', {style={font_weigtx='bold'}})", "style.font_weigtx: unknown style name, did you mean 'font_weight'?")
+            ("bolts.text('x', {widht=80})", "widht: unknown option, did you mean 'width'?")
+            ("bolts.text('x', {style={gpa=8}})", "style.gpa: unknown style name")
+            ("bolts.spacer({foo=1})", "foo: unknown option")
+            ("bolts.separator({foo=1})", "foo: unknown option")
+            ("{kind='button', subimt='x'}", "subimt: unknown option, did you mean 'submit'?")
+            ("{kind='separator', height=2}", "height: unknown option, put style options in style")
+            ("{kind='col', pad=4}", "pad: unknown option, put style options in style")
+            ("{kind='separator', heigth=2}", "heigth: unknown option")
+            ("bolts.row({events={on_clik=function() end}})", "events.on_clik: unknown event option, did you mean 'on_click'?")
+            ("bolts.col({radii={ttl=4}})", "style.radii.ttl: unknown radii option, did you mean 'tl'?")
+            ("bolts.grid({cols={'fill'},pad={letf=5}})", "style.pad.letf: unknown inset option, did you mean 'left'?")
+            ("bolts.text('x',{pad_insets={tpo=2}})", "style.pad_insets.tpo: unknown inset option, did you mean 'top'?")
+            ("bolts.text('x',{margin={tpo=2}})", "style.margin.tpo: unknown inset option, did you mean 'top'?")
+            ("bolts.text('x',{margin_insets={tpo=2}})", "style.margin_insets.tpo: unknown inset option, did you mean 'top'?")
+            ("bolts.path('#ffffff',{{op='move'},{op='line',xx=1}})", "cmds[1].xx: unknown path command option, did you mean 'x'?")
+        ] {
+            let message = schema_message("bolts.col({}, {bolts.spacer(), $expr})")?
+            assert message == "surfaces[0].body.children[1].$diagnostic"
+        }
+        for (options, diagnostic) in [
+            ("heigth=20", "heigth: unknown surface option, did you mean 'height'?")
+            ("margins={rigt=2}", "margins.rigt: unknown margin option, did you mean 'right'?")
+            ("transition={duration_ms=1,duration_m=2}", "transition.duration_m: unknown transition option, did you mean 'duration_ms'?")
+            ("input_regions={{widht=4}}", "input_regions[0].widht: unknown rect option, did you mean 'width'?")
+        ] {
+            assert schema_message("bolts.spacer()", options, "bar")? == "surfaces[0].$diagnostic"
+        }
+    }
+}
+
+test "known styles reject unsupported widgets even for false and zero" {
+    provide { Native } {
+        for (expr, kind, name) in [
+            ("bolts.col({border_width=1})", "col", "border_width")
+            ("bolts.separator({font_size=10})", "separator", "font_size")
+            ("bolts.text('x',{gap=4})", "text", "gap")
+            ("bolts.stack({gap=2})", "stack", "gap")
+            ("bolts.field('q',{gap=2})", "field", "gap")
+            ("bolts.picture({id=1},10,{fg='#ffffff'})", "picture", "fg")
+            ("bolts.ring(1,{style={width=2}})", "ring", "width")
+            ("bolts.bars({1},{style={width=2}})", "bars", "width")
+            ("bolts.sparkline({1},{style={width=2}})", "sparkline", "width")
+            ("bolts.spacer({bg='#ffffff'})", "spacer", "bg")
+            ("bolts.workspaces({style={pad=1}})", "workspaces", "pad")
+            ("bolts.tray({style={clip=false}})", "tray", "clip")
+            ("bolts.slider({animate_ms=0})", "slider", "animate_ms")
+            ("{kind='title',style={width=1}}", "title", "width")
+        ] {
+            assert schema_message(expr)? == "surfaces[0].body.style.$name: not supported on $kind"
+        }
+        for bad in ["-1", "0/0", "math.huge"] {
+            assert schema_message("bolts.field('q',{border_width=$bad})")? == "surfaces[0].body.style.border_width must not be negative"
+            assert schema_message("bolts.progress(1,{height=$bad})")? == "surfaces[0].body.style.height must be greater than zero"
+            for name in ["width", "radius", "pad", "margin", "opacity"] {
+                assert schema_message("bolts.progress(1,{$name=$bad})")? == "surfaces[0].body.style.$name must not be negative"
+            }
+        }
+        assert schema_message("bolts.progress(1,{height=0})")? == "surfaces[0].body.style.height must be greater than zero"
+        assert schema_message("bolts.progress(1,{radii={tl=math.huge}})")? == "surfaces[0].body.style.radii.tl must not be negative"
+    }
+}
+
+test "surface options depend on placement and bar orientation" {
+    provide { Native } {
+        for (places, options, name) in [
+            ("overlay panel attached toasts osd background", "height=32", "height")
+            ("background bar", "width=60", "width")
+            ("bar", "edge='top',width=60", "width")
+            ("bar", "edge='bottom',width=60", "width")
+            ("bar", "edge='left',height=32", "height")
+            ("bar", "edge='right',height=32", "height")
+            ("bar", "radius=0", "radius")
+            ("bar", "border_width=1", "border_width")
+            ("panel overlay background", "edge='top'", "edge")
+            ("bar overlay attached background", "corner='top_left'", "corner")
+            ("osd", "input_regions={}", "input_regions")
+            ("osd", "input_regions={{x=0,y=0,width=10,height=1}}", "input_regions")
+        ] {
+            for place in places.split(" ") {
+                assert schema_message("bolts.separator()", options, place)?.starts_with("surfaces[0].$name: not supported on $place")
+            }
+        }
+        assert schema_message("bolts.separator()", "edge='left',width=32", "bar")? == ""
+        assert schema_message("bolts.spacer()", "pass_through=false", "osd")? == ""
+    }
+}
+
+test "grid scroll fields separator and progress draw their Luau styles" {
+    provide { std.Unsafe } {
+    provide { Native, TestHostSyms, bolts.boundary.Calls, ui.WindowHost } {
+        let frame = first_frame("""
+bolts.run(function()
+    return {{ id="controls", place="panel", width=300, body=bolts.col({}, {
+        bolts.grid({cols={"fill"}, width=190, height=30, align="end", bg="#ff0000"}, {bolts.text("A")}),
+        bolts.scroll({width=180, height=28, bg="#00ff00"}, {bolts.text("B")}),
+        bolts.field("search", {width=170, height=32, bg="#0000ff", radius=7, border_width=0}),
+        bolts.field("secret", {action=bolts.action.connect_wifi("Cafe"), style={width=160, height=34, border="#ff0000", border_width=3}}),
+        bolts.separator({bg="#ff0000", width=150, height=4, pad=5}),
+        bolts.progress(0.5, {width=120, height=12, pad=0, radius=5, radii={tl=2}, bg="#00ff00", fg="#0000ff"}),
+    }) }}
+end)
+""")?
+        for (width, height, channel) in [
+            (190.0f32, 30.0f32, 0u64), (180.0, 28.0, 1), (170.0, 32.0, 2)
+            (140.0, 4.0, 0), (120.0, 12.0, 1), (60.0, 12.0, 2)
+        ] {
+            assert frame.quads.any { q =>
+                let rect = q.rect.to_array()
+                rect[2] == width && rect[3] == height && q.fill.to_array()[channel].to_f32() == 1.0
+            }
+        }
+        assert frame.quads.any { q => q.rect.to_array()[2] == 170.0 && q.border.to_array()[0].to_f32() == 0.0 && q.radii.to_array()[0].to_f32() == 7.0 }
+        assert frame.quads.any { q => q.rect.to_array()[2] == 160.0 && q.border.to_array()[0].to_f32() == 3.0 }
+        assert frame.quads.any { q => q.rect.to_array()[2] == 120.0 && q.radii.to_array()[0].to_f32() == 2.0 && q.radii.to_array()[1].to_f32() == 5.0 }
+    }
+    }
+}

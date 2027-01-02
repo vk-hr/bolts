@@ -56,7 +56,7 @@ end)
     }
 }
 
-test "a title leaves room for drawings with their own size, padding and margin, whatever width their style says" {
+test "a title leaves room for drawings with their own size, padding and margin" {
     provide { std.Unsafe } {
     provide { std.sys.Host, Native, bolts.gfx.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
         let dir = std.r#test.TempDir.with_prefix("bolts-title-")?
@@ -64,7 +64,7 @@ test "a title leaves room for drawings with their own size, padding and margin, 
         std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
 local b = require("./bolts")
 b.run(function()
-    local style = { width = 2000, height = 90, pad = 6, margin = 3 }
+    local style = { pad = 6, margin = 3 }
     return { b.surface({ id = "bar", place = "bar", height = 40, body = b.row({ children = {
         b.title(),
         b.ring(0.5, { size = 5000, style = style }),
