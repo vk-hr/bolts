@@ -80,6 +80,12 @@ end, {
     assert ($visible != (do $render $opened))
 
     let shell = ($panel | path join shell.luau)
+    let invalid = (open --raw $shell | str replace 'place = "overlay"' 'place = "osd", height = 58')
+    $invalid | save -f $shell
+    let bad = (do $run [preview ...$opened --state $state --output $repeat])
+    assert ($bad.exit_code == 1)
+    assert ($bad.stderr | str contains "surfaces[1].height: not supported on osd")
+
     let docs = (open --raw docs/config.md | split row '### Supply answers to' | last)
     $docs | split row '```json' | get 1 | split row '```' | first | save -f $state
     $docs | split row '```luau' | get 1 | split row '```' | first | save -f $shell

@@ -26,6 +26,10 @@ Keep the bar tall enough for the entire animation. Surface size, widget layout a
 
 ## Styles and options
 
+`bolts check` validates only the surfaces shown by the sample state. Use `bolts preview --state` or `--emit` to check surfaces that appear later.
+
+If a new surface fails validation while the shell is running, the shell skips that surface and shows the error in the problems bar. Other surfaces keep running without a restart. The error clears when the tree is valid again.
+
 `bolts check` and `bolts preview` report the full path to an unknown key or an option the widget cannot use. Paths count surfaces and children from zero. A typo close to a valid name gets a suggestion.
 
 ```text

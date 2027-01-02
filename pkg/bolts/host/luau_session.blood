@@ -31,6 +31,7 @@ pub fn luau_host_frame(
 
 priv struct LuauState {
     rt: bolts.luau.LuauRuntime
+    problems: Vec<str> = []
     err: Option<bolts.luau.Error> = .None
 }
 
@@ -149,6 +150,14 @@ pub fn LuauSession.preview_elapsed(mut s: LuauSession, ms: u64) needs { bolts.lu
     if s.take_err() is .Some(e) { fail e }
 }
 
+priv fn LuauState.draw_live(mut ls: LuauState, state: bolts.State, mut shell: bolts.Shell<u32>) needs { bolts.luau.Native } {
+    if ls.err.is_some() { return }
+    match try ls.rt.render_live(state, mut shell) {
+        .Ok(problems) => ls.problems = move problems
+        .Err(e) => ls.err = .Some(move e)
+    }
+}
+
 /// Sends a new `bolts.State` to the Luau session and returns the updated [[bolts.boundary.Reply]].
 pub fn LuauSession.set_state(mut s: LuauSession, state: bolts.State) -> bolts.boundary.Reply needs {
     bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost
@@ -158,8 +167,7 @@ pub fn LuauSession.set_state(mut s: LuauSession, state: bolts.State) -> bolts.bo
     let ctx = std.hot.box_new<LuauInbox>(LuauInbox { frame: bolts.library.Frame { buffers: ui.engine.FrameBuffers.empty(), text: [] } })
     bolts.boundary.set_state<bolts.boundary.Nothing, u32>(s.handle, ctx, std.json.encode(state)) { move st, move _my, mut shell =>
         std.hot.with_box_mut<LuauState, ()>(state_box) { mut ls =>
-            if ls.err is .Some(_) { return }
-            ls.rt.render(st, mut shell) catch { e => ls.err = .Some(e.clone()) }
+            ls.draw_live(st, mut shell)
         }
     }
     let inbox = std.hot.box_into_inner<LuauInbox>(ctx)
@@ -188,8 +196,7 @@ priv fn LuauSession.input_at_raw(mut s: LuauSession, surface: str, input: bolts.
         s.handle, ctx, bytes
         { move st, move _my, mut shell =>
             std.hot.with_box_mut<LuauState, ()>(state_box) { mut ls =>
-                if ls.err is .Some(_) { return }
-                ls.rt.render(st, mut shell) catch { e => ls.err = .Some(e.clone()) }
+                ls.draw_live(st, mut shell)
             }
         }
         { mut _my, move cb_id, mut cmds =>
@@ -260,6 +267,10 @@ priv fn LuauSession.take_err(s: LuauSession) -> Option<bolts.luau.Error> {
 priv fn LuauSession.decode_reply(mut s: LuauSession, bytes: [u8]) -> bolts.boundary.Reply fails { bolts.luau.Error } {
     let r = std.json.decode_bytes<bolts.boundary.Reply>(bytes) catch {
         std.json.Bad { .. } => fail bolts.luau.Error { kind: .Schema, message: "invalid reply from Luau session" }
+    }
+    let problems = std.hot.with_box_mut<LuauState, Vec<str>>(s.state_box) { mut ls => ls.problems.clone() }
+    for problem in problems {
+        if !r.problems.contains(problem) { r.problems.push(problem.clone()) }
     }
     s.surfaces = r.surfaces.clone()
     s.sizes = [sz.clone() for sz in s.sizes if s.surfaces.any({ o => o.id == sz.surface.id })]

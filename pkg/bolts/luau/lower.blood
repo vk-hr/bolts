@@ -8,6 +8,44 @@ pub fn validate_surfaces(surfaces: Vec<LuauSurface>) fails { Error } {
     }
 }
 
+/// Keep earlier valid surfaces when a later surface conflicts with them.
+pub fn partition_surfaces(surfaces: Vec<LuauSurface>) -> (Vec<LuauSurface>, Vec<str>) {
+    let valid: Vec<LuauSurface> = []
+    let problems: Vec<str> = []
+    for i in 0..surfaces.len() {
+        accept_surface(surfaces[i], i, mut valid, mut problems)
+    }
+    (move valid, move problems)
+}
+
+fn accept_surface(surface: LuauSurface, index: u64, mut valid: Vec<LuauSurface>, mut problems: Vec<str>) {
+    for earlier in valid {
+        if private_field_conflict(earlier.body, surface.body) is .Some(id) {
+            problems.push("surfaces[$index].body: another field '$id' doesn't have the same action")
+            return
+        }
+    }
+    valid.push(surface.clone())
+    validate_surface(surface, "surfaces[$index]", valid) catch {
+        e => {
+            valid.truncate(valid.len() - 1)
+            problems.push(e.message)
+        }
+    }
+}
+
+/// An ordinary field on the new surface can also conflict with an earlier private field.
+priv fn private_field_conflict(earlier: LuauNode, candidate: LuauNode) -> Option<str> {
+    if earlier.kind == "field" && earlier.action.is_some() && earlier.id is .Some(id)
+        && has_other_field(candidate, "root", id, earlier.action) {
+        return .Some(id.clone())
+    }
+    for child in earlier.children {
+        if private_field_conflict(child, candidate) is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
 priv fn surface_options(s: LuauSurface) -> Vec<str> {
     let common = "id output place body layer margins exclusive_zone inhibit_shortcuts blur opacity bg_alpha pass_through"
     let sheet = "radius border_width"

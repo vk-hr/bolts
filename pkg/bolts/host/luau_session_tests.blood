@@ -1074,6 +1074,20 @@ return {
 """, fonts)
         assert opened is .Err(e) && e.message.contains("surfaces[0].body.id: another field 'root.0'")
 
+        let live = open_luau(dir.path(), """
+local surfaces = {{id="bar", place="bar", body=b.field("root.0", $secret)}}
+if mode == "show" then
+    table.insert(surfaces, {id="panel", place="panel", body=b.row({}, {b.field(nil, $heard)})})
+end
+return surfaces
+""", fonts)?
+        defer live.close()
+        let before = live.input_at("", .Tick { now_ns: 0 }, 0)?
+        let conflict = live.input_at("", .Io { event: .Ipc { target: "panel", payload: "show" } }, 1)?
+        assert conflict.surfaces.len() == 1
+        assert conflict.surfaces[0].id == before.surfaces[0].id
+        assert conflict.problems.len() == 1 && conflict.problems[0].contains("surfaces[1].body: another field 'root.0'")
+
         // Without an action, a field still does without one.
         let session = open_luau(dir.path(), "return { b.surface({ id = 'ov', place = 'overlay', body = b.col({}, { b.field(nil, $heard), b.field('wifi', $secret) }) }) }", fonts)?
         defer session.close()
@@ -1188,4 +1202,145 @@ end, { on_ipc = function(e) mode = e.payload end })
     }
     let (session, _) = LuauSession.open(dir, fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
     session
+}
+
+test "a live invalid OSD leaves the bar updating and clears its problem on recovery" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-osd-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+bolts.run(function(s)
+    local surfaces = {{id="bar", place="bar", body=bolts.text(s.window.title)}}
+    if s.osd then
+        table.insert(surfaces, {id="volume", place="osd", height=if s.osd.percent == 50 then 58 else nil,
+            body=bolts.text("Volume")})
+    end
+    return surfaces
+end)
+""")?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let state = luau_test_state()
+        let (session, switched) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), state)?
+        let h = Host {
+            config: dir.path(), runner: .Luau(move session), alive: true, actions: std.VecDeque.new(), io_cmds: std.VecDeque.new()
+            wm: WmLink.from_backend(.Wayland), services: Services.new(), io: IoRuntime.new(), inbox: bolts.control.Reader.new()
+            state: state.clone()
+        }
+        defer h.runner.close()
+        let bar = switched.surfaces[0].surface.id.clone()
+        let problems = ["surfaces[1].height: not supported on osd"]
+        state.osd = .Some(bolts.Osd { kind: .Volume, label: "Volume", percent: 50 })
+        for title in ["First", "Second"] {
+            state.window = .Some(bolts.Window { title: title.clone(), app: "hx" })
+            let reply = h.runner.set_state(state)?
+            assert reply.surfaces.len() == 1 && reply.surfaces[0].id == bar
+            assert frame_text_strings(h.runner.draw(bar)?).contains(title)
+            assert reply.problems == problems
+            h.take(reply)
+            assert h.told == problems && h.problems.lines() == problems
+        }
+        state.osd = .None
+        let clear = h.runner.set_state(state)?
+        assert clear.problems.is_empty()
+        h.take(clear)
+        assert h.told.is_empty() && h.problems.lines().is_empty()
+        state.osd = .Some(bolts.Osd { kind: .Volume, label: "Volume", percent: 75 })
+        let valid = h.runner.set_state(state)?
+        assert valid.problems.is_empty() && valid.surfaces.len() == 2
+        assert valid.surfaces[0].id == bar && valid.surfaces[1].id == "eDP-1:panel:volume"
+    }
+    }
+}
+
+test "a bad popup preserves bar callbacks and reports its problem until closed" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-popup-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "shell.luau"), """
+local b = bolts
+local count, showing = 0, false
+b.run(function()
+    local bar = b.row({}, {
+        b.button("Count " .. tostring(count), {id="count", on_click=function() count += 1 end}),
+        b.button("Toggle", {id="toggle", on_click=function() showing = not showing end}),
+    })
+    local surfaces = {{id="bar", place="bar", body=bar}}
+    if showing then
+        table.insert(surfaces, {id="popup", place="panel", body=b.text("Popup", {style={raduis=4}})})
+    end
+    return surfaces
+end)
+""")?
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let (session, opened) = LuauSession.open(dir.path(), fonts.handle(bolts.gfx.Scale {}), luau_test_state())?
+        let r = SecretRun { runner: .Luau(move session) }
+        defer r.runner.close()
+        let bar = opened.surfaces[0].surface.id.clone()
+        let _ = r.click(bar, "Count 0")?
+        assert frame_text_strings(r.runner.draw(bar)?).contains("Count 1")
+        r.press(bar, "Toggle")?
+        let bad = r.send(bar, .Release { button: .Left })?
+        assert bad.surfaces.len() == 1 && bad.surfaces[0].id == bar
+        assert bad.problems == ["surfaces[1].body.style.raduis: unknown style name, did you mean 'radius'?"]
+        assert r.send(bar, .Tick { now_ns: 10 })?.problems == bad.problems
+        let _ = r.click(bar, "Count 1")?
+        assert frame_text_strings(r.runner.draw(bar)?).contains("Count 2")
+        r.press(bar, "Toggle")?
+        assert r.send(bar, .Release { button: .Left })?.problems.is_empty()
+    }
+    }
+}
+
+test "a live Luau render error still crashes the config runner" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-render-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let session = open_luau(dir.path(), """
+if _state.osd then error("boom") end
+return {{id="bar", place="bar", body=b.text("OK")}}
+""", fonts)?
+        let runner = ConfigRunner.Luau(move session)
+        defer runner.close()
+        let state = luau_test_state()
+        state.osd = .Some(bolts.Osd { kind: .Volume, label: "Volume", percent: 50 })
+        let result = try runner.set_state(state)
+        assert result is .Err(.Crashed { message }) && message.contains("boom")
+    }
+    }
+}
+
+test "a malformed surface preserves later error indices and valid siblings" {
+    provide { std.Unsafe } {
+    provide { std.sys.Host, Native, bolts.gfx.Native, bolts.library.Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bolts-decode-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fonts = bolts.gfx.Fonts.open()?
+        defer fonts.close()
+        let session = open_luau(dir.path(), """
+local bar = {id="bar", place="bar", body=b.text("OK")}
+if mode == "show" then
+    return {
+        {id="broken", place="panel", width="wide", body=b.text("Broken")},
+        {id="osd", place="osd", height=58, body=b.text("Volume")},
+        bar,
+    }
+end
+return {bar}
+""", fonts)?
+        defer session.close()
+        let reply = session.input_at("", .Io { event: .Ipc { target: "panel", payload: "show" } }, 1)?
+        assert reply.problems.len() == 2
+        assert reply.problems[0].starts_with("surfaces[0]: invalid surface:")
+        assert reply.problems[1] == "surfaces[1].height: not supported on osd"
+        assert reply.surfaces.len() == 1
+        assert frame_text_strings(session.draw(reply.surfaces[0].id)?).contains("OK")
+    }
+    }
 }
