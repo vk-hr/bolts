@@ -99,10 +99,39 @@ priv fn edit_distance(a: str, b: str) -> u64 {
     d[(m + 1) * stride + n + 1]
 }
 
+priv fn node_options(kind: str) -> Vec<str> {
+    let names = match kind {
+        "box" | "row" | "col" | "stack" => "kind id children events"
+        "grid" => "kind id children cols events"
+        "scroll" => "kind id children max_height events"
+        "card" => "kind id children tone events"
+        "text" => "kind id text tone events"
+        "clock" => "kind id format tone events"
+        "button" => "kind id text tone action submit events"
+        "picture" => "kind id picture size events"
+        "picture_file" => "kind id path size events"
+        "progress" => "kind id value tone"
+        "ring" => "kind id value size tone wave wave_amp stroke_width"
+        "sparkline" => "kind id points width height tone"
+        "bars" => "kind id points width height tone centered"
+        "slider" => "kind id slider_kind node_id value max step"
+        "field" => "kind id placeholder password on_change on_submit action"
+        "separator" => "kind style"
+        "path" => "kind id ink cmds"
+        "notification" => "kind notification"
+        "spacer" => "kind"
+        _ => "kind id"
+    }
+    let options = names.split(" ")
+    if !style_names(kind).is_empty() && kind != "separator" { options.push("style") }
+    options
+}
+
 priv fn suggestion(key: str, names: Vec<str>) -> str {
     let best = ""
     let distance: u64 = 3
     for name in names {
+        if name == key { continue }
         let limit: u64 = if name.len() <= 3 || key.len() <= 3 { 1 } else { 2 }
         if key.len() > name.len() + limit || name.len() > key.len() + limit { continue }
         let edits = edit_distance(key, name)
@@ -115,9 +144,13 @@ priv fn suggestion(key: str, names: Vec<str>) -> str {
 }
 
 priv fn reject_unknown(field: UnknownField, path: str, kind: str, surface: Vec<str>) fails { Error } {
+    if field.kind == "node" && style_names(kind).contains(field.key) {
+        fail Error { kind: .Schema, message: "$path${field.path}.${field.key}: unknown option, put style options in style" }
+    }
     let names: Vec<str> = match field.kind {
         "style" => style_names(kind)
         "option" => widget_options(kind)
+        "node" => node_options(kind)
         "surface" => surface.clone()
         "event" => EVENTS.split(" ")
         "margin" | "inset" => ["top", "right", "bottom", "left"]
@@ -129,7 +162,7 @@ priv fn reject_unknown(field: UnknownField, path: str, kind: str, surface: Vec<s
     }
     let what = match field.kind {
         "style" => "style name"
-        "option" => "option"
+        "option" | "node" => "option"
         "path_cmd" => "path command option"
         _ => "${field.kind} option"
     }

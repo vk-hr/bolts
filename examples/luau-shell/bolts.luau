@@ -667,7 +667,7 @@ export type PathCmd = {
 export type Node = {
 	kind: string,
 	id: string?,
-	style: (Style | FieldStyle)?,
+	style: (Style & { border_width: number? })?,
 	events: Events?,
 	children: { Node }?,
 	text: string?,
@@ -966,7 +966,7 @@ local function _serialize_node(raw: any): { [string]: any }
 		if k == "kind" or k == "style" or options[k] or positional[k] or (k == "events" and _interactive_keys[raw.kind]) then
 			node[k] = value
 		elseif k ~= _diagnostics then
-			_record(unknown, "", k, "option")
+			_record(unknown, "", k, "node")
 		end
 	end
 	node.style = _serialize_style(node.style, unknown)
