@@ -62,7 +62,7 @@ pub struct LuauSession {
 /// Opens a Luau config directory (`shell.luau` or `init.luau`), renders its initial surfaces,
 /// replays any matching remembered surface sizes, and draws every surface once.
 pub fn LuauSession.open(
-    dir: str, fonts: u64, state: bolts.State, prev_sizes: Vec<LuauSized> = []
+    dir: str, fonts: u64, state: bolts.State, prev_sizes: Vec<LuauSized> = [], preview_clock: bool = false
 ) -> (LuauSession, bolts.library.Switched) needs {
     Native, bolts.luau.Native, bolts.boundary.Calls, ui.WindowHost, std.sys.Fs
 } fails { bolts.luau.Error } {
@@ -74,6 +74,9 @@ pub fn LuauSession.open(
         std.Malformed { .. } => fail bolts.luau.Error { kind: .Io, message: "$entry_path: invalid UTF-8" }
     }
     let rt = bolts.luau.LuauRuntime.new(dir)?
+    if preview_clock {
+        rt.preview_clock(state.clock.unix) catch { e => { rt.close(); fail e } }
+    }
     rt.eval(entry_name, src) catch {
         e => { rt.close(); fail e }
     }
@@ -136,6 +139,14 @@ pub fn LuauSession.open(
         out.surfaces.push(bolts.library.Drawn { frame, surface: bolts.boundary.Surface { redraw: false, ..s.clone() } })
     }
     (move session, move out)
+}
+
+/// Set elapsed time before delivering a preview timer.
+pub fn LuauSession.preview_elapsed(mut s: LuauSession, ms: u64) needs { bolts.luau.Native } fails { bolts.luau.Error } {
+    std.hot.with_box_mut<LuauState, ()>(s.state_box) { mut ls =>
+        ls.rt.preview_elapsed(ms) catch { e => ls.err = .Some(e.clone()) }
+    }
+    if s.take_err() is .Some(e) { fail e }
 }
 
 /// Sends a new `bolts.State` to the Luau session and returns the updated [[bolts.boundary.Reply]].

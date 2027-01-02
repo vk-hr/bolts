@@ -24,11 +24,12 @@ fn preview_sample() -> str {
     std.json.format_pretty(text) ?? text
 }
 
-fn preview_state(text: str, path: str, scale: bolts.gfx.Scale, mut images: Vec<(u32, bolts.gfx.Size, Vec<u8>)>) -> bolts.State needs { std.sys.Fs } fails { StateError } {
+fn preview_state(text: str, path: str, scale: bolts.gfx.Scale, mut images: Vec<(u32, bolts.gfx.Size, Vec<u8>)>) -> (bolts.State, Option<PreviewIo>) needs { std.sys.Fs } fails { StateError } {
     let patch = std.json.Value.parse(text) catch { e => fail StateError { message: e.format_in(text) } }
     if !patch.is_object() { fail StateError { message: "expected a JSON object" } }
     let base = std.json.Value.parse(std.json.encode(dry_run_state())) ?? .Null
-    let merged = merge_state(base, patch, "", std.path.parent(path) ?? ".", scale, mut images)?
+    let dir = std.path.parent(path) ?? "."
+    let merged = merge_state(base, patch, "", dir, scale, mut images)?
     let json = merged.encode()
     let state: bolts.State = std.json.decode(json) catch { e => {
         let reader = std.json.Pull.new(json)
@@ -43,7 +44,11 @@ fn preview_state(text: str, path: str, scale: bolts.gfx.Scale, mut images: Vec<(
         fail StateError { message: "$field: expected $expected, found $found" }
     } }
     check_fields(merged, std.json.Value.parse(std.json.encode(state)) ?? .Null, "")?
-    state
+    let io: Option<PreviewIo> = .None
+    if (try patch.get("io")) is .Ok(entries) {
+        io = .Some(preview_io(entries, dir)?)
+    }
+    (state, io)
 }
 
 priv fn child_path(parent: str, key: str) -> str {
@@ -66,6 +71,7 @@ priv fn merge_state(base: std.json.Value, patch: std.json.Value, path: str, dir:
         let field = child_path(path, key)
         if seen.contains(key) { fail StateError { message: "$field: duplicate field" } }
         seen.push(key.clone())
+        if path.is_empty() && key == "io" { continue }
         if path.is_empty() && !supplied_by(key).is_empty() {
             fail StateError { message: "$key comes from ${supplied_by(key)}" }
         }
@@ -116,7 +122,12 @@ priv fn check_fields(input: std.json.Value, decoded: std.json.Value, path: str) 
             let key = keys.get(i)
             let field = child_path(path, key)
             let value = decoded.get(key) catch { NotFound {} => {
-                let names = std.text.join(known.view_of().to_vec(), ", ")
+                let fields = known.view_of().to_vec()
+                if path.is_empty() {
+                    fields = fields.filter { name => supplied_by(name).is_empty() }
+                    fields.push("io")
+                }
+                let names = std.text.join(fields, ", ")
                 fail StateError { message: "$field: unknown field. Known fields: $names" }
             } }
             check_fields(values.get(i), value, field)?
